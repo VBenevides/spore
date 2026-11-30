@@ -21,7 +21,15 @@ Spore 0.1.0 is an early Rust terminal coding agent built for Linux first. A full
 
 ### Prebuilt Linux x86-64 release
 
-Download the release archive and its matching `.tar.gz.sha256` file when available. Keep both files in the same directory.
+Install the latest release with one command. The script downloads the archive and its checksum, verifies the checksum before extraction, and runs the bundled installer:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/VBenevides/spore/main/scripts/get_spore.sh | bash
+```
+
+Set `SPORE_VERSION=0.1.0` to select a version. The script stops if the checksum is missing or does not match. It does not authenticate the publisher. To inspect it first, download `scripts/get_spore.sh`, read it, then run it with `bash`.
+
+To install manually, download the release archive and its matching `.tar.gz.sha256` file when available. Keep both files in the same directory.
 
 ```bash
 tar -xzf spore-v0.1.0-linux-x86_64.tar.gz
