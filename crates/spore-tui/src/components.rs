@@ -440,37 +440,47 @@ fn rail_lines(picker: &Picker, capacity: usize, width: usize, theme: Theme) -> V
         if chosen {
             selected_line = lines.len();
         }
-        let marker = if chosen && picker.focus == RailFocus::Providers {
-            theme.marker()
-        } else {
-            " "
-        };
-        let current = if row.current {
-            current_marker(theme)
-        } else {
-            " "
-        };
-        let text = ellipsize(
-            &format!(
-                "{marker}{current} {} ({}){}",
-                row.label,
-                row.count,
-                if row.active { " [A]" } else { "" }
-            ),
+        lines.push(provider_row_line(
+            row,
+            chosen && picker.focus == RailFocus::Providers,
             width,
-            theme.ascii,
-        );
-        let style = if chosen && picker.focus == RailFocus::Providers {
-            theme.selected()
-        } else if row.current {
-            theme.style(Token::Cyan)
-        } else {
-            theme.style(Token::Text)
-        };
-        lines.push(Line::styled(text, style));
+            theme,
+        ));
     }
     let start = selected_line.saturating_sub(capacity.max(1) - 1);
     lines.into_iter().skip(start).take(capacity).collect()
+}
+
+fn provider_row_line(
+    row: &crate::commands::ProviderRow,
+    focused: bool,
+    width: usize,
+    theme: Theme,
+) -> Line<'static> {
+    let marker = if focused { theme.marker() } else { " " };
+    let current = if row.current {
+        current_marker(theme)
+    } else {
+        " "
+    };
+    let text = ellipsize(
+        &format!(
+            "{marker}{current} {} ({}){}",
+            row.label,
+            row.count,
+            if row.active { " [A]" } else { "" }
+        ),
+        width,
+        theme.ascii,
+    );
+    let style = if focused {
+        theme.selected()
+    } else if row.current {
+        theme.style(Token::Cyan)
+    } else {
+        theme.style(Token::Text)
+    };
+    Line::styled(text, style)
 }
 
 fn model_lines(
@@ -500,43 +510,54 @@ fn model_lines(
         .take(count)
         .map(|(index, item)| {
             let choice = &picker.items[*item];
-            let chosen = index == selected;
-            let marker = if chosen && picker.focus == RailFocus::Models {
-                theme.marker()
-            } else {
-                " "
-            };
-            let current = if choice.model.as_ref().is_some_and(|model| model.current) {
-                current_marker(theme)
-            } else {
-                " "
-            };
-            let label = if searching {
-                match &choice.model {
-                    Some(model) => format!("{} · {}", model.provider, choice.label),
-                    None => choice.label.clone(),
-                }
-            } else {
-                choice.label.clone()
-            };
-            let detail = choice
-                .model
-                .as_ref()
-                .map(|model| model.detail())
-                .unwrap_or_default();
-            let text = if detail.is_empty() {
-                format!("{marker}{current} {label}")
-            } else {
-                format!("{marker}{current} {label} · {detail}")
-            };
-            let style = if chosen && picker.focus == RailFocus::Models {
-                theme.selected()
-            } else {
-                theme.style(Token::Text)
-            };
-            Line::styled(ellipsize(&text, width, theme.ascii), style)
+            model_row_line(
+                choice,
+                index == selected && picker.focus == RailFocus::Models,
+                searching,
+                width,
+                theme,
+            )
         })
         .collect()
+}
+
+fn model_row_line(
+    choice: &crate::commands::Choice,
+    focused: bool,
+    searching: bool,
+    width: usize,
+    theme: Theme,
+) -> Line<'static> {
+    let marker = if focused { theme.marker() } else { " " };
+    let current = if choice.model.as_ref().is_some_and(|model| model.current) {
+        current_marker(theme)
+    } else {
+        " "
+    };
+    let label = if searching {
+        match &choice.model {
+            Some(model) => format!("{} · {}", model.provider, choice.label),
+            None => choice.label.clone(),
+        }
+    } else {
+        choice.label.clone()
+    };
+    let detail = choice
+        .model
+        .as_ref()
+        .map(|model| model.detail())
+        .unwrap_or_default();
+    let text = if detail.is_empty() {
+        format!("{marker}{current} {label}")
+    } else {
+        format!("{marker}{current} {label} · {detail}")
+    };
+    let style = if focused {
+        theme.selected()
+    } else {
+        theme.style(Token::Text)
+    };
+    Line::styled(ellipsize(&text, width, theme.ascii), style)
 }
 
 /// Two-pane model picker: provider rail on the left, models on the right.
