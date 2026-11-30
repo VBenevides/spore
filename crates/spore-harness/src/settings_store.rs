@@ -171,9 +171,7 @@ impl Store {
             }
             config = serde_json::from_value(values)
                 .map_err(|_| invalid("saved configuration is invalid"))?;
-            config
-                .validate()
-                .map_err(|_| invalid("saved configuration is invalid"))?;
+            config.validate().map_err(|message| invalid(&message))?;
             config.save_yaml(&self.config_path()?)?;
         }
         let mut values = saved.values.clone();
