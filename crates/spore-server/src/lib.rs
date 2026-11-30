@@ -263,6 +263,16 @@ fn apply_saved_settings(
         app.set_session_pin(pinned)
             .map_err(|error| error.to_string())?;
     }
+    if changes.keys().any(|key| {
+        key.starts_with("default_models.") || matches!(key.as_str(), "provider" | "fallback")
+    }) {
+        let saved = spore_harness::config::Config::load(&spore_harness::state::config_path(
+            &app.config.state_dir,
+        ))
+        .map_err(|error| error.to_string())?;
+        app.apply_model_route_settings(&saved)
+            .map_err(|error| error.to_string())?;
+    }
     api_proxy.reload(&mut app.config, settings_store)
 }
 
