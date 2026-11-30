@@ -33,7 +33,11 @@ fn enter_queues_the_message_while_a_turn_runs() {
         .expect("queueing must be accepted");
     assert!(action.is_none(), "queue mode must not send a command");
     assert_eq!(
-        state.queued.iter().map(String::as_str).collect::<Vec<_>>(),
+        state
+            .queued
+            .iter()
+            .map(|queued| queued.text.as_str())
+            .collect::<Vec<_>>(),
         ["run the tests"]
     );
     assert!(
@@ -91,14 +95,18 @@ fn queue_mode_holds_the_message_until_the_turn_finishes() {
     let action = interaction.submit("run the tests", &mut state).unwrap();
     assert!(action.is_none(), "queue mode must not send a command");
     assert_eq!(
-        state.queued.iter().map(String::as_str).collect::<Vec<_>>(),
+        state
+            .queued
+            .iter()
+            .map(|queued| queued.text.as_str())
+            .collect::<Vec<_>>(),
         ["run the tests"]
     );
 
     // The queued text is sent as a new prompt once the turn finishes.
     state.busy = false;
     let action = interaction
-        .submit(&state.queued.pop_front().unwrap(), &mut state)
+        .submit(&state.queued.pop_front().unwrap().text, &mut state)
         .unwrap()
         .expect("an idle submission must send a prompt");
     assert!(matches!(action.command, Command::Prompt { .. }));

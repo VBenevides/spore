@@ -1,6 +1,6 @@
 //! Local command menus. No engine or credential-store dependency.
 use crate::{
-    ClientState, sanitize,
+    ClientState, QueuedPrompt, sanitize,
     usage_panel::{UsagePanel, account_label},
 };
 use crossterm::event::{KeyCode, KeyModifiers};
@@ -3241,15 +3241,26 @@ impl Interaction {
     }
     /// Submit an automatic queued main follow-up. It keeps the one-shot queue
     /// override and stays on the main session even when the reader is on a
-    /// detached page. When idle this behaves exactly like [`Self::submit`].
+    /// detached page. The images that were attached when the user queued it are
+    /// attached for this turn. When idle this behaves exactly like
+    /// [`Self::submit`].
     pub fn submit_queued(
         &mut self,
-        text: &str,
+        queued: &QueuedPrompt,
         state: &mut ClientState,
     ) -> Result<Option<Action>, String> {
         self.queue_once = true;
         self.queued_submission = true;
-        let result = self.submit(text, state);
+        // The composer was cleared when the user queued the prompt, so its
+        // pending list is free for the images that wait with the text. An idle
+        // turn takes them, and a still-busy turn moves them into the new item.
+        let pending = std::mem::replace(&mut self.attachments, queued.attachments.clone());
+        let result = self.submit(&queued.text, state);
+        if !matches!(result, Ok(Some(_))) {
+            // Nothing left the host: keep the composer as it was, so the queued
+            // images never attach to a different message.
+            self.attachments = pending;
+        }
         self.queued_submission = false;
         self.queue_once = false;
         result
@@ -3314,16 +3325,23 @@ impl Interaction {
             self.send_mode
         };
         match send_mode {
-            SendMode::Queue => Self::queue_follow_up(text, state),
+            SendMode::Queue => self.queue_follow_up(text, state),
             SendMode::Steer => self.steer(text, state),
         }
     }
 
-    fn queue_follow_up(text: &str, state: &mut ClientState) -> Result<Option<Action>, String> {
+    fn queue_follow_up(
+        &mut self,
+        text: &str,
+        state: &mut ClientState,
+    ) -> Result<Option<Action>, String> {
         if state.queued.len() >= 8 {
             return Err("Follow-up queue is full; input was retained.".into());
         }
-        state.queued.push_back(text.into());
+        // The images leave the composer with the text, so they cannot attach to
+        // a later message while this one waits.
+        let attachments = std::mem::take(&mut self.attachments);
+        state.queued.push_back(QueuedPrompt::new(text, attachments));
         state.command_note("Queued for after the current turn.");
         Ok(None)
     }

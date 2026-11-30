@@ -8,7 +8,7 @@ use futures_util::StreamExt;
 use ratatui::layout::Rect;
 use spore_protocol::{Command, VERSION};
 use spore_tui::{
-    CancelGuard, ClientState, Editor, QuitAction, QuitGuard,
+    CancelGuard, ClientState, Editor, QueuedPrompt, QuitAction, QuitGuard,
     commands::{Action, Interaction, LoginAction, LoginShortcut, Mode, PickerKind, tab_completion},
     completion::Completion,
     components::picker_mouse_index,
@@ -340,7 +340,7 @@ async fn submit(
 /// Send an automatic queued main follow-up. It stays on the main session even
 /// when the reader happens to be viewing a detached page.
 async fn submit_queued(
-    text: &str,
+    queued: &QueuedPrompt,
     state: &mut ClientState,
     interaction: &mut Interaction,
     connection: &mut Connection,
@@ -349,7 +349,7 @@ async fn submit_queued(
         state.note("Wait for server initialization. Input was retained.");
         return Ok(false);
     }
-    match interaction.submit_queued(text, state) {
+    match interaction.submit_queued(queued, state) {
         Ok(Some(action)) => dispatch(action, state, interaction, connection).await?,
         Ok(None) => {}
         Err(error) => {
@@ -606,9 +606,9 @@ async fn interactive(
         if state.ready
             && !state.busy
             && interaction.can_send_queued()
-            && let Some(text) = state.queued.pop_front()
+            && let Some(queued) = state.queued.pop_front()
         {
-            submit_queued(&text, &mut state, &mut interaction, connection).await?;
+            submit_queued(&queued, &mut state, &mut interaction, connection).await?;
         }
         let now = std::time::Instant::now();
         let pending_window_revealed = interaction.reveal_pending_window(now);
@@ -742,7 +742,7 @@ async fn interactive(
                         let accounts=state.accounts.clone();
                         interaction.accounts_changed(&accounts,&mut state);
                     }
-                    if finished && interaction.is_chat() && let Some(text)=state.queued.pop_front(){submit_queued(&text,&mut state,&mut interaction,connection).await?;}
+                    if finished && interaction.is_chat() && let Some(queued)=state.queued.pop_front(){submit_queued(&queued,&mut state,&mut interaction,connection).await?;}
                     if interaction.is_chat()
                         && state.ready
                         && !state.busy
@@ -1272,23 +1272,23 @@ async fn interactive(
                         KeyCode::Left=>editor.left(),
                         KeyCode::Right=>editor.right(),
                         KeyCode::Up if alt && interaction.is_chat()=>{
-                            if !interaction.pending_attachments().is_empty() {
-                                state.note("Remove pending attachments before recalling a queued message.");
-                            } else {
-                                match state.recall_queued() {
-                                    None => state.note("No queued messages to recall."),
-                                    Some(text) => {
-                                        let current = editor.text();
-                                        if !current.trim().is_empty() {
-                                            state.queued.push_back(current);
-                                        }
-                                        editor.clear();
-                                        for character in text.chars() {
-                                            editor.insert(character);
-                                        }
-                                        state.command_note("Recalled queued message for editing. Send it when ready.");
-                                        redraw.changed();
+                            match state.recall_queued() {
+                                None => state.note("No queued messages to recall."),
+                                Some(queued) => {
+                                    // The draft waits in the queue while the recalled
+                                    // message is edited, with its own images.
+                                    let current = editor.text();
+                                    let pending = interaction.take_attachments();
+                                    if !current.trim().is_empty() || !pending.is_empty() {
+                                        state.queued.push_back(QueuedPrompt::new(current, pending));
                                     }
+                                    interaction.set_attachments(queued.attachments.clone());
+                                    editor.clear();
+                                    for character in queued.text.chars() {
+                                        editor.insert(character);
+                                    }
+                                    state.command_note("Recalled queued message for editing. Send it when ready.");
+                                    redraw.changed();
                                 }
                             }
                         },

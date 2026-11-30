@@ -552,8 +552,14 @@ fn a_restart_keeps_queued_follow_ups_for_the_replacement() {
         .unwrap();
     assert!(state.ready);
     assert!(!state.busy);
-    assert_eq!(state.queued.pop_front().as_deref(), Some("first"));
-    assert_eq!(state.queued.pop_front().as_deref(), Some("second"));
+    assert_eq!(
+        state.queued.pop_front().map(|queued| queued.text),
+        Some("first".into())
+    );
+    assert_eq!(
+        state.queued.pop_front().map(|queued| queued.text),
+        Some("second".into())
+    );
 }
 
 #[test]

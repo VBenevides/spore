@@ -50,6 +50,37 @@ fn restored_detached_page(value: Value) -> Option<pages::DetachedPage> {
         .then_some(entry)
 }
 
+/// One follow-up waiting for the active turn to finish. The resolved attachment
+/// paths travel with the text, so an image attached while the turn was busy
+/// still reaches the model with the message it was typed for.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QueuedPrompt {
+    pub text: String,
+    /// Attachment paths in `[Image N]` order.
+    pub attachments: Vec<String>,
+}
+
+impl QueuedPrompt {
+    pub fn new(text: impl Into<String>, attachments: Vec<String>) -> Self {
+        Self {
+            text: text.into(),
+            attachments,
+        }
+    }
+}
+
+impl From<&str> for QueuedPrompt {
+    fn from(text: &str) -> Self {
+        Self::new(text, Vec::new())
+    }
+}
+
+impl From<String> for QueuedPrompt {
+    fn from(text: String) -> Self {
+        Self::new(text, Vec::new())
+    }
+}
+
 #[derive(Default)]
 pub struct ClientState {
     pub transcript: Transcript,
@@ -88,7 +119,7 @@ pub struct ClientState {
     pub proxy_status: Option<serde_json::Value>,
     /// First visible row of the proxy status overlay.
     pub proxy_scroll: u16,
-    pub queued: VecDeque<String>,
+    pub queued: VecDeque<QueuedPrompt>,
     pub question: Option<crate::question::Form>,
     /// Screen rectangle painted by the question form in the last frame.
     pub question_area: std::cell::Cell<Option<ratatui::layout::Rect>>,
@@ -262,8 +293,9 @@ impl ClientState {
         self.pages.text.is_some() && (!self.pages.follow_latest || !self.busy)
     }
     /// Remove and return the most recently queued follow-up so the composer can
-    /// edit it again. Older queued messages keep their order.
-    pub fn recall_queued(&mut self) -> Option<String> {
+    /// edit it again. Older queued messages keep their order. The attachments
+    /// travel with it, so a recalled image is still attached.
+    pub fn recall_queued(&mut self) -> Option<QueuedPrompt> {
         self.queued.pop_back()
     }
     fn active_scroll_mut(&mut self) -> &mut u16 {

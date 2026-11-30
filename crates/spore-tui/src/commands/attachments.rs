@@ -390,6 +390,17 @@ impl Interaction {
         Ok(Some(label))
     }
 
+    /// Move the pending list out, for a draft that returns to the queue with its
+    /// images attached.
+    pub fn take_attachments(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.attachments)
+    }
+
+    /// Put a recalled follow-up's images back in `[Image N]` order.
+    pub fn set_attachments(&mut self, attachments: Vec<String>) {
+        self.attachments = attachments;
+    }
+
     /// Drop pending attachments whose `[Image N]` marker is gone from the
     /// composer, so deleting a marker also detaches the image. Returns true when
     /// the pending list changed.

@@ -2,7 +2,7 @@ use ratatui::layout::Rect;
 use serde_json::json;
 use spore_protocol::{Command, Event, EventKind};
 use spore_tui::{
-    ClientState, Editor,
+    ClientState, Editor, QueuedPrompt,
     commands::{
         COMMAND_SPECS, COMMANDS, CommandContext, CommandKind, HOTKEYS, Interaction, Mode, OpsHit,
         Pending, PickerKind, SendMode, command_spec, filter_suggestions, help, hotkeys,
@@ -1555,7 +1555,7 @@ fn queued_main_follow_up_ignores_a_detached_view() {
     let mut state = ClientState::default();
     state.pages.view_detached = Some("side".into());
     let action = ui
-        .submit_queued("main follow up", &mut state)
+        .submit_queued(&QueuedPrompt::from("main follow up"), &mut state)
         .unwrap()
         .unwrap();
     assert!(
@@ -1913,11 +1913,14 @@ fn alt_enter_steers_once_without_changing_the_send_mode() {
 
     // The override belongs to that one call; plain Enter queues again.
     assert!(ui.submit("later", &mut state).unwrap().is_none());
-    assert_eq!(state.queued.back().map(String::as_str), Some("later"));
+    assert_eq!(
+        state.queued.back().map(|queued| queued.text.as_str()),
+        Some("later")
+    );
 
     state.queued.clear();
     for index in 0..8 {
-        state.queued.push_back(format!("queued-{index}"));
+        state.queued.push_back(format!("queued-{index}").into());
     }
     assert_eq!(
         ui.submit("overflow", &mut state).err(),
@@ -1961,7 +1964,7 @@ fn send_mode_defaults_to_queueing_and_slash_commands_switch_it() {
         "default busy Enter must hold the text instead of sending it"
     );
     assert_eq!(
-        state.queued.back().map(String::as_str),
+        state.queued.back().map(|queued| queued.text.as_str()),
         Some("change direction")
     );
 

@@ -31,7 +31,7 @@ pub mod ui;
 pub mod usage_panel;
 mod viewport;
 
-pub use client::state::ClientState;
+pub use client::state::{ClientState, QueuedPrompt};
 
 /// Choices of the tool approval prompt, in display order. The index is the
 /// cursor position and maps to `(allow, remember)` through
@@ -727,12 +727,22 @@ mod tests {
     fn recalling_a_queued_message_pops_the_last_and_keeps_earlier_items() {
         let mut state = ClientState::default();
         state.queued.push_back("first".into());
-        state.queued.push_back("second".into());
+        state
+            .queued
+            .push_back(QueuedPrompt::new("second", vec!["a.png".into()]));
 
-        assert_eq!(state.recall_queued().as_deref(), Some("second"));
+        let recalled = state.recall_queued().expect("second queued message");
+        assert_eq!(recalled.text, "second");
+        assert_eq!(recalled.attachments, ["a.png"]);
         assert_eq!(state.queued.len(), 1);
-        assert_eq!(state.queued.front().map(String::as_str), Some("first"));
-        assert_eq!(state.recall_queued().as_deref(), Some("first"));
+        assert_eq!(
+            state.queued.front().map(|queued| queued.text.as_str()),
+            Some("first")
+        );
+        assert_eq!(
+            state.recall_queued().map(|queued| queued.text),
+            Some("first".into())
+        );
         assert!(state.recall_queued().is_none());
     }
 

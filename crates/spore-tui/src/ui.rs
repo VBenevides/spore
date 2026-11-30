@@ -442,8 +442,8 @@ fn render(
             theme.style(Token::Muted),
         ));
         let start = count.saturating_sub(3);
-        for (offset, text) in state.queued.iter().skip(start).enumerate() {
-            let message = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        for (offset, queued) in state.queued.iter().skip(start).enumerate() {
+            let message = queued.text.split_whitespace().collect::<Vec<_>>().join(" ");
             let line = format!("[{}/{}] {message}", start + offset + 1, count);
             lines.push(Line::styled(
                 crate::components::ellipsize(&line, area.width as usize, theme.ascii),

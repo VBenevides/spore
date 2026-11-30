@@ -1,5 +1,8 @@
 use ratatui::{Terminal, backend::TestBackend};
+use spore_protocol::Command;
 use spore_tui::{ClientState, Editor, commands::Interaction};
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n0000";
 
 fn render_rows(state: &ClientState, editor: &Editor) -> Vec<String> {
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
@@ -55,4 +58,44 @@ fn queue_strip_renders_a_single_item_and_keeps_the_composer_draft() {
     assert!(text.contains("Queue (1)"), "{text}");
     assert!(text.contains("[1/1] only queued"), "{text}");
     assert!(text.contains("keep this draft"), "{text}");
+}
+
+#[test]
+fn an_image_queued_with_a_follow_up_reaches_the_next_turn() {
+    let directory = tempfile::tempdir().unwrap();
+    let images = directory.path().join("images");
+    std::fs::create_dir_all(&images).unwrap();
+    let mut interaction = Interaction::default();
+    interaction
+        .attach_image_bytes(PNG, directory.path(), Some((&images, "session-1")))
+        .unwrap();
+    let attached = interaction.pending_attachments()[0].clone();
+    let mut state = ClientState::default();
+    state.busy = true;
+
+    // A prompt sent while the turn is active waits in the queue with its image.
+    let queued = interaction.submit("look at [Image 1]", &mut state).unwrap();
+    assert!(queued.is_none(), "a busy turn queues the prompt");
+    assert!(
+        interaction.pending_attachments().is_empty(),
+        "the image leaves the composer with the queued text"
+    );
+    let waiting = state.queued.back().expect("the follow-up waits");
+    assert_eq!(waiting.attachments, vec![attached.clone()]);
+
+    // The automatic follow-up sends the image with the text.
+    state.busy = false;
+    let queued = state.queued.pop_front().unwrap();
+    let action = interaction.submit_queued(&queued, &mut state).unwrap();
+    match action.expect("a queued turn starts").command {
+        Command::Prompt { text, attachments } => {
+            assert_eq!(text, "look at [Image 1]");
+            assert_eq!(attachments, [attached]);
+        }
+        other => panic!("expected a prompt, got {other:?}"),
+    }
+    assert!(
+        interaction.pending_attachments().is_empty(),
+        "the queued image is not left behind as a pending attachment"
+    );
 }

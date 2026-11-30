@@ -36,7 +36,7 @@ The path is resolved by the policy layer with write access denied. The same reso
 
 A client may instead reference an image already stored for the current session as `spore-session://<session>/<name>`. Session images resolve below `sessions/<session>/images/`. The directory chain must be real and owner-only, the file must be a regular non-symlink image within the size limit, and its magic bytes must match its extension. A reference to a different session is refused.
 
-An attachment is used by the next prompt only. A follow-up queued while a turn is active does not carry attachments.
+An attachment is used by the next prompt only. A follow-up queued while a turn is active keeps the images attached to it, and the automatic prompt at the end of the turn sends them. Recalling the follow-up with Alt+Up puts the images back in the composer with the text.
 
 ## Session image storage
 
