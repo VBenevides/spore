@@ -43,7 +43,11 @@ fn modified(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
 }
 
 fn render(window: &Window) -> String {
-    let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
+    render_at(window, 120, 32)
+}
+
+fn render_at(window: &Window, width: u16, height: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal
         .draw(|frame| spore_tui::settings::draw(frame, window, true))
         .unwrap();
@@ -247,6 +251,51 @@ fn numbers_accept_only_digits_and_respect_the_entry_length_limit() {
         panic!("number changes commit on Enter")
     };
     assert_eq!(update.changes["max_agents"], json!(4));
+}
+
+#[test]
+fn quota_editors_show_four_named_fields_and_save_the_same_keys() {
+    let quota = json!({
+        "max_processes": 4,
+        "memory_bytes": 134_217_728,
+        "cpu_millis": 2_000,
+        "tmp_bytes": 1_048_576,
+    });
+    let mut window = window(vec![setting("quota", "quota", quota, json!({}), 96)]);
+    let text = render_at(&window, 200, 32);
+    for field in ["max_processes", "memory_bytes", "cpu_millis", "tmp_bytes"] {
+        assert!(text.contains(&format!("{field}: ")), "{field} is named");
+    }
+    assert!(
+        !text.contains('{') && !text.contains('}'),
+        "no braces: {text}"
+    );
+    let narrow = render(&window);
+    assert!(!narrow.contains('{') && !narrow.contains('}'), "{narrow}");
+
+    window.key(key(KeyCode::Enter));
+    assert_eq!(
+        window.editing.as_ref().unwrap().1.text(),
+        "4, 134217728, 2000, 1048576"
+    );
+    for _ in 0..7 {
+        window.key(key(KeyCode::Backspace));
+    }
+    for c in "2048".chars() {
+        window.key(key(KeyCode::Char(c)));
+    }
+    let Effect::Apply(update) = window.key(key(KeyCode::Enter)) else {
+        panic!("quota changes commit on Enter")
+    };
+    assert_eq!(
+        update.changes["quota"],
+        json!({
+            "max_processes": 4,
+            "memory_bytes": 134_217_728,
+            "cpu_millis": 2_000,
+            "tmp_bytes": 2048,
+        })
+    );
 }
 
 #[test]

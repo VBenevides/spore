@@ -51,6 +51,7 @@ pub fn inventory(config: &Config) -> Snapshot {
             "read_only_roots",
             "session_retention_days",
             "archived_tool_limit_kb",
+            "quota",
         ]
         .contains(&key);
         let mut value = values[key].clone();

@@ -147,6 +147,9 @@ pub const DEFAULT_ARCHIVED_TOOL_LIMIT_KB: u64 = 32;
 /// and to an explicit `/storage clean`.
 pub const STORAGE_KEYS: [&str; 2] = ["session_retention_days", "archived_tool_limit_kb"];
 
+/// The bounded number fields of the `quota` object, in edit order.
+pub const QUOTA_FIELDS: [&str; 4] = ["max_processes", "memory_bytes", "cpu_millis", "tmp_bytes"];
+
 pub const DEFAULT_MODEL_KEYS: [&str; 7] = [
     "default_models.primary",
     "default_models.secondary",
@@ -413,6 +416,12 @@ impl Update {
                 // Trusted config-file and launch-flag configuration only.
                 "shell_environment" | "shell_home" => false,
                 "max_agents" => value.as_u64().is_some_and(|v| (1..=8).contains(&v)),
+                "quota" => value.as_object().is_some_and(|quota| {
+                    quota.iter().all(|(field, number)| {
+                        QUOTA_FIELDS.contains(&field.as_str())
+                            && number.as_u64().is_some_and(|number| number > 0)
+                    })
+                }),
                 "session_retention_days" => value.as_u64().is_some_and(|v| v <= 365),
                 "archived_tool_limit_kb" => value.as_u64().is_some_and(|v| v <= 1_024),
                 "compact_reserve_tokens" => value.as_u64().is_some_and(|v| v <= 1_000_000),
@@ -514,6 +523,51 @@ fn valid_default_model(value: &Value) -> bool {
         })
 }
 
+/// Renders one setting value for a single row. Model routes keep their short
+/// `provider/model - thinking` form and every object renders as `Name: value`
+/// pairs, so no row ever shows raw JSON text.
+pub fn display_value(value: &Value) -> String {
+    match value {
+        Value::Null => "none".into(),
+        Value::String(text) => text.clone(),
+        Value::Bool(_) | Value::Number(_) => value.to_string(),
+        Value::Array(items) => {
+            if items.is_empty() {
+                "none".into()
+            } else {
+                items
+                    .iter()
+                    .map(display_value)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        }
+        Value::Object(fields) => {
+            if fields.get("provider").is_some_and(Value::is_string)
+                && fields.get("model").is_some_and(Value::is_string)
+            {
+                return format!(
+                    "{}/{} - {}",
+                    fields["provider"].as_str().unwrap_or_default(),
+                    fields["model"].as_str().unwrap_or_default(),
+                    fields
+                        .get("thinking")
+                        .and_then(Value::as_str)
+                        .unwrap_or("default")
+                );
+            }
+            if fields.is_empty() {
+                return "none".into();
+            }
+            fields
+                .iter()
+                .map(|(name, value)| format!("{name}: {}", display_value(value)))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        }
+    }
+}
+
 pub fn kind(key: &str) -> &'static str {
     match key {
         "api_proxy.port" => "number",
@@ -525,6 +579,7 @@ pub fn kind(key: &str) -> &'static str {
         "model" | "fallback" => "text",
         "tools" => "list",
         "modules" => "list",
+        "quota" => "quota",
         "read_only_roots" => "list",
         "max_agents"
         | "compact_reserve_tokens"
@@ -751,6 +806,7 @@ pub fn max_length(key: &str) -> usize {
         "compact_reserve_tokens" | "compact_after_tokens" => 7,
         "session_retention_days" => 3,
         "archived_tool_limit_kb" => 4,
+        "quota" => 96,
         _ => 128,
     }
 }
@@ -789,6 +845,7 @@ pub fn default_value(key: &str) -> Value {
                 .collect(),
         ),
         "provider_retries" => Value::from(2),
+        "quota" => Value::Object(serde_json::Map::new()),
         "max_agents" => Value::from(2),
         "session_retention_days" => Value::from(DEFAULT_SESSION_RETENTION_DAYS),
         "archived_tool_limit_kb" => Value::from(DEFAULT_ARCHIVED_TOOL_LIMIT_KB),

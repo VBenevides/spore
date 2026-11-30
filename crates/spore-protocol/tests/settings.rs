@@ -180,6 +180,30 @@ fn fresh_startup_defaults_are_act_undelegated_and_adhd_off() {
 }
 
 #[test]
+fn no_default_value_renders_as_json_text() {
+    use spore_protocol::settings::{CONFIG_KEYS, INTERFACE_KEYS, default_value, display_value};
+
+    for key in CONFIG_KEYS.into_iter().chain(INTERFACE_KEYS) {
+        let value = default_value(key);
+        if value.is_null() {
+            continue;
+        }
+        let text = display_value(&value);
+        assert!(
+            !text.contains('{') && !text.contains('}') && !text.contains('"'),
+            "{key} renders raw JSON: {text}"
+        );
+    }
+    let quota = display_value(&default_value("quota"));
+    assert_eq!(quota, "none", "an unset quota reads as none");
+    let pairs = display_value(&serde_json::json!({
+        "enabled": true,
+        "max_chars": 4_096,
+    }));
+    assert_eq!(pairs, "enabled: true · max_chars: 4096");
+}
+
+#[test]
 fn the_general_tab_owns_storage_workspace_and_startup_keys() {
     use spore_protocol::settings::{GROUPS, group};
 

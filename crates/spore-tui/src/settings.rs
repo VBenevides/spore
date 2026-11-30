@@ -10,7 +10,9 @@ use ratatui::{
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
 use serde_json::Value;
-use spore_protocol::settings::{GROUPS, MINIMAL_TOOL_CHOICES, Setting, Snapshot, Update};
+use spore_protocol::settings::{
+    GROUPS, MINIMAL_TOOL_CHOICES, QUOTA_FIELDS, Setting, Snapshot, Update,
+};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -229,37 +231,44 @@ fn tab_of(entry: &Setting) -> usize {
         .unwrap_or(3)
 }
 fn display_value(value: &Value) -> String {
-    match value {
-        Value::Null => "none".into(),
-        Value::String(text) => text.clone(),
-        Value::Object(route)
-            if route.get("provider").is_some_and(Value::is_string)
-                && route.get("model").is_some_and(Value::is_string) =>
-        {
-            format!(
-                "{}/{} - {}",
-                route["provider"].as_str().unwrap_or_default(),
-                route["model"].as_str().unwrap_or_default(),
-                route
-                    .get("thinking")
-                    .and_then(Value::as_str)
-                    .unwrap_or("default")
-            )
-        }
-        Value::Array(items) => {
-            if items.is_empty() {
-                "none".into()
-            } else {
-                items
-                    .iter()
-                    .map(display_value)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            }
-        }
-        Value::Bool(_) | Value::Number(_) => value.to_string(),
-        _ => value.to_string(),
+    spore_protocol::settings::display_value(value)
+}
+
+/// Parses the four comma-separated quota numbers back into the settings object.
+/// A wrong count or a non-number stays a string, so protocol validation rejects
+/// the change with the standard invalid-value message.
+fn quota_value(text: &str) -> Value {
+    let numbers = text.split(',').map(str::trim).collect::<Vec<_>>();
+    if numbers.len() != QUOTA_FIELDS.len() {
+        return Value::String(text.into());
     }
+    let mut fields = serde_json::Map::new();
+    for (field, number) in QUOTA_FIELDS.iter().zip(numbers) {
+        match number.parse::<u64>() {
+            Ok(number) => {
+                fields.insert((*field).into(), Value::from(number));
+            }
+            Err(_) => return Value::String(text.into()),
+        }
+    }
+    Value::Object(fields)
+}
+
+/// Four named quota fields, so the row never shows raw JSON and an unset limit
+/// reads as `none`.
+fn quota_summary(value: &Value) -> String {
+    QUOTA_FIELDS
+        .iter()
+        .map(|field| {
+            let text = value
+                .get(*field)
+                .and_then(Value::as_u64)
+                .map(|number| number.to_string())
+                .unwrap_or_else(|| "none".into());
+            format!("{field}: {text}")
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 /// Tools preset exposed as a derived label. Only the exact sets below are
@@ -1613,6 +1622,7 @@ impl Window {
                                 .map(|s| Value::String(s.into()))
                                 .collect(),
                         ),
+                        "quota" => quota_value(&editor.text()),
                         "number" => match editor.text().trim().parse::<u64>() {
                             Ok(number) => Value::from(number),
                             Err(_) => Value::String(editor.text()),
@@ -1778,6 +1788,17 @@ impl Window {
                                 .filter_map(Value::as_str)
                                 .collect::<Vec<_>>()
                                 .join(","),
+                            ("quota", Value::Object(fields)) => QUOTA_FIELDS
+                                .iter()
+                                .map(|field| {
+                                    fields
+                                        .get(*field)
+                                        .and_then(Value::as_u64)
+                                        .map(|number| number.to_string())
+                                        .unwrap_or_default()
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", "),
                             (_, Value::String(text)) => text.clone(),
                             (_, Value::Number(number)) => number.to_string(),
                             _ => String::new(),
@@ -2230,6 +2251,8 @@ fn draw_fields(frame: &mut Frame, window: &Window, theme: Theme, area: Rect, ent
         let value = window.effective_value(entry);
         let mut right = if entry.key == "tools" {
             tools_summary(&value)
+        } else if entry.key == "quota" {
+            quota_summary(&value)
         } else {
             display_value(&value)
         };
