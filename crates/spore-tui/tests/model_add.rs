@@ -1,9 +1,64 @@
-use serde_json::json;
-use spore_protocol::Command;
+use serde_json::{Value, json};
+use spore_protocol::{
+    Command,
+    settings::{GROUPS, Setting, Snapshot},
+};
 use spore_tui::{
     ClientState,
     commands::{Interaction, Mode, PickerKind},
+    settings::Window,
 };
+
+fn auth_entry(provider: &str, state: &str, order: u32) -> Setting {
+    Setting {
+        key: format!("auth.{provider}"),
+        group: GROUPS[2].into(),
+        kind: "status".into(),
+        value: json!(state),
+        saved: None,
+        source: "credential service".into(),
+        scope: "user credential".into(),
+        application: "Login action".into(),
+        restriction: None,
+        choices: vec![],
+        confirmation: None,
+        description: String::new(),
+        default: Value::Null,
+        max_length: 64,
+        order,
+    }
+}
+
+fn auth_window(states: &[(&str, &str)], primary: &str) -> Window {
+    let mut entries: Vec<Setting> = states
+        .iter()
+        .enumerate()
+        .map(|(index, (provider, state))| auth_entry(provider, state, index as u32))
+        .collect();
+    entries.push(Setting {
+        key: "default_models.primary".into(),
+        group: GROUPS[1].into(),
+        kind: "text".into(),
+        value: json!({"provider": primary, "model": "hinted-model", "thinking": "low"}),
+        saved: None,
+        source: "config".into(),
+        scope: "user".into(),
+        application: "restart".into(),
+        restriction: None,
+        choices: vec![],
+        confirmation: None,
+        description: String::new(),
+        default: Value::Null,
+        max_length: 64,
+        order: 99,
+    });
+    let mut window = Window::default();
+    window.load(Snapshot {
+        revision: 1,
+        entries,
+    });
+    window
+}
 
 fn models(ui: &mut Interaction, state: &mut ClientState, items: serde_json::Value) {
     let action = ui.submit("/model", state).unwrap().unwrap();
@@ -139,5 +194,73 @@ fn adding_an_available_model_refreshes_the_picker_and_can_be_selected() {
     let action = ui.choose().unwrap();
     assert!(
         matches!(&action.command, Command::SelectModel { provider, model } if provider == "codex" && model == "known")
+    );
+}
+
+#[test]
+fn provider_selection_lists_only_authenticated_routes_and_keeps_the_hinted_one() {
+    let mut ui = Interaction::default();
+    let mut state = ClientState::default();
+    models(
+        &mut ui,
+        &mut state,
+        json!([{"provider":"codex","id":"known","label":"Codex known"}]),
+    );
+    ui.settings = Some(auth_window(
+        &[
+            ("codex", "1 account configured"),
+            ("claude", "0 accounts configured"),
+            ("openai", "0 accounts configured"),
+            ("anthropic", "0 accounts configured"),
+            ("opencode", "0 accounts configured"),
+            ("opencode-go", "0 accounts configured"),
+        ],
+        "claude",
+    ));
+    ui.add_model_form();
+    let labels = labels(&ui);
+    assert!(
+        labels.iter().any(|label| label.contains("Codex")),
+        "the authenticated route stays: {labels:?}"
+    );
+    assert!(
+        labels.iter().any(|label| label.contains("Claude")),
+        "the saved primary route stays as a hint: {labels:?}"
+    );
+    assert!(
+        !labels.iter().any(|label| label.contains("OpenAI")),
+        "a route without an account is hidden: {labels:?}"
+    );
+}
+
+#[test]
+fn provider_selection_keeps_every_route_when_none_has_an_account() {
+    let mut ui = Interaction::default();
+    let mut state = ClientState::default();
+    models(
+        &mut ui,
+        &mut state,
+        json!([{"provider":"codex","id":"known","label":"Codex known"}]),
+    );
+    ui.settings = Some(auth_window(
+        &[
+            ("codex", "0 accounts configured"),
+            ("claude", "0 accounts configured"),
+            ("openai", "0 accounts configured"),
+            ("anthropic", "0 accounts configured"),
+            ("opencode", "0 accounts configured"),
+            ("opencode-go", "0 accounts configured"),
+        ],
+        "codex",
+    ));
+    ui.add_model_form();
+    let labels = labels(&ui);
+    assert!(
+        labels.len() >= 2,
+        "an empty list would dead-end the menu: {labels:?}"
+    );
+    assert!(
+        labels.iter().any(|label| label.contains("Codex")),
+        "{labels:?}"
     );
 }

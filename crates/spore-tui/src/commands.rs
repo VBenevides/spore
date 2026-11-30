@@ -2148,6 +2148,28 @@ impl Interaction {
             .and_then(|entry| entry.value.as_str())
             .map(str::to_owned)
     }
+    /// True when the snapshot reports at least one account for the route. A
+    /// missing snapshot counts as unknown, which keeps the provider.
+    fn provider_authenticated(&self, provider: &str) -> bool {
+        match self.auth_state(provider) {
+            Some(state) => !state.starts_with("0 account"),
+            None => true,
+        }
+    }
+    /// The provider of the saved primary route, kept in the list as a hint even
+    /// when it has no stored account yet.
+    fn hinted_provider(&self) -> Option<String> {
+        self.settings
+            .as_ref()?
+            .snapshot
+            .as_ref()?
+            .entries
+            .iter()
+            .find(|entry| entry.key == "default_models.primary")
+            .and_then(|entry| entry.value.get("provider"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    }
     /// The Models picker accepts `a` from either pane. Search must stay a
     /// literal filter so typing `a` never opens the add flow.
     pub fn can_add_model(&self) -> bool {
@@ -2184,7 +2206,27 @@ impl Interaction {
         if !self.can_add_model() {
             return;
         }
+        let hinted = self.hinted_provider();
         let items = provider_choices(false, |provider| self.auth_state(provider));
+        // Model selection lists only providers with an account, plus the saved
+        // primary route as a hint. With no authenticated route at all, every row
+        // stays so the menu can still lead to a login.
+        let authenticated = |choice: &Choice| match &choice.action {
+            ChoiceAction::Provider(provider) => self.provider_authenticated(provider),
+            _ => false,
+        };
+        let items = if items.iter().any(&authenticated) {
+            items
+                .iter()
+                .filter(|choice| {
+                    authenticated(choice)
+                        || matches!(&choice.action, ChoiceAction::Provider(provider) if hinted.as_deref() == Some(provider))
+                })
+                .cloned()
+                .collect()
+        } else {
+            items
+        };
         let Mode::Picker(picker) = std::mem::take(&mut self.mode) else {
             return;
         };
