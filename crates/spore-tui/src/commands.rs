@@ -2324,6 +2324,10 @@ impl Interaction {
                 self.login_attempt = None;
                 self.mode = Mode::Chat;
                 state.command_note(params["message"].as_str().unwrap_or("Login finished."));
+                // A login started from the account manager returns to the full
+                // list, so the new row and every provider show at once.
+                self.restore_account_picker();
+                self.account_provider = None;
             }
             Some("failed") => {
                 self.pending = None;
@@ -4657,6 +4661,9 @@ impl Interaction {
             Pending::Login => {
                 self.login_attempt = None;
                 self.restore_account_picker();
+                // The manager reopens with every provider, so the new row shows
+                // beside the others instead of alone in a provider view.
+                self.account_provider = None;
                 state.command_note(
                     value["message"]
                         .as_str()

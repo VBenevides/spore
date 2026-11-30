@@ -1304,15 +1304,23 @@ where
                     let current=state.authenticating.take().expect("login task");
                     let (app,outcome)=completed.map_err(io::Error::other)?;
                     snapshot=app.snapshot();
-                    if let Ok(accounts)=app.list_accounts(None){snapshot["accounts"]=json!(accounts);}
+                    let accounts=app.list_accounts(None).unwrap_or_default();
+                    snapshot["accounts"]=json!(accounts);
                     state.set_application(app);
                     state.login_id=None;
+                    let login_ok=outcome.is_ok();
                     if let Some(id)=current.id {
                         let response=match outcome{Ok(value)=>result(&id,value),Err(error)=>spore_protocol::error(Some(&id),-32000,&error.to_string())};
                         send(&out_tx,response).await?;
                     } else if let Some(attempt)=current.attempt {
-                        let (status,message)=match outcome {Ok(value)=>("success",value["message"].as_str().unwrap_or("Signed in.").to_owned()),Err(error)=>("failed",error.to_string())};
+                        let (status,message)=match &outcome {Ok(value)=>("success",value["message"].as_str().unwrap_or("Signed in.").to_owned()),Err(error)=>("failed",error.to_string())};
                         send(&out_tx,login_notification(&attempt,status,&message)).await?;
+                    }
+                    // A finished login publishes every provider, so an open
+                    // account manager shows the new row without a refresh.
+                    if login_ok {
+                        sequence+=1;
+                        send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::AccountsState{accounts}})).await?;
                     }
                 }
                 callback=async{match &mut state.application{Some(app)=>app.wait_login_callback().await,None=>std::future::pending().await}}=>{

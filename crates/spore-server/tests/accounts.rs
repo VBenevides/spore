@@ -345,6 +345,111 @@ fn assert_no_secrets(value: &Value) {
 }
 
 #[tokio::test]
+async fn a_finished_login_publishes_every_account() {
+    let root = tempfile::tempdir().unwrap();
+    let work = root.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let config = Config {
+        workspace: work,
+        state_dir: root.path().join("state"),
+        backend: "none".into(),
+        delegation_enabled: false,
+        ..Default::default()
+    };
+    let store = credential_store(&config.state_dir);
+    store
+        .add_account(
+            Kind::Claude.credential_id(),
+            Credential::OAuth {
+                access: Secret::new("claude-access-secret"),
+                refresh: Secret::new("claude-refresh-secret"),
+                expires_at: 1_700_000_000,
+                account_id: None,
+                org_id: None,
+            },
+            Some("claude".into()),
+        )
+        .unwrap();
+    let app = Application::open(config, std::env::current_exe().unwrap(), None)
+        .await
+        .unwrap();
+    let (client, server) = tokio::io::duplex(65536);
+    let (read, write) = tokio::io::split(server);
+    let server = tokio::spawn(spore_server::serve(
+        app,
+        read,
+        write,
+        CancellationToken::new(),
+    ));
+    let (read, mut write) = tokio::io::split(client);
+    let mut lines = BufReader::new(read).lines();
+
+    let (response, events) = exchange(
+        &mut lines,
+        &mut write,
+        "init",
+        "initialize",
+        json!({"version":1}),
+    )
+    .await;
+    assert!(response.get("error").is_none(), "{response}");
+    assert_eq!(account_events(&events), 0);
+
+    let (challenge, events) = exchange(
+        &mut lines,
+        &mut write,
+        "begin",
+        "login",
+        json!({"provider": "openai"}),
+    )
+    .await;
+    assert!(challenge.get("error").is_none(), "{challenge}");
+    assert_eq!(challenge["result"]["method"], "api_key");
+    assert_eq!(account_events(&events), 0, "the start publishes nothing");
+
+    write
+        .write_all(
+            format!(
+                "{}\n",
+                json!({"jsonrpc":"2.0","id":"finish","method":"login_complete","params":{"input":"new-openai-secret"}})
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut finished = false;
+    let event = loop {
+        let value = next(&mut lines).await;
+        if value["id"] == "finish" {
+            assert!(value.get("error").is_none(), "{value}");
+            finished = true;
+            continue;
+        }
+        assert_eq!(value["method"], "event", "{value}");
+        if finished && value["params"]["event"] == "accounts_state" {
+            break value;
+        }
+    };
+
+    let accounts = event["params"]["data"]["accounts"]
+        .as_array()
+        .expect("sanitized accounts");
+    let providers: Vec<&str> = accounts
+        .iter()
+        .filter_map(|account| account["provider"].as_str())
+        .collect();
+    assert_eq!(
+        providers,
+        ["claude", "openai-api"],
+        "one event carries every provider: {event}"
+    );
+    assert_no_secrets(&event);
+
+    write.shutdown().await.unwrap();
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn usage_rpc_returns_the_dashboard_shape_without_accounts() {
     let root = tempfile::tempdir().unwrap();
     let work = root.path().join("work");

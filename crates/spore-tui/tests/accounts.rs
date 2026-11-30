@@ -317,3 +317,52 @@ fn account_errors_are_noted_and_keep_an_open_manager() {
         Some("account is in use")
     );
 }
+
+#[test]
+fn a_finished_login_returns_the_manager_to_every_provider() {
+    let mut state = ClientState::default();
+    let mut ui = Interaction::default();
+    let action = ui.submit("/accounts claude", &mut state).unwrap().unwrap();
+    ui.track("accounts".into(), action.pending);
+    let mut single = accounts();
+    single.retain(|account| account.provider == "claude");
+    ui.receive(
+        &json!({"id":"accounts","result":{"accounts":single}}),
+        &mut state,
+    );
+    assert_eq!(labels(&ui).len(), 3, "two claude rows and the add row");
+
+    let action = ui.add_account().expect("the add row starts a login");
+    assert!(matches!(action.command, Command::Login { .. }));
+    let challenge_pending = action.pending;
+    ui.track("challenge".into(), challenge_pending);
+    state.accounts = single;
+    ui.receive(
+        &json!({"id":"challenge","result":{"provider":"claude","method":"api_key"}}),
+        &mut state,
+    );
+    let action = ui
+        .submit("claude-secret", &mut state)
+        .unwrap()
+        .expect("the key finishes the login");
+    assert!(matches!(action.command, Command::LoginComplete { .. }));
+    ui.track("complete".into(), action.pending);
+    ui.receive(
+        &json!({"id":"complete","result":{"message":"Signed in to Claude."}}),
+        &mut state,
+    );
+    assert!(
+        matches!(&ui.mode, Mode::Picker(picker) if picker.kind == PickerKind::Accounts),
+        "the manager reopens after a login that started from it"
+    );
+
+    state.accounts = accounts();
+    ui.accounts_changed(&accounts(), &mut state);
+    let rows = labels(&ui);
+    assert_eq!(rows.len(), 3, "one row per account: {rows:?}");
+    assert!(rows.iter().any(|row| row.contains("codex")), "{rows:?}");
+    assert!(
+        !rows.iter().any(|row| row.contains("Add account")),
+        "the full manager has no add row: {rows:?}"
+    );
+}
