@@ -1105,6 +1105,12 @@ async fn interactive(
                             {
                                 interaction.toggle_focus();
                             }
+                            KeyCode::Up if alt && matches!(&interaction.mode, Mode::Picker(p) if p.kind == PickerKind::Accounts) => {
+                                if let Some(action)=interaction.move_account(-1){dispatch(action,&mut state,&mut interaction,connection).await?;}
+                            }
+                            KeyCode::Down if alt && matches!(&interaction.mode, Mode::Picker(p) if p.kind == PickerKind::Accounts) => {
+                                if let Some(action)=interaction.move_account(1){dispatch(action,&mut state,&mut interaction,connection).await?;}
+                            }
                             KeyCode::Up => interaction.move_selection(-1),
                             KeyCode::Down => interaction.move_selection(1),
                             KeyCode::PageUp => interaction.move_selection(-6),

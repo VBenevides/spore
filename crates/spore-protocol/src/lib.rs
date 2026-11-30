@@ -172,6 +172,13 @@ pub enum Command {
         provider: String,
         account_id: String,
     },
+    /// Move one account up (`delta` -1) or down (`delta` 1) in its provider
+    /// priority order.
+    MoveAccount {
+        provider: String,
+        account_id: String,
+        delta: i8,
+    },
     GetSettings,
     /// Delete idle sessions and prune archived tool output text now. The
     /// automatic pass runs when the server starts.
@@ -537,8 +544,16 @@ pub fn decode_request(frame: &[u8]) -> Result<Request, ProtocolError> {
         | Command::LogoutAccount {
             provider,
             account_id,
+        }
+        | Command::MoveAccount {
+            provider,
+            account_id,
+            ..
         } if !valid_provider(provider) || !valid_account_id(account_id) => {
             return Err(ProtocolError::Invalid("invalid account identity".into()));
+        }
+        Command::MoveAccount { delta, .. } if !matches!(delta, -1 | 1) => {
+            return Err(ProtocolError::Invalid("invalid account move".into()));
         }
         _ => {}
     }

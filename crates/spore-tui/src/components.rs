@@ -684,7 +684,7 @@ pub fn draw(frame: &mut Frame, interaction: &Interaction, editor: &Editor, state
             (
                 format!("Search: {}", sanitize(&p.filter)),
                 if p.kind == PickerKind::Accounts {
-                    "Enter switch · X logout · Esc back"
+                    "Enter switch · Alt+Up/Down reorder · X logout · Esc back"
                 } else if matches!(p.kind, PickerKind::Tree | PickerKind::Rewind) {
                     "Up/Down · Enter switch/resume · Esc close"
                 } else if p.kind == PickerKind::Models {

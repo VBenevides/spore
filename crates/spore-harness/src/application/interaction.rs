@@ -692,6 +692,17 @@ impl Application {
         store.select(provider, Some(account_id))?;
         Ok(())
     }
+    /// Move one stored account up or down the provider priority order.
+    pub fn move_account(
+        &self,
+        provider: &str,
+        account_id: &str,
+        delta: i8,
+    ) -> Result<(), AppError> {
+        let store = crate::state::credential_store(&self.config.state_dir);
+        store.move_account(provider, account_id, delta)?;
+        Ok(())
+    }
     /// Remove exactly one account. Unknown identities fail closed.
     pub fn remove_account(&self, provider: &str, account_id: &str) -> Result<(), AppError> {
         let store = crate::state::credential_store(&self.config.state_dir);

@@ -2793,6 +2793,24 @@ impl Interaction {
         })
     }
 
+    /// Move the account under the cursor up or down its provider priority order.
+    /// The server persists the order and publishes a refreshed accounts list.
+    pub fn move_account(&mut self, delta: i8) -> Option<Action> {
+        if !matches!(delta, -1 | 1) {
+            return None;
+        }
+        let (provider, account_id) = self.selected_account()?;
+        self.account_focus = Some((provider.clone(), account_id.clone()));
+        Some(Action {
+            command: Command::MoveAccount {
+                provider,
+                account_id,
+                delta,
+            },
+            pending: Pending::Accounts,
+        })
+    }
+
     fn choose_explicit_model(&mut self, provider: String, model: String) -> Option<Action> {
         // Explicit routes skip the thinking step used by default slots.
         let key = self.default_model_key.take().expect("model route");

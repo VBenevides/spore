@@ -227,17 +227,9 @@ pub(super) fn accounts_picker(
     focus: Option<&(String, String)>,
 ) -> Picker {
     let mut ordered = accounts.to_vec();
-    ordered.sort_by(|left, right| {
-        left.provider
-            .cmp(&right.provider)
-            .then_with(|| right.active.cmp(&left.active))
-            .then_with(|| {
-                account_label(left)
-                    .to_lowercase()
-                    .cmp(&account_label(right).to_lowercase())
-            })
-            .then_with(|| left.account_id.cmp(&right.account_id))
-    });
+    // The server sends each provider's accounts in the stored priority order, and
+    // a stable provider sort keeps that order inside the group.
+    ordered.sort_by(|left, right| left.provider.cmp(&right.provider));
     let selected = focus
         .and_then(|(provider, account_id)| {
             ordered.iter().position(|account| {

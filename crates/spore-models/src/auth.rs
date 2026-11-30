@@ -312,6 +312,10 @@ struct Store {
     accounts: BTreeMap<String, Vec<Account>>,
     #[serde(default)]
     selected: BTreeMap<String, String>,
+    /// Provider priority order, stored as account ids. An id that is absent from
+    /// this list keeps its stored insertion position after the ranked ids.
+    #[serde(default)]
+    order: BTreeMap<String, Vec<String>>,
 }
 impl Default for Store {
     fn default() -> Self {
@@ -319,12 +323,38 @@ impl Default for Store {
             version: STORE_VERSION,
             accounts: BTreeMap::new(),
             selected: BTreeMap::new(),
+            order: BTreeMap::new(),
         }
     }
 }
 
 fn accounts_of<'a>(store: &'a mut Store, provider: &str) -> &'a mut Vec<Account> {
     store.accounts.entry(provider.into()).or_default()
+}
+
+/// Accounts of one provider in priority order. Ids that the stored order does
+/// not name keep their insertion position after the ranked ids, so a store
+/// written before the order existed still reads in insertion order.
+fn ordered_accounts(store: &Store, provider: &str) -> Vec<Account> {
+    let accounts = store.accounts.get(provider).cloned().unwrap_or_default();
+    let Some(order) = store.order.get(provider).filter(|order| !order.is_empty()) else {
+        return accounts;
+    };
+    let mut ordered: Vec<Account> = Vec::with_capacity(accounts.len());
+    for id in order {
+        if let Some(account) = accounts
+            .iter()
+            .find(|account| &account.id == id && !ordered.iter().any(|ranked| &ranked.id == id))
+        {
+            ordered.push(account.clone());
+        }
+    }
+    for account in accounts {
+        if !ordered.iter().any(|ranked| ranked.id == account.id) {
+            ordered.push(account);
+        }
+    }
+    ordered
 }
 
 #[derive(Clone)]
@@ -486,37 +516,29 @@ impl CredentialStore {
 impl CredentialStore {
     pub fn accounts(&self, provider: &str) -> Result<Vec<Account>, ModelError> {
         let (_lock, store) = self.read_locked()?;
-        Ok(store.accounts.get(provider).cloned().unwrap_or_default())
+        Ok(ordered_accounts(&store, provider))
     }
     pub fn summaries(&self, provider: &str) -> Result<Vec<AccountSummary>, ModelError> {
         let (_lock, store) = self.read_locked()?;
         let selected = store.selected.get(provider);
-        Ok(store
-            .accounts
-            .get(provider)
-            .map(|accounts| {
-                accounts
-                    .iter()
-                    .map(|account| account.summary(selected == Some(&account.id)))
-                    .collect()
-            })
-            .unwrap_or_default())
+        Ok(ordered_accounts(&store, provider)
+            .iter()
+            .map(|account| account.summary(selected == Some(&account.id)))
+            .collect())
     }
     /// Summaries for every stored provider, keyed by provider route.
     pub fn summaries_all(&self) -> Result<BTreeMap<String, Vec<AccountSummary>>, ModelError> {
         let (_lock, store) = self.read_locked()?;
         Ok(store
             .accounts
-            .iter()
-            .map(|(provider, accounts)| {
+            .keys()
+            .map(|provider| {
                 let selected = store.selected.get(provider);
-                (
-                    provider.clone(),
-                    accounts
-                        .iter()
-                        .map(|account| account.summary(selected == Some(&account.id)))
-                        .collect(),
-                )
+                let accounts = ordered_accounts(&store, provider)
+                    .iter()
+                    .map(|account| account.summary(selected == Some(&account.id)))
+                    .collect();
+                (provider.clone(), accounts)
             })
             .collect())
     }
@@ -529,7 +551,7 @@ impl CredentialStore {
         // Read once: separate accounts/selected reads take the lock twice and
         // can observe a transient busy lock under concurrent tests or callers.
         let (_lock, store) = self.read_locked()?;
-        let accounts = store.accounts.get(provider).cloned().unwrap_or_default();
+        let accounts = ordered_accounts(&store, provider);
         let selected = store.selected.get(provider);
         let current = accounts
             .iter()
@@ -573,6 +595,44 @@ impl CredentialStore {
             .chain(accounts.iter().take(index))
             .find(|account| account.health.selectable(at) && Some(account.id.as_str()) != after)
             .cloned())
+    }
+    /// Move one account up (`delta` -1) or down (`delta` 1) in its provider
+    /// priority order and persist the new order. A move clears the stored single
+    /// selection, so the priority order decides the active account. Returns
+    /// false when the account exists but cannot move further.
+    pub fn move_account(&self, provider: &str, id: &str, delta: i8) -> Result<bool, ModelError> {
+        if delta != -1 && delta != 1 {
+            return Err(ModelError::Invalid("account move is -1 or 1".into()));
+        }
+        self.update(|store| {
+            if !store
+                .accounts
+                .get(provider)
+                .is_some_and(|accounts| accounts.iter().any(|account| account.id == id))
+            {
+                return Err(ModelError::Invalid("account does not exist".into()));
+            }
+            let mut order: Vec<String> = ordered_accounts(store, provider)
+                .into_iter()
+                .map(|account| account.id)
+                .collect();
+            let index = order
+                .iter()
+                .position(|candidate| candidate == id)
+                .ok_or_else(|| ModelError::Invalid("account does not exist".into()))?;
+            let target = if delta < 0 {
+                index.checked_sub(1)
+            } else {
+                (index + 1 < order.len()).then_some(index + 1)
+            };
+            let Some(target) = target else {
+                return Ok(false);
+            };
+            order.swap(index, target);
+            store.order.insert(provider.into(), order);
+            store.selected.remove(provider);
+            Ok(true)
+        })
     }
     pub fn add_account(
         &self,
@@ -677,6 +737,9 @@ impl CredentialStore {
                     .is_some_and(|value| value == id)
             {
                 store.selected.remove(provider);
+            }
+            if removed && let Some(order) = store.order.get_mut(provider) {
+                order.retain(|candidate| candidate != id);
             }
             Ok(removed)
         })

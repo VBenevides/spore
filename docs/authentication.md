@@ -35,7 +35,7 @@ Login adds an account. A repeat login with an identical credential refreshes tha
 
 ## Automatic account rotation
 
-The host `provider_rotation` setting accepts a boolean. It defaults to `true` and applies to new provider instances. On a typed quota rejection, Spore marks the current account and tries the next usable stored account for the same provider route and credential type. It never crosses provider routes or mixes subscription and API-key credentials.
+The host `provider_rotation` setting accepts a boolean. It defaults to `true` and applies to new provider instances. On a typed quota rejection, Spore marks the current account and tries the next usable stored account for the same provider route and credential type, in the stored priority order that Alt+Up and Alt+Down in the account manager set. It never crosses provider routes or mixes subscription and API-key credentials.
 
 The host `auto_continue_on_quota` setting accepts a boolean and defaults to `true`. When a turn fails on a typed quota rejection and account selection actually moved to another account, the host sends one follow-up prompt with the text `Continue the interrupted task` on the new account and emits a notice explaining why. The continuation appears in the transcript and session journal as a normal user message, the prompt is the only text sent, and at most one continuation follows each user prompt, so a second quota failure ends the turn normally. Set `auto_continue_on_quota` to `false` to require a manual retry.
 

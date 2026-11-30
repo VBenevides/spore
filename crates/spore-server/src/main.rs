@@ -985,15 +985,7 @@ mod tests {
     fn tools_profiles_are_fixed_sets_and_invalid_values_use_the_fixed_error() {
         assert_eq!(
             tools_profile("default").unwrap(),
-            [
-                "read",
-                "write",
-                "edit",
-                "bash",
-                "discover_tools",
-                "web_search",
-                "ask_user_question"
-            ]
+            spore_protocol::settings::DEFAULT_TOOLS
         );
         assert_eq!(
             tools_profile("minimal").unwrap(),
