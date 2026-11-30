@@ -64,21 +64,22 @@ where
     }
 }
 
-/// Whether a finished turn earns one automatic continuation: the turn must have
-/// failed on a typed quota rejection, the setting must be on, the account must
-/// have moved from one known account to another, and the previous turn must not
-/// have continued already. An account that disappeared cannot continue.
+/// Whether a finished turn earns another automatic continuation: the turn must
+/// have failed on a typed quota rejection, the setting must be on, the account
+/// must have moved from one known account to a different one, and the chain must
+/// not return to an account it already continued into. An account that
+/// disappeared cannot continue.
 fn auto_continue_account_changed(
     quota: bool,
-    auto_continued: bool,
     enabled: bool,
     previous: Option<&str>,
     current: Option<&str>,
+    continued: &[String],
 ) -> bool {
     quota
         && enabled
-        && !auto_continued
         && matches!((previous, current), (Some(previous), Some(current)) if previous != current)
+        && current.is_some_and(|current| !continued.iter().any(|used| used == current))
 }
 
 pub async fn read_frame<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
@@ -253,8 +254,9 @@ struct LoopState {
     /// Account the running turn started on, so a quota failure can tell whether
     /// selection actually moved to another account.
     turn_account: Option<String>,
-    /// One automatic continuation already followed the last user prompt.
-    auto_continued: bool,
+    /// Accounts already continued into for the current user prompt. Each move
+    /// adds one, so the chain stops before it revisits an account.
+    continued_accounts: Vec<String>,
     compacting: Option<Compacting>,
     authenticating: Option<Authenticating>,
     login_id: Option<String>,
@@ -277,7 +279,7 @@ impl LoopState {
             application: Some(application),
             running: None,
             turn_account: None,
-            auto_continued: false,
+            continued_accounts: Vec::new(),
             compacting: None,
             authenticating: None,
             login_id: None,
@@ -1155,10 +1157,10 @@ where
                     let quota=result.as_ref().err().is_some_and(AppError::is_quota);
                     let switched=auto_continue_account_changed(
                         quota,
-                        state.auto_continued,
                         app.config.auto_continue_on_quota && !app.config.read_only_host,
                         state.turn_account.as_deref(),
                         app.active_account_id().as_deref(),
+                        &state.continued_accounts,
                     );
                     let previous=snapshot.clone();
                     snapshot=app.snapshot();
@@ -1172,9 +1174,11 @@ where
                     if switched {
                         // The failure moved the route to another account, so the
                         // user does not have to retype the interrupted request.
-                        // One continuation per prompt, marked before it starts.
-                        state.auto_continued=true;
-                        state.turn_account=app.active_account_id();
+                        // Every move in the chain continues; the account joins the
+                        // list first, so a return to it stops the chain.
+                        let next_account=app.active_account_id();
+                        if let Some(account)=&next_account{state.continued_accounts.push(account.clone());}
+                        state.turn_account=next_account;
                         let text=match &result{Ok(text)=>text.clone(),Err(_)=>String::new()};
                         // The retried turn counts nothing towards the goal, but a
                         // terminal marker in it still settles the goal, and a
@@ -1492,7 +1496,7 @@ where
                             announce_route(&mut app,&tx,&mut snapshot,&out_tx,&mut sequence).await?;
                             send(&out_tx,result(&request.id,json!({"accepted":true,"turn_id":turn}))).await?;
                             let prompt=text.clone();
-                            state.auto_continued=false;
+                            state.continued_accounts.clear();
                             state.turn_account=app.active_account_id();
                             let events=tx.clone();let task=tokio::spawn(guarded(app,Some(events),move|app|Box::pin(async move{app.prompt(&text,tx,task_cancel).await})));
                             state.set_running(Running{task,cancel,turn,prompt});
@@ -2557,53 +2561,108 @@ mod usage_mapping_tests {
 mod auto_continue_tests {
     use super::*;
 
+    fn continued(accounts: &[&str]) -> Vec<String> {
+        accounts
+            .iter()
+            .map(|account| (*account).to_string())
+            .collect()
+    }
+
     #[test]
     fn only_a_quota_failure_that_moved_accounts_continues() {
-        let moved = auto_continue_account_changed(true, false, true, Some("one"), Some("two"));
-        assert!(moved);
+        let none: &[String] = &[];
+        assert!(auto_continue_account_changed(
+            true,
+            true,
+            Some("one"),
+            Some("two"),
+            none
+        ));
         // The same account, an unknown previous account, or no change never continues.
         assert!(!auto_continue_account_changed(
             true,
-            false,
             true,
             Some("one"),
-            Some("one")
+            Some("one"),
+            none
         ));
         assert!(!auto_continue_account_changed(
             true,
-            false,
             true,
             None,
-            Some("two")
-        ));
-        assert!(!auto_continue_account_changed(
-            true,
-            false,
-            true,
-            Some("one"),
-            None
-        ));
-        // Ordinary failures, the disabled setting, and a second failure stay put.
-        assert!(!auto_continue_account_changed(
-            false,
-            false,
-            true,
-            Some("one"),
-            Some("two")
-        ));
-        assert!(!auto_continue_account_changed(
-            true,
-            false,
-            false,
-            Some("one"),
-            Some("two")
+            Some("two"),
+            none
         ));
         assert!(!auto_continue_account_changed(
             true,
             true,
+            Some("one"),
+            None,
+            none
+        ));
+        // An ordinary failure and the disabled setting stay put.
+        assert!(!auto_continue_account_changed(
+            false,
             true,
             Some("one"),
-            Some("two")
+            Some("two"),
+            none
+        ));
+        assert!(!auto_continue_account_changed(
+            true,
+            false,
+            Some("one"),
+            Some("two"),
+            none
+        ));
+    }
+
+    #[test]
+    fn every_quota_move_in_the_chain_continues() {
+        let none: &[String] = &[];
+        assert!(auto_continue_account_changed(
+            true,
+            true,
+            Some("primary"),
+            Some("secondary"),
+            none
+        ));
+        // The secondary account runs out later in the same prompt and the chain
+        // still continues, which the single boolean used to block.
+        let used = continued(&["secondary"]);
+        assert!(auto_continue_account_changed(
+            true,
+            true,
+            Some("secondary"),
+            Some("tertiary"),
+            &used
+        ));
+        let used = continued(&["secondary", "tertiary"]);
+        assert!(auto_continue_account_changed(
+            true,
+            true,
+            Some("tertiary"),
+            Some("quaternary"),
+            &used
+        ));
+    }
+
+    #[test]
+    fn a_chain_that_revisits_an_account_stops() {
+        let used = continued(&["secondary", "tertiary"]);
+        assert!(!auto_continue_account_changed(
+            true,
+            true,
+            Some("tertiary"),
+            Some("secondary"),
+            &used
+        ));
+        assert!(!auto_continue_account_changed(
+            true,
+            true,
+            Some("tertiary"),
+            Some("tertiary"),
+            &used
         ));
     }
 }
