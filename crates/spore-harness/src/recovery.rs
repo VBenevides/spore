@@ -48,9 +48,10 @@ pub fn inspect(records: &[Value]) -> io::Result<Vec<Uncertain>> {
                 let message: Message = serde_json::from_value(record["message"].clone())
                     .map_err(|_| invalid("invalid message during reconciliation inspection"))?;
                 if message.role == "user" {
-                    if !pending.is_empty() {
-                        return Err(invalid("a new prompt follows unresolved tool effects"));
-                    }
+                    // Keep older unresolved calls inspectable and reconcilable even
+                    // when a legacy writer saved another prompt after cancellation.
+                    // Each pending call retains its original prompt identity; session
+                    // admission still requires all calls to be explicitly resolved.
                     prompt_id = Some(index as u64 + 1);
                 }
                 if message.role == "assistant" {
@@ -216,4 +217,35 @@ pub fn reconcile(
     candidate.push(record.clone());
     inspect(&candidate)?;
     session.append(record)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn later_prompt_does_not_hide_or_prevent_reconciliation() {
+        let mut proposal = Message::assistant_text("");
+        proposal.tool_calls.push(spore_models::ToolCall {
+            id: "pending".into(),
+            name: "bash".into(),
+            arguments: json!({}),
+        });
+        let mut records = vec![
+            json!({"type":"message","message":Message::user("first")}),
+            json!({"type":"message","message":proposal}),
+            json!({"type":"tool_intent","id":"pending","name":"bash"}),
+            json!({"type":"message","message":Message::user("second")}),
+        ];
+        let calls = inspect(&records).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].prompt_id, 1);
+        assert!(calls[0].intent_saved);
+        records.push(json!({
+            "type":"tool_reconciliation","prompt_id":1,"tool_id":"pending",
+            "decision":"completed","evidence":"User verified the effect"
+        }));
+        assert!(inspect(&records).unwrap().is_empty());
+    }
 }

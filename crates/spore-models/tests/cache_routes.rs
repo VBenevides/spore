@@ -119,7 +119,15 @@ async fn api_and_subscription_routes_preserve_cache_fields_and_usage() {
             headers.contains("\r\nx-opencode-session: spore-"),
             matches!(kind, Kind::OpenCodeGo)
         );
-        assert!(body.get("prompt_cache_key").is_none());
+        if matches!(kind, Kind::OpenAi | Kind::Codex) {
+            let key = body["prompt_cache_key"].as_str().unwrap();
+            assert!(key.starts_with("spore-"));
+            if kind == Kind::Codex {
+                assert!(headers.contains(&format!("\r\nsession_id: {key}\r\n")));
+            }
+        } else {
+            assert!(body.get("prompt_cache_key").is_none());
+        }
         if anthropic {
             let system = body["system"].as_array().unwrap();
             assert_eq!(
