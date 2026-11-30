@@ -84,12 +84,11 @@ fn mcp_tool(name: &str) -> bool {
     })
 }
 
-pub const GROUPS: [&str; 8] = [
+pub const GROUPS: [&str; 7] = [
     "General",
     "Model & provider",
     "Authentication",
-    "Tools & permissions",
-    "Execution & sandbox",
+    "Tools & execution",
     "Interface",
     "Compaction",
     "API Proxy",
@@ -843,7 +842,7 @@ pub struct Snapshot {
 
 pub fn group(key: &str) -> &'static str {
     match key {
-        k if k.starts_with("api_proxy.") => GROUPS[7],
+        k if k.starts_with("api_proxy.") => GROUPS[6],
         k if STORAGE_KEYS.contains(&k) => GROUPS[0],
         "workspace" | "state_dir" | "auto_resume" | "profile" => GROUPS[0],
         "pinned_model" => GROUPS[1],
@@ -872,16 +871,16 @@ pub fn group(key: &str) -> &'static str {
         "compact_reserve_tokens"
         | "compact_threshold_percent"
         | "compact_after_tokens"
-        | "compact_background" => GROUPS[6],
+        | "compact_background" => GROUPS[5],
         "adhd"
         | "interface.colors"
         | "interface.theme"
         | "interface.tool_details"
         | "interface.footer_details"
         | "interface.status_preset"
-        | "interface.status_segments" => GROUPS[5],
-        k if k.starts_with("interface.") => GROUPS[5],
-        _ => GROUPS[4],
+        | "interface.status_segments" => GROUPS[4],
+        k if k.starts_with("interface.") => GROUPS[4],
+        _ => GROUPS[3],
     }
 }
 

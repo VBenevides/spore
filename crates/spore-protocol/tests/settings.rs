@@ -195,9 +195,10 @@ fn the_general_tab_owns_storage_workspace_and_startup_keys() {
     }
     assert_eq!(
         group("backend"),
-        GROUPS[4],
-        "the sandbox stays in Execution"
+        GROUPS[3],
+        "the sandbox joins the merged tab"
     );
+    assert_eq!(GROUPS[3], "Tools & execution");
 }
 
 #[test]

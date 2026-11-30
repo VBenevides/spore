@@ -19,7 +19,7 @@ fn key(code: KeyCode) -> KeyEvent {
 fn entry(key: &str, kind: &str, value: Value) -> Setting {
     Setting {
         key: key.into(),
-        group: GROUPS[7].into(),
+        group: GROUPS[6].into(),
         kind: kind.into(),
         value,
         saved: None,
@@ -77,8 +77,8 @@ fn open_models(ui: &mut Interaction, models: Value) {
 
 #[test]
 fn configure_opens_the_api_proxy_tab() {
-    assert_eq!(GROUPS[7], "API Proxy");
-    assert_eq!(TAB_LABELS[7], "API Proxy");
+    assert_eq!(GROUPS[6], "API Proxy");
+    assert_eq!(TAB_LABELS[6], "API Proxy");
     let mut ui = Interaction::default();
     let mut state = ClientState::default();
     state.ready = true;
@@ -91,7 +91,7 @@ fn configure_opens_the_api_proxy_tab() {
     ui.track("settings".into(), Pending::Settings);
     ui.receive(&json!({"id":"settings","result": snapshot()}), &mut state);
     let window = ui.settings.as_ref().unwrap();
-    assert_eq!(window.group, 7, "the snapshot keeps the proxy tab");
+    assert_eq!(window.group, 6, "the snapshot keeps the proxy tab");
     assert_eq!(window.sections(), ["API Proxy"]);
     assert_eq!(window.entries().len(), 4, "the proxy tab lists every field");
 }

@@ -91,8 +91,7 @@ fn full_screen_sheet_renders_tab_bar_section_rail_and_value_pane() {
         "General",
         "Model",
         "Auth",
-        "Tools",
-        "Execution",
+        "Tools & execution",
         "Interface",
         "Compaction",
     ] {

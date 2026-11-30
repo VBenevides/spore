@@ -21,18 +21,17 @@ mod store;
 use editors::draw_editor;
 
 /// Short display labels for the protocol tabs, in protocol order.
-pub const TAB_LABELS: [&str; 8] = [
+pub const TAB_LABELS: [&str; 7] = [
     "General",
     "Model",
     "Auth",
-    "Tools",
-    "Execution",
+    "Tools & execution",
     "Interface",
     "Compaction",
     "API Proxy",
 ];
 /// Index of the Interface tab, which owns the live context preview.
-pub const TAB_INTERFACE: usize = 5;
+pub const TAB_INTERFACE: usize = 4;
 /// Index of the Authentication tab, which owns provider and usage sections.
 pub const TAB_AUTH: usize = 2;
 /// Index of the Model & provider tab, which owns the model shortcuts.

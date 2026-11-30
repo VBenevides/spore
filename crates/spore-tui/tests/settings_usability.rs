@@ -81,28 +81,28 @@ fn all_groups() -> Vec<Setting> {
         setting("tools", GROUPS[3], "list", json!(["read"]), json!(["read"])),
         setting(
             "backend",
-            GROUPS[4],
+            GROUPS[3],
             "enum",
             json!("bubblewrap"),
             json!("bubblewrap"),
         ),
         setting(
             "interface.colors",
-            GROUPS[5],
+            GROUPS[4],
             "boolean",
             json!(true),
             json!(true),
         ),
         setting(
             "compact_threshold_percent",
-            GROUPS[6],
+            GROUPS[5],
             "number",
             json!(80),
             json!(80),
         ),
         setting(
             "api_proxy.port",
-            GROUPS[7],
+            GROUPS[6],
             "number",
             json!(9001),
             json!(9001),
@@ -118,8 +118,7 @@ fn tab_bar_uses_short_labels_and_left_right_switch_tabs() {
         "General",
         "Model",
         "Auth",
-        "Tools",
-        "Execution",
+        "Tools & execution",
         "Interface",
         "Compaction",
         "API Proxy",
@@ -141,37 +140,37 @@ fn compaction_tab_lists_thresholds_and_edits_apply_typed_updates() {
     let mut window = load_window(vec![
         setting(
             "compact_reserve_tokens",
-            GROUPS[6],
+            GROUPS[5],
             "number",
             json!(16_384),
             json!(16_384),
         ),
         setting(
             "compact_threshold_percent",
-            GROUPS[6],
+            GROUPS[5],
             "number",
             json!(80),
             json!(80),
         ),
         setting(
             "compact_after_tokens",
-            GROUPS[6],
+            GROUPS[5],
             "number",
             json!(0),
             json!(0),
         ),
         setting(
             "compact_background",
-            GROUPS[6],
+            GROUPS[5],
             "boolean",
             json!(false),
             json!(false),
         ),
     ]);
     window.key(key(KeyCode::Left));
-    assert_eq!(window.group, 7, "Left wraps to the API Proxy tab");
+    assert_eq!(window.group, 6, "Left wraps to the API Proxy tab");
     window.key(key(KeyCode::Left));
-    assert_eq!(window.group, 6, "Left reaches the Compaction tab");
+    assert_eq!(window.group, 5, "Left reaches the Compaction tab");
     assert_eq!(window.sections(), vec!["Compaction"]);
     assert_eq!(window.entries().len(), 4);
     let text = render(&window, 110, 32);
@@ -371,18 +370,22 @@ fn home_end_and_page_keys_move_in_the_focused_pane() {
 #[test]
 fn printable_characters_start_search_counts_tab_jump_and_enter_selects() {
     let mut entries = all_groups();
-    entries[4].description = "Execution sandbox for tools.".into();
+    let backend = entries
+        .iter_mut()
+        .find(|entry| entry.key == "backend")
+        .expect("backend setting");
+    backend.description = "Execution sandbox for tools.".into();
     let mut window = load_window(entries);
     type_query(&mut window, "sand");
     assert!(window.search.is_some());
-    assert_eq!(window.entries()[0].key, "backend");
+    assert!(window.entries().iter().any(|entry| entry.key == "backend"));
     assert_eq!(window.search_matches(), Some(1));
-    assert_eq!(window.search_counts()[4], 1);
+    assert_eq!(window.search_counts()[3], 1);
     let text = render(&window, 120, 32);
-    assert!(text.contains("Execution (1)"));
+    assert!(text.contains("Tools & execution (1)"));
 
     window.key(key(KeyCode::Tab));
-    assert_eq!(window.group, 4, "Tab jumps to the tab with matches");
+    assert_eq!(window.group, 3, "Tab jumps to the tab with matches");
     window.key(key(KeyCode::Esc));
     assert!(window.search.is_none());
 
@@ -390,8 +393,8 @@ fn printable_characters_start_search_counts_tab_jump_and_enter_selects() {
     let count = window.entries().len();
     assert!(count >= 2);
     let counts = window.search_counts();
-    assert_eq!(counts.len(), 8, "one search count per protocol group");
-    assert!(counts[3] >= 1 && counts[4] >= 1);
+    assert_eq!(counts.len(), 7, "one search count per protocol group");
+    assert!(counts[3] >= 2, "both tool keys sit in the merged tab");
     window.key(key(KeyCode::Tab));
     let first_tab = window.group;
     assert!(counts[first_tab] > 0, "jump lands on a matching tab");
@@ -544,20 +547,20 @@ fn footer_details_toggle_and_interface_preview() {
         setting("model", GROUPS[1], "text", json!("gpt-5"), json!("gpt-5")),
         setting(
             "workspace",
-            GROUPS[4],
+            GROUPS[0],
             "text",
             json!("/work"),
             json!("/work"),
         ),
         setting(
             "interface.colors",
-            GROUPS[5],
+            GROUPS[4],
             "boolean",
             json!(true),
             json!(true),
         ),
     ]);
-    window.group = 5;
+    window.group = 4;
     window.context_used = 1_200;
     window.context_limit = 200_000;
     let text = render(&window, 120, 40);
