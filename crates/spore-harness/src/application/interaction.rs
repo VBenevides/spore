@@ -446,6 +446,13 @@ impl Application {
         for (value, model) in values.iter_mut().zip(models.iter()) {
             value["configured"] = json!(configured.get(model.provider).copied().unwrap_or(false));
         }
+        // The picker lists only routes that can answer: a provider with a stored
+        // account or an environment key. The current route stays, so the footer
+        // and the picker agree. With no configured route at all, every row stays
+        // so the picker never collapses to the current row alone.
+        if configured.values().any(|ready| *ready) {
+            values.retain(|model| model["configured"] == true || model["current"] == true);
+        }
         if let Some(index) = values.iter().position(|model| model["current"] == true) {
             let current = values.remove(index);
             values.insert(0, current);

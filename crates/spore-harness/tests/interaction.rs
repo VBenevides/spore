@@ -481,23 +481,79 @@ async fn list_models_merges_discovered_go_identities_once_without_a_fallback() {
     assert_eq!(find_model(&models, "opencode-go", "glm-5")["name"], "GLM 5");
     // Successful discovery does not add the fallback beyond the discovered list.
     assert_eq!(count(&models, "opencode-go", "kimi-k3"), 1);
-    // Custom and bundled rows for other routes remain intact and deduplicated.
-    assert_eq!(count(&models, "openai", "custom-kept"), 1);
-    assert_eq!(count(&models, "openai", "gpt-4.1-mini"), 1);
+    // Only the configured route is offered, so rows for other providers are
+    // hidden while the OpenCode Go account answers the picker.
+    assert_eq!(count(&models, "openai", "custom-kept"), 0);
+    assert_eq!(count(&models, "openai", "gpt-4.1-mini"), 0);
     assert_eq!(
         models
             .iter()
             .filter(|model| model["provider"] == "codex")
             .count(),
-        spore_models::catalog::models()
-            .iter()
-            .filter(|model| model.provider == Kind::Codex)
-            .count()
+        0,
+        "an unconfigured provider keeps no row"
     );
     let request = server.await.unwrap().to_lowercase();
     assert!(request.starts_with("get /v1/models "));
     assert!(request.contains("authorization: bearer go-access"));
     let mut app = app;
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_model_list_keeps_only_configured_providers_and_the_current_route() {
+    let root = tempfile::tempdir().unwrap();
+    let work = root.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let state = root.path().join("state");
+    let store = credential_store(&state);
+    store
+        .add_account(
+            "openai-api",
+            Credential::ApiKey {
+                key: spore_models::auth::Secret::new("fixture-key"),
+            },
+            Some("work".into()),
+        )
+        .unwrap();
+    let app = Application::open(
+        Config {
+            workspace: work,
+            state_dir: state,
+            backend: "none".into(),
+            delegation_enabled: false,
+            ..Default::default()
+        },
+        std::env::current_exe().unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    let models = tokio::task::spawn_blocking(move || {
+        let models = app.list_models().unwrap();
+        (models, app)
+    })
+    .await
+    .unwrap();
+    let (models, mut app) = models;
+    assert!(
+        models.iter().any(|model| model["provider"] == "openai"),
+        "the configured route keeps its rows"
+    );
+    assert!(
+        !models.iter().any(|model| model["provider"] == "codex"),
+        "an unconfigured route keeps no row: {models:?}"
+    );
+    assert!(
+        models
+            .iter()
+            .all(|model| model["configured"] == true || model["current"] == true),
+        "every listed row is configured or current"
+    );
+    assert!(
+        !models.is_empty(),
+        "a configured route still fills the picker"
+    );
     app.shutdown().await.unwrap();
 }
 
