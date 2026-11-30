@@ -48,6 +48,38 @@ fn composer_payload(screen: &[String]) -> String {
 }
 
 #[test]
+fn idle_escape_keeps_the_composer_draft_visible() {
+    let mut state = ClientState::default();
+    let editor = typed("Keep this draft");
+    let mut cancel = spore_tui::CancelGuard::default();
+    for now in [0, 100] {
+        assert!(!state.composer_escape(&mut cancel, now));
+        assert!(!state.cancel_prompt);
+        assert_eq!(editor.text(), "Keep this draft");
+        assert_eq!(
+            composer_payload(&rows(80, 20, &state, &editor)),
+            editor.text()
+        );
+    }
+}
+
+#[test]
+fn busy_escape_requires_two_presses_and_idle_escape_resets_the_guard() {
+    let mut state = ClientState::default();
+    let mut cancel = spore_tui::CancelGuard::default();
+    state.busy = true;
+    state.active_turn = Some("turn-1".into());
+    assert!(!state.composer_escape(&mut cancel, 0));
+    assert!(state.cancel_prompt);
+    state.busy = false;
+    assert!(!state.composer_escape(&mut cancel, 10));
+    state.busy = true;
+    assert!(!state.composer_escape(&mut cancel, 20));
+    assert!(state.composer_escape(&mut cancel, 30));
+    assert!(!state.cancel_prompt);
+}
+
+#[test]
 fn a_wrapped_composer_line_renders_each_character_once() {
     let state = ClientState::default();
     let text = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";

@@ -516,6 +516,18 @@ impl ClientState {
             self.status.clone()
         }
     }
+    /// Handle Esc after modal and completion handlers. Never change the draft.
+    /// Return true only when a second press requests cancellation.
+    pub fn composer_escape(&mut self, guard: &mut crate::CancelGuard, now_ms: u64) -> bool {
+        if !self.busy {
+            self.cancel_prompt = false;
+            guard.reset();
+            return false;
+        }
+        let cancel = guard.press(now_ms, self.active_turn.as_deref());
+        self.cancel_prompt = !cancel;
+        cancel
+    }
     pub fn request_cancellation(&mut self) {
         self.cancellation_requested = true;
         self.cancel_prompt = false;

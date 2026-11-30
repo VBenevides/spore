@@ -1184,20 +1184,11 @@ async fn interactive(
                             }
                         },
                         KeyCode::Esc => {
-                            if state.busy {
-                                let now = quit_clock.elapsed().as_millis() as u64;
-                                if cancel.press(now, state.active_turn.as_deref()) {
-                                    state.cancel_prompt = false;
-                                    connection.send(Command::Cancel).await?;
-                                    state.queued.clear();
-                                    state.request_cancellation();
-                                } else {
-                                    state.cancel_prompt = true;
-                                }
-                            } else {
-                                state.cancel_prompt = false;
-                                cancel.reset();
-                                editor.clear();
+                            let now = quit_clock.elapsed().as_millis() as u64;
+                            if state.composer_escape(&mut cancel, now) {
+                                connection.send(Command::Cancel).await?;
+                                state.queued.clear();
+                                state.request_cancellation();
                             }
                         },
                         KeyCode::Char('j') if control=>editor.insert('\n'),
