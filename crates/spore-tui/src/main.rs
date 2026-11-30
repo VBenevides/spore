@@ -834,8 +834,17 @@ async fn interactive(
                         return Ok(());
                     }
                     if let Some(approval) = &state.approval {
+                        let choices = spore_tui::APPROVAL_CHOICES.len();
                         let decision = if key.code == KeyCode::Esc {
                             Some((false, false))
+                        } else if matches!(key.code, KeyCode::Up | KeyCode::Left) {
+                            state.approval_cursor = state.approval_cursor.saturating_sub(1);
+                            None
+                        } else if matches!(key.code, KeyCode::Down | KeyCode::Right | KeyCode::Tab) {
+                            state.approval_cursor = (state.approval_cursor + 1).min(choices - 1);
+                            None
+                        } else if matches!(key.code, KeyCode::Enter) {
+                            Some(spore_tui::approval_decision(state.approval_cursor))
                         } else if control && matches!(key.code, KeyCode::Char('a' | 'A')) {
                             Some((true, true))
                         } else if control && matches!(key.code, KeyCode::Char('y' | 'Y')) {
@@ -848,6 +857,7 @@ async fn interactive(
                         } else {
                             None
                         };
+                        redraw.changed();
                         if let Some((allow, remember)) = decision {
                             connection.send(Command::ApproveTool { session: approval.session.clone(), id: approval.id.clone(), digest: approval.digest.clone(), allow, remember }).await?;
                             state.approval = None;

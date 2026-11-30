@@ -325,6 +325,44 @@ pub fn notification(text: &str, theme: Theme) -> Paragraph<'static> {
     ]))
     .wrap(Wrap { trim: false })
 }
+/// The selectable tool approval prompt. The first row names the tool and its
+/// arguments, the second row holds the three choices with the highlighted one
+/// marked, so Enter always has a visible target.
+pub fn approval_prompt(
+    request: &spore_protocol::ApprovalRequest,
+    cursor: usize,
+    width: usize,
+    theme: Theme,
+) -> Vec<Line<'static>> {
+    let title = format!(
+        "Approve {}? {}",
+        sanitize(&request.name),
+        sanitize(&request.arguments.to_string())
+    );
+    let mut spans = Vec::new();
+    for (index, label) in crate::APPROVAL_CHOICES.iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::raw("  "));
+        }
+        let text = if index == cursor {
+            format!("▶ [{label}]")
+        } else {
+            format!("[{label}]")
+        };
+        if index == cursor {
+            spans.push(Span::styled(text, theme.selected()));
+        } else {
+            spans.push(Span::styled(text, theme.style(Token::Muted)));
+        }
+    }
+    vec![
+        Line::styled(
+            ellipsize(&title, width, theme.ascii),
+            theme.style(Token::Text),
+        ),
+        Line::from(spans),
+    ]
+}
 /// Clip display text to a cell budget with an ellipsis. The returned string is
 /// never wider than `width`, including ASCII mode and one-cell panes.
 pub(crate) fn ellipsize(text: &str, width: usize, ascii: bool) -> String {

@@ -33,6 +33,21 @@ mod viewport;
 
 pub use client::state::ClientState;
 
+/// Choices of the tool approval prompt, in display order. The index is the
+/// cursor position and maps to `(allow, remember)` through
+/// [`approval_decision`].
+pub const APPROVAL_CHOICES: [&str; 3] = ["Allow once", "Allow and remember", "Deny"];
+
+/// Maps an approval cursor position to the `allow` and `remember` flags of
+/// `ApproveTool`. A position outside the list denies, so a stale cursor is safe.
+pub const fn approval_decision(index: usize) -> (bool, bool) {
+    match index {
+        0 => (true, false),
+        1 => (true, true),
+        _ => (false, false),
+    }
+}
+
 /// Split a stored user message into host-injected skill envelopes and the
 /// remaining prompt. Envelopes are display-only and never render their tags.
 fn valid_skill_name(name: &str) -> bool {

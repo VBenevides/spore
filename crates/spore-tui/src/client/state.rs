@@ -93,6 +93,9 @@ pub struct ClientState {
     /// Screen rectangle painted by the question form in the last frame.
     pub question_area: std::cell::Cell<Option<ratatui::layout::Rect>>,
     pub approval: Option<spore_protocol::ApprovalRequest>,
+    /// Highlighted choice of the approval prompt, an index into
+    /// `APPROVAL_CHOICES`. It resets to the first choice for every request.
+    pub approval_cursor: usize,
     pub tasks: Option<spore_protocol::tasks::Board>,
     pub show_tasks: bool,
     pub task_scroll: u16,
@@ -874,7 +877,8 @@ impl ClientState {
                     } else {
                         &request.name
                     };
-                    self.note(format!("Tool approval pending{context}. Review {name} arguments: {}. Ctrl+Y allows this call once. Ctrl+A or Ctrl+Shift+Y always allows this exact command or path. Ctrl+N, Ctrl+C, or Escape denies. The prompt waits until you answer or cancel.", request.arguments));
+                    self.note(format!("Tool approval pending{context}. Review {name} arguments: {}. Up and Down move the highlight, Enter answers the highlighted choice: Allow once, Allow and remember, or Deny. Ctrl+Y allows this call once. Ctrl+A or Ctrl+Shift+Y always allows this exact command or path. Ctrl+N, Ctrl+C, or Escape denies. The prompt waits until you answer or cancel.", request.arguments));
+                    self.approval_cursor = 0;
                     self.approval = Some(request);
                 }
             }

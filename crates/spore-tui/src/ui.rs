@@ -361,6 +361,10 @@ fn render(
             .saturating_add(question.question.options.len() as u16)
             .saturating_add(u16::from(question.question.allow_custom));
         rows.clamp(4, 13)
+    } else if state.approval.is_some() {
+        // The approval prompt owns the composer: one title row and one row of
+        // choices.
+        2
     } else {
         input_rows.clamp(1, 8) as u16
     };
@@ -584,24 +588,38 @@ fn render(
             width,
             height: composer.height,
         };
-        let prefix = sanitize(&editor.before_cursor());
-        let inner_width = area.width.max(1) as usize;
-        let (cursor_row, cursor_column) = crate::components::caret_position(&prefix, inner_width);
-        let scroll = cursor_row
-            .saturating_sub(area.height.saturating_sub(1) as usize)
-            .min(u16::MAX as usize) as u16;
-        frame.render_widget(
-            Paragraph::new(crate::components::wrap_lines(&input, inner_width).join("\n"))
-                .scroll((scroll, 0)),
-            area,
-        );
-        if area.width > 0 && area.height > 0 {
-            frame.set_cursor_position((
-                area.x.saturating_add(cursor_column as u16),
-                area.y
-                    + (cursor_row.saturating_sub(scroll as usize))
-                        .min(area.height.saturating_sub(1) as usize) as u16,
-            ));
+        if let Some(approval) = &state.approval {
+            frame.render_widget(
+                Paragraph::new(crate::components::approval_prompt(
+                    approval,
+                    state.approval_cursor,
+                    area.width as usize,
+                    theme,
+                )),
+                area,
+            );
+        } else {
+            let prefix = sanitize(&editor.before_cursor());
+            let inner_width = area.width.max(1) as usize;
+            let (cursor_row, cursor_column) =
+                crate::components::caret_position(&prefix, inner_width);
+            let scroll = cursor_row
+                .saturating_sub(area.height.saturating_sub(1) as usize)
+                .min(u16::MAX as usize) as u16;
+            frame.render_widget(
+                Paragraph::new(crate::components::wrap_lines(&input, inner_width).join("\n"))
+                    .scroll((scroll, 0)),
+                area,
+            );
+            if area.width > 0 && area.height > 0 {
+                frame.set_cursor_position((
+                    area.x.saturating_add(cursor_column as u16),
+                    area.y
+                        + (cursor_row.saturating_sub(scroll as usize))
+                            .min(area.height.saturating_sub(1) as usize)
+                            as u16,
+                ));
+            }
         }
     }
     let footer_rows =

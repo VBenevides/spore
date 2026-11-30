@@ -5,6 +5,13 @@ security boundary. The execution sandbox remains the hard boundary. Approvals
 decide whether one enabled tool call may run inside that boundary. A prompt
 offers deny, allow once, and allow always.
 
+In the TUI the prompt takes the composer and shows the tool name, its
+arguments, and the three choices. Up and Left move the highlight back, Down,
+Right, and Tab move it forward, and Enter answers the highlighted choice. The
+key shortcuts still work: `Ctrl+Y` allows once, `Ctrl+A` or `Ctrl+Shift+Y`
+allows always, and `Ctrl+N`, `Ctrl+C`, or `Escape` denies. The highlight starts
+on `Allow once` for every new request.
+
 ## When approvals appear
 
 The approval gate is attached whenever the approval policy is `lax` or
