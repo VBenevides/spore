@@ -363,6 +363,25 @@ pub fn approval_prompt(
         Line::from(spans),
     ]
 }
+/// Maps a click column inside the approval prompt to a choice. The column is
+/// relative to the prompt area and the widths match `approval_prompt`, so a
+/// click answers the choice under the pointer.
+pub fn approval_choice_at(column: u16, cursor: usize) -> Option<usize> {
+    let mut start = 0u16;
+    for (index, label) in crate::APPROVAL_CHOICES.iter().enumerate() {
+        if index > 0 {
+            start = start.saturating_add(2);
+        }
+        let marker = if index == cursor { 2 } else { 0 };
+        let width = u16::try_from(label.chars().count()).unwrap_or(u16::MAX);
+        let end = start.saturating_add(width).saturating_add(2 + marker);
+        if column >= start && column < end {
+            return Some(index);
+        }
+        start = end;
+    }
+    None
+}
 /// Clip display text to a cell budget with an ellipsis. The returned string is
 /// never wider than `width`, including ASCII mode and one-cell panes.
 pub(crate) fn ellipsize(text: &str, width: usize, ascii: bool) -> String {

@@ -327,6 +327,7 @@ fn render(
     completion: Option<&Completion>,
 ) -> Overlays {
     state.question_area.set(None);
+    state.approval_area.set(None);
     state.link_hits.borrow_mut().clear();
     let mut image = None;
     let mut attachments = Vec::new();
@@ -589,6 +590,7 @@ fn render(
             height: composer.height,
         };
         if let Some(approval) = &state.approval {
+            state.approval_area.set(Some(area));
             frame.render_widget(
                 Paragraph::new(crate::components::approval_prompt(
                     approval,

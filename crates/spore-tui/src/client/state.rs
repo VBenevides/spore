@@ -96,6 +96,8 @@ pub struct ClientState {
     /// Highlighted choice of the approval prompt, an index into
     /// `APPROVAL_CHOICES`. It resets to the first choice for every request.
     pub approval_cursor: usize,
+    /// Screen rectangle painted by the approval prompt in the last frame.
+    pub approval_area: std::cell::Cell<Option<ratatui::layout::Rect>>,
     pub tasks: Option<spore_protocol::tasks::Board>,
     pub show_tasks: bool,
     pub task_scroll: u16,

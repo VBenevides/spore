@@ -49,6 +49,33 @@ fn the_highlight_moves_with_the_cursor() {
 }
 
 #[test]
+fn a_click_column_selects_the_choice_under_the_pointer() {
+    use spore_tui::components::approval_choice_at;
+
+    // Widths follow the rendered row: "▶ [Allow once]  [Allow and remember]  [Deny]".
+    assert_eq!(
+        approval_choice_at(0, 0),
+        Some(0),
+        "the marker column belongs to the first choice"
+    );
+    assert_eq!(approval_choice_at(6, 0), Some(0));
+    let second = 2 + "Allow once".len() + 2 + 2;
+    assert_eq!(approval_choice_at(second as u16, 0), Some(1));
+    let third = second + "Allow and remember".len() + 2 + 2;
+    assert_eq!(approval_choice_at(third as u16, 0), Some(2));
+    assert_eq!(
+        approval_choice_at(200, 0),
+        None,
+        "the gap and the edge select nothing"
+    );
+    assert_eq!(
+        approval_choice_at(second as u16, 1),
+        Some(1),
+        "the marker shifts the widths"
+    );
+}
+
+#[test]
 fn choices_map_to_the_approve_flags_and_an_unknown_position_denies() {
     assert_eq!(approval_decision(0), (true, false));
     assert_eq!(approval_decision(1), (true, true));
