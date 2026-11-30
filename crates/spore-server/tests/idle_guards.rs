@@ -160,6 +160,23 @@ async fn commands_that_need_the_idle_application_refuse_during_a_turn() {
         assert!(value["result"][key].is_array(), "{method}: {value}");
     }
 
+    // A settings save is durable at once and reaches the agent before the next
+    // interaction, so the running turn is neither blocked nor changed.
+    let applied = response(
+        &mut write,
+        &mut lines,
+        "c-apply-settings",
+        "apply_settings",
+        json!({"revision": revision, "changes": {"mode": "ask"}}),
+    )
+    .await;
+    assert_eq!(applied["result"]["deferred"], true, "{applied}");
+    let state = response(&mut write, &mut lines, "c-state", "state", Value::Null).await;
+    assert_eq!(
+        state["result"]["mode"], "act",
+        "the running turn keeps its mode: {state}"
+    );
+
     // Every row needs the application that the running turn owns.
     let cases: Vec<(&str, &str, Value)> = vec![
         ("c-compact", "compact", Value::Null),
@@ -172,11 +189,6 @@ async fn commands_that_need_the_idle_application_refuse_during_a_turn() {
             json!({"enabled":false}),
         ),
         ("c-list-sessions", "list_sessions", Value::Null),
-        (
-            "c-apply-settings",
-            "apply_settings",
-            json!({"revision": revision, "changes": {"adhd": true}}),
-        ),
     ];
     for (id, method, params) in cases {
         let value = response(&mut write, &mut lines, id, method, params).await;

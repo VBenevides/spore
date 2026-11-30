@@ -396,9 +396,36 @@ fn render(
     } else {
         0
     };
+    // The completion popup is drawn from the composer upward, where it would
+    // cover the bottom rows of the preview band. Reserve the rows it needs
+    // above the status strip, so the order stays preview, popup, composer.
+    let composer_top = frame
+        .area()
+        .bottom()
+        .saturating_sub(1)
+        .saturating_sub(crate::footer::data_rows_at(state, frame.area().height))
+        .saturating_sub(composer_height);
+    let popup_height = completion
+        .filter(|completion| completion.is_open())
+        .map_or(0, |completion| completion.popup_height());
+    let popup_spacer = if preview_height > 0 && composer_top >= popup_height {
+        let transcript_room = frame
+            .area()
+            .height
+            .saturating_sub(fixed_rows)
+            .saturating_sub(preview_height);
+        popup_height
+            .saturating_sub(3 + queue_height)
+            .min(transcript_room.saturating_sub(1))
+    } else {
+        0
+    };
     let mut constraints = vec![Constraint::Length(1), Constraint::Min(0)];
     if preview_height > 0 {
         constraints.push(Constraint::Length(preview_height));
+    }
+    if popup_spacer > 0 {
+        constraints.push(Constraint::Length(popup_spacer));
     }
     if queue_height > 0 {
         constraints.push(Constraint::Length(queue_height));
@@ -412,10 +439,11 @@ fn render(
     ]);
     let areas = Layout::vertical(constraints).split(frame.area());
     let offset = usize::from(preview_height > 0);
-    let base = 2 + offset + usize::from(queue_height > 0);
+    let spacer = usize::from(popup_spacer > 0);
+    let base = 2 + offset + spacer + usize::from(queue_height > 0);
     let transcript_area = areas[1];
     let preview_area = (preview_height > 0).then(|| areas[2]);
-    let queue_area = (queue_height > 0).then(|| areas[2 + offset]);
+    let queue_area = (queue_height > 0).then(|| areas[2 + offset + spacer]);
     let status_area = areas[base];
     let composer_area = areas[base + 1];
     let footer_area = areas[base + 3];

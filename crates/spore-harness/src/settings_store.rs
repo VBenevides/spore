@@ -106,7 +106,7 @@ impl Store {
     pub fn apply(&self, update: &Update) -> io::Result<Saved> {
         let _lock = self.lock()?;
         let mut saved = self.read()?;
-        settings::authorize(update, saved.revision, false, true).map_err(invalid)?;
+        settings::authorize(update, saved.revision, true).map_err(invalid)?;
         let persisted = self.persisted_config()?;
         let mut general = update
             .changes

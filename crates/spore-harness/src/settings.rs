@@ -5,17 +5,15 @@ use spore_protocol::settings::{self, Setting, Snapshot};
 
 /// The stdio host is trusted; model/tool calls never enter this control path.
 /// Passing validation permits persistence only, never live environment mutation.
+/// A save is allowed while a turn runs: the store takes the values at once and
+/// the host applies them before the next interaction.
 pub fn authorize(
     update: &settings::Update,
     revision: u64,
-    busy: bool,
     trusted: bool,
 ) -> Result<(), &'static str> {
     if !trusted {
         return Err("settings require the trusted client control channel");
-    }
-    if busy {
-        return Err("wait for the active operation before saving settings");
     }
     if update.revision != revision {
         return Err("settings changed; reload before applying");

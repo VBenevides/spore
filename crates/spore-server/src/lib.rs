@@ -209,6 +209,63 @@ fn apply_pending_selections(
     Ok(())
 }
 
+/// Merge a saved settings update into the one the next interaction applies.
+/// Later values win, and restart keys accumulate so one replacement process
+/// picks all of them up.
+fn defer_saved_settings(
+    pending: &mut Option<spore_protocol::settings::Update>,
+    restart: &mut Option<Vec<String>>,
+    update: &spore_protocol::settings::Update,
+) {
+    let keys = spore_protocol::settings::restart_keys(&update.changes);
+    if !keys.is_empty() {
+        let merged = restart.get_or_insert_with(Vec::new);
+        for key in keys {
+            if !merged.contains(&key) {
+                merged.push(key);
+            }
+        }
+    }
+    match pending {
+        Some(existing) => {
+            existing.revision = update.revision;
+            existing.changes.extend(update.changes.clone());
+        }
+        None => *pending = Some(update.clone()),
+    }
+}
+
+/// Put saved settings into the idle application. The store already holds the
+/// values; this updates the config and policy that the next turn reads, so a
+/// running turn keeps the configuration it started with.
+fn apply_saved_settings(
+    app: &mut Application,
+    changes: &std::collections::BTreeMap<String, Value>,
+    api_proxy: &mut api_proxy::control::Control,
+    settings_store: &spore_harness::settings_store::Store,
+) -> Result<(), String> {
+    if let Some(value) = changes.get("mode") {
+        let mode = if value.as_str() == Some("act") {
+            spore_policy::Mode::Act
+        } else {
+            spore_policy::Mode::Ask
+        };
+        app.set_mode(mode);
+    }
+    app.apply_compaction_settings(changes);
+    app.apply_storage_settings(changes);
+    // A pin lives in the session journal too. Drop the session pin here, or the
+    // resumed session puts the cleared model back.
+    if let Some(value) = changes.get("pinned_model") {
+        let pinned = value
+            .as_str()
+            .and_then(|label| spore_harness::roles::RoleRoute::parse(label).ok());
+        app.set_session_pin(pinned)
+            .map_err(|error| error.to_string())?;
+    }
+    api_proxy.reload(&mut app.config, settings_store)
+}
+
 async fn publish_selection_state(
     app: &Application,
     snapshot: &mut Value,
@@ -1062,6 +1119,10 @@ where
     // Bounded and connection-local. Accepted selections take effect before the
     // next primary interaction, never between tool/model calls of a running turn.
     let mut pending_selections = std::collections::VecDeque::<Command>::new();
+    // A settings save is durable at once and reaches the agent before the next
+    // interaction. A running turn keeps the configuration it started with.
+    let mut pending_settings: Option<spore_protocol::settings::Update> = None;
+    let mut pending_restart: Option<Vec<String>> = None;
     let mut deferred_turn: Option<DeferredTurn> = None;
     // A side question never waits for the main turn: it runs on the detached
     // side application, whose events arrive on their own channel.
@@ -1087,6 +1148,20 @@ where
                 let reply=app.set_favorite(update);
                 snapshot=app.snapshot();history_cache.replace(app.display_records());
                 send(&out_tx,match reply {Ok(value)=>result(&id,value),Err(e)=>spore_protocol::error(Some(&id),-32000,&e.to_string())}).await?;
+            }
+            // A saved settings change that needs a fresh process waits until no
+            // turn owns the application. The client keeps its streams across
+            // the replacement, so this never interrupts a running interaction.
+            if pending_restart.is_some()
+                && state.application().is_some()
+                && let Some(session)=snapshot["session"].as_str().filter(|session|!session.is_empty())
+            {
+                let keys=pending_restart.take().unwrap_or_default();
+                pending_settings=None;
+                sequence+=1;
+                send_flushed(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::Restarting{keys}})).await?;
+                restart=Some(session.to_owned());
+                break;
             }
             // A durable goal that is still active must never leave the server
             // idle. The Finished branch starts the next turn in the normal
@@ -1425,7 +1500,7 @@ where
                     if state.authenticating.is_some() && !matches!(request.command,Command::Cancel|Command::LoginCancel|Command::State|Command::Shutdown|Command::GoalStatus|Command::GoalSet{..}|Command::GoalClear|Command::SetApprovalPolicy{..}) {
                         send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"login is in progress; cancel or wait")).await?;continue;
                     }
-                    if state.compacting.is_some() && !matches!(request.command,Command::Cancel|Command::State|Command::Shutdown|Command::GoalStatus|Command::GoalSet{..}|Command::GoalClear|Command::SetApprovalPolicy{..}) {
+                    if state.compacting.is_some() && !matches!(request.command,Command::Cancel|Command::State|Command::Shutdown|Command::GoalStatus|Command::GoalSet{..}|Command::GoalClear|Command::SetApprovalPolicy{..}|Command::ApplySettings{..}) {
                         if matches!(request.command,Command::Prompt{..}|Command::Request{..}) {
                             if deferred_turn.is_none() {
                                 deferred_turn=Some(DeferredTurn{id:request.id,command:request.command});
@@ -1471,6 +1546,17 @@ where
                             let Ok(mut app)=state.take_idle() else {
                                 send(&out_tx,spore_protocol::error(Some(&request.id),-32000,LoopState::UNAVAILABLE)).await?;continue;
                             };
+                            if let Some(update)=pending_settings.take() {
+                                if let Err(reason)=apply_saved_settings(&mut app,&update.changes,&mut api_proxy,&settings_store) {
+                                    snapshot=app.snapshot();
+                                    state.set_application(app);
+                                    send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&format!("pending settings failed; interaction not started: {reason}"))).await?;
+                                    continue;
+                                }
+                                snapshot=app.snapshot();
+                                sequence+=1;
+                                send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::State{snapshot:snapshot.clone().into()}})).await?;
+                            }
                             if let Some((id,update))=deferred_favorite.take() {
                                 let reply=app.set_favorite(update);snapshot=app.snapshot();
                                 send(&out_tx,match reply {Ok(value)=>result(&id,value),Err(e)=>spore_protocol::error(Some(&id),-32000,&e.to_string())}).await?;
@@ -1620,26 +1706,41 @@ where
                         }
                         Command::ApplySettings(update)=>{
                             if api_proxy.enabled() && update.changes.keys().any(|key|spore_protocol::api_proxy::KEYS.contains(&key.as_str())){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"Disable the API proxy before edits")).await?;continue;}
-                            if let Err(reason)=spore_harness::settings::authorize(&update,settings_snapshot.revision,state.application().is_none(),true){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,reason)).await?;continue;}
+                            if let Err(reason)=spore_harness::settings::authorize(&update,settings_snapshot.revision,true){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,reason)).await?;continue;}
                             match settings_store.apply(&update) {
                                 Ok(_)=>{
+                                    // A turn or a compaction owns the application. The
+                                    // save is durable now and reaches the agent before
+                                    // the next prompt, so nothing is blocked and the
+                                    // running turn keeps its configuration.
+                                    if state.application().is_none() {
+                                        defer_saved_settings(&mut pending_settings,&mut pending_restart,&update);
+                                        match settings_store.snapshot(&state.side_config) {
+                                            Ok(mut deferred)=>{
+                                                api_proxy.annotate(&mut deferred);
+                                                // The store already holds the values, so the reply
+                                                // names them. The running turn keeps its own
+                                                // configuration until the next interaction.
+                                                for entry in &mut deferred.entries {
+                                                    if let Some(value)=update.changes.get(&entry.key).filter(|value|!value.is_null()) {
+                                                        entry.value=value.clone();
+                                                        entry.source="saved user default".into();
+                                                    }
+                                                }
+                                                settings_snapshot=deferred;
+                                                let mut reply=serde_json::to_value(&settings_snapshot).expect("settings snapshot");
+                                                reply["deferred"]=json!(true);
+                                                reply["message"]=json!("Settings saved. They apply at the next interaction; the current turn is unchanged.");
+                                                send(&out_tx,result(&request.id,reply)).await?;
+                                            }
+                                            Err(e)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&e.to_string())).await?,
+                                        }
+                                        continue;
+                                    }
                                     let Ok(app)=state.idle_mut() else {
                                         send(&out_tx,spore_protocol::error(Some(&request.id),-32000,LoopState::UNAVAILABLE)).await?;continue;
                                     };
-                                    if let Some(value)=update.changes.get("mode") {
-                                        let mode=if value.as_str()==Some("act") { spore_policy::Mode::Act } else { spore_policy::Mode::Ask };
-                                        app.set_mode(mode);
-                                    }
-                                    app.apply_compaction_settings(&update.changes);
-                                    app.apply_storage_settings(&update.changes);
-                                    // A pin lives in the session journal too. Drop the
-                                    // session pin here, or the resumed session puts the
-                                    // cleared model back.
-                                    if let Some(value)=update.changes.get("pinned_model") {
-                                        let pinned=value.as_str().and_then(|label|spore_harness::roles::RoleRoute::parse(label).ok());
-                                        if let Err(error)=app.set_session_pin(pinned) {send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?;continue;}
-                                    }
-                                     if let Err(reason)=api_proxy.reload(&mut app.config,&settings_store){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&reason)).await?;continue;}
+                                    if let Err(reason)=apply_saved_settings(app,&update.changes,&mut api_proxy,&settings_store){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&reason)).await?;continue;}
                                     match settings_store.snapshot(&app.config) {
                                         Ok(mut state)=>{
                                             api_proxy.annotate(&mut state);

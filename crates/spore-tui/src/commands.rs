@@ -4105,7 +4105,12 @@ impl Interaction {
                             }
                             if applied {
                                 self.settings_retried = false;
-                                window.message="Saved. Startup defaults apply when the server restarts; interface changes apply now.".into();
+                                // The server defers a save made while a turn owns the
+                                // agent; its message says when the values apply.
+                                window.message=message["result"]["message"]
+                                    .as_str()
+                                    .map(sanitize)
+                                    .unwrap_or_else(||"Saved. Startup defaults apply when the server restarts; interface changes apply now.".into());
                             }
                         }
                         Err(_) => window.message = "Invalid settings snapshot".into(),
