@@ -377,7 +377,7 @@ fn scrolled_menus_register_rows_at_their_rendered_positions() {
     let checks = window.checks.as_ref().unwrap();
     assert_eq!(checks.selected, 14);
     assert_eq!(checks.checked[target], !before);
-    assert_eq!(checks.choices[target], "todo");
+    assert_eq!(checks.choices[target], TOOL_CHOICES[14]);
 
     let many = (0..30)
         .map(|number| json!(format!("choice-{number}")))

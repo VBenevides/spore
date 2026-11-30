@@ -10,7 +10,7 @@ use ratatui::{
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
 use serde_json::Value;
-use spore_protocol::settings::{GROUPS, Setting, Snapshot, Update};
+use spore_protocol::settings::{GROUPS, MINIMAL_TOOL_CHOICES, Setting, Snapshot, Update};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -274,6 +274,9 @@ pub enum ToolProfile {
 /// The tools that a fresh installation enables, shared with the harness
 /// default and the server `--tools-profile default` value.
 pub use spore_protocol::settings::DEFAULT_TOOLS;
+/// Headings of the two tool-list sections.
+const MINIMAL_TOOL_HEADING: &str = "Minimal";
+const OPTIONAL_TOOL_HEADING: &str = "Optional";
 pub const MINIMAL_TOOLS: [&str; 5] = ["read", "write", "edit", "bash", "jobs"];
 
 fn same_tool_set(given: &[&str], expected: &[&str]) -> bool {
@@ -498,17 +501,83 @@ impl CheckMenu {
         self.checked[index] = value;
         changed
     }
+    /// The tools menu splits its rows into a `Minimal` and an `Optional`
+    /// section. A heading is returned for the first row of each section only.
+    pub fn section_start(&self, index: usize) -> Option<&'static str> {
+        if self.key != "tools" {
+            return None;
+        }
+        let name = self.choices.get(index)?.as_str()?;
+        let first_optional = self.choices.iter().position(|choice| {
+            choice
+                .as_str()
+                .is_some_and(|name| !MINIMAL_TOOL_CHOICES.contains(&name))
+        });
+        if MINIMAL_TOOL_CHOICES.contains(&name) {
+            (index == 0).then_some(MINIMAL_TOOL_HEADING)
+        } else {
+            (Some(index) == first_optional).then_some(OPTIONAL_TOOL_HEADING)
+        }
+    }
+    /// Optional rows stay disabled until `discover_tools` is checked, so the
+    /// menu never offers a schema that cannot be advertised.
+    pub fn row_enabled(&self, index: usize) -> bool {
+        if self.key != "tools" {
+            return true;
+        }
+        let Some(name) = self.choices.get(index).and_then(Value::as_str) else {
+            return true;
+        };
+        MINIMAL_TOOL_CHOICES.contains(&name)
+            || name == "discover_tools"
+            || self.checked_name("discover_tools")
+    }
     /// Toggle one row, applying tool dependencies immediately so removing
     /// `bash` clears `jobs` and `checks` instead of re-adding them on apply.
+    /// A toggle on a disabled optional row enables discovery and that row
+    /// together, so the press never dead-ends.
     pub fn toggle(&mut self, index: usize) {
         let Some(name) = self.choices.get(index).and_then(Value::as_str) else {
             return;
         };
         let name = name.to_owned();
+        if self.key == "tools" && !self.row_enabled(index) {
+            self.set_name("discover_tools", true);
+            self.checked[index] = true;
+            self.note = format!("Added discover_tools and {name}.");
+            self.apply_tool_dependency(&name, true);
+            return;
+        }
         let next = !self.checked[index];
         self.checked[index] = next;
         if self.key == "tools" {
+            if name == "discover_tools" && !next {
+                self.clear_optional_tools();
+            }
             self.apply_tool_dependency(&name, next);
+        }
+    }
+    /// Turn off every optional row. Without discovery their schemas cannot be
+    /// advertised, so the menu keeps the block real instead of saving them.
+    fn clear_optional_tools(&mut self) {
+        let mut cleared = Vec::new();
+        for index in 0..self.choices.len() {
+            let Some(name) = self.choices[index].as_str() else {
+                continue;
+            };
+            if MINIMAL_TOOL_CHOICES.contains(&name) || name == "discover_tools" {
+                continue;
+            }
+            if self.checked[index] {
+                self.checked[index] = false;
+                cleared.push(name.to_owned());
+            }
+        }
+        if !cleared.is_empty() {
+            self.note = format!(
+                "Cleared {} because discover_tools is off.",
+                cleared.join(", ")
+            );
         }
     }
     /// Turn `bash` off together with the tools that need it, or turn those tools
@@ -549,6 +618,9 @@ impl CheckMenu {
     /// the resulting update still passes protocol validation.
     fn apply_values(&mut self) -> Vec<Value> {
         if self.key == "tools" {
+            if !self.checked_name("discover_tools") {
+                self.clear_optional_tools();
+            }
             let mut changed = Vec::new();
             if !self.checked_name("bash") {
                 for dependent in ["jobs", "checks"] {
@@ -2271,6 +2343,7 @@ fn choice_row(
     position: usize,
     selected: usize,
     checked: bool,
+    enabled: bool,
     width: u16,
     theme: Theme,
 ) -> Line<'static> {
@@ -2283,8 +2356,10 @@ fn choice_row(
     let rendered = format!("{marker} {check} {text}");
     let style = if position == selected {
         theme.selected()
-    } else {
+    } else if enabled {
         theme.style(Token::Text)
+    } else {
+        theme.style(Token::Muted)
     };
     Line::styled(truncate(&rendered, usize::from(width)), style)
 }
@@ -2299,9 +2374,14 @@ fn draw_check_menu(
     let visible = menu.visible();
     let selected = menu.selected.min(visible.len().saturating_sub(1));
     let profile = (menu.key == "tools").then(|| menu.profile().unwrap_or(ToolProfile::Custom));
-    // Filter, optional profile header, optional note, and hint are fixed rows
-    // inside the border. Grow the panel so presets never clip a choice row.
-    let extras = usize::from(profile.is_some()) + usize::from(!menu.note.is_empty());
+    let headings = visible
+        .iter()
+        .filter(|index| menu.section_start(**index).is_some())
+        .count();
+    // Filter, optional profile header, section headings, optional note, and hint
+    // are fixed rows inside the border. Grow the panel so presets never clip a
+    // choice row.
+    let extras = usize::from(profile.is_some()) + usize::from(!menu.note.is_empty()) + headings;
     let height = (visible.len() as u16)
         .saturating_add(7)
         .saturating_add(extras as u16)
@@ -2339,7 +2419,7 @@ fn draw_check_menu(
     }
     let capacity = usize::from(inner.height.saturating_sub(4 + extras as u16).max(1));
     let start = selected.saturating_sub(capacity - 1);
-    let choice_y = inner.y.saturating_add(1 + u16::from(profile.is_some()));
+    let mut next_y = inner.y.saturating_add(1 + u16::from(profile.is_some()));
     if visible.is_empty() {
         lines.push(Line::styled(
             "No matching choices",
@@ -2347,16 +2427,22 @@ fn draw_check_menu(
         ));
     }
     for (position, index) in visible.iter().enumerate().skip(start).take(capacity) {
+        if let Some(heading) = menu.section_start(*index) {
+            lines.push(Line::styled(heading, theme.style(Token::Muted)));
+            next_y = next_y.saturating_add(1);
+        }
         let choice = &menu.choices[*index];
         lines.push(choice_row(
             &display_value(choice),
             position,
             selected,
             menu.checked[*index],
+            menu.row_enabled(*index),
             inner.width,
             theme,
         ));
-        let row = choice_y.saturating_add((position - start) as u16);
+        let row = next_y;
+        next_y = next_y.saturating_add(1);
         if inner.width > 0 && row < inner.bottom() {
             hits.borrow_mut()
                 .push((position, Rect::new(inner.x, row, inner.width, 1)));

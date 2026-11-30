@@ -18,6 +18,37 @@ fn tool_choices_are_the_ordered_builtin_list() {
 }
 
 #[test]
+fn tool_choices_start_with_the_minimal_names_then_discovery() {
+    use spore_protocol::settings::{MINIMAL_TOOL_CHOICES, OPTIONAL_TOOL_CHOICES};
+
+    assert_eq!(
+        TOOL_CHOICES[..MINIMAL_TOOL_CHOICES.len()],
+        MINIMAL_TOOL_CHOICES,
+        "the five minimal names come first"
+    );
+    assert_eq!(
+        TOOL_CHOICES[MINIMAL_TOOL_CHOICES.len()..],
+        OPTIONAL_TOOL_CHOICES,
+        "the optional names follow in section order"
+    );
+    assert_eq!(
+        OPTIONAL_TOOL_CHOICES[0], "discover_tools",
+        "discovery comes first in the optional section"
+    );
+    assert_eq!(
+        MINIMAL_TOOL_CHOICES,
+        ["read", "write", "edit", "bash", "jobs"],
+        "the minimal section holds the eager schemas"
+    );
+    let offered: Vec<String> = spore_protocol::settings::choices("tools")
+        .iter()
+        .filter_map(|choice| choice.as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(offered[..5], MINIMAL_TOOL_CHOICES);
+    assert_eq!(offered[5], "discover_tools");
+}
+
+#[test]
 fn settings_updates_are_bounded_typed_and_closed() {
     for changes in [
         json!({"mystery":true}),

@@ -3,11 +3,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-pub const TOOL_CHOICES: [&str; 21] = [
-    "read",
-    "write",
-    "edit",
-    "bash",
+/// Tools that are always advertised with an eager schema. The tool list shows
+/// them under the `Minimal` heading.
+pub const MINIMAL_TOOL_CHOICES: [&str; 5] = ["read", "write", "edit", "bash", "jobs"];
+/// Tools that need `discover_tools` before their schema is advertised. The tool
+/// list shows them under the `Optional` heading, with `discover_tools` first.
+pub const OPTIONAL_TOOL_CHOICES: [&str; 16] = [
+    "discover_tools",
     "search",
     "ast_search",
     "lsp",
@@ -15,12 +17,35 @@ pub const TOOL_CHOICES: [&str; 21] = [
     "browser",
     "code_worker",
     "delegate",
-    "jobs",
     "checks",
     "ask_user_question",
     "todo",
     "runtime_contract",
+    "mcp",
+    "web_search",
+    "url_context",
+    "resources",
+];
+/// Every offered tool: the minimal names first, then `discover_tools`, then the
+/// other optional names. Validation and `choices("tools")` use this order.
+pub const TOOL_CHOICES: [&str; 21] = [
+    "read",
+    "write",
+    "edit",
+    "bash",
+    "jobs",
     "discover_tools",
+    "search",
+    "ast_search",
+    "lsp",
+    "debugger",
+    "browser",
+    "code_worker",
+    "delegate",
+    "checks",
+    "ask_user_question",
+    "todo",
+    "runtime_contract",
     "mcp",
     "web_search",
     "url_context",
