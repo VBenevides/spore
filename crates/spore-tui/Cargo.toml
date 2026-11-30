@@ -1,0 +1,22 @@
+[package]
+name = "spore-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+crossterm = { version = "0.28", features = ["event-stream"] }
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_28", "layout-cache", "underline-color", "unstable-rendered-line-info"] }
+futures-util = "0.3"
+image.workspace = true
+unicode-width = "0.2"
+spore-protocol = { path = "../spore-protocol" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

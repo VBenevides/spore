@@ -1,0 +1,340 @@
+use serde_json::json;
+use spore_harness::{config::Config, settings_store::Store};
+use spore_protocol::settings::Update;
+
+fn update(revision: u64, changes: serde_json::Value) -> Update {
+    serde_json::from_value(json!({"revision":revision,"changes":changes})).unwrap()
+}
+
+fn config_path(root: &std::path::Path) -> std::path::PathBuf {
+    root.join("config.yml")
+}
+
+#[test]
+fn settings_are_atomic_private_revisioned_and_do_not_change_active_config() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::new(root.path().join("settings.json"));
+    let config = Config::default();
+    store
+        .apply(&update(
+            0,
+            json!({"backend":"none","delegation_enabled":false,"model":"saved","interface.colors":false}),
+        ))
+        .unwrap();
+    assert!(store.apply(&update(0, json!({"model":"stale"}))).is_err());
+    assert_eq!(config.backend, "bubblewrap");
+    let saved = store.load().unwrap();
+    assert_eq!(saved.revision, 1);
+    assert!(!saved.values.contains_key("backend"));
+    assert!(!saved.values.contains_key("model"));
+    assert_eq!(saved.values["interface.colors"], false);
+    let persisted = Config::load(&config_path(root.path())).unwrap();
+    assert_eq!(persisted.backend, "none");
+    assert_eq!(persisted.model.as_deref(), Some("saved"));
+    // Every successful update advances the settings revision, even when a
+    // general value is already stored in config.yml.
+    store.apply(&update(1, json!({"model":"saved"}))).unwrap();
+    assert_eq!(store.load().unwrap().revision, 2);
+    assert!(store.apply(&update(2, json!({"endpoint":"bad"}))).is_err());
+    assert_eq!(
+        Config::load(&config_path(root.path()))
+            .unwrap()
+            .model
+            .as_deref(),
+        Some("saved")
+    );
+    assert!(
+        store
+            .apply(&update(2, json!({"interface.colors":"no"})))
+            .is_err()
+    );
+    assert_eq!(store.load().unwrap().values["interface.colors"], false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for path in [store.path(), config_path(root.path()).as_path()] {
+            assert_eq!(
+                std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "{}",
+                path.display()
+            );
+        }
+    }
+    std::fs::write(store.path(), b"bad json").unwrap();
+    assert!(store.load().is_err());
+    assert!(
+        store
+            .apply(&update(2, json!({"model":"overwrite"})))
+            .is_err()
+    );
+    assert_eq!(std::fs::read(store.path()).unwrap(), b"bad json");
+}
+#[cfg(unix)]
+#[test]
+fn settings_symlinks_and_concurrent_writers_fail_closed() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::new(root.path().join("settings.json"));
+    let target = root.path().join("target");
+    std::fs::write(&target, b"keep").unwrap();
+    std::os::unix::fs::symlink(&target, store.path()).unwrap();
+    assert!(store.load().is_err());
+    assert!(store.apply(&update(0, json!({"model":"bad"}))).is_err());
+    assert_eq!(std::fs::read(target).unwrap(), b"keep");
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.path().join("other.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    assert!(Store::new(root.path().join("other.json")).load().is_err());
+}
+
+#[test]
+fn general_settings_write_config_yml_and_reload_with_config_load() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::new(root.path().join("settings.json"));
+    store
+        .apply(&update(
+            0,
+            json!({
+                "provider":"openai",
+                "model":"saved",
+                "fallback":"claude/claude-sonnet-4-6",
+                "adhd":true
+            }),
+        ))
+        .unwrap();
+    let persisted = Config::load(&config_path(root.path())).unwrap();
+    assert!(matches!(
+        persisted.provider,
+        Some(spore_models::http::Kind::OpenAi)
+    ));
+    assert_eq!(persisted.model.as_deref(), Some("saved"));
+    assert_eq!(
+        persisted.fallback.as_ref().map(|route| route.label()),
+        Some("claude/claude-sonnet-4-6".into())
+    );
+    assert!(persisted.adhd);
+    let saved = store.load().unwrap();
+    assert!(saved.values.is_empty(), "{:?}", saved.values);
+}
+
+#[test]
+fn interface_settings_stay_in_settings_json() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::new(root.path().join("settings.json"));
+    store
+        .apply(&update(
+            0,
+            json!({"interface.colors":false,"interface.theme":"system"}),
+        ))
+        .unwrap();
+    assert!(!config_path(root.path()).exists());
+    let saved = store.load().unwrap();
+    assert_eq!(saved.values["interface.colors"], false);
+    assert_eq!(saved.values["interface.theme"], "system");
+    store.apply(&update(1, json!({"adhd":true}))).unwrap();
+    let persisted = Config::load(&config_path(root.path())).unwrap();
+    assert!(persisted.adhd);
+    let saved = store.load().unwrap();
+    assert!(!saved.values.contains_key("adhd"));
+    assert!(!saved.values.contains_key("model"));
+    assert_eq!(saved.values["interface.colors"], false);
+    assert_eq!(saved.values["interface.theme"], "system");
+}
+
+#[test]
+fn legacy_general_values_migrate_when_config_yml_is_absent() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("work");
+    let state_dir = root.path().join("state");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::create_dir(&state_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let settings = state_dir.join("settings.json");
+    std::fs::write(
+        &settings,
+        serde_json::to_vec(&json!({
+            "revision":4,
+            "values":{
+                "model":"legacy",
+                "provider":"openai",
+                "adhd":true,
+                "interface.colors":false
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&settings, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let mut config = Config {
+        workspace,
+        state_dir: state_dir.clone(),
+        ..Config::default()
+    };
+    assert!(!config_path(&state_dir).exists());
+    spore_harness::settings_store::apply_defaults(&mut config, &[]).unwrap();
+    assert_eq!(config.model.as_deref(), Some("legacy"));
+    assert!(matches!(
+        config.provider,
+        Some(spore_models::http::Kind::OpenAi)
+    ));
+    assert!(config.adhd);
+    config.prepare_state().unwrap();
+    let seeded = Config::load(&config_path(&state_dir)).unwrap();
+    assert_eq!(seeded.model.as_deref(), Some("legacy"));
+    assert!(matches!(
+        seeded.provider,
+        Some(spore_models::http::Kind::OpenAi)
+    ));
+    assert!(seeded.adhd);
+    assert_eq!(seeded.state_dir, config.state_dir);
+}
+
+#[test]
+fn explicit_launch_values_override_user_defaults_across_workspaces() {
+    let root = tempfile::tempdir().unwrap();
+    Store::new(root.path().join("settings.json"))
+        .apply(&update(
+            0,
+            json!({"model":"saved","provider":"claude","backend":"none","delegation_enabled":false}),
+        ))
+        .unwrap();
+    let mut config = Config::load(&config_path(root.path())).unwrap();
+    config.state_dir = root.path().into();
+    spore_harness::settings_store::apply_defaults(&mut config, &[]).unwrap();
+    assert_eq!(config.model.as_deref(), Some("saved"));
+    assert_eq!(config.backend, "none");
+    let mut explicit = Config {
+        state_dir: root.path().into(),
+        provider: Some(spore_models::http::Kind::Codex),
+        model: Some("explicit".into()),
+        ..Config::default()
+    };
+    spore_harness::settings_store::apply_defaults(
+        &mut explicit,
+        &[
+            "--provider".into(),
+            "codex".into(),
+            "--model".into(),
+            "explicit".into(),
+            "--backend".into(),
+            "bubblewrap".into(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(explicit.model.as_deref(), Some("explicit"));
+    assert_eq!(explicit.backend, "bubblewrap");
+    let snapshot = Store::new(root.path().join("settings.json"))
+        .snapshot(&explicit)
+        .unwrap();
+    let model = snapshot.entries.iter().find(|e| e.key == "model").unwrap();
+    assert_eq!(model.value, "explicit");
+    assert_eq!(model.saved.as_ref().unwrap(), "saved");
+    Store::new(root.path().join("settings.json"))
+        .apply(&update(1, json!({"provider":"openai"})))
+        .unwrap();
+    let mut next = Config::load(&config_path(root.path())).unwrap();
+    spore_harness::settings_store::apply_defaults(&mut next, &[]).unwrap();
+    assert!(matches!(
+        next.provider,
+        Some(spore_models::http::Kind::OpenAi)
+    ));
+}
+
+#[test]
+fn a_null_value_removes_a_saved_override() {
+    let root = tempfile::tempdir().unwrap();
+    let config = Config {
+        state_dir: root.path().into(),
+        ..Default::default()
+    };
+    let store = Store::new(root.path().join("settings.json"));
+    store.apply(&update(0, json!({"model":"saved"}))).unwrap();
+    let saved = store.apply(&update(1, json!({"model":null}))).unwrap();
+    assert!(!saved.values.contains_key("model"));
+    let persisted = Config::load(&config_path(root.path())).unwrap();
+    assert!(persisted.model.is_none());
+    let snapshot = store.snapshot(&config).unwrap();
+    let model = snapshot.entries.iter().find(|e| e.key == "model").unwrap();
+    assert!(model.saved.is_none());
+    assert_ne!(model.value, "saved");
+    assert!(store.apply(&update(2, json!({"workspace":null}))).is_err());
+}
+
+#[test]
+fn settings_have_no_project_scope() {
+    let root = tempfile::tempdir().unwrap();
+    let config = Config {
+        state_dir: root.path().into(),
+        ..Default::default()
+    };
+    let store = Store::new(root.path().join("settings.json"));
+    assert!(store.path().starts_with(&config.state_dir));
+    let snapshot = store.snapshot(&config).unwrap();
+    for entry in &snapshot.entries {
+        assert!(
+            matches!(entry.scope.as_str(), "user default" | "user credential"),
+            "{}",
+            entry.key
+        );
+        assert!(
+            matches!(
+                entry.source.as_str(),
+                "default" | "active configuration" | "credential service"
+            ),
+            "{}",
+            entry.key
+        );
+    }
+    assert!(!root.path().join("spore.toml").exists());
+}
+
+#[test]
+fn modules_can_be_selected_for_the_next_launch() {
+    let root = tempfile::tempdir().unwrap();
+    let config = Config {
+        state_dir: root.path().into(),
+        ..Default::default()
+    };
+    let store = Store::new(root.path().join("settings.json"));
+    store
+        .apply(&update(0, json!({"modules":["runtime_contract"]})))
+        .unwrap();
+    let mut next = Config::load(&config_path(root.path())).unwrap();
+    spore_harness::settings_store::apply_defaults(&mut next, &[]).unwrap();
+    assert_eq!(next.modules, vec!["runtime_contract"]);
+    assert!(
+        store
+            .apply(&update(1, json!({"modules":["Bad Name"]})))
+            .is_err()
+    );
+    assert_eq!(
+        Config::load(&config_path(root.path())).unwrap().modules,
+        vec!["runtime_contract"]
+    );
+    let snapshot = store.snapshot(&config).unwrap();
+    let modules = snapshot
+        .entries
+        .iter()
+        .find(|e| e.key == "modules")
+        .unwrap();
+    assert!(
+        modules
+            .choices
+            .iter()
+            .any(|choice| choice == "runtime_contract")
+    );
+    assert!(modules.restriction.is_none());
+    assert_eq!(modules.saved, Some(json!(["runtime_contract"])));
+}

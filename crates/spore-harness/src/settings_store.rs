@@ -1,0 +1,367 @@
+//! Private user defaults, separate from credentials and project files.
+use crate::{config::Config, settings};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use spore_protocol::settings::{Snapshot, Update};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+};
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Saved {
+    pub revision: u64,
+    pub values: BTreeMap<String, Value>,
+}
+pub struct Store {
+    path: PathBuf,
+}
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+impl Store {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+    fn parent(&self) -> io::Result<&Path> {
+        self.path
+            .parent()
+            .ok_or_else(|| invalid("settings need a parent directory"))
+    }
+    fn config_path(&self) -> io::Result<PathBuf> {
+        Ok(crate::state::config_path(self.parent()?))
+    }
+    fn persisted_config(&self) -> io::Result<Option<Config>> {
+        let path = self.config_path()?;
+        match fs::symlink_metadata(&path) {
+            Ok(_) => Config::load(&path)
+                .map(Some)
+                .map_err(|_| invalid("saved configuration is invalid")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+    fn lock(&self) -> io::Result<File> {
+        let parent = self.parent()?;
+        if !parent.exists() {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
+        }
+        let mut options = OpenOptions::new();
+        options.create(true).read(true).write(true).truncate(false);
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        let lock = options.open(self.path.with_extension("lock"))?;
+        lock.try_lock()
+            .map_err(|_| invalid("settings are busy; try again"))?;
+        Ok(lock)
+    }
+    fn read(&self) -> io::Result<Saved> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&self.path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Saved::default()),
+            Err(e) => return Err(e),
+        };
+        if !file.metadata()?.is_file()
+            || file.metadata()?.permissions().mode() & 0o077 != 0
+            || file.metadata()?.len() > 16384
+        {
+            return Err(invalid("settings must be a private bounded regular file"));
+        }
+        let mut bytes = Vec::new();
+        file.take(16385).read_to_end(&mut bytes)?;
+        if bytes.len() > 16384 {
+            return Err(invalid("settings file exceeds size limit"));
+        }
+        let saved: Saved = serde_json::from_slice(&bytes)
+            .map_err(|_| invalid("invalid settings file; contents were not logged"))?;
+        if !saved.values.is_empty() {
+            Update {
+                revision: saved.revision,
+                changes: saved.values.clone(),
+            }
+            .validate()
+            .map_err(invalid)?;
+        }
+        Ok(saved)
+    }
+    pub fn load(&self) -> io::Result<Saved> {
+        let _lock = self.lock()?;
+        self.read()
+    }
+    pub fn apply(&self, update: &Update) -> io::Result<Saved> {
+        let _lock = self.lock()?;
+        let mut saved = self.read()?;
+        settings::authorize(update, saved.revision, false, true).map_err(invalid)?;
+        let persisted = self.persisted_config()?;
+        let mut general = update
+            .changes
+            .iter()
+            .filter(|(key, _)| !key.starts_with("interface."));
+        if general.next().is_some() {
+            let mut config = match &persisted {
+                Some(config) => config.clone(),
+                None => {
+                    let mut config = Config::default();
+                    let state_dir = self.parent()?.to_path_buf();
+                    if config.state_dir != state_dir {
+                        config.state_dir = state_dir;
+                    }
+                    config
+                }
+            };
+            let default_models = serde_json::to_value(config.effective_default_models())
+                .map_err(|_| invalid("configuration serialization failed"))?;
+            let defaults = serde_json::to_value(Config::default())
+                .map_err(|_| invalid("configuration serialization failed"))?;
+            let mut values = serde_json::to_value(&config)
+                .map_err(|_| invalid("configuration serialization failed"))?;
+            let fields = values
+                .as_object_mut()
+                .ok_or_else(|| invalid("configuration serialization failed"))?;
+            for (key, value) in &update.changes {
+                if key.starts_with("interface.") {
+                    continue;
+                }
+                if let Some(field) = key.strip_prefix("api_proxy.") {
+                    fields["api_proxy"][field] = if value.is_null() {
+                        defaults["api_proxy"][field].clone()
+                    } else {
+                        value.clone()
+                    };
+                    continue;
+                }
+                if let Some(slot) = key.strip_prefix("default_models.") {
+                    let routes = fields
+                        .entry("default_models")
+                        .or_insert_with(|| default_models.clone());
+                    if routes.is_null() {
+                        *routes = default_models.clone();
+                    }
+                    routes
+                        .as_object_mut()
+                        .ok_or_else(|| invalid("invalid default models"))?
+                        .insert(slot.into(), value.clone());
+                    continue;
+                }
+                if value.is_null() {
+                    fields.insert(
+                        key.clone(),
+                        defaults.get(key).cloned().unwrap_or(Value::Null),
+                    );
+                } else if key == "provider" && value == "openai" {
+                    fields.insert(key.clone(), Value::String("open_ai".into()));
+                } else {
+                    fields.insert(key.clone(), value.clone());
+                }
+            }
+            config = serde_json::from_value(values)
+                .map_err(|_| invalid("saved configuration is invalid"))?;
+            config
+                .validate()
+                .map_err(|_| invalid("saved configuration is invalid"))?;
+            config.save_yaml(&self.config_path()?)?;
+        }
+        let mut values = saved.values.clone();
+        for (key, value) in &update.changes {
+            if !key.starts_with("interface.") {
+                continue;
+            }
+            if value.is_null() {
+                values.remove(key);
+            } else {
+                values.insert(key.clone(), value.clone());
+            }
+        }
+        // Once config.yml is authoritative, settings.json keeps only interface
+        // values. A legacy file without config.yml keeps general values until
+        // prepare_state seeds them into YAML.
+        if persisted.is_some()
+            || update
+                .changes
+                .keys()
+                .any(|key| !key.starts_with("interface."))
+        {
+            values.retain(|key, _| key.starts_with("interface."));
+        }
+        saved.revision = saved
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| invalid("settings revision exhausted"))?;
+        saved.values = values;
+        let mut temporary = tempfile::NamedTempFile::new_in(self.parent()?)?;
+        temporary.write_all(
+            &serde_json::to_vec(&saved).map_err(|_| invalid("settings serialization failed"))?,
+        )?;
+        temporary.as_file().sync_all()?;
+        temporary.persist(&self.path).map_err(|e| e.error)?;
+        File::open(self.parent()?)?.sync_all()?;
+        Ok(saved)
+    }
+    pub fn snapshot(&self, config: &Config) -> io::Result<Snapshot> {
+        let saved = self.load()?;
+        let persisted = self.persisted_config()?;
+        let general = persisted.as_ref().map(saved_general_values);
+        let mut snapshot = settings::inventory(config);
+        snapshot.revision = saved.revision;
+        for entry in &mut snapshot.entries {
+            if entry.key.starts_with("interface.") {
+                entry.saved = saved.values.get(&entry.key).cloned();
+                if let Some(value) = &entry.saved {
+                    entry.value = value.clone();
+                    entry.source = "saved user default".into();
+                }
+            } else if let Some(general) = &general {
+                entry.saved = general.get(&entry.key).cloned();
+            } else {
+                // Legacy settings.json is still the only saved source before the
+                // state config is seeded.
+                entry.saved = saved.values.get(&entry.key).cloned();
+            }
+        }
+        let credentials = crate::state::credential_store(&config.state_dir);
+        for (route, id, environment) in [
+            ("codex", "codex", None),
+            ("claude", "claude", None),
+            ("openai", "openai-api", Some("OPENAI_API_KEY")),
+            ("anthropic", "anthropic-api", Some("ANTHROPIC_API_KEY")),
+            ("opencode", "opencode", Some("OPENCODE_API_KEY")),
+            ("opencode-go", "opencode-go", Some("OPENCODE_GO_API_KEY")),
+        ] {
+            let stored = credentials.accounts(id).map_err(io::Error::other)?.len();
+            let from_env = environment
+                .and_then(|key| std::env::var(key).ok())
+                .is_some_and(|v| !v.trim().is_empty());
+            let count = stored + usize::from(from_env);
+            snapshot.entries.push(spore_protocol::settings::Setting {
+                key: format!("auth.{route}"),
+                group: spore_protocol::settings::GROUPS[2].into(),
+                value: Value::String(format!(
+                    "{count} account{} configured",
+                    if count == 1 { "" } else { "s" }
+                )),
+                saved: None,
+                source: "credential service".into(),
+                scope: "user credential".into(),
+                application: "Login action".into(),
+                restriction: Some("Use Login; credentials are not settings values".into()),
+                choices: vec![],
+                confirmation: None,
+                kind: "status".into(),
+                description: "Credential presence only. Secrets never enter settings.".into(),
+                default: Value::Null,
+                max_length: 0,
+                order: 900,
+            });
+        }
+        Ok(snapshot)
+    }
+}
+
+fn saved_general_values(config: &Config) -> BTreeMap<String, Value> {
+    let raw = serde_json::to_value(config).unwrap_or(Value::Null);
+    let mut values = BTreeMap::new();
+    for key in spore_protocol::settings::CONFIG_KEYS {
+        let value = match key {
+            "provider" => config
+                .selected_provider()
+                .map(|provider| Value::String(crate::roles::provider_name(provider).into()))
+                .unwrap_or(Value::Null),
+            "fallback" => config
+                .fallback
+                .as_ref()
+                .map(|route| Value::String(route.label()))
+                .unwrap_or(Value::Null),
+            _ => raw.get(key).cloned().unwrap_or(Value::Null),
+        };
+        if !value.is_null() {
+            values.insert(key.into(), value);
+        }
+    }
+    for key in spore_protocol::api_proxy::KEYS {
+        let field = key.strip_prefix("api_proxy.").expect("proxy key");
+        values.insert(key.into(), raw["api_proxy"][field].clone());
+    }
+    if let Some(defaults) = &config.default_models {
+        let raw = serde_json::to_value(defaults).unwrap_or(Value::Null);
+        for key in spore_protocol::settings::DEFAULT_MODEL_KEYS {
+            let slot = key.strip_prefix("default_models.").expect("slot key");
+            values.insert(key.into(), raw[slot].clone());
+        }
+    }
+    values
+}
+
+/// Explicit launch flags and explicit config files override user defaults.
+pub fn apply_defaults(config: &mut Config, args: &[String]) -> io::Result<()> {
+    let explicit_route = args
+        .iter()
+        .any(|arg| ["--provider", "--model"].contains(&arg.as_str()));
+    if explicit_route {
+        config.default_model_override = true;
+    } else if args.iter().any(|arg| arg == "--reasoning-effort")
+        && let Some(defaults) = config.default_models.as_mut()
+        && let Some(route) = [
+            &mut defaults.primary,
+            &mut defaults.secondary,
+            &mut defaults.tertiary,
+            &mut defaults.quaternary,
+            &mut defaults.quinary,
+            &mut defaults.senary,
+            &mut defaults.septenary,
+        ]
+        .into_iter()
+        .find_map(Option::as_mut)
+    {
+        route.thinking = config.reasoning_effort;
+    }
+    let saved = Store::new(config.state_dir.join("settings.json")).load()?;
+    if args.iter().any(|arg| arg == "--config") {
+        return Ok(());
+    }
+    // The state config is already the launch source. Only interface values stay
+    // in settings.json; they are not launch configuration fields.
+    if crate::state::config_path(&config.state_dir).is_file() {
+        return Ok(());
+    }
+    let mut values = serde_json::to_value(&*config)
+        .map_err(|_| invalid("configuration serialization failed"))?;
+    for (key, value) in saved.values {
+        if key.starts_with("interface.") {
+            continue;
+        }
+        let flag = format!("--{}", key.replace('_', "-"));
+        if args.iter().any(|arg| {
+            arg == &flag || (key == "mode" && ["--act", "--ask"].contains(&arg.as_str()))
+        }) {
+            continue;
+        }
+        // An explicit provider must never inherit another route's saved model.
+        if key == "model" && args.iter().any(|arg| arg == "--provider") {
+            continue;
+        }
+        values[&key] = if key == "provider" && value == "openai" {
+            Value::String("open_ai".into())
+        } else {
+            value
+        };
+    }
+    *config =
+        serde_json::from_value(values).map_err(|_| invalid("saved configuration is invalid"))?;
+    config.default_model_override = explicit_route;
+    Ok(())
+}

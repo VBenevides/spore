@@ -1,0 +1,1478 @@
+use serde_json::Value;
+
+pub mod activity;
+pub mod attachment_graphics;
+pub mod attachment_preview;
+pub mod client;
+pub mod clipboard;
+pub mod commands;
+pub mod completion;
+pub mod components;
+pub mod connection;
+pub mod execs;
+pub mod footer;
+pub mod graphics;
+pub mod greeting;
+pub mod header;
+pub mod links;
+pub mod navigation;
+pub mod pages;
+pub mod persistence;
+pub mod proxy_panel;
+pub mod question;
+
+pub use persistence::persistable_composer;
+pub mod redraw;
+pub mod sections;
+pub mod settings;
+pub mod task_panel;
+pub mod theme;
+pub mod ui;
+pub mod usage_panel;
+mod viewport;
+
+pub use client::state::ClientState;
+
+/// Split a stored user message into host-injected skill envelopes and the
+/// remaining prompt. Envelopes are display-only and never render their tags.
+fn valid_skill_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 64 {
+        return false;
+    }
+    name.bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+/// Read the envelope body up to `</skill>` and report whether it closed.
+fn scan_envelope<'a>(lines: &mut std::str::Lines<'a>) -> (bool, Vec<&'a str>) {
+    let mut body = Vec::new();
+    for body_line in lines.by_ref() {
+        if body_line.trim() == "</skill>" {
+            return (true, body);
+        }
+        body.push(body_line);
+    }
+    (false, body)
+}
+
+fn skill_envelopes(text: &str) -> (Vec<(String, String)>, String) {
+    let mut skills = Vec::new();
+    let mut remainder = Vec::new();
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim();
+        let name = envelope_attribute(trimmed, "name");
+        if trimmed.starts_with("<skill ") && name.as_deref().is_some_and(valid_skill_name) {
+            let name = name.expect("skill name");
+            let (closed, body) = scan_envelope(&mut lines);
+            let joined = body.join("\n");
+            let body_text = joined.trim_matches('\n');
+            if closed && body_text.chars().count() <= 16_000 {
+                skills.push((name, body_text.to_owned()));
+                continue;
+            }
+            remainder.push(line);
+            remainder.extend(body);
+            break;
+        }
+        remainder.push(line);
+    }
+    (skills, remainder.join("\n").trim().to_owned())
+}
+
+fn envelope_attribute(line: &str, key: &str) -> Option<String> {
+    let needle = format!("{key}=\"");
+    let start = line.find(&needle)? + needle.len();
+    let rest = &line[start..];
+    let end = rest.find('"')?;
+    Some(
+        rest[..end]
+            .replace("&quot;", "\"")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&")
+            .replace("&#39;", "'"),
+    )
+}
+
+pub fn sanitize(text: &str) -> String {
+    text.chars()
+        .filter(|c| {
+            (!c.is_control() || *c == '\n' || *c == '\t')
+                && !matches!(
+                    c,
+                    '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .collect()
+}
+
+/// Bounded guard context shown with an approval request. Arrays are joined in
+/// order and the whole prefix is capped so one request cannot crowd out the
+/// review controls.
+fn approval_context(request: &spore_protocol::ApprovalRequest) -> String {
+    const MAX_APPROVAL_CONTEXT_CHARS: usize = 512;
+    let mut context = String::new();
+    if let Some(risk) = &request.risk {
+        context.push_str(&format!(" (risk: {})", sanitize(risk)));
+    }
+    for (label, values) in [
+        (" Reasons: ", &request.reasons),
+        (" Operations: ", &request.operations),
+    ] {
+        let values = values
+            .iter()
+            .map(|value| sanitize(value))
+            .filter(|value| !value.is_empty())
+            .collect::<Vec<_>>();
+        if !values.is_empty() {
+            context.push_str(label);
+            context.push_str(&values.join("; "));
+        }
+    }
+    sanitize(&context)
+        .chars()
+        .take(MAX_APPROVAL_CONTEXT_CHARS)
+        .collect()
+}
+
+const MAX_SKILLS: usize = 128;
+const MAX_SKILL_NAME: usize = 64;
+const MAX_SKILL_DESCRIPTION: usize = 256;
+/// Longest retained command acknowledgement. Reports are summarized in the
+/// single-line status strip instead of entering the conversation.
+const MAX_COMMAND_NOTE_CHARS: usize = 512;
+/// In-flight tool ids remembered so a `resources` result can be distinguished
+/// from another tool that happens to return the same JSON shape.
+const MAX_TRACKED_TOOLS: usize = 128;
+/// The resources tool refuses encoded output above this size, so a larger
+/// ToolFinished payload cannot be a verified skill load.
+const MAX_SKILL_OUTPUT_BYTES: usize = 24_000;
+/// Largest verified skill body accepted into a conversation section.
+const MAX_SKILL_TEXT_CHARS: usize = 16_000;
+
+/// Parse the harness skill metadata. Paths and skill text are never read:
+/// only a sanitized display name, description, and invocation flag survive.
+fn parse_skills(snapshot: &Value) -> Vec<completion::SkillSpec> {
+    snapshot["skills"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|skill| {
+            let raw_name = skill["name"].as_str()?;
+            if raw_name.chars().any(char::is_control) {
+                return None;
+            }
+            let name = sanitize(raw_name);
+            let name = name.trim();
+            if name.is_empty()
+                || name.chars().count() > MAX_SKILL_NAME
+                || name
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace() || c == '/')
+            {
+                return None;
+            }
+            let description: String = sanitize(skill["description"].as_str().unwrap_or_default())
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            if description.chars().count() > MAX_SKILL_DESCRIPTION {
+                return None;
+            }
+            Some(completion::SkillSpec {
+                name: name.to_owned(),
+                description,
+                model_invocable: skill["model_invocable"].as_bool().unwrap_or(false),
+            })
+        })
+        .take(MAX_SKILLS)
+        .collect()
+}
+
+/// Recognize a verified `resources` skill load without retaining its metadata.
+/// Only `kind`, `name`, and `text` survive; hash, frontmatter, and authority are
+/// deliberately dropped. Malformed, oversized, or differently-kind output is
+/// not a skill load and stays a normal tool result.
+fn loaded_skill(output: &str) -> Option<(String, String)> {
+    if output.is_empty() || output.len() > MAX_SKILL_OUTPUT_BYTES {
+        return None;
+    }
+    let value: Value = serde_json::from_str(output).ok()?;
+    let object = value.as_object()?;
+    if object.get("kind")?.as_str()? != "skill" {
+        return None;
+    }
+    let name: String = object
+        .get("name")?
+        .as_str()?
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect();
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > MAX_SKILL_NAME {
+        return None;
+    }
+    let raw_text = object.get("text")?.as_str()?;
+    if raw_text.is_empty() || raw_text.chars().count() > MAX_SKILL_TEXT_CHARS {
+        return None;
+    }
+    if let Some(invocation) = object.get("invocation")
+        && !matches!(invocation.as_str(), Some("model" | "manual"))
+    {
+        return None;
+    }
+    let text = sanitize(raw_text);
+    if text.is_empty() {
+        return None;
+    }
+    Some((name.to_owned(), text))
+}
+
+const EDIT_CAPACITY: usize = 65536;
+const UNDO_LIMIT: usize = 64;
+
+#[derive(Clone)]
+struct Snapshot {
+    buffer: Vec<char>,
+    cursor: usize,
+}
+
+/// Single-line or multi-line composer plus bounded undo history and a kill
+/// buffer. All indices are character based, so every operation is UTF-8 safe.
+///
+/// Word boundaries are shared by movement and deletion: a word character is an
+/// alphanumeric `char` (Unicode aware) or `_`. Whitespace and punctuation are
+/// separators; runs of separators are skipped as one boundary.
+#[derive(Default)]
+pub struct Editor {
+    buffer: Vec<char>,
+    cursor: usize,
+    history: Vec<String>,
+    selected: Option<usize>,
+    draft: String,
+    kill: String,
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
+    inserting: bool,
+}
+impl Editor {
+    pub fn text(&self) -> String {
+        self.buffer.iter().collect()
+    }
+    pub fn before_cursor(&self) -> String {
+        self.buffer[..self.cursor].iter().collect()
+    }
+    pub fn multiline(&self) -> bool {
+        self.buffer.contains(&'\n')
+    }
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            buffer: self.buffer.clone(),
+            cursor: self.cursor,
+        }
+    }
+    fn restore(&mut self, snapshot: Snapshot) {
+        self.buffer = snapshot.buffer;
+        self.cursor = snapshot.cursor.min(self.buffer.len());
+        self.selected = None;
+        self.inserting = false;
+    }
+    /// Record the state before a mutation. Plain inserts are coalesced into one
+    /// undo step until another kind of edit interrupts them.
+    fn record(&mut self, coalesce: bool) {
+        if coalesce && self.inserting {
+            return;
+        }
+        self.undo.push(self.snapshot());
+        if self.undo.len() > UNDO_LIMIT {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        self.inserting = coalesce;
+    }
+    fn reset_edit_history(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+        self.inserting = false;
+    }
+    fn line_start_at(&self, index: usize) -> usize {
+        self.buffer[..index]
+            .iter()
+            .rposition(|character| *character == '\n')
+            .map_or(0, |newline| newline + 1)
+    }
+    fn line_end_at(&self, index: usize) -> usize {
+        self.buffer[index..]
+            .iter()
+            .position(|character| *character == '\n')
+            .map_or(self.buffer.len(), |newline| index + newline)
+    }
+    pub fn insert(&mut self, c: char) {
+        if self.buffer.len() < EDIT_CAPACITY {
+            self.record(true);
+            self.buffer.insert(self.cursor, c);
+            self.cursor += 1;
+        }
+    }
+    /// Insert a visible `[Image N]` marker for an accepted attachment. A space
+    /// is added only on a side whose neighbouring character is not already
+    /// whitespace, so repeated attaches never accumulate blank runs.
+    pub fn insert_attachment_marker(&mut self, index: usize) {
+        let before = self
+            .cursor
+            .checked_sub(1)
+            .and_then(|position| self.buffer.get(position))
+            .copied();
+        let after = self.buffer.get(self.cursor).copied();
+        if before.is_some_and(|character| !character.is_whitespace()) {
+            self.insert(' ');
+        }
+        for character in format!("[Image {index}]").chars() {
+            self.insert(character);
+        }
+        if after.is_none_or(|character| !character.is_whitespace()) {
+            self.insert(' ');
+        }
+    }
+    pub fn backspace(&mut self) {
+        if self.cursor > 0 {
+            self.record(false);
+            self.cursor -= 1;
+            self.buffer.remove(self.cursor);
+        }
+    }
+    pub fn delete(&mut self) {
+        if self.cursor < self.buffer.len() {
+            self.record(false);
+            self.buffer.remove(self.cursor);
+        }
+    }
+    pub fn left(&mut self) {
+        self.cursor = self.cursor.saturating_sub(1);
+    }
+    pub fn right(&mut self) {
+        self.cursor = (self.cursor + 1).min(self.buffer.len());
+    }
+    pub fn home(&mut self) {
+        self.cursor = self.line_start_at(self.cursor);
+    }
+    pub fn end(&mut self) {
+        self.cursor = self.line_end_at(self.cursor);
+    }
+    pub fn buffer_start(&mut self) {
+        self.cursor = 0;
+    }
+    pub fn buffer_end(&mut self) {
+        self.cursor = self.buffer.len();
+    }
+    fn is_word(character: char) -> bool {
+        character.is_alphanumeric() || character == '_'
+    }
+    fn word_left_index(&self, mut index: usize) -> usize {
+        while index > 0 && !Self::is_word(self.buffer[index - 1]) {
+            index -= 1;
+        }
+        while index > 0 && Self::is_word(self.buffer[index - 1]) {
+            index -= 1;
+        }
+        index
+    }
+    fn word_right_index(&self, mut index: usize) -> usize {
+        if index < self.buffer.len() && Self::is_word(self.buffer[index]) {
+            while index < self.buffer.len() && Self::is_word(self.buffer[index]) {
+                index += 1;
+            }
+        } else {
+            while index < self.buffer.len() && !Self::is_word(self.buffer[index]) {
+                index += 1;
+            }
+            while index < self.buffer.len() && Self::is_word(self.buffer[index]) {
+                index += 1;
+            }
+        }
+        index
+    }
+    pub fn word_left(&mut self) {
+        self.cursor = self.word_left_index(self.cursor);
+    }
+    pub fn word_right(&mut self) {
+        self.cursor = self.word_right_index(self.cursor);
+    }
+    fn take(&mut self, start: usize, end: usize) {
+        if start < end {
+            self.record(false);
+            self.kill = self.buffer[start..end].iter().collect();
+            self.buffer.drain(start..end);
+            self.cursor = start;
+        }
+    }
+    /// Delete the word before the cursor into the kill buffer.
+    pub fn kill_word_left(&mut self) {
+        let end = self.cursor;
+        let start = self.word_left_index(end);
+        self.take(start, end);
+    }
+    /// Delete the word after the cursor into the kill buffer.
+    pub fn kill_word_right(&mut self) {
+        let start = self.cursor;
+        let end = self.word_right_index(start);
+        self.take(start, end);
+    }
+    /// Delete from the cursor to the start of the current line into the kill
+    /// buffer.
+    pub fn kill_to_line_start(&mut self) {
+        let start = self.line_start_at(self.cursor);
+        let end = self.cursor;
+        self.take(start, end);
+    }
+    /// Delete from the cursor to the end of the current line into the kill
+    /// buffer.
+    pub fn kill_to_line_end(&mut self) {
+        let start = self.cursor;
+        let end = self.line_end_at(self.cursor);
+        self.take(start, end);
+    }
+    /// Insert the kill buffer at the cursor.
+    pub fn yank(&mut self) {
+        let text: Vec<char> = self.kill.chars().collect();
+        if text.is_empty() || self.buffer.len() + text.len() > EDIT_CAPACITY {
+            return;
+        }
+        self.record(false);
+        self.buffer
+            .splice(self.cursor..self.cursor, text.iter().copied());
+        self.cursor += text.len();
+    }
+    pub fn kill_text(&self) -> &str {
+        &self.kill
+    }
+    pub fn undo(&mut self) -> bool {
+        let Some(snapshot) = self.undo.pop() else {
+            return false;
+        };
+        self.redo.push(self.snapshot());
+        if self.redo.len() > UNDO_LIMIT {
+            self.redo.remove(0);
+        }
+        self.restore(snapshot);
+        true
+    }
+    pub fn redo(&mut self) -> bool {
+        let Some(snapshot) = self.redo.pop() else {
+            return false;
+        };
+        self.undo.push(self.snapshot());
+        if self.undo.len() > UNDO_LIMIT {
+            self.undo.remove(0);
+        }
+        self.restore(snapshot);
+        true
+    }
+    /// Move up one hard line while preserving the column, or browse input
+    /// history when the composer has no newline.
+    pub fn up(&mut self) {
+        if !self.multiline() {
+            self.previous();
+            return;
+        }
+        let start = self.line_start_at(self.cursor);
+        if start == 0 {
+            return;
+        }
+        let column = self.cursor - start;
+        let previous_end = start - 1;
+        let previous_start = self.line_start_at(previous_end);
+        self.cursor = (previous_start + column).min(previous_end);
+    }
+    /// Move down one hard line while preserving the column, or browse input
+    /// history when the composer has no newline.
+    pub fn down(&mut self) {
+        if !self.multiline() {
+            self.next_history();
+            return;
+        }
+        let end = self.line_end_at(self.cursor);
+        if end == self.buffer.len() {
+            return;
+        }
+        let start = self.line_start_at(self.cursor);
+        let column = self.cursor - start;
+        let next_start = end + 1;
+        let next_end = self.line_end_at(next_start);
+        self.cursor = (next_start + column).min(next_end);
+    }
+    pub fn clear(&mut self) {
+        self.buffer.clear();
+        self.cursor = 0;
+        self.selected = None;
+        self.reset_edit_history();
+    }
+    fn set(&mut self, text: String) {
+        self.buffer = text.chars().collect();
+        self.cursor = self.buffer.len();
+        self.reset_edit_history();
+    }
+    /// Replace input history with bounded, sanitized entries. The newest entry
+    /// remains last and consecutive duplicates collapse.
+    pub fn load_history(&mut self, entries: Vec<String>) {
+        self.history = crate::persistence::normalize_history(entries);
+        self.selected = None;
+        self.draft.clear();
+    }
+    /// Restore a persisted workspace draft without recording an undo step.
+    pub fn restore_draft(&mut self, text: &str) {
+        let text = crate::persistence::bounded_text(text, crate::persistence::MAX_DRAFT_BYTES);
+        if !text.is_empty() {
+            self.set(text);
+        }
+    }
+    pub fn remember(&mut self) {
+        let text = self.text();
+        crate::persistence::remember_history(&mut self.history, &text);
+    }
+    pub fn previous(&mut self) {
+        if self.history.is_empty() {
+            return;
+        }
+        if self.selected.is_none() {
+            self.draft = self.text();
+        }
+        let index = self
+            .selected
+            .unwrap_or(self.history.len())
+            .saturating_sub(1);
+        self.selected = Some(index);
+        self.set(self.history[index].clone());
+    }
+    pub fn next_history(&mut self) {
+        if let Some(index) = self.selected {
+            if index + 1 < self.history.len() {
+                self.selected = Some(index + 1);
+                self.set(self.history[index + 1].clone());
+            } else {
+                self.selected = None;
+                self.set(self.draft.clone());
+            }
+        }
+    }
+}
+
+/// Consecutive Ctrl+C presses on an idle, empty composer. Time is injected in
+/// milliseconds from any monotonic source so tests are deterministic.
+pub const QUIT_PRESS_COUNT: u8 = 3;
+pub const QUIT_WINDOW_MS: u64 = 1500;
+/// Two-step Esc cancellation window.
+const CANCEL_WINDOW_MS: u64 = 2_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuitAction {
+    Pending { presses: u8, remaining: u8 },
+    Quit,
+}
+
+impl QuitAction {
+    /// Sanitized, terminal-safe note shown after the first two presses.
+    pub fn note(self) -> Option<String> {
+        match self {
+            QuitAction::Pending { presses, remaining } => Some(format!(
+                "Ctrl+C {presses}/{QUIT_PRESS_COUNT} · press {remaining} more to quit"
+            )),
+            QuitAction::Quit => None,
+        }
+    }
+}
+
+/// Counts consecutive Ctrl+C presses. Any other key, a busy turn, a non-empty
+/// composer, or a gap longer than [`QUIT_WINDOW_MS`] must call [`reset`].
+///
+/// [`reset`]: QuitGuard::reset
+#[derive(Clone, Debug, Default)]
+pub struct QuitGuard {
+    presses: u8,
+    last_ms: Option<u64>,
+}
+
+impl QuitGuard {
+    pub fn press(&mut self, now_ms: u64) -> QuitAction {
+        if self
+            .last_ms
+            .is_some_and(|last| now_ms.saturating_sub(last) > QUIT_WINDOW_MS)
+        {
+            self.presses = 0;
+        }
+        self.presses = self.presses.saturating_add(1);
+        self.last_ms = Some(now_ms);
+        if self.presses >= QUIT_PRESS_COUNT {
+            self.reset();
+            QuitAction::Quit
+        } else {
+            QuitAction::Pending {
+                presses: self.presses,
+                remaining: QUIT_PRESS_COUNT - self.presses,
+            }
+        }
+    }
+    pub fn reset(&mut self) {
+        self.presses = 0;
+        self.last_ms = None;
+    }
+    pub fn presses(&self) -> u8 {
+        self.presses
+    }
+}
+
+/// Arms a two-step Esc cancellation. The first press arms; a second press
+/// within the window and for the same turn reports cancellation.
+#[derive(Default)]
+pub struct CancelGuard {
+    armed: Option<(u64, Option<String>)>,
+}
+impl CancelGuard {
+    pub fn press(&mut self, now_ms: u64, turn: Option<&str>) -> bool {
+        let current = turn.map(str::to_owned);
+        if let Some((at, armed_turn)) = self.armed.take()
+            && now_ms.saturating_sub(at) <= CANCEL_WINDOW_MS
+            && armed_turn.as_deref() == current.as_deref()
+        {
+            return true;
+        }
+        self.armed = Some((now_ms, current));
+        false
+    }
+    pub fn reset(&mut self) {
+        self.armed = None;
+    }
+}
+
+pub struct Entry {
+    pub role: String,
+    pub text: String,
+    pub turn: Option<String>,
+    pub tool_id: Option<String>,
+    /// Workspace-relative or `spore-session://` image labels attached to this
+    /// message.
+    pub images: Vec<String>,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentRow {
+    pub id: String,
+    pub task: String,
+    pub status: String,
+    pub started: u64,
+    pub output: String,
+    pub error: Option<String>,
+}
+
+/// Journal/session identifiers are bounded ASCII alphanumerics plus `-` and `_`.
+const MAX_SESSION_ID: usize = 80;
+
+/// How long a system notice stays in the bottom strip.
+pub const NOTICE_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Transcript entries rendered by default. Scrolling to the top doubles it.
+pub const TRANSCRIPT_WINDOW: usize = 128;
+
+/// Entry marker that links a shown steering message to its server id.
+fn steering_marker(id: &str) -> String {
+    format!("steer:{id}")
+}
+
+pub(crate) fn valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_SESSION_ID
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+/// Spinner time in milliseconds: the turn clock when running, else wall time.
+fn elapsed_or_wall(_now: std::time::Instant, elapsed: std::time::Duration) -> u128 {
+    if elapsed.is_zero() {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis())
+    } else {
+        elapsed.as_millis()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn sanitize_removes_bidi_format_characters_but_keeps_layout() {
+        let text = "a\u{202e}b\u{2066}c\u{2028}d\u{2029}e\n\tf";
+        assert_eq!(sanitize(text), "abcde\n\tf");
+    }
+
+    #[test]
+    fn recalling_a_queued_message_pops_the_last_and_keeps_earlier_items() {
+        let mut state = ClientState::default();
+        state.queued.push_back("first".into());
+        state.queued.push_back("second".into());
+
+        assert_eq!(state.recall_queued().as_deref(), Some("second"));
+        assert_eq!(state.queued.len(), 1);
+        assert_eq!(state.queued.front().map(String::as_str), Some("first"));
+        assert_eq!(state.recall_queued().as_deref(), Some("first"));
+        assert!(state.recall_queued().is_none());
+    }
+
+    #[test]
+    fn initialize_reply_must_match_the_protocol_version() {
+        let mut state = ClientState::default();
+        let mismatch = json!({
+            "result": {
+                "version": spore_protocol::VERSION + 1,
+                "capabilities": ["prompt"],
+                "state": {}
+            }
+        });
+        let error = state.handle(mismatch).unwrap_err();
+        assert!(error.contains("protocol version"), "{error}");
+        assert!(!state.ready);
+
+        let accepted = json!({
+            "result": {
+                "version": spore_protocol::VERSION,
+                "capabilities": ["prompt", "steer"],
+                "state": {}
+            }
+        });
+        state.handle(accepted).unwrap();
+        assert!(state.ready);
+        assert!(state.supports("steer"));
+        assert!(!state.supports("tasks"));
+    }
+
+    fn composer(text: &str, cursor: usize) -> Editor {
+        let mut editor = Editor::default();
+        for character in text.chars() {
+            editor.insert(character);
+        }
+        editor.cursor = cursor.min(editor.buffer.len());
+        editor.reset_edit_history();
+        editor
+    }
+
+    #[test]
+    fn insert_cursor_and_text_are_utf8_safe() {
+        let mut editor = Editor::default();
+        for character in "aé世".chars() {
+            editor.insert(character);
+        }
+        assert_eq!(editor.text(), "aé世");
+        assert_eq!(editor.before_cursor(), "aé世");
+        assert_eq!(editor.buffer.len(), 3);
+        editor.buffer_start();
+        assert_eq!(editor.before_cursor(), "");
+        editor.right();
+        assert_eq!(editor.before_cursor(), "a");
+        editor.left();
+        assert_eq!(editor.before_cursor(), "");
+        editor.buffer_end();
+        assert_eq!(editor.before_cursor(), "aé世");
+        assert!(!editor.multiline());
+        editor.insert('\n');
+        assert!(editor.multiline());
+    }
+
+    #[test]
+    fn attachment_markers_add_only_the_needed_boundary_spaces() {
+        let mut empty = Editor::default();
+        empty.insert_attachment_marker(1);
+        assert_eq!(empty.text(), "[Image 1] ");
+        assert_eq!(empty.before_cursor(), "[Image 1] ");
+
+        let mut at_end = composer("describe", 8);
+        at_end.insert_attachment_marker(2);
+        assert_eq!(at_end.text(), "describe [Image 2] ");
+
+        let mut between_words = composer("before after", 7);
+        between_words.insert_attachment_marker(3);
+        assert_eq!(between_words.text(), "before [Image 3] after");
+
+        let mut existing_space = composer("before  after", 7);
+        existing_space.insert_attachment_marker(4);
+        assert_eq!(existing_space.text(), "before [Image 4] after");
+
+        let mut at_start = composer("text", 0);
+        at_start.insert_attachment_marker(5);
+        assert_eq!(at_start.text(), "[Image 5] text");
+    }
+
+    #[test]
+    fn backspace_and_delete_remove_whole_characters() {
+        let mut editor = composer("aé世", 2);
+        editor.backspace();
+        assert_eq!(editor.text(), "a世");
+        assert_eq!(editor.before_cursor(), "a");
+        editor.delete();
+        assert_eq!(editor.text(), "a");
+        editor.backspace();
+        assert_eq!(editor.text(), "");
+        editor.backspace();
+        editor.delete();
+        assert_eq!(editor.text(), "");
+    }
+
+    #[test]
+    fn home_and_end_are_line_local_and_buffers_are_absolute() {
+        let mut editor = composer("one\ntwo\n", 5);
+        editor.home();
+        assert_eq!(editor.before_cursor(), "one\n");
+        editor.end();
+        assert_eq!(editor.before_cursor(), "one\ntwo");
+        editor.buffer_start();
+        assert_eq!(editor.before_cursor(), "");
+        editor.buffer_end();
+        assert_eq!(editor.before_cursor(), "one\ntwo\n");
+        editor.home();
+        assert_eq!(editor.before_cursor(), "one\ntwo\n");
+        editor.end();
+        assert_eq!(editor.before_cursor(), "one\ntwo\n");
+    }
+
+    #[test]
+    fn empty_buffer_operations_are_noops() {
+        let mut editor = Editor::default();
+        editor.home();
+        editor.end();
+        editor.buffer_start();
+        editor.buffer_end();
+        editor.left();
+        editor.right();
+        editor.word_left();
+        editor.word_right();
+        editor.kill_word_left();
+        editor.kill_word_right();
+        editor.kill_to_line_start();
+        editor.kill_to_line_end();
+        editor.yank();
+        editor.backspace();
+        editor.delete();
+        editor.up();
+        editor.down();
+        assert!(!editor.undo());
+        assert!(!editor.redo());
+        assert_eq!(editor.text(), "");
+        assert_eq!(editor.before_cursor(), "");
+        assert_eq!(editor.kill_text(), "");
+        editor.clear();
+        assert_eq!(editor.text(), "");
+    }
+
+    #[test]
+    fn word_movement_uses_alphanumeric_underscore_boundaries() {
+        let text = "foo.bar baz_qux  ";
+        let mut editor = composer(text, text.chars().count());
+        editor.word_left();
+        assert_eq!(editor.before_cursor(), "foo.bar ");
+        editor.word_left();
+        assert_eq!(editor.before_cursor(), "foo.");
+        editor.word_left();
+        assert_eq!(editor.before_cursor(), "");
+        editor.word_right();
+        assert_eq!(editor.before_cursor(), "foo");
+        editor.word_right();
+        assert_eq!(editor.before_cursor(), "foo.bar");
+        editor.word_right();
+        assert_eq!(editor.before_cursor(), "foo.bar baz_qux");
+    }
+
+    #[test]
+    fn word_movement_handles_unicode_and_punctuation_only_text() {
+        let mut editor = composer("héllo 世界", 8);
+        editor.word_left();
+        assert_eq!(editor.before_cursor(), "héllo ");
+        editor.word_left();
+        assert_eq!(editor.before_cursor(), "");
+        editor.word_right();
+        assert_eq!(editor.before_cursor(), "héllo");
+        editor.word_right();
+        assert_eq!(editor.before_cursor(), "héllo 世界");
+
+        let mut editor = composer("...", 3);
+        editor.word_left();
+        assert_eq!(editor.before_cursor(), "");
+        editor.word_right();
+        assert_eq!(editor.before_cursor(), "...");
+    }
+
+    #[test]
+    fn kill_word_left_stores_text_and_undo_restores_the_cursor() {
+        let mut editor = composer("foo.bar baz", 11);
+        editor.kill_word_left();
+        assert_eq!(editor.text(), "foo.bar ");
+        assert_eq!(editor.kill_text(), "baz");
+        assert_eq!(editor.before_cursor(), "foo.bar ");
+        assert!(editor.undo());
+        assert_eq!(editor.text(), "foo.bar baz");
+        assert_eq!(editor.before_cursor(), "foo.bar baz");
+        assert!(editor.redo());
+        assert_eq!(editor.text(), "foo.bar ");
+    }
+
+    #[test]
+    fn kill_word_right_stores_text_and_yank_inserts_at_cursor() {
+        let mut editor = composer("alpha beta", 0);
+        editor.kill_word_right();
+        assert_eq!(editor.text(), " beta");
+        assert_eq!(editor.kill_text(), "alpha");
+        editor.yank();
+        assert_eq!(editor.text(), "alpha beta");
+        assert_eq!(editor.before_cursor(), "alpha");
+    }
+
+    #[test]
+    fn kill_to_line_start_and_end_handle_multiline_boundaries() {
+        let mut editor = composer("one\ntwo\nthree", 7);
+        editor.kill_to_line_start();
+        assert_eq!(editor.text(), "one\n\nthree");
+        assert_eq!(editor.kill_text(), "two");
+        assert_eq!(editor.before_cursor(), "one\n");
+        assert!(editor.undo());
+        assert_eq!(editor.text(), "one\ntwo\nthree");
+        assert_eq!(editor.before_cursor(), "one\ntwo");
+
+        let mut editor = composer("one\ntwo", 4);
+        editor.kill_to_line_end();
+        assert_eq!(editor.text(), "one\n");
+        assert_eq!(editor.kill_text(), "two");
+        assert_eq!(editor.before_cursor(), "one\n");
+        editor.kill_to_line_end();
+        assert_eq!(editor.kill_text(), "two");
+        assert_eq!(editor.text(), "one\n");
+    }
+
+    #[test]
+    fn kill_word_at_buffer_start_is_a_noop() {
+        let mut editor = composer("word", 0);
+        editor.kill_word_left();
+        assert_eq!(editor.text(), "word");
+        assert_eq!(editor.kill_text(), "");
+        editor.kill_to_line_start();
+        assert_eq!(editor.text(), "word");
+        assert_eq!(editor.kill_text(), "");
+    }
+
+    #[test]
+    fn yank_is_utf8_safe_and_yank_without_kill_is_a_noop() {
+        let mut editor = composer("héllo 世界", 5);
+        editor.kill_word_left();
+        assert_eq!(editor.text(), " 世界");
+        assert_eq!(editor.kill_text(), "héllo");
+        assert_eq!(editor.before_cursor(), "");
+        editor.yank();
+        assert_eq!(editor.text(), "héllo 世界");
+        assert_eq!(editor.before_cursor(), "héllo");
+
+        let mut editor = Editor::default();
+        editor.yank();
+        assert_eq!(editor.text(), "");
+        assert!(!editor.undo());
+    }
+
+    #[test]
+    fn undo_coalesces_plain_inserts_and_redo_replays_them() {
+        let mut editor = Editor::default();
+        editor.insert('a');
+        editor.insert('b');
+        assert_eq!(editor.text(), "ab");
+        assert!(editor.undo());
+        assert_eq!(editor.text(), "");
+        assert!(!editor.undo());
+        assert!(editor.redo());
+        assert_eq!(editor.text(), "ab");
+        assert_eq!(editor.before_cursor(), "ab");
+        assert!(!editor.redo());
+    }
+
+    #[test]
+    fn undo_and_redo_restore_together_with_the_cursor() {
+        let mut editor = Editor::default();
+        editor.insert('a');
+        editor.insert('b');
+        editor.insert('c');
+        editor.left();
+        editor.backspace();
+        assert_eq!(editor.text(), "ac");
+        assert_eq!(editor.before_cursor(), "a");
+        assert!(editor.undo());
+        assert_eq!(editor.text(), "abc");
+        assert_eq!(editor.before_cursor(), "ab");
+        assert!(editor.redo());
+        assert_eq!(editor.text(), "ac");
+        assert_eq!(editor.before_cursor(), "a");
+    }
+
+    #[test]
+    fn a_new_edit_after_undo_clears_redo() {
+        let mut editor = Editor::default();
+        editor.insert('a');
+        assert!(editor.undo());
+        assert!(editor.redo());
+        editor.insert('b');
+        assert!(!editor.redo());
+        assert_eq!(editor.text(), "ab");
+    }
+
+    #[test]
+    fn undo_history_is_bounded() {
+        let mut editor = Editor::default();
+        for _ in 0..100 {
+            editor.insert('a');
+            editor.backspace();
+        }
+        assert_eq!(editor.undo.len(), UNDO_LIMIT);
+        let mut undo_count = 0;
+        while editor.undo() {
+            undo_count += 1;
+            assert!(undo_count <= UNDO_LIMIT);
+        }
+        assert_eq!(undo_count, UNDO_LIMIT);
+        assert_eq!(editor.text(), "");
+    }
+
+    #[test]
+    fn clear_resets_edit_history_but_keeps_input_history() {
+        let mut editor = Editor::default();
+        for character in "saved".chars() {
+            editor.insert(character);
+        }
+        editor.remember();
+        editor.insert('x');
+        editor.clear();
+        assert_eq!(editor.text(), "");
+        assert_eq!(editor.before_cursor(), "");
+        assert!(!editor.undo());
+        assert!(!editor.redo());
+        editor.previous();
+        assert_eq!(editor.text(), "saved");
+    }
+
+    #[test]
+    fn multiline_up_and_down_preserve_the_column() {
+        let mut editor = composer("abc\ndefgh\nij", 2);
+        editor.down();
+        assert_eq!(editor.before_cursor(), "abc\nde");
+        editor.down();
+        assert_eq!(editor.before_cursor(), "abc\ndefgh\nij");
+        editor.down();
+        assert_eq!(editor.before_cursor(), "abc\ndefgh\nij");
+        editor.up();
+        assert_eq!(editor.before_cursor(), "abc\nde");
+        editor.up();
+        assert_eq!(editor.before_cursor(), "ab");
+        editor.up();
+        assert_eq!(editor.before_cursor(), "ab");
+    }
+
+    #[test]
+    fn multiline_vertical_movement_clamps_to_shorter_lines() {
+        let mut editor = composer("abcdef\nx", 5);
+        editor.down();
+        assert_eq!(editor.before_cursor(), "abcdef\nx");
+        editor.up();
+        assert_eq!(editor.before_cursor(), "a");
+    }
+
+    #[test]
+    fn up_and_down_browse_history_when_there_is_no_newline() {
+        let mut editor = Editor::default();
+        for text in ["one", "two"] {
+            editor.clear();
+            for character in text.chars() {
+                editor.insert(character);
+            }
+            editor.remember();
+        }
+        editor.clear();
+        for character in "draft".chars() {
+            editor.insert(character);
+        }
+        editor.up();
+        assert_eq!(editor.text(), "two");
+        editor.up();
+        assert_eq!(editor.text(), "one");
+        editor.up();
+        assert_eq!(editor.text(), "one");
+        editor.down();
+        assert_eq!(editor.text(), "two");
+        editor.down();
+        assert_eq!(editor.text(), "draft");
+        editor.down();
+        assert_eq!(editor.text(), "draft");
+    }
+
+    #[test]
+    fn remember_deduplicates_and_keeps_the_draft() {
+        let mut editor = Editor::default();
+        editor.insert('a');
+        editor.remember();
+        editor.remember();
+        editor.clear();
+        editor.insert('b');
+        editor.remember();
+        editor.clear();
+        editor.insert('d');
+        editor.previous();
+        assert_eq!(editor.text(), "b");
+        editor.previous();
+        assert_eq!(editor.text(), "a");
+        editor.next_history();
+        assert_eq!(editor.text(), "b");
+        editor.next_history();
+        assert_eq!(editor.text(), "d");
+    }
+
+    #[test]
+    fn load_history_is_bounded_deduplicated_and_newest_last() {
+        let mut editor = Editor::default();
+        let mut entries = vec!["same".to_owned(), "same".to_owned()];
+        entries.extend((0..150).map(|index| format!("entry-{index}")));
+        entries.push("z".repeat(crate::persistence::MAX_HISTORY_ENTRY_BYTES + 64));
+        editor.load_history(entries);
+
+        assert_eq!(editor.history.len(), crate::persistence::MAX_HISTORY);
+        assert!(
+            editor.history.iter().map(String::len).sum::<usize>()
+                <= crate::persistence::MAX_HISTORY_BYTES
+        );
+        assert!(editor.history.windows(2).all(|pair| pair[0] != pair[1]));
+        assert_eq!(
+            editor.history.last().unwrap().len(),
+            crate::persistence::MAX_HISTORY_ENTRY_BYTES
+        );
+        let newest = editor.history.last().unwrap().clone();
+        editor.previous();
+        assert_eq!(editor.text(), newest);
+    }
+
+    #[test]
+    fn restore_draft_sanitizes_without_touching_history() {
+        let mut editor = Editor::default();
+        editor.load_history(vec!["remembered".to_owned()]);
+        editor.restore_draft("line one\nline\ttwo\u{7}\u{1b}[0m");
+        assert_eq!(editor.text(), "line one\nline\ttwo[0m");
+        assert_eq!(editor.before_cursor(), editor.text());
+        assert!(!editor.undo());
+        editor.clear();
+        editor.previous();
+        assert_eq!(editor.text(), "remembered");
+    }
+
+    #[test]
+    fn remember_respects_entry_and_total_byte_bounds() {
+        let mut editor = Editor::default();
+        for index in 0..20 {
+            editor.clear();
+            for character in format!("{index:02}{}", "x".repeat(16 * 1024)).chars() {
+                editor.insert(character);
+            }
+            editor.remember();
+        }
+        assert!(
+            editor.history.iter().map(String::len).sum::<usize>()
+                <= crate::persistence::MAX_HISTORY_BYTES
+        );
+        assert!(
+            editor
+                .history
+                .iter()
+                .all(|entry| entry.len() <= crate::persistence::MAX_HISTORY_ENTRY_BYTES)
+        );
+
+        editor.clear();
+        for character in "y"
+            .repeat(crate::persistence::MAX_HISTORY_ENTRY_BYTES + 10)
+            .chars()
+        {
+            editor.insert(character);
+        }
+        editor.remember();
+        assert_eq!(
+            editor.history.last().unwrap().len(),
+            crate::persistence::MAX_HISTORY_ENTRY_BYTES
+        );
+    }
+
+    #[test]
+    fn notices_and_command_results_never_become_transcript_rows() {
+        let mut state = ClientState::default();
+        state.entries.push(Entry {
+            role: "assistant".into(),
+            text: "answer".into(),
+            turn: None,
+            tool_id: None,
+            images: Vec::new(),
+        });
+        state.note("system notice");
+        state.command_note("command result");
+        let sections = state.sections();
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].text, "answer");
+        let display = state.display();
+        assert!(display.contains("answer"));
+        assert!(!display.contains("system notice"));
+        assert!(!display.contains("command result"));
+    }
+
+    #[test]
+    fn command_note_replaces_the_previous_value_and_stays_on_one_line() {
+        let mut state = ClientState::default();
+        state.command_note("first");
+        assert_eq!(state.command_note.as_deref(), Some("first"));
+        state.command_note("second\nline\twith   spaces");
+        assert_eq!(
+            state.command_note.as_deref(),
+            Some("second line with spaces")
+        );
+        state.command_note("latest");
+        assert_eq!(state.command_note.as_deref(), Some("latest"));
+        assert_eq!(state.notes.len(), 0, "command results are not queued");
+    }
+
+    #[test]
+    fn command_note_is_bounded_and_hard_notices_supersede_it() {
+        let mut state = ClientState::default();
+        state.command_note("x".repeat(MAX_COMMAND_NOTE_CHARS + 100));
+        let note = state.command_note.as_deref().unwrap();
+        assert_eq!(note.chars().count(), MAX_COMMAND_NOTE_CHARS);
+        assert!(note.ends_with('…'));
+        assert!(!note.chars().any(char::is_control));
+
+        state.command_note("Saving favorite...");
+        state.note("disk full");
+        assert!(state.command_note.is_none());
+        assert_eq!(state.notes.back().map(String::as_str), Some("disk full"));
+    }
+
+    #[test]
+    fn quit_guard_needs_three_consecutive_presses() {
+        let mut guard = QuitGuard::default();
+        assert_eq!(
+            guard.press(0),
+            QuitAction::Pending {
+                presses: 1,
+                remaining: 2
+            }
+        );
+        assert_eq!(
+            guard.press(100),
+            QuitAction::Pending {
+                presses: 2,
+                remaining: 1
+            }
+        );
+        assert_eq!(guard.press(200), QuitAction::Quit);
+        assert_eq!(guard.presses(), 0);
+        assert_eq!(
+            guard.press(300),
+            QuitAction::Pending {
+                presses: 1,
+                remaining: 2
+            }
+        );
+    }
+
+    #[test]
+    fn quit_guard_notes_match_the_documented_text() {
+        let mut guard = QuitGuard::default();
+        assert_eq!(
+            guard.press(0).note().as_deref(),
+            Some("Ctrl+C 1/3 · press 2 more to quit")
+        );
+        assert_eq!(
+            guard.press(1).note().as_deref(),
+            Some("Ctrl+C 2/3 · press 1 more to quit")
+        );
+        assert_eq!(guard.press(2).note(), None);
+        for note in [
+            QuitAction::Pending {
+                presses: 1,
+                remaining: 2,
+            }
+            .note()
+            .unwrap(),
+            QuitAction::Pending {
+                presses: 2,
+                remaining: 1,
+            }
+            .note()
+            .unwrap(),
+        ] {
+            assert!(!note.chars().any(char::is_control));
+        }
+    }
+
+    #[test]
+    fn quit_guard_timeout_resets_the_sequence() {
+        let mut guard = QuitGuard::default();
+        assert_eq!(
+            guard.press(0),
+            QuitAction::Pending {
+                presses: 1,
+                remaining: 2
+            }
+        );
+        assert_eq!(
+            guard.press(QUIT_WINDOW_MS + 1),
+            QuitAction::Pending {
+                presses: 1,
+                remaining: 2
+            }
+        );
+        assert_eq!(
+            guard.press(QUIT_WINDOW_MS + 2),
+            QuitAction::Pending {
+                presses: 2,
+                remaining: 1
+            }
+        );
+        assert_eq!(guard.press(QUIT_WINDOW_MS + 3), QuitAction::Quit);
+    }
+
+    #[test]
+    fn quit_guard_accepts_a_press_at_the_window_boundary() {
+        let mut guard = QuitGuard::default();
+        guard.press(0);
+        assert_eq!(
+            guard.press(QUIT_WINDOW_MS),
+            QuitAction::Pending {
+                presses: 2,
+                remaining: 1
+            }
+        );
+    }
+
+    #[test]
+    fn quit_guard_non_ctrl_c_key_and_busy_cancel_reset_the_sequence() {
+        let mut guard = QuitGuard::default();
+        guard.press(0);
+        guard.press(10);
+        guard.reset();
+        assert_eq!(
+            guard.press(20),
+            QuitAction::Pending {
+                presses: 1,
+                remaining: 2
+            }
+        );
+        guard.press(30);
+        guard.reset();
+        assert_eq!(guard.presses(), 0);
+        assert_eq!(
+            guard.press(40),
+            QuitAction::Pending {
+                presses: 1,
+                remaining: 2
+            }
+        );
+    }
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    use super::ClientState;
+
+    #[test]
+    fn a_reading_position_holds_when_new_output_arrives() {
+        let mut state = ClientState::default();
+        state.transcript_max_scroll.set(20);
+        state.transcript_scroll = 15;
+        state.hold_transcript_position();
+        assert_eq!(state.transcript_scroll, 15);
+
+        // Eight new rows arrive while the reader is fifteen rows back.
+        state.transcript_max_scroll.set(28);
+        state.hold_transcript_position();
+        assert_eq!(
+            state.transcript_scroll, 23,
+            "the same lines stay on screen while output arrives"
+        );
+
+        // Back on the last line, following resumes.
+        state.transcript_scroll = 0;
+        state.transcript_max_scroll.set(40);
+        state.hold_transcript_position();
+        assert_eq!(state.transcript_scroll, 0);
+    }
+
+    #[test]
+    fn output_before_the_first_render_does_not_move_the_view() {
+        let mut state = ClientState::default();
+        state.transcript_max_scroll.set(40);
+        state.hold_transcript_position();
+        assert_eq!(state.transcript_scroll, 0);
+    }
+
+    #[test]
+    fn page_scroll_helpers_clamp_and_reset() {
+        let mut state = ClientState::default();
+        state.scroll_page_top();
+        state.transcript_max_scroll.set(50);
+        state.scroll_down(10);
+        assert_eq!(state.transcript_scroll, 40);
+        state.scroll_up(3);
+        assert_eq!(state.transcript_scroll, 43);
+        state.scroll_up(100);
+        assert_eq!(state.transcript_scroll, 50);
+        state.scroll_down(100);
+        assert_eq!(state.transcript_scroll, 0);
+        state.wheel_up();
+        assert_eq!(state.transcript_scroll, 3);
+        state.wheel_down();
+        assert_eq!(state.transcript_scroll, 0);
+        state.scroll_page_bottom();
+        assert_eq!(state.transcript_scroll, 0);
+    }
+
+    #[test]
+    fn page_selected_uses_its_own_scroll_bound() {
+        let mut state = ClientState::default();
+        state.pages.text = Some("page".into());
+        state.pages.follow_latest = false;
+        state.page_max_scroll.set(20);
+        state.transcript_max_scroll.set(99);
+        state.scroll_up(100);
+        assert_eq!(state.pages.scroll, 20);
+        state.scroll_down(5);
+        assert_eq!(state.pages.scroll, 15);
+        assert_eq!(state.transcript_scroll, 0);
+    }
+}
+
+#[cfg(test)]
+mod cancel_tests {
+    use super::{CancelGuard, ClientState};
+
+    #[test]
+    fn cancel_requires_a_second_esc_for_the_same_turn() {
+        let mut guard = CancelGuard::default();
+        assert!(!guard.press(100, Some("turn")));
+        assert!(guard.press(200, Some("turn")));
+        assert!(!guard.press(300, Some("turn")), "a consumed guard re-arms");
+        assert!(!guard.press(10_000, Some("turn")), "expired press re-arms");
+        guard.reset();
+        assert!(!guard.press(20_000, Some("turn")));
+        assert!(!guard.press(20_100, Some("other")));
+        assert!(guard.press(20_200, Some("other")));
+    }
+
+    #[test]
+    fn working_status_shows_the_second_esc_prompt() {
+        let mut state = ClientState {
+            busy: true,
+            status: "Model running".into(),
+            cancel_prompt: true,
+            ..Default::default()
+        };
+        state.activity.start(std::time::Instant::now());
+        let status = state.working_status(std::time::Instant::now());
+        assert!(status.contains("Esc again to interrupt"), "{status}");
+    }
+}

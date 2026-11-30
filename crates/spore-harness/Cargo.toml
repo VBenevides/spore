@@ -1,0 +1,30 @@
+[package]
+name = "spore-harness"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+ignore.workspace = true
+libc.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+spore-agent = { path = "../spore-agent" }
+spore-models = { path = "../spore-models" }
+spore-policy = { path = "../spore-policy" }
+spore-tools = { path = "../spore-tools" }
+spore-protocol = { path = "../spore-protocol" }
+serde.workspace = true
+serde_json.workspace = true
+serde-saphyr.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+tempfile.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

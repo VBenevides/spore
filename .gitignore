@@ -1,0 +1,29 @@
+# Cargo build artifacts
+/target/
+
+# Rustfmt backup files
+**/*.rs.bk
+
+# Rust coverage and profiling data
+*.profraw
+*.profdata
+
+# Keep Cargo.lock tracked for reproducible application builds.
+/.ouro/
+
+# Local quality artifacts
+/.coverage
+/.coverage.*
+/coverage.xml
+
+# Python files
+__pycache__
+
+# Local Spore runtime state (image attachments, model lock files).
+/.spore/
+
+# Local benchmark output
+/benchmarks/results/
+
+# Benchmark fixture repositories are intentionally small/broken workspaces.
+/benchmarks/tasks/*/repo/

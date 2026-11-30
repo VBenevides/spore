@@ -1,0 +1,568 @@
+use spore_policy::*;
+use tokio_util::sync::CancellationToken;
+
+fn operation(action: LspAction, mode: &str) -> Operation {
+    request(action, mode, "", "")
+}
+
+fn request(action: LspAction, mode: &str, query: &str, new_name: &str) -> Operation {
+    Operation::Lsp {
+        path: "source.rs".into(),
+        program: "/usr/bin/python3".into(),
+        arguments: vec!["fixture.py".into(), mode.into()],
+        language: "rust".into(),
+        action,
+        line: 0,
+        character: 0,
+        query: query.into(),
+        new_name: new_name.into(),
+    }
+}
+
+async fn direct(root: &std::path::Path) -> std::sync::Arc<dyn ExecutionEnvironment> {
+    select_backend("none")
+        .unwrap()
+        .create(ExecutionProfile {
+            workspace: root.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+}
+
+fn source() -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("fixture.py"),
+        include_str!("../../../tests/fixtures/lsp_server.py"),
+    )
+    .unwrap();
+    std::fs::write(root.path().join("source.rs"), "fn café() {}\n").unwrap();
+    root
+}
+
+#[tokio::test]
+async fn all_actions_sync_current_disk_and_close_the_server() {
+    let root = source();
+    let env = direct(root.path()).await;
+    for action in [
+        LspAction::Definition,
+        LspAction::References,
+        LspAction::Hover,
+        LspAction::Symbols,
+        LspAction::Diagnostics,
+    ] {
+        let output = env
+            .execute(operation(action, "normal"), CancellationToken::new())
+            .await
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
+        assert_eq!(result["position_encoding"], "utf-16");
+        match action {
+            LspAction::Definition | LspAction::References => {
+                assert!(
+                    result["result"][0]["uri"]
+                        .as_str()
+                        .is_some_and(|uri| uri.starts_with("file://"))
+                );
+                assert!(result["result"][0]["range"].is_object());
+            }
+            LspAction::Hover => {
+                assert_eq!(result["result"]["contents"]["value"], "fn café() {}\n");
+            }
+            LspAction::Symbols => {
+                assert_eq!(result["result"][0]["name"], "symbol");
+            }
+            LspAction::Diagnostics => {
+                assert!(result["result"]["items"].is_array());
+            }
+            _ => panic!("unexpected action in legacy action loop"),
+        }
+    }
+    std::fs::write(root.path().join("source.rs"), "// changed\n").unwrap();
+    let output = env
+        .execute(
+            operation(LspAction::Hover, "normal"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(output.stdout.contains("changed"));
+    let output = env
+        .execute(
+            operation(LspAction::Diagnostics, "push"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let result: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
+    assert!(result["result"].as_array().unwrap().is_empty());
+    env.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn malformed_frames_crashes_timeouts_and_cancellation_are_visible() {
+    let root = source();
+    let env = direct(root.path()).await;
+    for mode in ["malformed", "oversized", "crash", "timeout"] {
+        assert!(
+            env.execute(operation(LspAction::Hover, mode), CancellationToken::new())
+                .await
+                .is_err(),
+            "{mode}"
+        );
+    }
+    let error = env
+        .execute(
+            operation(LspAction::Hover, "crash"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("fixture startup failed"));
+    assert!(std::error::Error::source(&error).is_some());
+    let cancel = CancellationToken::new();
+    let token = cancel.clone();
+    let cancelled = async move {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        token.cancel();
+    };
+    let (result, _) = tokio::join!(
+        env.execute(operation(LspAction::Hover, "timeout"), cancel),
+        cancelled
+    );
+    assert!(matches!(result, Err(ExecutionError::Cancelled)));
+    env.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn server_count_and_positions_are_bounded() {
+    let root = source();
+    let env = direct(root.path()).await;
+    let cancel = CancellationToken::new();
+    let first = env.clone();
+    let token = cancel.clone();
+    let job = tokio::spawn(async move {
+        first
+            .execute(operation(LspAction::Hover, "timeout"), token)
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let error = env
+        .execute(
+            operation(LspAction::Hover, "normal"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("busy"));
+    cancel.cancel();
+    assert!(job.await.unwrap().is_err());
+    std::fs::write(root.path().join("source.rs"), "😀\n").unwrap();
+    let mut request = operation(LspAction::Hover, "normal");
+    if let Operation::Lsp { character, .. } = &mut request {
+        *character = 1;
+    }
+    assert!(
+        env.execute(request, CancellationToken::new())
+            .await
+            .is_err()
+    );
+    env.shutdown().await.unwrap();
+}
+
+fn advanced_source() -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("fixture.py"),
+        include_str!("fixtures/lsp_advanced.py"),
+    )
+    .unwrap();
+    std::fs::write(root.path().join("source.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(root.path().join("nested.rs"), "fn nested() {}\n").unwrap();
+    root
+}
+
+fn body(output: &str) -> serde_json::Value {
+    serde_json::from_str(output).unwrap()
+}
+
+#[tokio::test]
+async fn advanced_actions_use_the_expected_method_and_parse_bounded_results() {
+    let root = advanced_source();
+    let env = direct(root.path()).await;
+    let cases = [
+        (
+            LspAction::Implementation,
+            "textDocument/implementation",
+            "",
+            "",
+        ),
+        (
+            LspAction::TypeDefinition,
+            "textDocument/typeDefinition",
+            "",
+            "",
+        ),
+        (
+            LspAction::SignatureHelp,
+            "textDocument/signatureHelp",
+            "",
+            "",
+        ),
+        (LspAction::Symbols, "textDocument/documentSymbol", "", ""),
+        (LspAction::WorkspaceSymbols, "workspace/symbol", "main", ""),
+        (LspAction::Formatting, "textDocument/formatting", "", ""),
+        (LspAction::Rename, "textDocument/rename", "", "renamed"),
+    ];
+    for (action, expected_method, query, new_name) in cases {
+        let output = env
+            .execute(
+                request(action, "normal", query, new_name),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let value = body(&output.stdout);
+        assert_eq!(value["position_encoding"], "utf-16");
+        assert!(value["action"].is_string(), "{expected_method}");
+        match action {
+            LspAction::Implementation | LspAction::TypeDefinition => {
+                assert_eq!(value["result"].as_array().unwrap().len(), 1);
+            }
+            LspAction::SignatureHelp => {
+                assert_eq!(value["result"]["signatures"].as_array().unwrap().len(), 1);
+                assert!(!output.stdout.contains("\\u001b"));
+                assert!(!output.stdout.contains("\\u0007"));
+                assert!(
+                    value["result"]["signatures"][0]["documentation"]["value"]
+                        .as_str()
+                        .unwrap()
+                        .contains("control")
+                );
+            }
+            LspAction::Symbols => {
+                assert_eq!(value["action"], "document_symbols");
+                assert_eq!(value["result"][0]["name"], "symbol0");
+                assert_eq!(value["result"][0]["children"][0]["name"], "nested");
+            }
+            LspAction::WorkspaceSymbols => {
+                assert_eq!(value["action"], "workspace_symbols");
+                assert_eq!(value["query"], "main");
+                assert_eq!(value["result"].as_array().unwrap().len(), 2);
+                assert!(value.get("truncated").is_none());
+            }
+            LspAction::Formatting => {
+                assert_eq!(value["result"].as_array().unwrap().len(), 2);
+                assert_eq!(
+                    std::fs::read_to_string(root.path().join("source.rs")).unwrap(),
+                    "fn main() {}\n"
+                );
+            }
+            LspAction::Rename => {
+                assert_eq!(value["preview"], true);
+                assert_eq!(value["result"]["preview"], true);
+                assert_eq!(value["result"]["file_count"], 2);
+                assert_eq!(value["result"]["edit_count"], 2);
+                assert!(value["result"]["changes"]["source.rs"].is_array());
+                assert!(value["result"]["changes"]["nested.rs"].is_array());
+                assert!(!output.stdout.contains(root.path().to_str().unwrap()));
+                assert_eq!(
+                    std::fs::read_to_string(root.path().join("source.rs")).unwrap(),
+                    "fn main() {}\n"
+                );
+            }
+            _ => panic!("unexpected advanced action"),
+        }
+    }
+    let methods = std::fs::read_to_string(root.path().join("lsp-requests.log")).unwrap();
+    let methods = methods.lines().collect::<Vec<_>>();
+    assert_eq!(methods, cases.iter().map(|case| case.1).collect::<Vec<_>>());
+    env.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn workspace_symbols_queries_and_results_are_bounded() {
+    let root = advanced_source();
+    let env = direct(root.path()).await;
+    let output = env
+        .execute(
+            request(LspAction::WorkspaceSymbols, "normal", "many", ""),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let value = body(&output.stdout);
+    assert_eq!(value["result"].as_array().unwrap().len(), 200);
+    assert_eq!(value["truncated"], true);
+    assert!(output.stdout.len() < 48_000);
+    for query in ["", " padded", "line\nbreak", "bell\u{7}"] {
+        assert!(
+            env.execute(
+                request(LspAction::WorkspaceSymbols, "normal", query, ""),
+                CancellationToken::new(),
+            )
+            .await
+            .is_err(),
+            "{query:?}"
+        );
+    }
+    let long = "x".repeat(257);
+    assert!(
+        env.execute(
+            request(LspAction::WorkspaceSymbols, "normal", &long, ""),
+            CancellationToken::new(),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        env.execute(
+            request(LspAction::WorkspaceSymbols, "normal", "main", "unused"),
+            CancellationToken::new(),
+        )
+        .await
+        .is_err()
+    );
+    env.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn formatting_returns_edits_without_writing_and_rejects_oversized_output() {
+    let root = advanced_source();
+    let env = direct(root.path()).await;
+    let output = env
+        .execute(
+            request(LspAction::Formatting, "normal", "", ""),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let value = body(&output.stdout);
+    assert_eq!(value["result"][0]["newText"], "formatted\n");
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("source.rs")).unwrap(),
+        "fn main() {}\n"
+    );
+    std::fs::write(root.path().join("source.rs"), "// MANY_FORMAT\n").unwrap();
+    assert!(
+        env.execute(
+            request(LspAction::Formatting, "normal", "", ""),
+            CancellationToken::new(),
+        )
+        .await
+        .is_err()
+    );
+    std::fs::write(root.path().join("source.rs"), "// MANY_SYMBOLS\n").unwrap();
+    assert!(
+        env.execute(
+            request(LspAction::Symbols, "normal", "", ""),
+            CancellationToken::new(),
+        )
+        .await
+        .is_err()
+    );
+    env.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn rename_preview_accepts_only_bounded_in_workspace_edits() {
+    let root = advanced_source();
+    let env = direct(root.path()).await;
+    let output = env
+        .execute(
+            request(LspAction::Rename, "normal", "", "renamed"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let value = body(&output.stdout);
+    assert_eq!(value["result"]["preview"], true);
+    assert_eq!(value["result"]["file_count"], 2);
+    assert_eq!(value["result"]["edit_count"], 2);
+    assert!(value["result"]["changes"]["source.rs"].is_array());
+    assert!(!output.stdout.contains(root.path().to_str().unwrap()));
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("source.rs")).unwrap(),
+        "fn main() {}\n"
+    );
+
+    let output = env
+        .execute(
+            request(LspAction::Rename, "normal", "", "doc_changes"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let value = body(&output.stdout);
+    assert_eq!(value["result"]["file_count"], 2);
+    assert!(value["result"]["changes"]["nested.rs"].is_array());
+
+    let output = env
+        .execute(
+            request(LspAction::Rename, "normal", "", "empty"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let value = body(&output.stdout);
+    assert_eq!(value["result"]["file_count"], 0);
+    assert_eq!(value["result"]["edit_count"], 0);
+
+    let long_name = "x".repeat(257);
+    for new_name in [
+        "",
+        " padded",
+        "line\nbreak",
+        "bell\u{7}",
+        long_name.as_str(),
+    ] {
+        assert!(
+            env.execute(
+                request(LspAction::Rename, "normal", "", new_name),
+                CancellationToken::new(),
+            )
+            .await
+            .is_err(),
+            "{new_name:?}"
+        );
+    }
+    for new_name in [
+        "traversal",
+        "absolute",
+        "many_files",
+        "many_edits",
+        "both",
+        "bad_shape",
+        "resource",
+    ] {
+        assert!(
+            env.execute(
+                request(LspAction::Rename, "normal", "", new_name),
+                CancellationToken::new(),
+            )
+            .await
+            .is_err(),
+            "{new_name}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("outside.rs"), "secret\n").unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("outside.rs"),
+            root.path().join("link.rs"),
+        )
+        .unwrap();
+        assert!(
+            env.execute(
+                request(LspAction::Rename, "normal", "", "symlink"),
+                CancellationToken::new(),
+            )
+            .await
+            .is_err()
+        );
+    }
+    assert!(
+        env.execute(
+            request(LspAction::WorkspaceSymbols, "normal", "main", "renamed"),
+            CancellationToken::new(),
+        )
+        .await
+        .is_err()
+    );
+    // A rejected preview still releases the server slot and leaves disk untouched.
+    env.execute(
+        request(LspAction::Rename, "normal", "", "renamed"),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("source.rs")).unwrap(),
+        "fn main() {}\n"
+    );
+    env.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_rename_cleans_up_and_allows_a_following_request() {
+    let root = advanced_source();
+    let env = direct(root.path()).await;
+    let cancel = CancellationToken::new();
+    let token = cancel.clone();
+    // Cancel only once the server has logged the rename, so the request is
+    // genuinely in flight. A fixed sleep can expire during server startup, and
+    // then the cancelled request never reaches the server.
+    let log = root.path().join("lsp-requests.log");
+    let cancelled = async move {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            if std::fs::read_to_string(&log).is_ok_and(|text| text.contains("textDocument/rename"))
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        token.cancel();
+    };
+    let (result, _) = tokio::join!(
+        env.execute(
+            request(LspAction::Rename, "request_timeout", "", "renamed"),
+            cancel
+        ),
+        cancelled
+    );
+    assert!(matches!(result, Err(ExecutionError::Cancelled)));
+    let output = env
+        .execute(
+            request(LspAction::Rename, "normal", "", "renamed"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(body(&output.stdout)["result"]["preview"], true);
+    let methods = std::fs::read_to_string(root.path().join("lsp-requests.log")).unwrap();
+    assert_eq!(
+        methods.lines().collect::<Vec<_>>(),
+        ["textDocument/rename", "textDocument/rename"]
+    );
+    env.shutdown().await.unwrap();
+}
+
+#[cfg(all(unix, feature = "sandbox-tests"))]
+#[tokio::test]
+async fn lsp_uses_bubblewrap_paths_and_isolation() {
+    let root = source();
+    let backend = bubblewrap::BubblewrapBackend::new(env!("CARGO_BIN_EXE_spore-worker").into());
+    let env = backend
+        .create(ExecutionProfile {
+            workspace: root.path().into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let output = env
+        .execute(
+            operation(LspAction::Hover, "normal"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        output.stdout.contains("fn café() {}"),
+        "stdout: {}",
+        output.stdout
+    );
+    let mut request = operation(LspAction::Hover, "normal");
+    if let Operation::Lsp { path, .. } = &mut request {
+        *path = "/etc/shadow".into();
+    }
+    assert!(
+        env.execute(request, CancellationToken::new())
+            .await
+            .is_err()
+    );
+    env.shutdown().await.unwrap();
+}

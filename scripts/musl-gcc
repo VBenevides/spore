@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Compiler shim for static musl builds.
+#
+# cc-rs asks for x86_64-linux-musl-gcc on the musl target. Use zig when it is
+# available; otherwise fall back to a real musl cross compiler. The linker is
+# left to the Rust toolchain's self-contained musl startup objects.
+set -euo pipefail
+
+args=()
+for arg in "$@"; do
+    case "$arg" in
+        --target=x86_64-unknown-linux-musl|-target=x86_64-unknown-linux-musl)
+            args+=(-target x86_64-linux-musl)
+            ;;
+        *)
+            args+=("$arg")
+            ;;
+    esac
+done
+
+if command -v zig >/dev/null 2>&1; then
+    exec zig cc "${args[@]}"
+fi
+if command -v x86_64-linux-musl-gcc >/dev/null 2>&1; then
+    exec x86_64-linux-musl-gcc "$@"
+fi
+
+echo "static build needs zig or x86_64-linux-musl-gcc on PATH" >&2
+exit 1

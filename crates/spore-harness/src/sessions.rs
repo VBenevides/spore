@@ -1,0 +1,597 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use spore_agent::SessionStore;
+use spore_models::{ImagePart, Message};
+use std::{
+    collections::HashSet,
+    fs::{File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+};
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Record {
+    version: u32,
+    id: usize,
+    parent: Option<usize>,
+    entry: Value,
+}
+
+fn parse_records(bytes: &[u8]) -> io::Result<Vec<Value>> {
+    let mut records = vec![];
+    for line in bytes.split_inclusive(|b| *b == b'\n') {
+        let record: Record = serde_json::from_slice(line).map_err(io::Error::other)?;
+        if record.version != 1
+            || record.id != records.len() + 1
+            || record.parent != records.len().checked_sub(1).map(|i| i + 1)
+        {
+            return Err(io::Error::other(
+                "unsupported version or corrupt session chain",
+            ));
+        }
+        records.push(record.entry);
+    }
+    Ok(records)
+}
+
+/// Read the durable records of an append-only session journal without taking
+/// the writer lock. Trailing bytes from an interrupted append are ignored.
+pub fn read_live_records(state_dir: &Path, session: &str) -> io::Result<Vec<Value>> {
+    let path = crate::state::session_path(state_dir, session);
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = options.open(&path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::other("session is not a regular file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err(io::Error::other("session permissions must be owner-only"));
+        }
+    }
+    if metadata.len() > 64 * 1024 * 1024 {
+        return Err(io::Error::other("session exceeds 64 MiB"));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let durable_end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    parse_records(&bytes[..durable_end])
+}
+
+/// The data file itself is locked. Never replace it while a session is open.
+pub struct Session {
+    file: File,
+    records: Vec<Value>,
+    session: String,
+    images: PathBuf,
+    poisoned: bool,
+}
+
+/// `sessions/<id>.jsonl` uses `sessions/<id>/images`; a legacy root
+/// `<id>.jsonl` uses `<id>/images` next to the journal.
+fn image_location(path: &Path) -> io::Result<(String, PathBuf)> {
+    let session = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|stem| !stem.is_empty())
+        .ok_or_else(|| io::Error::other("session journal has an invalid name"))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("session journal has no parent"))?;
+    Ok((session.to_owned(), parent.join(session).join("images")))
+}
+
+/// Replace session-owned image payloads with an empty string after confirming
+/// that each referenced file exists in this journal's images directory.
+fn strip_session_images(entry: &mut Value, images: &Path, session: &str) -> io::Result<()> {
+    let Some(parts) = entry
+        .get_mut("message")
+        .and_then(|message| message.get_mut("images"))
+        .and_then(Value::as_array_mut)
+    else {
+        return Ok(());
+    };
+    for image in parts {
+        let Some(source) = image.get("source").and_then(Value::as_str) else {
+            continue;
+        };
+        if !source.starts_with(crate::attachments::SESSION_IMAGE_PREFIX) {
+            continue;
+        }
+        // A copied branch record can already hold an empty payload and a source
+        // that belongs to the source session. Leave that reference untouched.
+        if image
+            .get("data")
+            .and_then(Value::as_str)
+            .is_some_and(str::is_empty)
+        {
+            continue;
+        }
+        crate::attachments::validate_session_image(images, session, source)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+        image["data"] = Value::String(String::new());
+    }
+    Ok(())
+}
+
+/// Fill empty session-owned image payloads from disk. Missing or unusable
+/// files drop the image part; the prompt text keeps its display marker.
+fn rehydrate_session_images(messages: &mut [Message], images: &Path, session: &str) {
+    for message in messages {
+        if message.images.is_empty() {
+            continue;
+        }
+        message.images.retain_mut(|image| {
+            if !image.data.is_empty() {
+                return true;
+            }
+            let Some(source) = image
+                .source
+                .as_deref()
+                .filter(|source| source.starts_with(crate::attachments::SESSION_IMAGE_PREFIX))
+            else {
+                return true;
+            };
+            let Ok((media_type, bytes)) =
+                crate::attachments::session_image_bytes(images, session, source)
+            else {
+                return false;
+            };
+            let Ok(part) = ImagePart::new(media_type, &bytes, Some(source)) else {
+                return false;
+            };
+            *image = part;
+            true
+        });
+    }
+}
+impl Session {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        Self::open_with(path, false, true)
+    }
+    /// Reserve a fresh ID atomically. Existing files must never become new sessions.
+    pub fn create_new(path: &Path) -> io::Result<Self> {
+        Self::open_with(path, true, true)
+    }
+    /// Read a complete existing journal without repairing or creating source bytes.
+    pub fn open_complete(path: &Path) -> io::Result<Self> {
+        Self::open_with(path, false, false)
+    }
+    fn open_with(path: &Path, fresh: bool, repair: bool) -> io::Result<Self> {
+        let (session, images) = image_location(path)?;
+        let mut options = OpenOptions::new();
+        options
+            .read(true)
+            .write(true)
+            .create(repair)
+            .create_new(fresh)
+            .truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = options.open(path)?;
+        file.try_lock().map_err(io::Error::other)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if file.metadata()?.permissions().mode() & 0o077 != 0 {
+                return Err(io::Error::other("session permissions must be owner-only"));
+            }
+        }
+        if file.metadata()?.len() > 64 * 1024 * 1024 {
+            return Err(io::Error::other("session exceeds 64 MiB"));
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let durable_end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        if !repair && durable_end != bytes.len() {
+            return Err(io::Error::other(
+                "source journal has an incomplete final record",
+            ));
+        }
+        let records = parse_records(&bytes[..durable_end])?;
+        if durable_end != bytes.len() {
+            file.set_len(durable_end as u64)?;
+            file.sync_data()?;
+        }
+        file.seek(SeekFrom::End(0))?;
+        Ok(Self {
+            file,
+            records,
+            session,
+            images,
+            poisoned: false,
+        })
+    }
+    pub fn history(&self) -> io::Result<Vec<Message>> {
+        let mut messages = crate::pages::restore(&self.records)?;
+        if !self.pending_calls()?.is_empty() {
+            messages = close_interrupted_calls(messages);
+        }
+        rehydrate_session_images(&mut messages, &self.images, &self.session);
+        Ok(messages)
+    }
+
+    /// Earlier detached questions and answers in this side journal, in the order
+    /// they were asked. Page metadata validates these records before history is
+    /// read; malformed entries are still skipped rather than blocking the turn.
+    pub fn detached_messages(&self) -> Vec<Message> {
+        let mut messages = Vec::new();
+        for record in &self.records {
+            if record["type"] != "btw_message" {
+                continue;
+            }
+            let (Some(prompt), Some(reply)) = (record["prompt"].as_str(), record["reply"].as_str())
+            else {
+                continue;
+            };
+            messages.push(Message::user(prompt));
+            messages.push(Message::assistant_text(reply));
+        }
+        messages
+    }
+
+    /// Refuse a journal that announces a tool call with no recorded outcome.
+    /// Branching uses this so a copied conversation never hides an effect.
+    pub fn require_complete_calls(&self) -> io::Result<()> {
+        if self.pending_calls()?.is_empty() {
+            return Ok(());
+        }
+        Err(io::Error::other(
+            "session has incomplete tool calls; effects are uncertain and will not be replayed; inspect the workspace and explicitly reconcile each call or start a new session",
+        ))
+    }
+
+    /// Tool call identities announced without a recorded outcome.
+    fn pending_calls(&self) -> io::Result<HashSet<String>> {
+        let mut pending = HashSet::new();
+        for record in &self.records {
+            if record["type"] == "tool_intent" {
+                let id = record["id"]
+                    .as_str()
+                    .ok_or_else(|| io::Error::other("invalid tool intent"))?;
+                pending.insert(id.to_owned());
+            }
+            if record["type"] == "tool_outcome" {
+                let id = record["id"]
+                    .as_str()
+                    .ok_or_else(|| io::Error::other("invalid tool outcome"))?;
+                pending.remove(id);
+            }
+            if record["type"] == "tool_reconciliation"
+                && let Some(id) = record["tool_id"].as_str()
+            {
+                pending.remove(id);
+            }
+            if let Some(message) = record.get("message") {
+                let message: Message =
+                    serde_json::from_value(message.clone()).map_err(io::Error::other)?;
+                for call in &message.tool_calls {
+                    pending.insert(call.id.clone());
+                }
+                if let Some(id) = &message.tool_call_id {
+                    pending.remove(id);
+                }
+            }
+        }
+        Ok(pending)
+    }
+}
+
+/// Result text for a tool call whose outcome never reached the journal.
+const INTERRUPTED: &str = "tool call did not complete; its effect is unknown and was not replayed. Verify before retrying.";
+
+/// Answer every unanswered tool call in place so restored history stays
+/// requestable. Prompts reject a tool call without a result, so a single
+/// interrupted call would otherwise make the whole session unusable.
+fn close_interrupted_calls(messages: Vec<Message>) -> Vec<Message> {
+    let mut repaired = Vec::with_capacity(messages.len());
+    let mut rest = messages.into_iter().peekable();
+    while let Some(message) = rest.next() {
+        let calls = message.tool_calls.clone();
+        repaired.push(message);
+        if calls.is_empty() {
+            continue;
+        }
+        let mut answered = HashSet::new();
+        while rest.peek().is_some_and(|next| next.role == "tool") {
+            let result = rest.next().expect("peeked tool result");
+            if let Some(id) = &result.tool_call_id {
+                answered.insert(id.clone());
+            }
+            repaired.push(result);
+        }
+        for call in calls {
+            if !answered.contains(&call.id) {
+                repaired.push(Message::tool(&call.id, INTERRUPTED, true));
+            }
+        }
+    }
+    repaired
+}
+
+impl SessionStore for Session {
+    fn records(&self) -> &[Value] {
+        &self.records
+    }
+    fn append(&mut self, entry: Value) -> io::Result<()> {
+        if self.poisoned {
+            return Err(io::Error::other(
+                "session write previously failed; reopen before continuing",
+            ));
+        }
+        let mut entry = entry;
+        strip_session_images(&mut entry, &self.images, &self.session)?;
+        let record = Record {
+            version: 1,
+            id: self.records.len() + 1,
+            parent: self.records.len().checked_sub(1).map(|i| i + 1),
+            entry: entry.clone(),
+        };
+        let mut bytes = serde_json::to_vec(&record).map_err(io::Error::other)?;
+        bytes.push(b'\n');
+        if bytes.len() > 2 * 1024 * 1024 {
+            return Err(io::Error::other("session record exceeds 2 MiB"));
+        }
+        if self
+            .file
+            .metadata()?
+            .len()
+            .saturating_add(bytes.len() as u64)
+            > 64 * 1024 * 1024
+        {
+            return Err(io::Error::other(
+                "session exceeds 64 MiB; start a new session",
+            ));
+        }
+        if let Err(error) = self
+            .file
+            .write_all(&bytes)
+            .and_then(|_| self.file.sync_data())
+        {
+            self.poisoned = true;
+            return Err(error);
+        }
+        self.records.push(entry);
+        Ok(())
+    }
+}
+
+/// A journal locked for maintenance. A live writer holds the same lock, so an
+/// open session is never rewritten or deleted underneath its agent.
+pub struct IdleJournal {
+    file: File,
+    path: PathBuf,
+    records: Vec<Value>,
+}
+
+impl IdleJournal {
+    /// Take the writer lock without waiting. `None` means another process owns
+    /// the journal; an error means the file is unsafe or unreadable.
+    pub fn open(path: &Path) -> io::Result<Option<Self>> {
+        let mut options = OpenOptions::new();
+        options.read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = options.open(path)?;
+        if file.try_lock().is_err() {
+            return Ok(None);
+        }
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(io::Error::other("session is not a regular file"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o077 != 0 {
+                return Err(io::Error::other("session permissions must be owner-only"));
+            }
+        }
+        if metadata.len() > 64 * 1024 * 1024 {
+            return Err(io::Error::other("session exceeds 64 MiB"));
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let durable_end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        let records = parse_records(&bytes[..durable_end])?;
+        Ok(Some(Self {
+            file,
+            path: path.to_owned(),
+            records,
+        }))
+    }
+
+    pub fn records(&self) -> &[Value] {
+        &self.records
+    }
+
+    /// Truncate tool output text in archived records to `limit` bytes. Returns
+    /// the number of records shortened and the bytes no longer stored. Archived
+    /// records are never part of a request, so only the page display changes.
+    pub fn prune_archived_tools(&mut self, limit: usize) -> io::Result<(usize, u64)> {
+        if limit == 0 {
+            return Ok((0, 0));
+        }
+        let end = crate::pages::archived_end(&self.records)?;
+        let mut pruned = 0usize;
+        let mut saved = 0u64;
+        for record in self.records.iter_mut().take(end) {
+            if record["type"] != "tool_outcome" {
+                continue;
+            }
+            let Some(message) = record.get_mut("message") else {
+                continue;
+            };
+            let Some(text) = message.get("text").and_then(Value::as_str) else {
+                continue;
+            };
+            if text.len() <= limit {
+                continue;
+            }
+            let mut cut = limit;
+            while !text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            let stored = text.len();
+            let replacement = format!(
+                "{}\n\n[archived tool output pruned: {} of {} bytes stored]",
+                &text[..cut],
+                cut,
+                stored
+            );
+            message["text"] = Value::String(replacement);
+            pruned += 1;
+            saved += stored.saturating_sub(cut) as u64;
+        }
+        if pruned == 0 {
+            return Ok((0, 0));
+        }
+        self.rewrite()?;
+        Ok((pruned, saved))
+    }
+
+    /// Replace the journal atomically, keeping the same record chain.
+    fn rewrite(&mut self) -> io::Result<()> {
+        let mut bytes = Vec::new();
+        for (index, entry) in self.records.iter().enumerate() {
+            let record = Record {
+                version: 1,
+                id: index + 1,
+                parent: index.checked_sub(1).map(|previous| previous + 1),
+                entry: entry.clone(),
+            };
+            bytes.extend(serde_json::to_vec(&record).map_err(io::Error::other)?);
+            bytes.push(b'\n');
+        }
+        let temporary = self.path.with_extension("jsonl.prune");
+        let _ = std::fs::remove_file(&temporary);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = options.open(&temporary)?;
+        let written = file
+            .write_all(&bytes)
+            .and_then(|_| file.sync_all())
+            .and_then(|_| {
+                drop(file);
+                std::fs::rename(&temporary, &self.path)
+            });
+        if written.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        written
+    }
+
+    /// Remove the journal while the lock is still held, so a writer cannot
+    /// reopen the identity between the check and the removal.
+    pub fn delete(self) -> io::Result<()> {
+        let Self { file, path, .. } = self;
+        #[cfg(unix)]
+        {
+            let result = std::fs::remove_file(&path);
+            drop(file);
+            result
+        }
+        #[cfg(not(unix))]
+        {
+            drop(file);
+            std::fs::remove_file(&path)
+        }
+    }
+}
+
+#[cfg(test)]
+mod live_reader_tests {
+    use super::*;
+    use crate::state;
+    use serde_json::json;
+    use spore_agent::SessionStore;
+
+    #[test]
+    fn live_reader_reads_while_a_session_writer_is_open() {
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = root.path().join("state");
+        state::ensure_layout(&state_dir).unwrap();
+        let path = state::sessions_dir(&state_dir).join("live.jsonl");
+        let mut session = Session::create_new(&path).unwrap();
+        session
+            .append(json!({"type":"message","message":{"role":"user","text":"prompt"}}))
+            .unwrap();
+        session
+            .append(json!({"type":"tool_intent","id":"call","name":"read"}))
+            .unwrap();
+        session
+            .append(json!({"type":"tool_outcome","id":"call","message":{"role":"tool","text":"result"}}))
+            .unwrap();
+        let session_id = session.session.clone();
+
+        let records = read_live_records(&state_dir, &session_id).unwrap();
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0]["message"]["text"], "prompt");
+        assert_eq!(records[2]["message"]["text"], "result");
+
+        session
+            .append(json!({"type":"message","message":{"role":"user","text":"later"}}))
+            .unwrap();
+        let records = read_live_records(&state_dir, &session_id).unwrap();
+        assert_eq!(records.len(), 4);
+        assert_eq!(records[3]["message"]["text"], "later");
+
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(b"{\"version\":1,").unwrap();
+        file.sync_data().unwrap();
+        let records = read_live_records(&state_dir, &session_id).unwrap();
+        assert_eq!(records.len(), 4);
+    }
+
+    #[test]
+    fn detached_messages_keep_question_answer_order_and_skip_malformed() {
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = root.path().join("state");
+        state::ensure_layout(&state_dir).unwrap();
+        let path = state::sessions_dir(&state_dir).join("side.jsonl");
+        let mut session = Session::create_new(&path).unwrap();
+        session
+            .append(json!({"type":"btw_message","prompt":"first","reply":"answer one"}))
+            .unwrap();
+        session
+            .append(json!({"type":"btw_message","prompt":"malformed"}))
+            .unwrap();
+        session
+            .append(json!({"type":"btw_message","prompt":"second","reply":"answer two"}))
+            .unwrap();
+
+        let messages = session.detached_messages();
+        assert_eq!(
+            messages
+                .iter()
+                .map(|message| (message.role.as_str(), message.text.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("user", "first"),
+                ("assistant", "answer one"),
+                ("user", "second"),
+                ("assistant", "answer two"),
+            ]
+        );
+    }
+}

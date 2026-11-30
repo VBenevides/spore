@@ -1,0 +1,34 @@
+FILES
+    ~/.spore/config.yml
+        Seeded general configuration. A fresh file has no provider or model.
+
+    ~/.spore/settings.json
+        Private interface-only saved defaults. General saved settings live in
+        config.yml.
+
+    ~/.spore/sessions/
+        Durable session journals and per-session images. Legacy journals
+        directly below the state directory remain readable.
+
+    ~/.spore/shell/
+        Default stable HOME and TMPDIR for shell commands under backend none.
+        It is created owner-only and is not used by sandbox backends.
+
+    ~/.spore/auth/auth.json
+        Owner-only account and credential store. The auth/ directory is 0700
+        and the file is 0600.
+
+    ~/.spore/agent/
+        Optional SYSTEM.md, APPEND_SYSTEM.md, and AGENT.md prompt overrides.
+        Each must be an owner-only regular UTF-8 file of at most 16 KiB.
+
+    ~/.spore/skills/
+        Global native skills, discovered one level deep from SKILL.md or
+        <child>/SKILL.md.
+
+    ~/.spore/requests/
+        Generated /request documents, one owner-only Markdown file per call.
+
+    ~/.spore/system_prompt.md
+        Legacy supplemental system-prompt customization managed by prompt
+        set and prompt reset.

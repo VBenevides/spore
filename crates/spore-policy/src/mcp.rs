@@ -1,0 +1,791 @@
+use crate::{ExecutionError, ExecutionOutput, ExecutionProfile, McpAction, Operation};
+use serde_json::{Value, json};
+use std::{process::Stdio, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::{ChildStdin, ChildStdout, Command},
+};
+use tokio_util::sync::CancellationToken;
+
+const REQUEST_LIMIT: usize = 32_768;
+const TOOL_FRAME_LIMIT: usize = 65_536;
+const TOOL_RESPONSE_LIMIT: usize = 262_144;
+const LARGE_FRAME_LIMIT: usize = 524_288;
+const LARGE_RESPONSE_LIMIT: usize = 786_432;
+const MESSAGE_LIMIT: usize = 64;
+const TOOL_LIMIT: usize = 32;
+const RESOURCE_LIMIT: usize = 200;
+const RESOURCE_CONTENT_LIMIT: usize = 32;
+const PROMPT_LIMIT: usize = 200;
+const PROMPT_ARGUMENT_LIMIT: usize = 64;
+const PROMPT_MESSAGE_LIMIT: usize = 16;
+const RESOURCE_TEXT_LIMIT: usize = 262_144;
+const RESOURCE_VISIBLE_LIMIT: usize = 300_000;
+const PROMPT_MESSAGE_BYTES: usize = 32_768;
+const PROMPT_TEXT_LIMIT: usize = 65_536;
+const PROMPT_VISIBLE_LIMIT: usize = 80_000;
+const LIST_VISIBLE_LIMIT: usize = 262_144;
+const URI_LIMIT: usize = 2_048;
+const ARGUMENT_BYTES: usize = 16_000;
+const NAME_LIMIT: usize = 256;
+const DESCRIPTION_LIMIT: usize = 1_024;
+
+fn failed(message: impl Into<String>) -> ExecutionError {
+    ExecutionError::Failed(message.into())
+}
+
+fn denied(message: impl Into<String>) -> ExecutionError {
+    ExecutionError::Denied(message.into())
+}
+
+async fn send(input: &mut ChildStdin, value: Value) -> Result<(), ExecutionError> {
+    let mut bytes = serde_json::to_vec(&value).map_err(|error| failed(error.to_string()))?;
+    if bytes.len() > REQUEST_LIMIT {
+        return Err(failed("MCP request exceeds budget"));
+    }
+    bytes.push(b'\n');
+    input.write_all(&bytes).await?;
+    input.flush().await?;
+    Ok(())
+}
+
+struct Wire {
+    output: ChildStdout,
+    remaining: usize,
+    frame_limit: usize,
+    messages: usize,
+}
+
+impl Wire {
+    async fn response(&mut self, input: &mut ChildStdin, id: u64) -> Result<Value, ExecutionError> {
+        loop {
+            self.messages += 1;
+            if self.messages > MESSAGE_LIMIT {
+                return Err(failed("MCP message limit exceeded"));
+            }
+            let mut bytes = Vec::new();
+            loop {
+                if bytes.len() >= self.frame_limit || self.remaining == 0 {
+                    return Err(failed("MCP response budget exceeded"));
+                }
+                let byte = self.output.read_u8().await?;
+                self.remaining -= 1;
+                if byte == b'\n' {
+                    break;
+                }
+                bytes.push(byte);
+            }
+            let value: Value = serde_json::from_slice(&bytes)
+                .map_err(|error| failed(format!("invalid MCP JSON: {error}")))?;
+            if value["jsonrpc"] != "2.0" || !value.is_object() {
+                return Err(failed("invalid MCP envelope"));
+            }
+            if value.get("method").is_some() {
+                if let Some(request) = value.get("id") {
+                    send(input,json!({"jsonrpc":"2.0","id":request,"error":{"code":-32601,"message":"client capability is not supported"}})).await?;
+                } else if matches!(
+                    value["method"].as_str(),
+                    Some(
+                        "notifications/tools/list_changed"
+                            | "notifications/resources/list_changed"
+                            | "notifications/prompts/list_changed"
+                    )
+                ) {
+                    return Err(failed("MCP catalog changed during request"));
+                }
+                continue;
+            }
+            if value["id"] != id {
+                return Err(failed("unexpected MCP response identity"));
+            }
+            if value.get("error").is_some() {
+                return Err(failed("MCP server rejected request; no automatic replay"));
+            }
+            return value
+                .get("result")
+                .cloned()
+                .ok_or_else(|| failed("MCP response lacks result"));
+        }
+    }
+}
+
+fn limits(action: McpAction) -> (usize, usize, usize) {
+    match action {
+        McpAction::Tools | McpAction::Call => (TOOL_FRAME_LIMIT, TOOL_RESPONSE_LIMIT, 24_000),
+        McpAction::Resources | McpAction::Prompts => {
+            (LARGE_FRAME_LIMIT, LARGE_RESPONSE_LIMIT, LIST_VISIBLE_LIMIT)
+        }
+        McpAction::ReadResource => (
+            LARGE_FRAME_LIMIT,
+            LARGE_RESPONSE_LIMIT,
+            RESOURCE_VISIBLE_LIMIT,
+        ),
+        McpAction::GetPrompt => (LARGE_FRAME_LIMIT, TOOL_RESPONSE_LIMIT, PROMPT_VISIBLE_LIMIT),
+    }
+}
+
+/// Strip terminal control sequences and non-printing control characters.
+/// Newlines and tabs remain; carriage returns normalize to newlines.
+fn sanitize_text(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\u{1b}' => match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\u{7}' {
+                            break;
+                        }
+                        if next == '\u{1b}' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some('(') | Some(')') => {
+                    chars.next();
+                    chars.next();
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            },
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                output.push('\n');
+            }
+            '\n' | '\t' => output.push(ch),
+            ch if ch.is_control() => output.push('\u{FFFD}'),
+            ch => output.push(ch),
+        }
+    }
+    output
+}
+
+fn bounded_string(
+    value: &Value,
+    label: &str,
+    limit: usize,
+    required: bool,
+) -> Result<Option<String>, ExecutionError> {
+    match value {
+        Value::String(text) => {
+            if text.len() > limit || text.chars().any(char::is_control) {
+                return Err(failed(format!("invalid MCP {label}")));
+            }
+            Ok(Some(sanitize_text(text)))
+        }
+        Value::Null if !required => Ok(None),
+        _ if !required => Err(failed(format!("invalid MCP {label}"))),
+        _ => Err(failed(format!("invalid MCP {label}"))),
+    }
+}
+
+fn valid_uri(uri: &str) -> Result<(), ExecutionError> {
+    if uri.is_empty()
+        || uri.len() > URI_LIMIT
+        || uri.chars().any(char::is_control)
+        || uri.contains('#')
+    {
+        return Err(denied("invalid bounded MCP resource URI"));
+    }
+    let Some((scheme, rest)) = uri.split_once(':') else {
+        return Err(denied("MCP resource URI must be absolute"));
+    };
+    let mut scheme_chars = scheme.chars();
+    if !scheme_chars
+        .next()
+        .is_some_and(|ch| ch.is_ascii_alphabetic())
+        || !scheme_chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
+    {
+        return Err(denied("invalid MCP resource URI scheme"));
+    }
+    if let Some(rest) = rest.strip_prefix("//") {
+        let authority = rest.split(['/', '?']).next().unwrap_or_default();
+        if (authority.is_empty() && scheme != "file") || authority.contains('@') {
+            return Err(denied(
+                "MCP resource URI cannot contain credentials or an empty authority",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn valid_prompt(name: &str) -> Result<(), ExecutionError> {
+    if name.is_empty()
+        || name.trim() != name
+        || name.len() > 128
+        || name.chars().any(char::is_control)
+    {
+        return Err(denied(
+            "MCP prompt requires a trimmed name of 1-128 bytes without control characters",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_tool(name: &str) -> Result<(), ExecutionError> {
+    if name.is_empty()
+        || name.len() > 64
+        || name.contains("__")
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
+    {
+        return Err(denied("invalid MCP tool identity"));
+    }
+    Ok(())
+}
+
+fn validate_call_arguments(value: &Value) -> Result<(), ExecutionError> {
+    if !value.is_object()
+        || serde_json::to_vec(value)
+            .map_err(|error| failed(error.to_string()))?
+            .len()
+            > ARGUMENT_BYTES
+    {
+        return Err(denied("invalid MCP tool arguments"));
+    }
+    Ok(())
+}
+
+fn validate_prompt_arguments(value: &Value) -> Result<(), ExecutionError> {
+    let arguments = value
+        .as_object()
+        .ok_or_else(|| denied("MCP prompt arguments must be an object"))?;
+    if arguments.len() > PROMPT_ARGUMENT_LIMIT {
+        return Err(denied("MCP prompt argument limit exceeded"));
+    }
+    for (name, value) in arguments {
+        if name.is_empty()
+            || name.len() > 128
+            || name.chars().any(char::is_control)
+            || !value.is_string()
+        {
+            return Err(denied("invalid MCP prompt argument"));
+        }
+        if value.as_str().is_some_and(|text| text.len() > 4_096) {
+            return Err(denied("MCP prompt argument value exceeds budget"));
+        }
+    }
+    if serde_json::to_vec(value)
+        .map_err(|error| failed(error.to_string()))?
+        .len()
+        > ARGUMENT_BYTES
+    {
+        return Err(denied("MCP prompt arguments exceed budget"));
+    }
+    Ok(())
+}
+
+fn validate_tool_catalog(catalog: &Value) -> Result<&[Value], ExecutionError> {
+    if catalog
+        .get("nextCursor")
+        .is_some_and(|cursor| !cursor.is_null())
+    {
+        return Err(failed("paginated MCP catalogs are not supported"));
+    }
+    let tools = catalog["tools"]
+        .as_array()
+        .ok_or_else(|| failed("invalid MCP tool catalog"))?;
+    if tools.len() > TOOL_LIMIT {
+        return Err(failed("MCP catalog exceeds 32 tools"));
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for entry in tools {
+        let name = entry["name"]
+            .as_str()
+            .ok_or_else(|| failed("invalid MCP tool name"))?;
+        if name.is_empty()
+            || name.len() > 64
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
+            || !names.insert(name)
+            || entry["inputSchema"]["type"] != "object"
+        {
+            return Err(failed("invalid or duplicate MCP schema identity"));
+        }
+    }
+    Ok(tools)
+}
+
+fn resource_list(result: &Value) -> Result<Value, ExecutionError> {
+    if result
+        .get("nextCursor")
+        .is_some_and(|cursor| !cursor.is_null())
+    {
+        return Err(failed("paginated MCP resource catalogs are not supported"));
+    }
+    let resources = result["resources"]
+        .as_array()
+        .ok_or_else(|| failed("invalid MCP resource catalog"))?;
+    if resources.len() > RESOURCE_LIMIT {
+        return Err(failed("MCP resource catalog exceeds 200 entries"));
+    }
+    let mut output = Vec::with_capacity(resources.len());
+    for resource in resources {
+        let uri = resource["uri"]
+            .as_str()
+            .ok_or_else(|| failed("invalid MCP resource URI"))?;
+        valid_uri(uri).map_err(|_| failed("invalid MCP resource URI"))?;
+        let mut entry = json!({"uri": uri});
+        for (field, limit) in [
+            ("name", NAME_LIMIT),
+            ("description", DESCRIPTION_LIMIT),
+            ("mimeType", NAME_LIMIT),
+        ] {
+            if let Some(value) = resource.get(field)
+                && let Some(text) = bounded_string(value, field, limit, false)?
+            {
+                entry[field] = json!(text);
+            }
+        }
+        output.push(entry);
+    }
+    Ok(json!({"resources": output}))
+}
+
+fn base64_size(encoded: &str) -> usize {
+    let mut bytes = 0usize;
+    let mut padding = 0usize;
+    for byte in encoded.bytes().rev() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        if byte == b'=' && padding < 2 {
+            padding += 1;
+            continue;
+        }
+        break;
+    }
+    for byte in encoded.bytes() {
+        if !byte.is_ascii_whitespace() {
+            bytes += 1;
+        }
+    }
+    bytes.saturating_mul(3) / 4 - padding
+}
+
+fn resource_contents(result: &Value) -> Result<Value, ExecutionError> {
+    let contents = result["contents"]
+        .as_array()
+        .ok_or_else(|| failed("invalid MCP resource content"))?;
+    if contents.is_empty() || contents.len() > RESOURCE_CONTENT_LIMIT {
+        return Err(failed("invalid MCP resource content count"));
+    }
+    let mut total = 0usize;
+    let mut output = Vec::with_capacity(contents.len());
+    for content in contents {
+        let uri = content["uri"]
+            .as_str()
+            .ok_or_else(|| failed("invalid MCP resource content URI"))?;
+        valid_uri(uri).map_err(|_| failed("invalid MCP resource content URI"))?;
+        let mut entry = json!({"uri": uri});
+        if let Some(mime) = content.get("mimeType")
+            && let Some(mime) = bounded_string(mime, "resource mimeType", NAME_LIMIT, false)?
+        {
+            entry["mimeType"] = json!(mime);
+        }
+        match (content.get("text"), content.get("blob")) {
+            (Some(Value::String(text)), None) => {
+                if text.len() > RESOURCE_TEXT_LIMIT {
+                    return Err(failed("MCP resource text exceeds 256 KiB"));
+                }
+                total += text.len();
+                if total > RESOURCE_TEXT_LIMIT {
+                    return Err(failed("MCP resource text exceeds 256 KiB"));
+                }
+                entry["text"] = json!(sanitize_text(text));
+            }
+            (None, Some(Value::String(blob))) => {
+                entry["blob"] = json!(format!("<blob omitted: {} bytes>", base64_size(blob)));
+            }
+            (None, None) => return Err(failed("MCP resource content lacks text or blob")),
+            _ => return Err(failed("invalid MCP resource content payload")),
+        }
+        output.push(entry);
+    }
+    Ok(json!({"contents": output}))
+}
+
+fn prompt_list(result: &Value) -> Result<Value, ExecutionError> {
+    if result
+        .get("nextCursor")
+        .is_some_and(|cursor| !cursor.is_null())
+    {
+        return Err(failed("paginated MCP prompt catalogs are not supported"));
+    }
+    let prompts = result["prompts"]
+        .as_array()
+        .ok_or_else(|| failed("invalid MCP prompt catalog"))?;
+    if prompts.len() > PROMPT_LIMIT {
+        return Err(failed("MCP prompt catalog exceeds 200 entries"));
+    }
+    let mut output = Vec::with_capacity(prompts.len());
+    for prompt in prompts {
+        let name = prompt["name"]
+            .as_str()
+            .ok_or_else(|| failed("invalid MCP prompt name"))?;
+        valid_prompt(name).map_err(|_| failed("invalid MCP prompt name"))?;
+        let mut entry = json!({"name": name});
+        if let Some(description) = prompt.get("description")
+            && let Some(description) =
+                bounded_string(description, "prompt description", DESCRIPTION_LIMIT, false)?
+        {
+            entry["description"] = json!(description);
+        }
+        if let Some(arguments) = prompt.get("arguments") {
+            let arguments = arguments
+                .as_array()
+                .ok_or_else(|| failed("invalid MCP prompt arguments"))?;
+            if arguments.len() > PROMPT_ARGUMENT_LIMIT {
+                return Err(failed("MCP prompt argument limit exceeded"));
+            }
+            let mut bounded = Vec::with_capacity(arguments.len());
+            for argument in arguments {
+                let name = argument["name"]
+                    .as_str()
+                    .ok_or_else(|| failed("invalid MCP prompt argument name"))?;
+                if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
+                    return Err(failed("invalid MCP prompt argument name"));
+                }
+                let mut item = json!({"name": name});
+                if let Some(description) = argument.get("description")
+                    && let Some(description) = bounded_string(
+                        description,
+                        "prompt argument description",
+                        DESCRIPTION_LIMIT,
+                        false,
+                    )?
+                {
+                    item["description"] = json!(description);
+                }
+                if let Some(required) = argument.get("required") {
+                    let required = required
+                        .as_bool()
+                        .ok_or_else(|| failed("invalid MCP prompt argument flag"))?;
+                    item["required"] = json!(required);
+                }
+                bounded.push(item);
+            }
+            entry["arguments"] = Value::Array(bounded);
+        }
+        output.push(entry);
+    }
+    Ok(json!({"prompts": output}))
+}
+
+fn prompt_result(result: &Value) -> Result<Value, ExecutionError> {
+    let mut output = json!({});
+    if let Some(description) = result.get("description")
+        && let Some(description) =
+            bounded_string(description, "prompt description", DESCRIPTION_LIMIT, false)?
+    {
+        output["description"] = json!(description);
+    }
+    let messages = result["messages"]
+        .as_array()
+        .ok_or_else(|| failed("invalid MCP prompt messages"))?;
+    if messages.len() > PROMPT_MESSAGE_LIMIT {
+        return Err(failed("MCP prompt exceeds 16 messages"));
+    }
+    let mut total = 0usize;
+    let mut bounded = Vec::with_capacity(messages.len());
+    for message in messages {
+        let role = message["role"]
+            .as_str()
+            .ok_or_else(|| failed("invalid MCP prompt role"))?;
+        if !matches!(role, "user" | "assistant") {
+            return Err(failed("invalid MCP prompt role"));
+        }
+        let content = &message["content"];
+        if content["type"] != "text" {
+            return Err(failed("unsupported MCP prompt content type"));
+        }
+        let text = content["text"]
+            .as_str()
+            .ok_or_else(|| failed("invalid MCP prompt text"))?;
+        if text.len() > PROMPT_MESSAGE_BYTES {
+            return Err(failed("MCP prompt message exceeds 32 KiB"));
+        }
+        total += text.len();
+        if total > PROMPT_TEXT_LIMIT {
+            return Err(failed("MCP prompt text exceeds 64 KiB"));
+        }
+        bounded.push(json!({
+            "role": role,
+            "content": {"type": "text", "text": sanitize_text(text)}
+        }));
+    }
+    output["messages"] = Value::Array(bounded);
+    Ok(output)
+}
+
+fn validate_operation(
+    action: McpAction,
+    tool: Option<&str>,
+    uri: &str,
+    prompt: &str,
+    tool_arguments: &Value,
+) -> Result<McpAction, ExecutionError> {
+    let action = if action == McpAction::Tools && tool.is_some() {
+        McpAction::Call
+    } else {
+        action
+    };
+    match action {
+        McpAction::Tools => {
+            if tool.is_some()
+                || !uri.is_empty()
+                || !prompt.is_empty()
+                || tool_arguments != &json!({})
+            {
+                return Err(denied("MCP tools listing does not accept call fields"));
+            }
+        }
+        McpAction::Call => {
+            let tool = tool.ok_or_else(|| denied("MCP call requires a tool"))?;
+            validate_tool(tool)?;
+            if !uri.is_empty() || !prompt.is_empty() {
+                return Err(denied("MCP call does not accept uri or prompt"));
+            }
+            validate_call_arguments(tool_arguments)?;
+        }
+        McpAction::Resources | McpAction::Prompts => {
+            if tool.is_some()
+                || !uri.is_empty()
+                || !prompt.is_empty()
+                || tool_arguments != &json!({})
+            {
+                return Err(denied("MCP catalog listing does not accept call fields"));
+            }
+        }
+        McpAction::ReadResource => {
+            if tool.is_some() || !prompt.is_empty() || tool_arguments != &json!({}) {
+                return Err(denied("MCP resource read does not accept those fields"));
+            }
+            valid_uri(uri)?;
+        }
+        McpAction::GetPrompt => {
+            if tool.is_some() || !uri.is_empty() {
+                return Err(denied("MCP prompt get does not accept those fields"));
+            }
+            valid_prompt(prompt)?;
+            validate_prompt_arguments(tool_arguments)?;
+        }
+    }
+    Ok(action)
+}
+
+pub(crate) async fn run(
+    profile: &ExecutionProfile,
+    operation: Operation,
+    cancel: CancellationToken,
+    lifetime: CancellationToken,
+) -> Result<ExecutionOutput, ExecutionError> {
+    let Operation::Mcp {
+        program,
+        arguments,
+        tool,
+        tool_arguments,
+        expected_schema,
+        action,
+        uri,
+        prompt,
+    } = operation
+    else {
+        return Err(failed("invalid MCP operation"));
+    };
+    if !program.is_absolute()
+        || arguments.len() > 64
+        || arguments
+            .iter()
+            .any(|argument| argument.len() > 4096 || argument.contains('\0'))
+    {
+        return Err(ExecutionError::Denied(
+            "invalid approved MCP command or arguments".into(),
+        ));
+    }
+    let action = validate_operation(action, tool.as_deref(), &uri, &prompt, &tool_arguments)?;
+    if cancel.is_cancelled() || lifetime.is_cancelled() {
+        return Err(ExecutionError::Cancelled);
+    }
+    let (frame_limit, response_limit, visible_limit) = limits(action);
+    if tool.is_some() != expected_schema.is_some() && action == McpAction::Call {
+        return Err(denied("MCP call requires the current listed schema"));
+    }
+    let home = crate::process::private_directory_in(profile.scratch.as_deref(), "spore-mcp-")?;
+    let mut command = Command::new(program);
+    command
+        .args(arguments)
+        .current_dir(&profile.workspace)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", home.path())
+        .env("TMPDIR", home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command.spawn()?;
+    let group = crate::process::ProcessGroup(
+        child
+            .id()
+            .ok_or_else(|| failed("MCP process has no identity"))?,
+    );
+    let mut input = child
+        .stdin
+        .take()
+        .ok_or_else(|| failed("MCP stdin unavailable"))?;
+    let mut wire = Wire {
+        output: child
+            .stdout
+            .take()
+            .ok_or_else(|| failed("MCP stdout unavailable"))?,
+        remaining: response_limit,
+        frame_limit,
+        messages: 0,
+    };
+    let session = async {
+        send(&mut input,json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"spore","version":env!("CARGO_PKG_VERSION")}}})).await?;
+        let initialized = wire.response(&mut input, 1).await?;
+        if initialized["protocolVersion"] != "2025-03-26" {
+            return Err(failed("unsupported MCP version"));
+        }
+        let capability = match action {
+            McpAction::Tools | McpAction::Call => &initialized["capabilities"]["tools"],
+            McpAction::Resources | McpAction::ReadResource => {
+                &initialized["capabilities"]["resources"]
+            }
+            McpAction::Prompts | McpAction::GetPrompt => &initialized["capabilities"]["prompts"],
+        };
+        if !capability.is_object() {
+            return Err(failed("MCP server lacks the requested capability"));
+        }
+        send(
+            &mut input,
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        )
+        .await?;
+        let result = match action {
+            McpAction::Tools | McpAction::Call => {
+                send(
+                    &mut input,
+                    json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+                )
+                .await?;
+                let catalog = wire.response(&mut input, 2).await?;
+                let tools = validate_tool_catalog(&catalog)?;
+                if let Some(tool) = tool.as_deref() {
+                    let schema = tools
+                        .iter()
+                        .find(|entry| entry["name"] == tool)
+                        .ok_or_else(|| failed("unknown MCP tool"))?;
+                    if expected_schema.as_ref() != Some(schema) {
+                        return Err(failed("MCP schema changed; list again before calling"));
+                    }
+                    send(&mut input,json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":tool,"arguments":tool_arguments}})).await?;
+                    let result = wire.response(&mut input, 3).await?;
+                    let content = result["content"]
+                        .as_array()
+                        .ok_or_else(|| failed("invalid MCP result content"))?;
+                    if content
+                        .iter()
+                        .any(|item| item["type"] != "text" || !item["text"].is_string())
+                    {
+                        return Err(failed("unsupported MCP content type; no automatic replay"));
+                    }
+                    if result
+                        .get("isError")
+                        .is_some_and(|value| !value.is_boolean())
+                    {
+                        return Err(failed("invalid MCP isError flag"));
+                    }
+                    result
+                } else {
+                    catalog
+                }
+            }
+            McpAction::Resources => {
+                send(
+                    &mut input,
+                    json!({"jsonrpc":"2.0","id":2,"method":"resources/list","params":{}}),
+                )
+                .await?;
+                let result = wire.response(&mut input, 2).await?;
+                resource_list(&result)?
+            }
+            McpAction::ReadResource => {
+                send(
+                    &mut input,
+                    json!({"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":uri}}),
+                )
+                .await?;
+                let result = wire.response(&mut input, 2).await?;
+                resource_contents(&result)?
+            }
+            McpAction::Prompts => {
+                send(
+                    &mut input,
+                    json!({"jsonrpc":"2.0","id":2,"method":"prompts/list","params":{}}),
+                )
+                .await?;
+                let result = wire.response(&mut input, 2).await?;
+                prompt_list(&result)?
+            }
+            McpAction::GetPrompt => {
+                send(
+                    &mut input,
+                    json!({"jsonrpc":"2.0","id":2,"method":"prompts/get","params":{"name":prompt,"arguments":tool_arguments}}),
+                )
+                .await?;
+                let result = wire.response(&mut input, 2).await?;
+                prompt_result(&result)?
+            }
+        };
+        let text = serde_json::to_string(&result).map_err(|error| failed(error.to_string()))?;
+        if text.len() > visible_limit {
+            return Err(failed(
+                "MCP visible output exceeds budget; no automatic replay",
+            ));
+        }
+        Ok(ExecutionOutput {
+            stdout: text,
+            stderr: String::new(),
+            exit_code: if result["isError"] == true { 1 } else { 0 },
+            truncated: false,
+        })
+    };
+    let result = tokio::select! {
+        biased;
+        _=cancel.cancelled()=>Err(ExecutionError::Cancelled),
+        _=lifetime.cancelled()=>Err(ExecutionError::Cancelled),
+        result=tokio::time::timeout(Duration::from_secs(3),session)=>result.unwrap_or_else(|_|Err(failed("MCP deadline exceeded; effects may be uncertain and will not be replayed"))),
+    };
+    drop(input);
+    if tokio::time::timeout(Duration::from_millis(100), child.wait())
+        .await
+        .is_err()
+    {
+        let _ = child.start_kill();
+    }
+    drop(group);
+    let _ = child.wait().await;
+    result
+}

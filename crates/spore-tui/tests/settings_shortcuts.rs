@@ -1,0 +1,160 @@
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use spore_tui::{
+    ClientState,
+    commands::{Interaction, Mode},
+    settings::{Effect, Window},
+};
+#[test]
+fn shortcuts_open_the_same_window_groups_and_keep_configuration_drafts() {
+    let mut state = ClientState::default();
+    let mut ui = Interaction::default();
+    let action = ui.submit("/model", &mut state).unwrap().unwrap();
+    assert!(matches!(
+        action.command,
+        spore_protocol::Command::ListModels
+    ));
+    assert_eq!(ui.settings.as_ref().unwrap().group, 1);
+    ui.settings
+        .as_mut()
+        .unwrap()
+        .drafts
+        .insert("model".into(), "startup".into());
+    ui.mode = Mode::Chat;
+    ui.submit("/login", &mut state).unwrap();
+    assert_eq!(ui.settings.as_ref().unwrap().group, 1);
+    assert_eq!(ui.settings.as_ref().unwrap().drafts["model"], "startup");
+    ui.cancel();
+    assert!(ui.settings.is_some());
+    ui.track("refresh".into(), spore_tui::commands::Pending::Settings);
+    ui.receive(
+        &serde_json::json!({"id":"refresh","result":{"revision":2,"entries":[]}}),
+        &mut state,
+    );
+    assert_eq!(
+        ui.settings.as_ref().unwrap().drafts["model"],
+        "startup",
+        "reads after immediate actions must preserve drafts"
+    );
+    let mut window = Window::default();
+    window.open_group(1);
+    assert!(matches!(
+        window.key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE)),
+        Effect::Models
+    ));
+    assert!(matches!(
+        window.key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE)),
+        Effect::Login
+    ));
+}
+
+#[test]
+fn model_shortcuts_are_tab_scoped_and_letters_search_elsewhere() {
+    let mut window = Window {
+        group: 2,
+        ..Default::default()
+    };
+    assert!(matches!(
+        window.key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE)),
+        Effect::None
+    ));
+    assert_eq!(window.search.as_deref(), Some("m"));
+    window.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(window.search.is_none());
+}
+
+#[test]
+fn save_default_and_details_are_direct_keys_without_an_actions_row() {
+    let mut window = Window::default();
+    assert!(matches!(
+        window.key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE)),
+        Effect::None
+    ));
+    assert!(window.details);
+    assert!(matches!(
+        window.key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE)),
+        Effect::None
+    ));
+    assert!(
+        matches!(
+            window.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)),
+            Effect::None
+        ),
+        "empty drafts make Save a no-op"
+    );
+}
+
+#[test]
+fn a_stale_revision_reloads_and_saves_again_once() {
+    use spore_protocol::Command;
+
+    let mut state = ClientState::default();
+    let mut ui = Interaction::default();
+    ui.submit("/model", &mut state).unwrap();
+    ui.track("load".into(), spore_tui::commands::Pending::Settings);
+    ui.receive(
+        &serde_json::json!({"id":"load","result":{"revision":3,"entries":[]}}),
+        &mut state,
+    );
+    let window = ui.settings.as_mut().unwrap();
+    window.drafts.insert("adhd".into(), serde_json::json!(true));
+    window.saving = true;
+
+    ui.track("save".into(), spore_tui::commands::Pending::Settings);
+    ui.receive(
+        &serde_json::json!({
+            "id":"save",
+            "error":{"code":-32000,"message":"settings changed; reload before applying"}
+        }),
+        &mut state,
+    );
+    assert!(
+        ui.settings
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("Reloading and saving again"),
+        "the window says it recovers instead of asking for a restart"
+    );
+
+    let reload = ui
+        .settings_retry_request()
+        .expect("a stale save requests a fresh snapshot");
+    assert!(matches!(reload.command, Command::GetSettings));
+
+    ui.track("reload".into(), spore_tui::commands::Pending::Settings);
+    ui.receive(
+        &serde_json::json!({"id":"reload","result":{"revision":4,"entries":[]}}),
+        &mut state,
+    );
+    assert_eq!(
+        ui.settings.as_ref().unwrap().drafts["adhd"],
+        serde_json::json!(true),
+        "the refresh keeps the drafts that failed to save"
+    );
+
+    let retry = ui
+        .settings_retry_request()
+        .expect("the retry sends the drafts again");
+    match retry.command {
+        Command::ApplySettings(update) => {
+            assert_eq!(update.revision, 4, "the retry uses the fresh revision");
+            assert_eq!(update.changes["adhd"], serde_json::json!(true));
+        }
+        other => panic!("expected a settings save, got {other:?}"),
+    }
+
+    ui.track("again".into(), spore_tui::commands::Pending::Settings);
+    ui.receive(
+        &serde_json::json!({
+            "id":"again",
+            "error":{"code":-32000,"message":"settings changed; reload before applying"}
+        }),
+        &mut state,
+    );
+    assert_eq!(
+        ui.settings.as_ref().unwrap().message,
+        "settings changed; reload before applying",
+        "a second rejection reports itself instead of retrying again"
+    );
+    assert!(ui.settings_retry_request().is_none());
+}

@@ -1,0 +1,1234 @@
+use crate::{
+    application::{
+        AppError, Application, SESSION_LIST_PREFIX_BYTES, catalog, complete_lines, context_manager,
+        is_message, provider, read_session_prefix, session_candidates, session_header,
+        session_record,
+    },
+    config::Config,
+};
+use serde_json::{Value, json};
+use spore_agent::SessionStore;
+use spore_models::{
+    ModelError,
+    auth::{AccountKind as StoredAccountKind, Credential, HealthState, resolve_key},
+    http::Kind,
+    oauth::{Callback, DeviceAuthorization, DeviceFlow, DevicePoll, LoopbackCallback, OAuthFlow},
+    quota::QuotaClient,
+};
+use spore_protocol::{
+    AccountKind, AccountQuota, AccountStatus, AccountSummary, QuotaWindow, UsageAccount,
+};
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
+
+/// Restore the selected route from this journal, never from another session.
+pub(super) fn session_config(config: &Config, records: &[Value]) -> Result<Config, AppError> {
+    let mut next = config.clone();
+    if next.script.is_some() {
+        return Ok(next);
+    }
+    next.provider = None;
+    next.model = None;
+    next.pinned_model = None;
+    next.reasoning_effort = None;
+    next.default_model_override = true;
+    for record in records {
+        match record["type"].as_str() {
+            Some("model") => {
+                next.provider = serde_json::from_value(record["provider"].clone())
+                    .map_err(|_| AppError::Config("invalid session provider".into()))?;
+                next.model = serde_json::from_value(record["model"].clone())
+                    .map_err(|_| AppError::Config("invalid session model".into()))?;
+                next.reasoning_effort = serde_json::from_value(record["thinking"].clone())
+                    .map_err(|_| AppError::Config("invalid session thinking level".into()))?;
+                next.pinned_model = if record["pinned"].as_bool().unwrap_or(true) {
+                    next.provider
+                        .zip(next.model.as_ref())
+                        .map(|(provider, model)| crate::roles::RoleRoute {
+                            provider,
+                            model: model.clone(),
+                        })
+                } else {
+                    None
+                };
+                next.default_model_override = next.provider.is_none();
+            }
+            Some("thinking") => {
+                next.reasoning_effort = serde_json::from_value(record["effort"].clone())
+                    .map_err(|_| AppError::Config("invalid session thinking level".into()))?;
+            }
+            _ => {}
+        }
+    }
+    if next.provider != config.provider {
+        next.endpoint = None;
+    }
+    if let Some(model) = &next.model {
+        validate_model(model)?;
+    }
+    Ok(next)
+}
+
+const DEVICE_REQUEST_TIMEOUT: Duration = Duration::from_secs(35);
+
+fn route_kind(provider: &str) -> Option<Kind> {
+    match provider {
+        "codex" => Some(Kind::Codex),
+        "claude" => Some(Kind::Claude),
+        "opencode-go" => Some(Kind::OpenCodeGo),
+        "openai-api" => Some(Kind::OpenAi),
+        "anthropic-api" => Some(Kind::Anthropic),
+        "opencode" => Some(Kind::OpenCode),
+        _ => None,
+    }
+}
+
+fn protocol_quota(quota: spore_models::quota::AccountQuota) -> AccountQuota {
+    let window = |window: spore_models::quota::QuotaWindow| QuotaWindow {
+        remaining_percent: window.remaining_percent,
+        resets_at: window.resets_at,
+    };
+    AccountQuota {
+        five_hour: quota.five_hour.map(window),
+        weekly: quota.weekly.map(window),
+        monthly: quota.monthly.map(window),
+    }
+}
+
+pub(super) struct PendingDevice {
+    flow: DeviceFlow,
+    authorization: DeviceAuthorization,
+}
+pub(super) struct PendingLogin {
+    kind: Kind,
+    flow: Option<OAuthFlow>,
+    callback: Option<LoopbackCallback>,
+    device: Option<PendingDevice>,
+    started: Instant,
+}
+
+fn billing_label(kind: Kind, state_dir: &std::path::Path) -> &'static str {
+    if kind == Kind::OpenCodeGo
+        && crate::state::credential_store(state_dir)
+            .active(kind.credential_id(), spore_models::auth::now())
+            .ok()
+            .flatten()
+            .is_some_and(|account| matches!(account.credential, Credential::OAuth { .. }))
+    {
+        return "Go subscription (OAuth)";
+    }
+    kind.billing_label()
+}
+/// One `/model` row before it becomes protocol JSON. Static catalog metadata is
+/// authoritative; discovery and custom rows carry only what is known.
+struct ModelRow {
+    provider: &'static str,
+    id: String,
+    name: String,
+    context_tokens: Option<usize>,
+    output_tokens: Option<usize>,
+    reasoning_efforts: Vec<String>,
+    known: bool,
+    project: bool,
+    billing: String,
+}
+
+impl ModelRow {
+    fn from_catalog(
+        kind: Kind,
+        model: &spore_models::catalog::CatalogModel,
+        billing: String,
+    ) -> Self {
+        Self {
+            provider: route_name(kind),
+            id: model.id.clone(),
+            name: model.name.clone(),
+            context_tokens: Some(model.context_tokens),
+            output_tokens: Some(model.output_tokens),
+            reasoning_efforts: spore_models::catalog::reasoning_levels(model)
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            known: true,
+            project: false,
+            billing,
+        }
+    }
+
+    fn from_discovery(
+        kind: Kind,
+        model: &spore_models::discovery::RemoteModel,
+        billing: String,
+    ) -> Self {
+        Self {
+            provider: route_name(kind),
+            id: model.id.clone(),
+            name: humanize_model_id(&model.id),
+            context_tokens: model.context_tokens,
+            output_tokens: model.output_tokens,
+            reasoning_efforts: model.reasoning_efforts.clone().unwrap_or_default(),
+            known: true,
+            project: false,
+            billing,
+        }
+    }
+
+    fn custom(kind: Kind, model: String, billing: String) -> Self {
+        Self {
+            provider: route_name(kind),
+            id: model.clone(),
+            name: model,
+            context_tokens: None,
+            output_tokens: None,
+            reasoning_efforts: Vec::new(),
+            known: false,
+            project: true,
+            billing,
+        }
+    }
+
+    fn current(kind: Kind, id: &str, billing: String) -> Self {
+        if let Some(model) = spore_models::catalog::find(kind, id) {
+            return Self::from_catalog(kind, model, billing);
+        }
+        Self {
+            provider: route_name(kind),
+            id: id.into(),
+            name: id.into(),
+            context_tokens: None,
+            output_tokens: None,
+            reasoning_efforts: Vec::new(),
+            known: false,
+            project: false,
+            billing,
+        }
+    }
+
+    fn label(&self) -> String {
+        let reasoning = if !self.known {
+            "unknown".to_owned()
+        } else if self.reasoning_efforts.is_empty() {
+            "none".to_owned()
+        } else {
+            self.reasoning_efforts.join(",")
+        };
+        let project = if self.project { " · project" } else { "" };
+        format!(
+            "{} · {} ({}) · ctx {} / out {} · reasoning: {reasoning}{project} · {}",
+            self.provider,
+            self.name,
+            self.id,
+            token_label(self.context_tokens),
+            token_label(self.output_tokens),
+            self.billing
+        )
+    }
+
+    fn json(&self, current: bool) -> Value {
+        json!({
+            "provider": self.provider,
+            "id": self.id,
+            "name": self.name,
+            "context_tokens": self.context_tokens,
+            "output_tokens": self.output_tokens,
+            "reasoning_efforts": self.reasoning_efforts,
+            "label": self.label(),
+            "current": current,
+        })
+    }
+}
+
+fn token_label(tokens: Option<usize>) -> String {
+    tokens.map_or_else(|| "?".into(), format_token_count)
+}
+
+fn format_token_count(tokens: usize) -> String {
+    if tokens >= 1_000_000 {
+        let value = format!("{:.2}", tokens as f64 / 1_000_000.0);
+        format!("{}M", value.trim_end_matches('0').trim_end_matches('.'))
+    } else if tokens >= 1_000 {
+        format!("{}k", tokens / 1_000)
+    } else {
+        tokens.to_string()
+    }
+}
+
+fn humanize_model_id(id: &str) -> String {
+    const ACRONYMS: [&str; 6] = ["ai", "api", "glm", "gpt", "llm", "mcp"];
+    id.split(['-', '_', '.'])
+        .filter(|token| !token.is_empty())
+        .map(|token| {
+            if ACRONYMS
+                .iter()
+                .any(|acronym| token.eq_ignore_ascii_case(acronym))
+            {
+                token.to_ascii_uppercase()
+            } else {
+                let mut chars = token.chars();
+                chars.next().map_or_else(String::new, |first| {
+                    first.to_uppercase().collect::<String>() + chars.as_str()
+                })
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn contains_model(rows: &[ModelRow], provider: &str, id: &str) -> bool {
+    rows.iter()
+        .any(|row| row.provider == provider && row.id == id)
+}
+
+pub(super) fn route(name: &str) -> Result<Kind, AppError> {
+    match name {
+        "codex" => Ok(Kind::Codex),
+        "claude" => Ok(Kind::Claude),
+        "openai" | "open_ai" => Ok(Kind::OpenAi),
+        "anthropic" => Ok(Kind::Anthropic),
+        "opencode" => Ok(Kind::OpenCode),
+        "opencode-go" | "opencode_go" => Ok(Kind::OpenCodeGo),
+        _ => Err(AppError::Config(
+            "unknown provider; use codex, claude, openai, anthropic, opencode, or opencode-go"
+                .into(),
+        )),
+    }
+}
+pub(super) fn route_name(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Codex => "codex",
+        Kind::Claude => "claude",
+        Kind::OpenAi => "openai",
+        Kind::Anthropic => "anthropic",
+        Kind::OpenCode => "opencode",
+        Kind::OpenCodeGo => "opencode-go",
+    }
+}
+pub(super) fn validate_model(model: &str) -> Result<(), AppError> {
+    if model.is_empty()
+        || model.len() > 256
+        || model.chars().any(char::is_whitespace)
+        || model.chars().any(char::is_control)
+    {
+        return Err(AppError::Config("invalid model identifier".into()));
+    }
+    Ok(())
+}
+impl Application {
+    pub fn list_models(&self) -> Result<Vec<Value>, AppError> {
+        Self::list_models_at(&self.config, &self.model.id)
+    }
+
+    /// List models from a read-only configuration while a turn owns the application.
+    pub fn list_models_at(config: &Config, current_model: &str) -> Result<Vec<Value>, AppError> {
+        if config.script.is_some() {
+            return Ok(vec![json!({
+                "provider": "scripted",
+                "id": current_model,
+                "name": "Scripted",
+                "context_tokens": null,
+                "output_tokens": null,
+                "reasoning_efforts": [],
+                "label": "Scripted · offline fixture",
+                "current": true,
+            })]);
+        }
+        let mut models = Vec::new();
+        for kind in [
+            Kind::Codex,
+            Kind::Claude,
+            Kind::OpenAi,
+            Kind::Anthropic,
+            Kind::OpenCode,
+            Kind::OpenCodeGo,
+        ] {
+            let billing = billing_label(kind, &config.state_dir).to_owned();
+            for model in spore_models::catalog::models()
+                .iter()
+                .filter(|model| model.provider == kind)
+            {
+                models.push(ModelRow::from_catalog(kind, model, billing.clone()));
+            }
+        }
+        for (kind, model) in catalog::read_workspace(&config.workspace)? {
+            if !contains_model(&models, route_name(kind), &model) {
+                let billing = billing_label(kind, &config.state_dir).to_owned();
+                models.push(ModelRow::custom(kind, model, billing));
+            }
+        }
+        for (kind, model) in catalog::read_legacy(&config.state_dir)? {
+            if !contains_model(&models, route_name(kind), &model) {
+                let billing = billing_label(kind, &config.state_dir).to_owned();
+                models.push(ModelRow::custom(kind, model, billing));
+            }
+        }
+        // Live discovery fills identities the bundled catalog does not know.
+        // A configured OpenCode Go account still has a selectable default even
+        // when discovery fails and the route publishes no other entry.
+        let mut go_discovered = false;
+        let mut go_fallback = false;
+        for kind in [
+            Kind::OpenAi,
+            Kind::Anthropic,
+            Kind::OpenCode,
+            Kind::OpenCodeGo,
+        ] {
+            let environment = std::env::var(kind.api_key_variable()).ok();
+            if !crate::model_discovery::configured(kind, &config.state_dir, environment.as_deref())
+            {
+                continue;
+            }
+            let billing = billing_label(kind, &config.state_dir).to_owned();
+            match crate::model_discovery::list_blocking(
+                kind,
+                &config.state_dir,
+                environment,
+                config.endpoint.as_deref(),
+            ) {
+                Ok(report) if !report.models.is_empty() => {
+                    for model in report.models {
+                        if kind == Kind::OpenCodeGo {
+                            go_discovered = true;
+                        }
+                        if !contains_model(&models, route_name(kind), &model.id) {
+                            models.push(ModelRow::from_discovery(kind, &model, billing.clone()));
+                        }
+                    }
+                }
+                _ if kind == Kind::OpenCodeGo => go_fallback = true,
+                _ => {}
+            }
+        }
+        if go_fallback
+            && !go_discovered
+            && !models
+                .iter()
+                .any(|model| model.provider == route_name(Kind::OpenCodeGo))
+        {
+            let mut defaults = config.clone();
+            defaults.provider = Some(Kind::OpenCodeGo);
+            defaults.model = None;
+            let id = defaults.model_id().to_owned();
+            let billing = billing_label(Kind::OpenCodeGo, &config.state_dir).to_owned();
+            models.push(ModelRow::current(Kind::OpenCodeGo, &id, billing));
+        }
+        if let Some(kind) = config.selected_provider()
+            && !contains_model(&models, route_name(kind), current_model)
+        {
+            let billing = billing_label(kind, &config.state_dir).to_owned();
+            models.push(ModelRow::current(kind, current_model, billing));
+        }
+        let current_provider = config.selected_provider().map(route_name);
+        let mut values = models
+            .iter()
+            .map(|model| {
+                model.json(current_provider == Some(model.provider) && model.id == current_model)
+            })
+            .collect::<Vec<_>>();
+        // `configured`: at least one stored account or an environment API key.
+        let credentials = crate::state::credential_store(&config.state_dir);
+        let mut configured = std::collections::BTreeMap::new();
+        for kind in [
+            Kind::Codex,
+            Kind::Claude,
+            Kind::OpenAi,
+            Kind::Anthropic,
+            Kind::OpenCode,
+            Kind::OpenCodeGo,
+        ] {
+            let stored = credentials
+                .accounts(kind.credential_id())
+                .map(|accounts| !accounts.is_empty())
+                .unwrap_or(false);
+            let from_env =
+                std::env::var(kind.api_key_variable()).is_ok_and(|value| !value.trim().is_empty());
+            configured.insert(route_name(kind), stored || from_env);
+        }
+        for (value, model) in values.iter_mut().zip(models.iter()) {
+            value["configured"] = json!(configured.get(model.provider).copied().unwrap_or(false));
+        }
+        if let Some(index) = values.iter().position(|model| model["current"] == true) {
+            let current = values.remove(index);
+            values.insert(0, current);
+        }
+        Ok(values)
+    }
+    /// Sanitized account list. It never exposes credential material.
+    pub fn list_accounts(&self, provider: Option<&str>) -> Result<Vec<AccountSummary>, AppError> {
+        Self::list_accounts_at(&self.config.state_dir, provider)
+    }
+
+    /// Read account metadata without borrowing the active application.
+    pub fn list_accounts_at(
+        state_dir: &std::path::Path,
+        provider: Option<&str>,
+    ) -> Result<Vec<AccountSummary>, AppError> {
+        let store = crate::state::credential_store(state_dir);
+        let groups = match provider {
+            Some(provider) => {
+                let summaries = store.summaries(provider)?;
+                if summaries.is_empty() {
+                    std::collections::BTreeMap::new()
+                } else {
+                    std::collections::BTreeMap::from([(provider.to_owned(), summaries)])
+                }
+            }
+            None => store.summaries_all()?,
+        };
+        let now = spore_models::auth::now();
+        let mut accounts = Vec::new();
+        for (provider, summaries) in groups {
+            let active = store.active(&provider, now)?.map(|account| account.id);
+            accounts.extend(summaries.into_iter().map(|summary| AccountSummary {
+                provider: provider.clone(),
+                active: active.as_deref() == Some(summary.id.as_str()),
+                account_id: summary.id,
+                label: summary.label,
+                kind: match summary.kind {
+                    StoredAccountKind::OAuth => AccountKind::OAuth,
+                    StoredAccountKind::ApiKey => AccountKind::ApiKey,
+                },
+                status: match summary.state {
+                    HealthState::Ok => AccountStatus::Ok,
+                    HealthState::Quota => AccountStatus::Quota,
+                    HealthState::Error => AccountStatus::Error,
+                },
+                remaining_percent: summary.remaining_percent,
+                cooldown_until: summary.cooldown_until,
+                expires_at: summary.expires_at,
+                last_used_at: (summary.last_used_at > 0).then_some(summary.last_used_at),
+            }));
+        }
+        Ok(accounts)
+    }
+    /// Refresh an expired subscription credential before a monitoring read.
+    /// A model call refreshes on use, so the dashboard must do the same or
+    /// every read fails and the row shows no quota windows. A failed refresh
+    /// keeps the stored credential.
+    async fn refreshed_credential(
+        store: &spore_models::auth::CredentialStore,
+        kind: Kind,
+        account: &str,
+        credential: Credential,
+        cancel: CancellationToken,
+    ) -> Credential {
+        let expired = matches!(
+            &credential,
+            Credential::OAuth { expires_at, .. } if *expires_at <= spore_models::auth::now()
+        );
+        if !expired {
+            return credential;
+        }
+        match crate::model_discovery::refresh_account(store, kind, account, cancel).await {
+            Ok(refreshed) => refreshed,
+            Err(_) => credential,
+        }
+    }
+    /// All-account dashboard rows with quota windows and local interaction
+    /// history. Quota fetching is bounded and failures degrade to empty
+    /// windows; local history is read from the bounded state file.
+    pub async fn account_usage(&self) -> Result<Vec<UsageAccount>, AppError> {
+        Self::account_usage_at(&self.config.state_dir).await
+    }
+
+    /// Fetch monitoring data without borrowing the application owned by a turn.
+    pub async fn account_usage_at(
+        state_dir: &std::path::Path,
+    ) -> Result<Vec<UsageAccount>, AppError> {
+        let store = crate::state::credential_store(state_dir);
+        let groups = store.summaries_all()?;
+        let now = spore_models::auth::now();
+        let history = crate::usage_history::UsageHistory::new(state_dir);
+        let local = history.summaries(now);
+        let mut quotas = std::collections::BTreeMap::<(String, String), AccountQuota>::new();
+        let mut jobs = Vec::new();
+        for provider in groups.keys() {
+            let Some(kind) = route_kind(provider) else {
+                continue;
+            };
+            for account in store.accounts(provider)? {
+                jobs.push((
+                    provider.clone(),
+                    kind,
+                    account.id.clone(),
+                    account.credential.clone(),
+                ));
+            }
+        }
+        if !jobs.is_empty() {
+            let client = QuotaClient::new();
+            let cancel = CancellationToken::new();
+            let mut set = tokio::task::JoinSet::new();
+            for (provider, kind, account, credential) in jobs {
+                let client = client.clone();
+                let cancel = cancel.clone();
+                let labeled = store.accounts(&provider)?.iter().any(|stored| {
+                    stored.id == account && (stored.label.is_some() || credential.email().is_some())
+                });
+                let store = store.clone();
+                set.spawn(async move {
+                    // An expired token returns no quota, and the account row then
+                    // looks unsupported. Refresh it the way a model call would.
+                    let credential = Self::refreshed_credential(
+                        &store,
+                        kind,
+                        &account,
+                        credential,
+                        cancel.clone(),
+                    )
+                    .await;
+                    if !labeled
+                        && let Some(email) = client
+                            .profile_email(kind, &credential, cancel.clone())
+                            .await
+                    {
+                        let _ = store.label_if_empty(&provider, &account, &email);
+                    }
+                    let quota = client.fetch(kind, &credential, cancel).await;
+                    (provider, account, quota)
+                });
+            }
+            let deadline = tokio::time::sleep(Duration::from_secs(7));
+            tokio::pin!(deadline);
+            loop {
+                tokio::select! {
+                    joined = set.join_next() => {
+                        let Some(Ok((provider, account, Ok(quota)))) = joined else {
+                            if joined.is_none() {
+                                break;
+                            }
+                            continue;
+                        };
+                        quotas.insert((provider, account), protocol_quota(quota));
+                    }
+                    _ = &mut deadline => {
+                        cancel.cancel();
+                        set.abort_all();
+                        break;
+                    }
+                }
+            }
+        }
+        let mut accounts = Vec::new();
+        for (provider, summaries) in groups {
+            let active = store.active(&provider, now)?.map(|account| account.id);
+            for summary in summaries {
+                let local_usage = local
+                    .get(&(provider.clone(), Some(summary.id.clone())))
+                    .copied()
+                    .unwrap_or_default();
+                let quota = quotas
+                    .get(&(provider.clone(), summary.id.clone()))
+                    .copied()
+                    .unwrap_or_default();
+                // A provider-reported exhausted window is a quota state even
+                // when no 429 has been observed in this client yet.
+                let stored_status = match summary.state {
+                    HealthState::Ok => AccountStatus::Ok,
+                    HealthState::Quota => AccountStatus::Quota,
+                    HealthState::Error => AccountStatus::Error,
+                };
+                // Feed fresh provider quota back to account selection so a nearly
+                // exhausted account yields to another account of the same provider.
+                if let Some(remaining) = [quota.five_hour, quota.weekly, quota.monthly]
+                    .into_iter()
+                    .flatten()
+                    .map(|window| window.remaining_percent)
+                    .min()
+                {
+                    // An exhausted window blocks the route until its reset, so
+                    // the route with quota is used without a failing request.
+                    let reset_at = [quota.five_hour, quota.weekly, quota.monthly]
+                        .into_iter()
+                        .flatten()
+                        .filter(|window| window.remaining_percent == 0)
+                        .map(|window| window.resets_at)
+                        .filter(|resets_at| *resets_at > now)
+                        .max()
+                        .unwrap_or(0);
+                    let _ =
+                        store.record_remaining(&provider, &summary.id, remaining, reset_at, now);
+                }
+                if let Some(window) = quota.five_hour {
+                    let _ = store.record_five_hour(
+                        &provider,
+                        &summary.id,
+                        window.remaining_percent,
+                        now,
+                    );
+                }
+                let status = if stored_status == AccountStatus::Ok
+                    && [quota.five_hour, quota.weekly, quota.monthly]
+                        .into_iter()
+                        .flatten()
+                        .any(|window| window.remaining_percent == 0)
+                {
+                    AccountStatus::Quota
+                } else {
+                    stored_status
+                };
+                accounts.push(UsageAccount {
+                    provider: provider.clone(),
+                    active: active.as_deref() == Some(summary.id.as_str()),
+                    account_id: summary.id,
+                    label: summary.label,
+                    kind: match summary.kind {
+                        StoredAccountKind::OAuth => AccountKind::OAuth,
+                        StoredAccountKind::ApiKey => AccountKind::ApiKey,
+                    },
+                    status,
+                    cooldown_until: summary.cooldown_until,
+                    expires_at: summary.expires_at,
+                    last_used_at: (summary.last_used_at > 0).then_some(summary.last_used_at),
+                    quota,
+                    local: local_usage,
+                });
+            }
+        }
+        Ok(accounts)
+    }
+    /// Select one stored account as the active credential for its provider.
+    pub fn select_account(&self, provider: &str, account_id: &str) -> Result<(), AppError> {
+        let store = crate::state::credential_store(&self.config.state_dir);
+        store.select(provider, Some(account_id))?;
+        Ok(())
+    }
+    /// Remove exactly one account. Unknown identities fail closed.
+    pub fn remove_account(&self, provider: &str, account_id: &str) -> Result<(), AppError> {
+        let store = crate::state::credential_store(&self.config.state_dir);
+        if !store.remove_account(provider, account_id)? {
+            return Err(AppError::Config("account does not exist".into()));
+        }
+        Ok(())
+    }
+    pub fn add_model(&mut self, name: &str, model: &str) -> Result<Vec<Value>, AppError> {
+        if self.config.script.is_some() {
+            return Err(AppError::Config(
+                "Scripted sessions cannot add live models.".into(),
+            ));
+        }
+        validate_model(model)?;
+        let kind = route(name)?;
+        // Validate the legacy merge source before writing, so a corrupt old
+        // catalog cannot turn a successful workspace write into a late error.
+        catalog::read_legacy(&self.config.state_dir)?;
+        catalog::add(&self.config.workspace, kind, model)?;
+        self.list_models()
+    }
+    /// Levels accepted by the same provider contract used to send requests.
+    pub fn reasoning_levels(&self) -> Vec<spore_models::ReasoningEffort> {
+        if self.config.script.is_some() {
+            return Vec::new();
+        }
+        let Some((kind, model)) = self.active_route() else {
+            return Vec::new();
+        };
+        if matches!(kind, Kind::OpenCode | Kind::OpenCodeGo)
+            && let Some(plan) =
+                crate::model_discovery::reasoning_plan(&kind, &self.config.state_dir, &model)
+        {
+            return plan.supported;
+        }
+        // Transport style does not change the catalog's supported effort ladder.
+        spore_models::catalog::find(kind, &model)
+            .and_then(|model| spore_models::ReasoningPlan::from_catalog(kind, model, false))
+            .map_or_else(Vec::new, |plan| plan.supported)
+    }
+
+    /// The route the next request uses. An unselected provider takes its route
+    /// from the launch defaults, so the thinking ladder must read that route.
+    fn active_route(&self) -> Option<(Kind, String)> {
+        if let Some(kind) = self.config.provider {
+            return Some((kind, self.config.model_id().to_owned()));
+        }
+        let defaults = self
+            .config
+            .default_models
+            .as_ref()
+            .or(self.config.launch_default_models.as_ref())?;
+        let route = defaults.primary.as_ref()?;
+        Some((route.provider, route.model.clone()))
+    }
+
+    pub fn set_thinking(&mut self, effort: Option<String>) -> Result<(), AppError> {
+        if let Some(pool) = &self.delegation {
+            pool.ensure_idle()?;
+        }
+        if self.config.script.is_some() {
+            return Err(AppError::Config(
+                "scripted sessions cannot change thinking levels".into(),
+            ));
+        }
+        let effort = effort
+            .map(|value| serde_json::from_value(json!(value)))
+            .transpose()
+            .map_err(|error| AppError::Config(format!("invalid thinking level: {error}")))?;
+        if let Some(effort) = effort
+            && !self.reasoning_levels().contains(&effort)
+        {
+            return Err(AppError::Config(
+                "thinking level is unsupported for this model".into(),
+            ));
+        }
+        let mut config = self.config.clone();
+        config.reasoning_effort = effort;
+        if let Some(kind) = config.provider {
+            let model = config.model_id().to_owned();
+            if let Some(route) = config
+                .default_models
+                .as_mut()
+                .and_then(|defaults| defaults.route_mut(kind, &model))
+            {
+                route.thinking = effort;
+            }
+        }
+        if config.default_models.is_none()
+            && let Some(defaults) = config.launch_default_models.as_mut()
+        {
+            for route in [&mut defaults.primary, &mut defaults.secondary]
+                .into_iter()
+                .flatten()
+            {
+                route.thinking = effort;
+            }
+        }
+        // Build and validate before changing any live state.
+        let (provider, fallback_used, fallback_routes) = provider(&config)?;
+        let context = context_manager(provider.clone(), &config);
+        self.session
+            .append(json!({"type":"thinking","effort":effort}))?;
+        self.model = provider.model();
+        if let Some(pool) = &self.delegation {
+            pool.set_provider(provider.clone());
+        }
+        self.agent.set_provider(provider, context.clone());
+        self.context = context;
+        self.config = config;
+        self.fallback_used = fallback_used;
+        self.fallback_routes = fallback_routes;
+        Ok(())
+    }
+
+    pub fn select_model(&mut self, name: &str, model: &str) -> Result<(), AppError> {
+        self.select_model_with_thinking(name, model, self.config.reasoning_effort, true)
+    }
+
+    pub(super) fn select_default_route(
+        &mut self,
+        route: &crate::default_models::DefaultModel,
+    ) -> Result<(), AppError> {
+        self.select_model_with_thinking(
+            route_name(route.provider),
+            &route.model,
+            route.thinking,
+            false,
+        )
+    }
+
+    /// Apply a pinned-model change from settings to this session.
+    /// The journal record keeps the current route and drops the pin, so a
+    /// resume does not restore the route that settings just cleared.
+    pub fn set_session_pin(
+        &mut self,
+        pinned: Option<crate::roles::RoleRoute>,
+    ) -> Result<(), AppError> {
+        if self.config.pinned_model == pinned {
+            return Ok(());
+        }
+        self.config.pinned_model = pinned;
+        self.session.append(json!({
+            "type": "model",
+            "provider": self.config.provider,
+            "model": self.config.model_id(),
+            "thinking": self.config.reasoning_effort,
+            "pinned": self.config.pinned_model.is_some(),
+        }))?;
+        Ok(())
+    }
+
+    fn select_model_with_thinking(
+        &mut self,
+        name: &str,
+        model: &str,
+        thinking: Option<spore_models::ReasoningEffort>,
+        pin_session: bool,
+    ) -> Result<(), AppError> {
+        if let Some(pool) = &self.delegation {
+            pool.ensure_idle()?;
+        }
+        if self.config.script.is_some() {
+            return if name == "scripted" && model == self.model.id {
+                Ok(())
+            } else {
+                Err(AppError::Config(
+                    "scripted sessions cannot select live providers".into(),
+                ))
+            };
+        }
+        validate_model(model)?;
+        let mut config = self.config.clone();
+        let kind = route(name)?;
+        if Some(kind) != config.provider {
+            config.endpoint = None;
+        }
+        config.provider = Some(kind);
+        config.model = Some(model.into());
+        if pin_session {
+            config.pinned_model = Some(crate::roles::RoleRoute {
+                provider: kind,
+                model: model.into(),
+            });
+        }
+        config.reasoning_effort = thinking;
+        let (provider, fallback_used, fallback_routes) = provider(&config)?;
+        let context = context_manager(provider.clone(), &config);
+        self.session
+            .append(json!({"type":"model","provider":kind,"model":model,"thinking":thinking,"pinned":config.pinned_model.is_some()}))?;
+        self.model = provider.model();
+        if let Some(pool) = &self.delegation {
+            pool.set_provider(provider.clone());
+        }
+        self.agent.set_provider(provider, context.clone());
+        self.context = context;
+        self.config = config;
+        self.fallback_used = fallback_used;
+        self.fallback_routes = fallback_routes;
+        Ok(())
+    }
+    /// Read only bounded session prefixes, without taking their writer locks.
+    /// Invalid, unreadable, non-private, and symlinked files are skipped so one
+    /// bad journal never hides the rest of the current workspace.
+    pub fn list_sessions(&self) -> Result<Vec<Value>, AppError> {
+        let workspace = self.config.workspace.display().to_string();
+        let mut sessions = Vec::new();
+        for candidate in session_candidates(&self.config.state_dir) {
+            let Ok(bytes) = read_session_prefix(&candidate.path, SESSION_LIST_PREFIX_BYTES) else {
+                continue;
+            };
+            let Some(header) = session_header(&bytes) else {
+                continue;
+            };
+            if header["entry"]["workspace"] != json!(self.config.workspace) {
+                continue;
+            }
+            let records: Vec<Value> = complete_lines(&bytes)
+                .skip(1)
+                .filter_map(session_record)
+                .collect();
+            let preview = records
+                .iter()
+                .find_map(|record| {
+                    let message = if record["entry"]["type"] == "message" {
+                        &record["entry"]["message"]
+                    } else {
+                        &record["message"]
+                    };
+                    (message["role"] == "user").then(|| {
+                        message["text"]
+                            .as_str()
+                            .unwrap_or("")
+                            .chars()
+                            .take(80)
+                            .collect::<String>()
+                    })
+                })
+                .unwrap_or_default();
+            let messages = records.iter().filter(|record| is_message(record)).count();
+            if messages == 0 {
+                // Nothing to resume: an empty session never appears in the list.
+                continue;
+            }
+            let label = if preview.is_empty() {
+                candidate.id.clone()
+            } else {
+                preview.clone()
+            };
+            sessions.push(json!({
+                "id": candidate.id,
+                "workspace": workspace,
+                "path": candidate.path.display().to_string(),
+                "label": label,
+                "preview": preview,
+                "modified": candidate.modified_seconds(),
+                "messages": messages,
+                "current": candidate.id == self.session_id,
+            }));
+        }
+        sessions.truncate(128);
+        Ok(sessions)
+    }
+    pub async fn begin_login(&mut self, name: &str) -> Result<Value, AppError> {
+        let kind = route(name)?;
+        if kind.supports_device_login() {
+            return self
+                .begin_device_login(kind, DeviceFlow::opencode_go()?)
+                .await;
+        }
+        let flow = if kind.subscription() {
+            Some(OAuthFlow::begin(kind)?)
+        } else {
+            None
+        };
+        // Release any previous listener before binding the fixed provider callback port.
+        self.cancel_login().await;
+        let (callback, notice) = match flow.as_ref().map(OAuthFlow::listen).transpose() {
+            Ok(callback) => (callback.flatten(), None),
+            Err(_) => (
+                None,
+                Some("Local callback unavailable. Manual paste is still available."),
+            ),
+        };
+        let challenge = json!({"provider":route_name(kind), "method":if flow.is_some() {"oauth"} else {"api_key"}, "url":flow.as_ref().map(|f| f.authorization_url()), "automatic":callback.is_some(), "notice":notice});
+        self.login = Some(PendingLogin {
+            kind,
+            flow,
+            callback,
+            device: None,
+            started: Instant::now(),
+        });
+        Ok(challenge)
+    }
+    /// Testable and host-injectable OpenCode Go device login start.
+    pub async fn begin_login_with_device(
+        &mut self,
+        name: &str,
+        flow: DeviceFlow,
+    ) -> Result<Value, AppError> {
+        let kind = route(name)?;
+        if !kind.supports_device_login() {
+            return Err(AppError::Config(
+                "only opencode-go supports device login".into(),
+            ));
+        }
+        self.begin_device_login(kind, flow).await
+    }
+    async fn begin_device_login(
+        &mut self,
+        kind: Kind,
+        flow: DeviceFlow,
+    ) -> Result<Value, AppError> {
+        self.cancel_login().await;
+        let authorization =
+            tokio::time::timeout(DEVICE_REQUEST_TIMEOUT, flow.start(CancellationToken::new()))
+                .await
+                .map_err(|_| {
+                    AppError::Config("device login start timed out; run /login again".into())
+                })??;
+        let challenge = json!({
+            "provider": route_name(kind),
+            "method": "device",
+            "url": authorization.verification_uri_complete(),
+            "verification_url": authorization.verification_uri_complete(),
+            "user_code": authorization.user_code(),
+            "interval": authorization.interval().as_secs(),
+            "expires_in": authorization.expires_in().as_secs(),
+            "automatic": false,
+            "notice": "Open the URL in a browser, enter the code, and approve access. This login finishes automatically."
+        });
+        self.login = Some(PendingLogin {
+            kind,
+            flow: None,
+            callback: None,
+            device: Some(PendingDevice {
+                flow,
+                authorization,
+            }),
+            started: Instant::now(),
+        });
+        Ok(challenge)
+    }
+    /// Poll one device token response. Pending and slow-down results retain the
+    /// pending login; terminal results consume it.
+    pub async fn poll_login_device(
+        &mut self,
+        cancel: CancellationToken,
+    ) -> Result<Value, AppError> {
+        if cancel.is_cancelled() {
+            return Err(ModelError::Cancelled.into());
+        }
+        let mut pending = self
+            .login
+            .take()
+            .ok_or_else(|| AppError::Config("no pending login; run /login again".into()))?;
+        let Some(mut device) = pending.device.take() else {
+            self.login = Some(pending);
+            return Err(AppError::Config(
+                "login is not a pending device login".into(),
+            ));
+        };
+        if pending.started.elapsed() > device.authorization.expires_in() {
+            return Err(AppError::Config(
+                "device code expired; run /login again".into(),
+            ));
+        }
+        let result = tokio::time::timeout(
+            DEVICE_REQUEST_TIMEOUT,
+            device.flow.poll(&mut device.authorization, cancel.clone()),
+        )
+        .await
+        .map_err(|_| AppError::Config("device login poll timed out".into()))?;
+        let provider = route_name(pending.kind);
+        let kind = pending.kind;
+        match result? {
+            DevicePoll::Pending | DevicePoll::SlowDown => {
+                let interval = device.authorization.interval();
+                pending.device = Some(device);
+                self.login = Some(pending);
+                Ok(json!({
+                    "provider": provider,
+                    "method": "device",
+                    "status": "pending",
+                    "interval": interval.as_secs(),
+                }))
+            }
+            DevicePoll::Authorized(credential) => self.save_oauth_login(kind, credential),
+            DevicePoll::Expired => Err(AppError::Config(
+                "device code expired; run /login again".into(),
+            )),
+            DevicePoll::Denied => Err(AppError::Config("device authorization was denied".into())),
+        }
+    }
+    /// Drive the whole device flow. The server runs this in a background task
+    /// after returning the challenge, so pending and slow-down responses never
+    /// hold the command loop.
+    pub async fn complete_login_device(
+        &mut self,
+        cancel: CancellationToken,
+    ) -> Result<Value, AppError> {
+        loop {
+            if cancel.is_cancelled() {
+                self.login = None;
+                return Err(ModelError::Cancelled.into());
+            }
+            let value = self.poll_login_device(cancel.clone()).await?;
+            if value["status"] == "success" {
+                return Ok(value);
+            }
+            let delay = value["interval"]
+                .as_u64()
+                .map(Duration::from_secs)
+                .unwrap_or(Duration::from_secs(5))
+                .max(Duration::from_secs(1));
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    self.login = None;
+                    return Err(ModelError::Cancelled.into());
+                }
+                _ = tokio::time::sleep(delay) => {}
+            }
+        }
+    }
+    fn save_oauth_login(&self, kind: Kind, credential: Credential) -> Result<Value, AppError> {
+        let store = crate::state::credential_store(&self.config.state_dir);
+        let provider = kind.credential_id();
+        let account = store.upsert_account(provider, credential)?;
+        // Keep any existing API-key account and use this OAuth account from now on.
+        store.select(provider, Some(&account.id))?;
+        let _ = crate::model_discovery::invalidate(&self.config.state_dir, kind);
+        Ok(json!({
+            "provider": route_name(kind),
+            "method": "device",
+            "status": "success",
+            "account": account.id,
+            "message": "Signed in to the OpenCode Go subscription. Existing API keys were preserved. Use /model to select opencode-go."
+        }))
+    }
+    pub async fn cancel_login(&mut self) {
+        if let Some(login) = self.login.take()
+            && let Some(callback) = login.callback
+        {
+            callback.close().await;
+        }
+    }
+    pub async fn wait_login_callback(&mut self) -> Result<Callback, AppError> {
+        let Some(login) = self.login.as_mut() else {
+            return std::future::pending().await;
+        };
+        let Some(callback) = login.callback.as_mut() else {
+            return std::future::pending().await;
+        };
+        match callback.receive().await {
+            Some(callback) => Ok(callback),
+            None => {
+                login.callback = None;
+                Err(AppError::Config(
+                    "Automatic callback stopped. Paste the redirect URL or restart /login.".into(),
+                ))
+            }
+        }
+    }
+    pub async fn finish_callback(
+        &mut self,
+        mut callback: Callback,
+        cancel: CancellationToken,
+    ) -> Result<Value, AppError> {
+        let input = std::mem::replace(&mut callback.input, Err(ModelError::Cancelled));
+        let result = match input {
+            Ok(input) => self.finish_login(input.expose(), cancel).await,
+            Err(error) => {
+                self.cancel_login().await;
+                Err(error.into())
+            }
+        };
+        callback.reply(result.is_ok()).await;
+        result
+    }
+    pub async fn finish_login(
+        &mut self,
+        input: &str,
+        cancel: CancellationToken,
+    ) -> Result<Value, AppError> {
+        if self
+            .login
+            .as_ref()
+            .is_some_and(|login| login.device.is_some())
+        {
+            return Err(AppError::Config(
+                "OpenCode Go device login completes automatically; wait or cancel".into(),
+            ));
+        }
+        let pending = self
+            .login
+            .take()
+            .ok_or_else(|| AppError::Config("no pending login; run /login again".into()))?;
+        if cancel.is_cancelled() {
+            return Err(ModelError::Cancelled.into());
+        }
+        if pending.started.elapsed() > Duration::from_secs(600) {
+            return Err(AppError::Config("login expired; run /login again".into()));
+        }
+        if input.len() > 16384 || input.contains('\0') {
+            return Err(AppError::Config("invalid login input".into()));
+        }
+        let credential = match pending.flow {
+            Some(flow) => tokio::time::timeout(
+                Duration::from_secs(60),
+                flow.exchange(input, cancel.clone()),
+            )
+            .await
+            .map_err(|_| AppError::Config("login request timed out; run /login again".into()))??,
+            None => Credential::ApiKey {
+                key: resolve_key(Some(input.trim()), None, None)?,
+            },
+        };
+        if cancel.is_cancelled() {
+            return Err(ModelError::Cancelled.into());
+        }
+        let store = crate::state::credential_store(&self.config.state_dir);
+        let account = store.upsert_account(pending.kind.credential_id(), credential.clone())?;
+        if let Some(email) = QuotaClient::new()
+            .profile_email(pending.kind, &credential, cancel.clone())
+            .await
+        {
+            let _ = store.label_if_empty(pending.kind.credential_id(), &account.id, &email);
+        }
+        let _ = crate::model_discovery::invalidate(&self.config.state_dir, pending.kind);
+        let message = if pending.kind.subscription() {
+            "Signed in. Use /model to select this subscription route."
+        } else if pending.kind == Kind::OpenCodeGo {
+            "Go API key saved. Launch environment keys take precedence. Use /model to select opencode-go. This route never falls back to Zen."
+        } else {
+            "API key saved. Launch environment keys take precedence. Use /model to select the API route (API billing)."
+        };
+        Ok(json!({"provider":route_name(pending.kind),"message":message,"account":account.id}))
+    }
+}

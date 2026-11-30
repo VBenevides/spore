@@ -1,0 +1,280 @@
+use serde_json::json;
+use spore_protocol::{AccountKind, AccountStatus, AccountSummary, Command, Event, EventKind};
+use spore_tui::{
+    ClientState,
+    commands::{
+        Action, COMMANDS, CommandKind, Interaction, Mode, Pending, PickerKind, command_spec,
+    },
+};
+
+fn summary(
+    provider: &str,
+    id: &str,
+    label: Option<&str>,
+    kind: AccountKind,
+    active: bool,
+    status: AccountStatus,
+) -> AccountSummary {
+    AccountSummary {
+        provider: provider.into(),
+        account_id: id.into(),
+        label: label.map(Into::into),
+        kind,
+        active,
+        status,
+        remaining_percent: None,
+        cooldown_until: 0,
+        expires_at: None,
+        last_used_at: None,
+    }
+}
+
+fn accounts() -> Vec<AccountSummary> {
+    let mut work = summary(
+        "claude",
+        "account-claude-work",
+        Some("Work"),
+        AccountKind::OAuth,
+        true,
+        AccountStatus::Quota,
+    );
+    work.remaining_percent = Some(80);
+    vec![
+        summary(
+            "codex",
+            "account-codex-secret",
+            Some("Main"),
+            AccountKind::OAuth,
+            false,
+            AccountStatus::Ok,
+        ),
+        summary(
+            "claude",
+            "account-claude-personal",
+            Some("Personal"),
+            AccountKind::OAuth,
+            false,
+            AccountStatus::Ok,
+        ),
+        work,
+    ]
+}
+
+fn labels(ui: &Interaction) -> Vec<&str> {
+    match &ui.mode {
+        Mode::Picker(picker) => picker
+            .items
+            .iter()
+            .map(|choice| choice.label.as_str())
+            .collect(),
+        _ => panic!("expected a picker"),
+    }
+}
+
+fn open_accounts(ui: &mut Interaction, state: &mut ClientState) {
+    let action = Action {
+        command: Command::ListAccounts { provider: None },
+        pending: Pending::Accounts,
+    };
+    ui.track("accounts".into(), action.pending);
+    ui.receive(
+        &json!({"id":"accounts","result":{"accounts":accounts()}}),
+        state,
+    );
+}
+
+#[test]
+fn accounts_is_advertised_and_opens_auth_providers_in_settings() {
+    assert!(COMMANDS.contains(&"/accounts"));
+    assert_eq!(
+        command_spec("/accounts").unwrap().kind,
+        CommandKind::Accounts
+    );
+    let mut ui = Interaction::default();
+    let mut state = ClientState::default();
+    let action = ui.submit("/accounts", &mut state).unwrap().unwrap();
+    assert!(matches!(action.command, Command::GetSettings));
+    assert!(ui.settings.is_some());
+}
+
+#[test]
+fn accounts_state_event_populates_sorted_rows_with_an_active_marker() {
+    let mut state = ClientState::default();
+    let mut ui = Interaction::default();
+    let action = Action {
+        command: Command::ListAccounts { provider: None },
+        pending: Pending::Accounts,
+    };
+    ui.track("accounts-event".into(), action.pending);
+    state
+        .apply(Event {
+            sequence: 1,
+            turn_id: None,
+            kind: EventKind::AccountsState {
+                accounts: accounts(),
+            },
+        })
+        .unwrap();
+    assert_eq!(state.accounts.len(), 3);
+    let refreshed = state.accounts.clone();
+    ui.accounts_changed(&refreshed, &mut state);
+    let rows = labels(&ui);
+    assert_eq!(
+        rows,
+        [
+            "✓ claude · Work · OAuth · quota · 80% left · last used never",
+            "  claude · Personal · OAuth · ok · last used never",
+            "  codex · Main · OAuth · ok · last used never",
+        ]
+    );
+    assert!(matches!(
+        &ui.mode,
+        Mode::Picker(picker) if picker.kind == PickerKind::Accounts
+    ));
+}
+
+#[test]
+fn accounts_rows_keep_labels_but_never_expose_account_ids_or_tokens() {
+    let mut state = ClientState::default();
+    let mut ui = Interaction::default();
+    let mut metadata = accounts();
+    metadata[1].label = None;
+    let action = Action {
+        command: Command::ListAccounts { provider: None },
+        pending: Pending::Accounts,
+    };
+    ui.track("accounts-secret".into(), action.pending);
+    ui.receive(
+        &json!({"id":"accounts-secret","result":{"accounts":metadata}}),
+        &mut state,
+    );
+    let rows = labels(&ui).join("\n");
+    assert!(rows.contains("Work"));
+    assert!(!rows.contains("account-claude-work"));
+    assert!(!rows.contains("account-codex-secret"));
+    assert!(!rows.contains("access_token"));
+    assert!(!rows.contains("refresh_token"));
+    assert!(!rows.contains("api_key"));
+    assert!(rows.contains("account …rsonal"), "short safe fallback");
+}
+
+#[test]
+fn enter_selects_the_focused_account_and_closes_the_manager() {
+    let mut state = ClientState::default();
+    let mut ui = Interaction::default();
+    open_accounts(&mut ui, &mut state);
+    ui.move_selection(1);
+    let action = ui.choose().unwrap();
+    assert!(matches!(
+        action.command,
+        Command::SelectAccount { provider, account_id }
+            if provider == "claude" && account_id == "account-claude-personal"
+    ));
+    assert!(matches!(ui.mode, Mode::Chat));
+    ui.track("select".into(), action.pending);
+    ui.receive(
+        &json!({"id":"select","result":{"accounts":accounts(),"selected":{"provider":"claude","account_id":"account-claude-personal"}}}),
+        &mut state,
+    );
+    assert!(matches!(ui.mode, Mode::Chat));
+    assert!(
+        state
+            .command_note
+            .as_deref()
+            .is_some_and(|note| note.contains("Active account switched: claude · Personal")),
+        "{:?}",
+        state.command_note
+    );
+    assert!(state.notes.is_empty());
+}
+
+#[test]
+fn x_logs_out_the_selected_account_and_keeps_the_manager_open() {
+    let mut state = ClientState::default();
+    let mut ui = Interaction::default();
+    open_accounts(&mut ui, &mut state);
+    ui.move_selection(1);
+    let action = ui.logout_selected().unwrap();
+    assert!(matches!(
+        action.command,
+        Command::LogoutAccount { provider, account_id }
+            if provider == "claude" && account_id == "account-claude-personal"
+    ));
+    ui.track("logout".into(), action.pending);
+    assert!(matches!(
+        &ui.mode,
+        Mode::Picker(picker) if picker.kind == PickerKind::Accounts
+    ));
+    ui.receive(
+        &json!({"id":"logout","result":{"accounts":accounts()}}),
+        &mut state,
+    );
+    assert!(
+        state
+            .command_note
+            .as_deref()
+            .is_some_and(|note| note.contains("Logged out: claude · Personal")),
+        "{:?}",
+        state.command_note
+    );
+    assert!(matches!(
+        &ui.mode,
+        Mode::Picker(picker) if picker.kind == PickerKind::Accounts
+    ));
+}
+
+#[test]
+fn account_refresh_retains_the_selected_identity() {
+    let mut state = ClientState::default();
+    let mut ui = Interaction::default();
+    open_accounts(&mut ui, &mut state);
+    ui.move_selection(1);
+    let mut refreshed = accounts();
+    refreshed[1].status = AccountStatus::Error;
+    ui.accounts_changed(&refreshed, &mut state);
+    match &ui.mode {
+        Mode::Picker(picker) => assert_eq!(picker.selected, 1, "{:?}", labels(&ui)),
+        _ => panic!("expected account picker"),
+    }
+    assert!(labels(&ui)[1].contains("Personal · OAuth · error"));
+}
+
+#[test]
+fn empty_account_state_keeps_chat_and_notes_the_reason() {
+    let mut state = ClientState::default();
+    let mut ui = Interaction::default();
+    let action = Action {
+        command: Command::ListAccounts { provider: None },
+        pending: Pending::Accounts,
+    };
+    ui.track("empty".into(), action.pending);
+    ui.receive(&json!({"id":"empty","result":{"accounts":[]}}), &mut state);
+    assert!(matches!(ui.mode, Mode::Chat));
+    assert_eq!(
+        state.notes.back().map(String::as_str),
+        Some("No accounts available.")
+    );
+}
+
+#[test]
+fn account_errors_are_noted_and_keep_an_open_manager() {
+    let mut state = ClientState::default();
+    let mut ui = Interaction::default();
+    open_accounts(&mut ui, &mut state);
+    ui.move_selection(1);
+    let action = ui.logout_selected().unwrap();
+    ui.track("logout-error".into(), action.pending);
+    state.accounts = accounts();
+    ui.receive(
+        &json!({"id":"logout-error","error":{"message":"account is in use"}}),
+        &mut state,
+    );
+    assert!(matches!(
+        &ui.mode,
+        Mode::Picker(picker) if picker.kind == PickerKind::Accounts && picker.selected == 1
+    ));
+    assert_eq!(
+        state.notes.back().map(String::as_str),
+        Some("account is in use")
+    );
+}

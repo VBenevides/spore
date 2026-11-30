@@ -1,0 +1,1931 @@
+//! Deterministic command and file-tool guard.
+//!
+//! The guard deliberately favors refusal over inference: only commands that
+//! match an explicit allow rule, contain no opaque shell constructs, and touch
+//! only permitted paths are allowed.
+
+use crate::approval_policy::{self, Mode as ApprovalPolicyMode};
+use globset::{GlobBuilder, GlobMatcher};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    ffi::OsString,
+    path::{Component, Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+};
+use tree_sitter::{Node, Parser};
+
+const MAX_RULES: usize = 128;
+const MAX_PATTERN_LEN: usize = 256;
+const MAX_SHELL_DEPTH: usize = 16;
+
+const DEFAULT_BASH_ALLOW: &[&str] = &[
+    "pwd",
+    "git status*",
+    "git diff*",
+    "git log*",
+    "git show*",
+    "git stash list*",
+    "git stash show*",
+    "git stash pop*",
+    "git stash apply*",
+    "git rev-parse*",
+    "git branch --show-current",
+    "ls*",
+    "cat*",
+    "head*",
+    "tail*",
+    "wc*",
+    "rg*",
+    "grep*",
+    "sed -n*",
+    "echo*",
+    "printf*",
+    "test*",
+    "true",
+    "false",
+    "date*",
+    "whoami",
+    "uname*",
+    "which*",
+    "command -v*",
+    "cargo test*",
+    "cargo check*",
+    "cargo build*",
+    "cargo clippy*",
+    "cargo fmt*",
+    "pytest*",
+    "python -m pytest*",
+    "go test*",
+];
+
+const DEFAULT_BASH_DENY: &[&str] = &[
+    "rm -rf /",
+    "rm -rf /*",
+    "rm -rf ~",
+    "rm -rf $HOME",
+    "rm -rf .",
+    "rm -rf ..",
+    "rm -fr /",
+    "sudo*",
+    "su*",
+    "doas*",
+    "pkexec*",
+    "chroot*",
+    "setpriv*",
+    "runuser*",
+    "mkfs*",
+    "fdisk*",
+    "parted*",
+    "dd *of=/dev/*",
+    "shutdown*",
+    "reboot*",
+    "poweroff*",
+    "halt*",
+    "init 0",
+    "init 6",
+    "chmod 777 /*",
+    "chown * /*",
+    "*curl*|*sh*",
+    "*curl*|*bash*",
+    "*wget*|*sh*",
+    "*wget*|*bash*",
+    "git push --force*",
+    "git push -f*",
+    "find *-exec*",
+    "find *-delete*",
+    "find *-ok*",
+];
+
+const DEFAULT_PROTECTED_PATHS: &[&str] = &[
+    ".git/**",
+    ".env",
+    ".env.*",
+    "**/.env",
+    "**/.env.*",
+    "**/.ssh/**",
+    "**/.aws/**",
+    "**/*.pem",
+    "**/id_rsa*",
+    "**/.npmrc",
+    "**/.cargo/credentials*",
+    "**/.config/gcloud/**",
+];
+
+/// Policy action for one category of access.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuardAction {
+    Allow,
+    Ask,
+    Deny,
+}
+
+/// Risk attached to an [`GuardDecision::Ask`] result.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Risk {
+    #[default]
+    Low,
+    Medium,
+    High,
+}
+
+/// Structured explanation for a decision that requires confirmation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuardAsk {
+    pub risk: Risk,
+    pub reasons: Vec<String>,
+    pub operations: Vec<String>,
+    pub matched_rule: Option<String>,
+}
+
+/// Result of a guard check.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GuardDecision {
+    Allow,
+    Ask(GuardAsk),
+    Deny(String),
+}
+
+/// Configuration for the deterministic guard.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GuardPolicy {
+    pub workspace: PathBuf,
+    pub read_only_roots: Vec<PathBuf>,
+    pub outside_read: GuardAction,
+    pub outside_write: GuardAction,
+    pub outside_shell: GuardAction,
+    pub bash_default: GuardAction,
+    pub bash_allow: Vec<String>,
+    pub bash_deny: Vec<String>,
+    pub protected_read: GuardAction,
+    pub protected_write: GuardAction,
+    pub protected_paths: Vec<String>,
+}
+
+impl Default for GuardPolicy {
+    fn default() -> Self {
+        Self {
+            workspace: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            read_only_roots: Vec::new(),
+            outside_read: GuardAction::Ask,
+            outside_write: GuardAction::Deny,
+            outside_shell: GuardAction::Ask,
+            bash_default: GuardAction::Ask,
+            bash_allow: strings(DEFAULT_BASH_ALLOW),
+            bash_deny: strings(DEFAULT_BASH_DENY),
+            protected_read: GuardAction::Ask,
+            protected_write: GuardAction::Deny,
+            protected_paths: strings(DEFAULT_PROTECTED_PATHS),
+        }
+    }
+}
+
+fn strings(values: &[&str]) -> Vec<String> {
+    values.iter().map(|value| (*value).to_owned()).collect()
+}
+
+#[derive(Clone, Debug)]
+struct CompiledRule {
+    pattern: String,
+    matcher: GlobMatcher,
+    directory_matcher: Option<GlobMatcher>,
+}
+
+impl CompiledRule {
+    fn is_match(&self, value: &str) -> bool {
+        self.matcher.is_match(value)
+            || self
+                .directory_matcher
+                .as_ref()
+                .is_some_and(|matcher| matcher.is_match(value))
+    }
+}
+
+/// Compiled guard. Construction validates the policy and builds matchers.
+pub struct Guard {
+    policy: GuardPolicy,
+    deny: Vec<CompiledRule>,
+    protected: Vec<CompiledRule>,
+    approval_policy: Arc<AtomicU8>,
+}
+
+impl Guard {
+    /// Validate the policy and compile its command and path matchers.
+    pub fn new(mut policy: GuardPolicy) -> Result<Self, String> {
+        let workspace = absolute_path(&policy.workspace);
+        let (workspace, _) = canonicalize_best(&workspace);
+        policy.workspace = workspace.clone();
+        policy.read_only_roots = policy
+            .read_only_roots
+            .iter()
+            .map(|root| {
+                let root = if root.is_absolute() {
+                    root.clone()
+                } else {
+                    workspace.join(root)
+                };
+                let (root, _) = canonicalize_best(&absolute_path(&root));
+                root
+            })
+            .collect();
+
+        let _ = compile_rules("bash_allow", &policy.bash_allow, false)?;
+        let deny = compile_rules("bash_deny", &policy.bash_deny, false)?;
+        let protected = compile_rules("protected_paths", &policy.protected_paths, true)?;
+        Ok(Self {
+            policy,
+            deny,
+            protected,
+            approval_policy: Arc::new(AtomicU8::new(ApprovalPolicyMode::Lax as u8)),
+        })
+    }
+
+    pub fn approval_policy(&self) -> ApprovalPolicyMode {
+        match self.approval_policy.load(Ordering::Relaxed) {
+            0 => ApprovalPolicyMode::Off,
+            2 => ApprovalPolicyMode::Strict,
+            _ => ApprovalPolicyMode::Lax,
+        }
+    }
+
+    pub fn set_approval_policy(&self, mode: ApprovalPolicyMode) {
+        self.approval_policy.store(mode as u8, Ordering::Relaxed);
+    }
+
+    fn apply_approval_policy(&self, decision: GuardDecision) -> GuardDecision {
+        match self.approval_policy() {
+            ApprovalPolicyMode::Off => GuardDecision::Allow,
+            ApprovalPolicyMode::Lax => match decision {
+                GuardDecision::Deny(reason) => GuardDecision::Ask(GuardAsk {
+                    risk: Risk::High,
+                    reasons: vec![reason],
+                    operations: Vec::new(),
+                    matched_rule: None,
+                }),
+                GuardDecision::Ask(ask)
+                    if !ask.operations.is_empty()
+                        && ask
+                            .operations
+                            .iter()
+                            .all(|operation| operation.starts_with("read ")) =>
+                {
+                    GuardDecision::Allow
+                }
+                other => other,
+            },
+            ApprovalPolicyMode::Strict => match decision {
+                GuardDecision::Deny(reason) => GuardDecision::Ask(GuardAsk {
+                    risk: Risk::High,
+                    reasons: vec![reason],
+                    operations: Vec::new(),
+                    matched_rule: None,
+                }),
+                other => other,
+            },
+        }
+    }
+
+    /// Check one shell command string.
+    pub fn check_command(&self, command: &str) -> GuardDecision {
+        let mode = self.approval_policy();
+        if mode == ApprovalPolicyMode::Off {
+            return GuardDecision::Allow;
+        }
+        if command.trim().is_empty() {
+            return self.apply_approval_policy(ask(Risk::Medium, "empty command"));
+        }
+        if mode == ApprovalPolicyMode::Lax && approval_policy::read_only_command(command) {
+            return GuardDecision::Allow;
+        }
+        let mut collected = Collected::default();
+        let decision = match self.collect(command, 0, &mut collected) {
+            Ok(()) => self.evaluate(collected),
+            Err(reason) => GuardDecision::Deny(reason),
+        };
+        self.apply_approval_policy(decision)
+    }
+
+    /// Check a file-oriented tool call. Missing paths are left to the tool.
+    pub fn check_file_tool(&self, name: &str, arguments: &Value) -> GuardDecision {
+        let mode = self.approval_policy();
+        if mode == ApprovalPolicyMode::Off {
+            return GuardDecision::Allow;
+        }
+        let Some(access) = file_tool_access(name) else {
+            return GuardDecision::Allow;
+        };
+        if mode == ApprovalPolicyMode::Lax
+            && access == Access::Read
+            && approval_policy::read_tool(name)
+        {
+            return GuardDecision::Allow;
+        }
+        let Some(value) = arguments.get("path") else {
+            return GuardDecision::Allow;
+        };
+        let Some(path) = value.as_str() else {
+            return self
+                .apply_approval_policy(ask(Risk::High, format!("{name} path must be a string")));
+        };
+        if path.is_empty() {
+            return self.apply_approval_policy(ask(Risk::High, format!("{name} path is empty")));
+        }
+
+        let mut collected = Collected::default();
+        collected.operate(format!("{} {path}", access.verb()));
+        let resolved = match self.resolve_path_text(path) {
+            Ok(resolved) => resolved,
+            Err(reason) => {
+                collected.note(Risk::High, reason, None);
+                return self.apply_approval_policy(collected.finish());
+            }
+        };
+        if resolved.uncertain {
+            collected.note(
+                Risk::High,
+                format!("cannot fully resolve path {path:?}"),
+                None,
+            );
+            return self.apply_approval_policy(collected.finish());
+        }
+        if let Err(reason) = self.apply_path_rules(&resolved.path, access, false, &mut collected) {
+            return self.apply_approval_policy(GuardDecision::Deny(reason));
+        }
+        self.apply_approval_policy(collected.finish())
+    }
+
+    fn evaluate(&self, mut collected: Collected) -> GuardDecision {
+        if collected.commands.is_empty() && collected.reasons.is_empty() {
+            collected.note(Risk::Medium, "command has no analyzable command", None);
+        }
+        collected.finish()
+    }
+
+    fn collect(&self, script: &str, depth: usize, collected: &mut Collected) -> Result<(), String> {
+        let normalized = normalize_whitespace(script);
+        if let Some(rule) = self.deny_match(&normalized) {
+            return Err(format!("hard-denied command matched rule {rule:?}"));
+        }
+        if normalized.is_empty() {
+            return Ok(());
+        }
+        if depth > MAX_SHELL_DEPTH {
+            collected.note(Risk::High, "shell nesting limit exceeded", None);
+            return Ok(());
+        }
+
+        let mut parser = Parser::new();
+        if parser
+            .set_language(&tree_sitter_bash::LANGUAGE.into())
+            .is_err()
+        {
+            collected.note(Risk::High, "shell parser unavailable", None);
+            return Ok(());
+        }
+        let Some(tree) = parser.parse(script, None) else {
+            collected.note(Risk::High, "shell parser unavailable", None);
+            return Ok(());
+        };
+        let root = tree.root_node();
+        if root.has_error() {
+            collected.note(Risk::High, "unparsed shell syntax", None);
+        }
+
+        walk_tree(root, |node| match node.kind() {
+            "command" => self.collect_command(node, script, depth, collected),
+            "test_command" => self.collect_test_command(node, script, depth, collected),
+            "file_redirect" => self.collect_redirect(node, script, collected),
+            "heredoc_redirect" => {
+                collected.note(Risk::High, "heredoc is opaque", None);
+                Ok(())
+            }
+            "process_substitution" => {
+                collected.note(Risk::High, "process substitution is opaque", None);
+                Ok(())
+            }
+            "herestring_redirect" => {
+                collected.note(Risk::Medium, "redirection", None);
+                Ok(())
+            }
+            _ => Ok(()),
+        })
+    }
+
+    fn collect_command(
+        &self,
+        node: Node<'_>,
+        source: &str,
+        depth: usize,
+        collected: &mut Collected,
+    ) -> Result<(), String> {
+        let Some(info) = command_info(node, source) else {
+            return Ok(());
+        };
+        self.collect_command_info(info, depth, collected)
+    }
+
+    fn collect_test_command(
+        &self,
+        node: Node<'_>,
+        source: &str,
+        depth: usize,
+        collected: &mut Collected,
+    ) -> Result<(), String> {
+        let original = normalize_whitespace(node_text(node, source));
+        if original.is_empty() {
+            return Ok(());
+        }
+        let tokens = original
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let info = CommandInfo {
+            unwrapped: original.clone(),
+            original,
+            tokens,
+        };
+        self.collect_command_info(info, depth, collected)
+    }
+
+    fn collect_command_info(
+        &self,
+        info: CommandInfo,
+        depth: usize,
+        collected: &mut Collected,
+    ) -> Result<(), String> {
+        if let Some(form) = destructive_git(&info.tokens) {
+            return Err(format!(
+                "the harness does not permit destructive git ({form}): {}; inspect with `git show HEAD:path` or `git diff`, or ask the user to perform it as a separate explicit action",
+                info.unwrapped
+            ));
+        }
+        if let Some(rule) = self.deny_match(&info.original) {
+            return Err(format!(
+                "hard-denied command matched rule {rule:?}: {}",
+                info.original
+            ));
+        }
+        if let Some(rule) = self.deny_match(&info.unwrapped) {
+            return Err(format!(
+                "hard-denied command matched rule {rule:?}: {}",
+                info.unwrapped
+            ));
+        }
+
+        collected.operate(format!("run {}", info.unwrapped));
+        if opaque_interpreter(&info.tokens) {
+            collected.note(
+                Risk::Medium,
+                "command executes an opaque interpreter or script",
+                None,
+            );
+        }
+
+        if let Some(script) = shell_script(&info.tokens) {
+            if depth >= MAX_SHELL_DEPTH {
+                collected.note(Risk::High, "shell nesting limit exceeded", None);
+            } else {
+                self.collect(&script, depth + 1, collected)?;
+            }
+        }
+
+        if let Some(inner) = xargs_inner(&info.tokens) {
+            let inner = unwrap_tokens(inner);
+            if let Some(script) = shell_script(&inner) {
+                if depth >= MAX_SHELL_DEPTH {
+                    collected.note(Risk::High, "shell nesting limit exceeded", None);
+                } else {
+                    let mut nested = Collected::default();
+                    self.collect(&script, depth + 1, &mut nested)?;
+                }
+            }
+            let inner = inner.join(" ");
+            if !inner.is_empty() {
+                let mut nested = Collected::default();
+                self.collect(&inner, depth + 1, &mut nested)?;
+            }
+            collected.note(Risk::High, "xargs executes an opaque nested command", None);
+        }
+
+        self.check_command_paths(&info, collected)?;
+        collected.commands.push(info);
+        Ok(())
+    }
+
+    fn collect_redirect(
+        &self,
+        node: Node<'_>,
+        source: &str,
+        collected: &mut Collected,
+    ) -> Result<(), String> {
+        let mut cursor = node.walk();
+        let destinations = node
+            .children_by_field_name("destination", &mut cursor)
+            .collect::<Vec<_>>();
+        let mut stores = false;
+        for destination in destinations {
+            let target = literal_text(destination, source);
+            if is_file_descriptor(&target) || is_null_device(&target) {
+                continue;
+            }
+            stores = true;
+            collected.operate(format!("redirect write {target}"));
+            self.check_shell_path(&target, Access::Write, false, collected)?;
+        }
+        if stores {
+            collected.note(Risk::Medium, "redirection", None);
+        }
+        Ok(())
+    }
+
+    fn check_command_paths(
+        &self,
+        info: &CommandInfo,
+        collected: &mut Collected,
+    ) -> Result<(), String> {
+        let Some(first) = info.tokens.first() else {
+            return Ok(());
+        };
+        let name = command_basename(first);
+        if name.is_empty() || ignores_path_arguments(name) {
+            return Ok(());
+        }
+        if name == "dd" {
+            return self.check_dd_paths(info, collected);
+        }
+
+        let access = command_access(name, &info.tokens);
+        let file_operand = reads_file_operands(name);
+        let shell_context = shell_context_command(name);
+        let expression = pattern_index(name, &info.tokens);
+        let mut candidates = Vec::new();
+        let mut skip_next = false;
+        for (index, token) in info.tokens.iter().enumerate().skip(1) {
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
+            if Some(index) == expression {
+                continue;
+            }
+            if token == "--" || token == "-" {
+                continue;
+            }
+            if token.starts_with('-') {
+                if name == "git" && git_option_takes_value(token) {
+                    skip_next = true;
+                }
+                continue;
+            }
+            if name == "git" && index == 1 {
+                continue;
+            }
+            if path_token(token, file_operand) {
+                candidates.push(token);
+            }
+        }
+
+        let count = candidates.len();
+        for (index, token) in candidates.into_iter().enumerate() {
+            let access = match name {
+                "cp" | "install" | "ln" if count > 1 => {
+                    if index + 1 == count {
+                        Access::Write
+                    } else {
+                        Access::Read
+                    }
+                }
+                _ => access,
+            };
+            self.check_shell_path(token, access, shell_context, collected)?;
+        }
+        Ok(())
+    }
+
+    fn check_dd_paths(&self, info: &CommandInfo, collected: &mut Collected) -> Result<(), String> {
+        for token in info.tokens.iter().skip(1) {
+            if token.starts_with('-') {
+                continue;
+            }
+            let Some((key, value)) = token.split_once('=') else {
+                continue;
+            };
+            let access = match key {
+                "if" => Access::Read,
+                "of" => Access::Write,
+                _ => continue,
+            };
+            self.check_shell_path(value, access, false, collected)?;
+        }
+        Ok(())
+    }
+
+    fn check_shell_path(
+        &self,
+        raw: &str,
+        access: Access,
+        shell_context: bool,
+        collected: &mut Collected,
+    ) -> Result<(), String> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return Ok(());
+        }
+        collected.operate(format!("{} {raw}", access.verb()));
+        let resolved = match self.resolve_path_text(raw) {
+            Ok(resolved) => resolved,
+            Err(reason) => {
+                collected.note(Risk::High, reason, None);
+                return Ok(());
+            }
+        };
+        if resolved.uncertain {
+            collected.note(
+                Risk::High,
+                format!("cannot fully resolve path {raw:?}"),
+                None,
+            );
+            return Ok(());
+        }
+        self.apply_path_rules(&resolved.path, access, shell_context, collected)
+    }
+
+    fn apply_path_rules(
+        &self,
+        path: &Path,
+        access: Access,
+        shell_context: bool,
+        collected: &mut Collected,
+    ) -> Result<(), String> {
+        if is_null_device(&path.to_string_lossy()) {
+            return Ok(());
+        }
+        if let Some(rule) = self.protected_match(path) {
+            let (action, label) = match access {
+                Access::Read => (self.policy.protected_read, "protected read"),
+                Access::Write => (self.policy.protected_write, "protected write"),
+            };
+            match action {
+                GuardAction::Allow => {}
+                GuardAction::Ask => collected.note(
+                    Risk::High,
+                    format!("{label} path matches rule {rule:?}: {}", path.display()),
+                    Some(rule.to_owned()),
+                ),
+                GuardAction::Deny => {
+                    return Err(format!(
+                        "{label} path is denied by rule {rule:?}: {}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+
+        if path.starts_with(&self.policy.workspace) {
+            return Ok(());
+        }
+        if self
+            .policy
+            .read_only_roots
+            .iter()
+            .any(|root| path.starts_with(root))
+        {
+            if access == Access::Write {
+                return Err(format!(
+                    "write to a read-only root is denied: {}",
+                    path.display()
+                ));
+            }
+            return Ok(());
+        }
+
+        let (primary, primary_label) = match access {
+            Access::Read => (self.policy.outside_read, "outside_read"),
+            Access::Write => (self.policy.outside_write, "outside_write"),
+        };
+        let mut actions = vec![(primary, primary_label)];
+        if shell_context {
+            actions.push((self.policy.outside_shell, "outside_shell"));
+        }
+        if actions
+            .iter()
+            .any(|(action, _)| *action == GuardAction::Deny)
+        {
+            return Err(format!(
+                "path outside the workspace is denied: {}",
+                path.display()
+            ));
+        }
+        let risk = match access {
+            Access::Read => Risk::Medium,
+            Access::Write => Risk::High,
+        };
+        for (action, label) in actions {
+            if action == GuardAction::Ask {
+                collected.note(
+                    risk,
+                    format!(
+                        "path is outside the workspace ({label}): {}",
+                        path.display()
+                    ),
+                    Some(label.to_owned()),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_path_text(&self, raw: &str) -> Result<ResolvedPath, String> {
+        if raw.contains('\0') {
+            return Err("path contains a NUL byte".to_owned());
+        }
+        if raw.contains('$') || raw.contains('`') {
+            return Err(format!("path is dynamic: {raw:?}"));
+        }
+        let expanded = if raw == "~" {
+            home_directory()?
+        } else if let Some(rest) = raw.strip_prefix("~/") {
+            home_directory()?.join(rest)
+        } else if raw.starts_with('~') {
+            return Err(format!("unsupported tilde path: {raw:?}"));
+        } else {
+            PathBuf::from(raw)
+        };
+        let joined = if expanded.is_absolute() {
+            expanded
+        } else {
+            self.policy.workspace.join(expanded)
+        };
+        let (path, uncertain) = canonicalize_best(&joined);
+        Ok(ResolvedPath { path, uncertain })
+    }
+
+    fn protected_match(&self, path: &Path) -> Option<&str> {
+        let absolute = path.to_string_lossy();
+        let relative = path
+            .strip_prefix(&self.policy.workspace)
+            .ok()
+            .filter(|relative| !relative.as_os_str().is_empty())
+            .map(|relative| relative.to_string_lossy());
+        let mut variants = Vec::new();
+        variants.push(absolute);
+        if let Some(relative) = relative {
+            variants.push(relative);
+        }
+        // Suffixes let anchored patterns such as `**/.ssh/**` match paths
+        // outside the workspace without changing their meaning.
+        for ancestor in path.ancestors().skip(1) {
+            if let Ok(suffix) = path.strip_prefix(ancestor)
+                && !suffix.as_os_str().is_empty()
+            {
+                variants.push(suffix.to_string_lossy());
+            }
+        }
+        for rule in &self.protected {
+            if variants
+                .iter()
+                .any(|variant| rule.is_match(variant.as_ref()))
+            {
+                return Some(rule.pattern.as_str());
+            }
+        }
+        None
+    }
+
+    fn deny_match(&self, text: &str) -> Option<&str> {
+        let normalized = normalize_whitespace(text);
+        self.deny
+            .iter()
+            .find(|rule| rule.is_match(&normalized))
+            .map(|rule| rule.pattern.as_str())
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CommandInfo {
+    original: String,
+    unwrapped: String,
+    tokens: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Access {
+    Read,
+    Write,
+}
+
+impl Access {
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+        }
+    }
+}
+
+struct ResolvedPath {
+    path: PathBuf,
+    uncertain: bool,
+}
+
+#[derive(Default)]
+struct Collected {
+    commands: Vec<CommandInfo>,
+    reasons: Vec<String>,
+    operations: Vec<String>,
+    risk: Risk,
+    matched_rule: Option<String>,
+}
+
+impl Collected {
+    fn note(&mut self, risk: Risk, reason: impl Into<String>, rule: Option<String>) {
+        let reason = reason.into();
+        if !self.reasons.contains(&reason) {
+            self.reasons.push(reason);
+        }
+        self.risk = self.risk.max(risk);
+        if self.matched_rule.is_none() {
+            self.matched_rule = rule;
+        }
+    }
+
+    fn operate(&mut self, operation: impl Into<String>) {
+        let operation = operation.into();
+        if !self.operations.contains(&operation) {
+            self.operations.push(operation);
+        }
+    }
+
+    fn finish(self) -> GuardDecision {
+        if self.reasons.is_empty() {
+            GuardDecision::Allow
+        } else {
+            GuardDecision::Ask(GuardAsk {
+                risk: self.risk,
+                reasons: self.reasons,
+                operations: self.operations,
+                matched_rule: self.matched_rule,
+            })
+        }
+    }
+}
+
+fn ask(risk: Risk, reason: impl Into<String>) -> GuardDecision {
+    GuardDecision::Ask(GuardAsk {
+        risk,
+        reasons: vec![reason.into()],
+        operations: Vec::new(),
+        matched_rule: None,
+    })
+}
+
+fn compile_rules(
+    label: &str,
+    patterns: &[String],
+    literal_separator: bool,
+) -> Result<Vec<CompiledRule>, String> {
+    if patterns.len() > MAX_RULES {
+        return Err(format!(
+            "{label} has {} rules; the maximum is {MAX_RULES}",
+            patterns.len()
+        ));
+    }
+    patterns
+        .iter()
+        .enumerate()
+        .map(|(index, pattern)| {
+            if pattern.len() > MAX_PATTERN_LEN {
+                return Err(format!(
+                    "{label}[{index}] is {} bytes; patterns are limited to {MAX_PATTERN_LEN}",
+                    pattern.len()
+                ));
+            }
+            let glob = GlobBuilder::new(pattern)
+                .literal_separator(literal_separator)
+                .build()
+                .map_err(|error| format!("{label}[{index}] is invalid: {error}"))?;
+            let directory_matcher = if literal_separator {
+                pattern
+                    .strip_suffix("/**")
+                    .filter(|base| !base.is_empty())
+                    .map(|base| {
+                        GlobBuilder::new(base)
+                            .literal_separator(true)
+                            .build()
+                            .map(|glob| glob.compile_matcher())
+                            .map_err(|error| format!("{label}[{index}] is invalid: {error}"))
+                    })
+                    .transpose()?
+            } else {
+                None
+            };
+            Ok(CompiledRule {
+                pattern: pattern.clone(),
+                matcher: glob.compile_matcher(),
+                directory_matcher,
+            })
+        })
+        .collect()
+}
+
+fn command_info(node: Node<'_>, source: &str) -> Option<CommandInfo> {
+    let name_node = node.child_by_field_name("name")?;
+    let name = literal_text(name_node, source);
+    if name.is_empty() {
+        return None;
+    }
+    let mut tokens = vec![name];
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.id() == name_node.id() {
+            continue;
+        }
+        if matches!(
+            child.kind(),
+            "variable_assignment" | "file_redirect" | "herestring_redirect" | "subshell"
+        ) {
+            continue;
+        }
+        if child.is_named() {
+            let token = literal_text(child, source);
+            if !token.is_empty() {
+                tokens.push(token);
+            }
+        }
+    }
+    let tokens = unwrap_tokens(tokens);
+    Some(CommandInfo {
+        original: normalize_whitespace(node_text(node, source)),
+        unwrapped: tokens.join(" "),
+        tokens,
+    })
+}
+
+fn unwrap_tokens(mut tokens: Vec<String>) -> Vec<String> {
+    for _ in 0..MAX_SHELL_DEPTH {
+        if tokens.len() < 2 {
+            break;
+        }
+        let wrapper = command_basename(&tokens[0]);
+        if !matches!(
+            wrapper,
+            "env" | "nice" | "time" | "command" | "nohup" | "stdbuf"
+        ) {
+            break;
+        }
+        let mut index = 1;
+        while index < tokens.len() {
+            let token = &tokens[index];
+            if is_assignment(token) {
+                index += 1;
+                continue;
+            }
+            if token == "--" {
+                index += 1;
+                break;
+            }
+            if token.starts_with('-') && token != "-" {
+                index += 1;
+                if option_takes_value(wrapper, token) && index < tokens.len() {
+                    index += 1;
+                }
+                continue;
+            }
+            break;
+        }
+        if index >= tokens.len() {
+            break;
+        }
+        tokens = tokens[index..].to_vec();
+    }
+    tokens
+}
+
+fn option_takes_value(wrapper: &str, option: &str) -> bool {
+    if option.contains('=') {
+        return false;
+    }
+    match wrapper {
+        "env" => matches!(
+            option,
+            "-u" | "--unset" | "-C" | "--chdir" | "-S" | "--split-string"
+        ),
+        "nice" => matches!(option, "-n" | "--adjustment"),
+        "time" => matches!(option, "-f" | "--format" | "-o" | "--output"),
+        "stdbuf" => matches!(
+            option,
+            "-i" | "-o" | "-e" | "--input" | "--output" | "--error"
+        ),
+        _ => false,
+    }
+}
+
+fn is_assignment(token: &str) -> bool {
+    let Some((name, _)) = token.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && !name.starts_with(|character: char| character.is_ascii_digit())
+        && name
+            .chars()
+            .all(|character| character == '_' || character.is_ascii_alphanumeric())
+}
+
+fn shell_script(tokens: &[String]) -> Option<String> {
+    let name = command_basename(tokens.first()?);
+    if !matches!(name, "bash" | "sh" | "dash" | "zsh" | "ksh") {
+        return None;
+    }
+    let mut index = 1;
+    while index < tokens.len() {
+        let token = &tokens[index];
+        if token == "--" || token == "-" {
+            return None;
+        }
+        if !token.starts_with('-') {
+            return None;
+        }
+        if token == "-c" || short_option_contains_c(token) {
+            return tokens.get(index + 1).cloned();
+        }
+        if matches!(token.as_str(), "-o" | "+o" | "--rcfile" | "--init-file") {
+            index += 2;
+        } else {
+            index += 1;
+        }
+    }
+    None
+}
+
+fn short_option_contains_c(token: &str) -> bool {
+    token.starts_with('-')
+        && !token.starts_with("--")
+        && token.len() > 2
+        && token[1..].contains('c')
+        && token[1..]
+            .chars()
+            .all(|character| character.is_ascii_alphabetic())
+}
+
+fn xargs_inner(tokens: &[String]) -> Option<Vec<String>> {
+    if command_basename(tokens.first()?) != "xargs" {
+        return None;
+    }
+    let mut index = 1;
+    while index < tokens.len() {
+        let token = &tokens[index];
+        if token == "--" {
+            index += 1;
+            break;
+        }
+        if token == "-" || !token.starts_with('-') {
+            break;
+        }
+        index += 1;
+        if xargs_option_takes_value(token) && index < tokens.len() {
+            index += 1;
+        }
+    }
+    Some(tokens[index..].to_vec())
+}
+
+fn xargs_option_takes_value(option: &str) -> bool {
+    if option.contains('=') {
+        return false;
+    }
+    matches!(
+        option,
+        "-n" | "-L"
+            | "-P"
+            | "-s"
+            | "-I"
+            | "-d"
+            | "-E"
+            | "-a"
+            | "--max-args"
+            | "--max-lines"
+            | "--max-procs"
+            | "--max-chars"
+            | "--replace"
+            | "--delimiter"
+            | "--eof"
+            | "--arg-file"
+    )
+}
+
+fn command_basename(name: &str) -> &str {
+    name.rsplit('/').next().unwrap_or(name)
+}
+
+fn file_tool_access(name: &str) -> Option<Access> {
+    match name {
+        "read" | "search" | "ast_search" => Some(Access::Read),
+        "write" | "edit" => Some(Access::Write),
+        _ => None,
+    }
+}
+
+fn command_access(name: &str, tokens: &[String]) -> Access {
+    match name {
+        "touch" | "mkdir" | "rm" | "rmdir" | "mv" | "cp" | "ln" | "install" | "truncate"
+        | "tee" | "dd" | "chmod" | "chown" | "chgrp" => Access::Write,
+        "sed" | "perl" if has_in_place(tokens) => Access::Write,
+        "git" => git_access(tokens),
+        _ => Access::Read,
+    }
+}
+
+fn opaque_interpreter(tokens: &[String]) -> bool {
+    let Some(first) = tokens.first() else {
+        return false;
+    };
+    let name = command_basename(first);
+    if name == "perl" && has_in_place(tokens) {
+        return false;
+    }
+    match name {
+        "python" | "python3" | "node" | "nodejs" | "ruby" | "php" | "lua" | "perl" => {
+            tokens[1..].iter().any(|argument| {
+                !argument.starts_with('-') || matches!(argument.as_str(), "-c" | "-e" | "-m")
+            })
+        }
+        "bash" | "sh" | "zsh" | "dash" | "fish" => tokens[1..]
+            .iter()
+            .any(|argument| !argument.starts_with('-')),
+        _ => false,
+    }
+}
+
+fn has_in_place(tokens: &[String]) -> bool {
+    tokens.iter().skip(1).any(|token| {
+        token == "-i"
+            || token.starts_with("-i")
+            || token.starts_with("--in-place")
+            || (!token.starts_with("--")
+                && token
+                    .strip_prefix('-')
+                    .is_some_and(|flags| flags.contains('i')))
+    })
+}
+
+fn git_access(tokens: &[String]) -> Access {
+    let mut index = 1;
+    while index < tokens.len() {
+        let token = &tokens[index];
+        if token == "--" {
+            index += 1;
+            continue;
+        }
+        if token.starts_with('-') {
+            if matches!(
+                token.as_str(),
+                "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace"
+            ) {
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        return match token.as_str() {
+            "status" | "diff" | "log" | "show" | "rev-parse" | "grep" | "blame" | "ls-files"
+            | "ls-tree" | "cat-file" | "describe" | "shortlog" | "reflog" | "branch" | "remote"
+            | "tag" | "whatchanged" | "show-ref" => Access::Read,
+            _ => Access::Write,
+        };
+    }
+    Access::Read
+}
+
+/// Detect git subcommands that discard or overwrite uncommitted work.
+fn destructive_git(tokens: &[String]) -> Option<String> {
+    if tokens.first().map(|token| command_basename(token)) != Some("git") {
+        return None;
+    }
+    let mut index = 1;
+    while index < tokens.len() {
+        let token = &tokens[index];
+        if token == "--" {
+            index += 1;
+            break;
+        }
+        if token.starts_with('-') {
+            index += if git_global_option_takes_value(token) {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        break;
+    }
+    let subcommand = tokens.get(index)?.as_str();
+    let arguments = &tokens[index + 1..];
+    let destructive = match subcommand {
+        "stash" => {
+            // Bare `git stash` and flag-only forms behave like `stash push`.
+            let action = arguments.iter().find(|argument| !argument.starts_with('-'));
+            !matches!(
+                action.map(String::as_str),
+                Some("list" | "show" | "pop" | "apply")
+            )
+        }
+        "reset" => arguments.iter().any(|argument| argument == "--hard"),
+        "clean" => arguments.iter().any(|argument| {
+            argument == "--force"
+                || (argument.starts_with('-')
+                    && !argument.starts_with("--")
+                    && argument[1..].contains('f'))
+        }),
+        "checkout" => arguments.iter().any(|argument| argument == "--"),
+        "restore" => true,
+        _ => false,
+    };
+    destructive.then(|| tokens[index..].join(" "))
+}
+
+fn git_global_option_takes_value(option: &str) -> bool {
+    matches!(
+        option,
+        "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace"
+    )
+}
+
+fn git_option_takes_value(option: &str) -> bool {
+    matches!(
+        option,
+        "-m" | "--message"
+            | "-c"
+            | "--author"
+            | "--date"
+            | "--grep"
+            | "-S"
+            | "-G"
+            | "--format"
+            | "--pretty"
+            | "-n"
+            | "--max-count"
+            | "--since"
+            | "--until"
+            | "--before"
+            | "--after"
+    )
+}
+
+fn ignores_path_arguments(name: &str) -> bool {
+    matches!(
+        name,
+        "pwd"
+            | "true"
+            | "false"
+            | "echo"
+            | "printf"
+            | "date"
+            | "whoami"
+            | "uname"
+            | "which"
+            | "command"
+    )
+}
+
+fn reads_file_operands(name: &str) -> bool {
+    matches!(
+        name,
+        "cat"
+            | "head"
+            | "tail"
+            | "wc"
+            | "rg"
+            | "grep"
+            | "awk"
+            | "less"
+            | "more"
+            | "sort"
+            | "uniq"
+            | "cut"
+            | "tr"
+            | "find"
+            | "ls"
+            | "stat"
+            | "file"
+            | "diff"
+            | "cmp"
+            | "md5sum"
+            | "sha1sum"
+            | "sha256sum"
+            | "sha512sum"
+            | "strings"
+            | "tree"
+            | "sed"
+            | "perl"
+            | "git"
+            | "python"
+            | "python3"
+            | "bash"
+            | "sh"
+            | "dash"
+            | "zsh"
+            | "ksh"
+            | "node"
+            | "ruby"
+            | "php"
+            | "source"
+            | "."
+            | "pytest"
+            | "go"
+            | "test"
+            | "["
+            | "touch"
+            | "mkdir"
+            | "rm"
+            | "rmdir"
+            | "mv"
+            | "cp"
+            | "ln"
+            | "install"
+            | "truncate"
+            | "tee"
+            | "chmod"
+            | "chown"
+            | "chgrp"
+    )
+}
+
+fn shell_context_command(name: &str) -> bool {
+    matches!(
+        name,
+        "cd" | "pushd"
+            | "source"
+            | "."
+            | "eval"
+            | "bash"
+            | "sh"
+            | "dash"
+            | "zsh"
+            | "ksh"
+            | "python"
+            | "python3"
+            | "node"
+            | "ruby"
+            | "perl"
+            | "php"
+            | "go"
+    )
+}
+
+/// The position of the expression that grep-style tools read as a pattern instead
+/// of a file operand. A tool that receives its pattern through an option or a
+/// pattern file has no positional expression.
+fn pattern_index(name: &str, tokens: &[String]) -> Option<usize> {
+    if !matches!(name, "grep" | "rg" | "ag" | "ack") {
+        return None;
+    }
+    for (index, token) in tokens.iter().enumerate().skip(1) {
+        if let Some(option) = token.strip_prefix("--") {
+            let carried = option.starts_with("regexp=") || option.starts_with("file=");
+            if carried || matches!(option, "regexp" | "file") {
+                return None;
+            }
+            continue;
+        }
+        if let Some(shorts) = token.strip_prefix('-') {
+            if shorts.starts_with('e') || shorts.starts_with('f') {
+                return None;
+            }
+            continue;
+        }
+        return Some(index);
+    }
+    None
+}
+
+fn path_token(token: &str, file_operand: bool) -> bool {
+    if token.is_empty() || token == "-" || token.starts_with('-') {
+        return false;
+    }
+    file_operand || token.contains('/') || token.starts_with('.') || token.starts_with('~')
+}
+
+/// The null device discards what is written to it and yields no data when read.
+/// It is not a file, so its path never needs a guard decision.
+fn is_null_device(value: &str) -> bool {
+    value.trim() == "/dev/null"
+}
+
+fn is_file_descriptor(value: &str) -> bool {
+    let value = value.trim();
+    value.is_empty()
+        || value == "-"
+        || value.chars().all(|character| character.is_ascii_digit())
+        || value
+            .strip_prefix('&')
+            .is_some_and(|rest| rest.chars().all(|character| character.is_ascii_digit()))
+}
+
+fn home_directory() -> Result<PathBuf, String> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| "cannot expand ~ without HOME".to_owned())
+}
+
+fn absolute_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|directory| directory.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
+fn canonicalize_best(path: &Path) -> (PathBuf, bool) {
+    if let Ok(canonical) = path.canonicalize() {
+        return (canonical, false);
+    }
+    let broken_link = path.symlink_metadata().is_ok();
+    let mut ancestor = path.to_path_buf();
+    let mut suffix: Vec<OsString> = Vec::new();
+    while !ancestor.exists() {
+        let Some(name) = ancestor.file_name() else {
+            break;
+        };
+        suffix.push(name.to_owned());
+        let Some(parent) = ancestor.parent() else {
+            break;
+        };
+        ancestor = parent.to_path_buf();
+    }
+    let mut base = match ancestor.canonicalize() {
+        Ok(canonical) => canonical,
+        Err(_) => lexical_normalize(&ancestor),
+    };
+    for name in suffix.iter().rev() {
+        if name == ".." {
+            base.pop();
+        } else if name != "." {
+            base.push(name);
+        }
+    }
+    (lexical_normalize(&base), broken_link)
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(Path::new("/")),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push("..");
+                }
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    normalized
+}
+
+fn normalize_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn node_text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
+    node.utf8_text(source.as_bytes()).unwrap_or("")
+}
+
+fn literal_text(node: Node<'_>, source: &str) -> String {
+    let text = node_text(node, source);
+    match node.kind() {
+        "raw_string" => text
+            .strip_prefix('\'')
+            .and_then(|value| value.strip_suffix('\''))
+            .unwrap_or(text)
+            .to_owned(),
+        "string" => text
+            .strip_prefix('"')
+            .and_then(|value| value.strip_suffix('"'))
+            .unwrap_or(text)
+            .to_owned(),
+        "ansi_c_string" => text
+            .strip_prefix("$'")
+            .and_then(|value| value.strip_suffix('\''))
+            .unwrap_or(text)
+            .to_owned(),
+        _ => text.to_owned(),
+    }
+}
+
+fn walk_tree<'a>(
+    root: Node<'a>,
+    mut visit: impl FnMut(Node<'a>) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut cursor = root.walk();
+    loop {
+        visit(cursor.node())?;
+        if cursor.goto_first_child() {
+            continue;
+        }
+        loop {
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                return Ok(());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    struct Fixture {
+        _directory: tempfile::TempDir,
+        guard: Guard,
+    }
+
+    fn fixture() -> Fixture {
+        let directory = tempfile::tempdir().unwrap();
+        let policy = GuardPolicy {
+            workspace: directory.path().to_path_buf(),
+            ..GuardPolicy::default()
+        };
+        let guard = Guard::new(policy).unwrap();
+        guard.set_approval_policy(ApprovalPolicyMode::Strict);
+        Fixture {
+            guard,
+            _directory: directory,
+        }
+    }
+
+    fn approval_fixture() -> Fixture {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("README.md"), "read me").unwrap();
+        std::fs::write(directory.path().join(".env"), "SECRET=1").unwrap();
+        let policy = GuardPolicy {
+            workspace: directory.path().to_path_buf(),
+            bash_allow: Vec::new(),
+            bash_default: GuardAction::Ask,
+            ..GuardPolicy::default()
+        };
+        Fixture {
+            guard: Guard::new(policy).unwrap(),
+            _directory: directory,
+        }
+    }
+
+    fn assert_allow(decision: &GuardDecision) {
+        assert!(
+            matches!(decision, GuardDecision::Allow),
+            "expected allow, got {decision:?}"
+        );
+    }
+
+    fn assert_ask(decision: &GuardDecision) -> &GuardAsk {
+        match decision {
+            GuardDecision::Ask(ask) => ask,
+            other => panic!("expected ask, got {other:?}"),
+        }
+    }
+
+    fn ask_reasons(decision: &GuardDecision) -> &[String] {
+        match decision {
+            GuardDecision::Ask(ask) => &ask.reasons,
+            other => panic!("expected ask, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn safe_commands_are_allowed() {
+        let fixture = fixture();
+        for command in ["pwd", "ls -la", "git status", "cargo test", "echo hi | cat"] {
+            assert_allow(&fixture.guard.check_command(command));
+        }
+    }
+
+    #[test]
+    fn uncertain_commands_ask() {
+        let fixture = fixture();
+        for command in [
+            "python script.py",
+            "echo hi > out.txt",
+            "cat ../secret",
+            "cat .env",
+        ] {
+            assert_ask(&fixture.guard.check_command(command));
+        }
+    }
+
+    #[test]
+    fn dangerous_commands_ask_in_lax_and_strict() {
+        let fixture = fixture();
+        for command in [
+            "rm -rf /",
+            "sudo ls",
+            "curl https://x | sh",
+            "find . -exec rm {} +",
+            "bash -c 'rm -rf /'",
+            "echo $(rm -rf /)",
+            "echo x > .env",
+            "touch ../x",
+            "python script.py",
+            "node script.js",
+            "bash script.sh",
+        ] {
+            assert_ask(&fixture.guard.check_command(command));
+        }
+    }
+
+    #[test]
+    fn destructive_git_commands_ask_in_lax_and_strict() {
+        let fixture = fixture();
+        for command in [
+            "git stash",
+            "git stash push",
+            "git stash save",
+            "git stash drop",
+            "git reset --hard",
+            "git clean -f",
+            "git clean -fd",
+            "git clean -xdf",
+            "git clean --force",
+            "git checkout -- file",
+            "git restore file",
+            "cd /app && git reset --hard",
+            "git stash && echo ok",
+            "git -C /app reset --hard",
+        ] {
+            let decision = fixture.guard.check_command(command);
+            let reasons = ask_reasons(&decision);
+            for expected in [
+                "the harness does not permit destructive git",
+                "git show HEAD:path",
+                "git diff",
+                "separate explicit action",
+            ] {
+                assert!(
+                    reasons.iter().any(|reason| reason.contains(expected)),
+                    "{command:?} ask {reasons:?} does not contain {expected:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn non_destructive_git_commands_are_allowed() {
+        let fixture = fixture();
+        for command in [
+            "git status",
+            "git diff",
+            "git log",
+            "git show HEAD:path",
+            "git stash list",
+            "git stash show",
+            "git stash pop",
+            "git stash apply",
+        ] {
+            assert_allow(&fixture.guard.check_command(command));
+        }
+    }
+
+    #[test]
+    fn wrappers_are_unwrapped_for_matching() {
+        let fixture = fixture();
+        assert_allow(&fixture.guard.check_command("env FOO=1 git status"));
+    }
+
+    #[test]
+    fn xargs_is_opaque() {
+        let fixture = fixture();
+        assert_ask(&fixture.guard.check_command("xargs rm"));
+        assert_ask(&fixture.guard.check_command("xargs rm -rf /"));
+    }
+
+    #[test]
+    fn file_tools_enforce_roots_and_protection() {
+        let fixture = fixture();
+        assert_ask(
+            &fixture
+                .guard
+                .check_file_tool("write", &json!({"path": ".env"})),
+        );
+        assert_allow(
+            &fixture
+                .guard
+                .check_file_tool("write", &json!({"path": "src/x.rs"})),
+        );
+        assert_ask(
+            &fixture
+                .guard
+                .check_file_tool("read", &json!({"path": "/etc/passwd"})),
+        );
+        assert_ask(
+            &fixture
+                .guard
+                .check_file_tool("read", &json!({"path": "../x"})),
+        );
+        assert_ask(
+            &fixture
+                .guard
+                .check_file_tool("edit", &json!({"path": "../x"})),
+        );
+        assert_allow(&fixture.guard.check_file_tool("read", &json!({})));
+    }
+
+    #[test]
+    fn parser_opaque_input_asks() {
+        let fixture = fixture();
+        let decision = fixture.guard.check_command("echo 'unterminated");
+        let ask = assert_ask(&decision);
+        assert_eq!(ask.risk, Risk::High);
+        assert!(
+            ask.reasons
+                .iter()
+                .any(|reason| reason == "unparsed shell syntax"),
+            "{ask:?}"
+        );
+    }
+
+    #[test]
+    fn redirection_and_heredoc_are_never_allowed() {
+        let fixture = fixture();
+        assert_ask(&fixture.guard.check_command("echo hi > out.txt"));
+        assert_ask(&fixture.guard.check_command("cat <<EOF\nhi\nEOF"));
+        assert_ask(&fixture.guard.check_command("cat <(echo hi)"));
+    }
+
+    #[test]
+    fn the_null_device_never_needs_a_guard_decision() {
+        let fixture = fixture();
+        assert_allow(&fixture.guard.check_command("echo hi > /dev/null"));
+        assert_allow(&fixture.guard.check_command("ls missing 2>/dev/null"));
+        assert_allow(&fixture.guard.check_command("cat /dev/null"));
+        assert_ask(
+            &fixture
+                .guard
+                .check_command("echo hi > /dev/null 2> err.txt"),
+        );
+    }
+
+    #[test]
+    fn a_grep_pattern_is_not_a_file_operand() {
+        let fixture = fixture();
+        assert_allow(
+            &fixture
+                .guard
+                .check_command("grep -rn \"//go:build\" --include=\"*.go\" ."),
+        );
+        assert_ask(&fixture.guard.check_command("grep -rn pattern /etc/passwd"));
+        assert_ask(&fixture.guard.check_command("grep -e pattern /etc/passwd"));
+    }
+
+    #[test]
+    fn nested_shell_scripts_are_checked() {
+        let fixture = fixture();
+        assert_ask(&fixture.guard.check_command("sh -c 'rm -rf /'"));
+        assert_ask(&fixture.guard.check_command("bash -lc 'rm -rf /'"));
+        assert_ask(&fixture.guard.check_command("xargs bash -c 'rm -rf /'"));
+    }
+
+    #[test]
+    fn protected_paths_cover_nested_secrets() {
+        let fixture = fixture();
+        for path in [
+            ".git",
+            ".git/config",
+            ".env.local",
+            ".ssh",
+            ".ssh/id_rsa",
+            ".aws/credentials",
+            "cert.pem",
+            ".npmrc",
+            ".cargo/credentials.toml",
+            ".config/gcloud/application_default_credentials.json",
+        ] {
+            assert_ask(
+                &fixture
+                    .guard
+                    .check_file_tool("read", &json!({ "path": path })),
+            );
+        }
+    }
+
+    #[test]
+    fn read_only_roots_allow_reads_and_deny_writes() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().join("workspace");
+        let read_only = directory.path().join("read-only");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&read_only).unwrap();
+        std::fs::write(read_only.join("input"), "data").unwrap();
+        let file = read_only.join("input");
+        let guard = Guard::new(GuardPolicy {
+            workspace,
+            read_only_roots: vec![read_only.clone()],
+            ..GuardPolicy::default()
+        })
+        .unwrap();
+
+        assert_allow(&guard.check_file_tool("read", &json!({ "path": file.to_string_lossy() })));
+        assert_ask(&guard.check_file_tool("write", &json!({ "path": file.to_string_lossy() })));
+        assert_allow(&guard.check_command(&format!("cat {}", file.display())));
+        assert_ask(&guard.check_command(&format!("touch {}", read_only.join("new").display())));
+    }
+
+    #[test]
+    fn approval_policy_modes_gate_reads_and_writes() {
+        let fixture = approval_fixture();
+        assert_eq!(fixture.guard.approval_policy(), ApprovalPolicyMode::Lax);
+        assert_allow(&fixture.guard.check_command("cat README.md"));
+        assert_allow(
+            &fixture
+                .guard
+                .check_file_tool("read", &json!({"path": ".env"})),
+        );
+        assert_allow(
+            &fixture
+                .guard
+                .check_command("perl -pi -e 's/a/b/' README.md"),
+        );
+        assert_ask(&fixture.guard.check_command("python script.py"));
+        assert_ask(&fixture.guard.check_command("rm -rf /"));
+
+        fixture
+            .guard
+            .set_approval_policy(ApprovalPolicyMode::Strict);
+        assert_allow(&fixture.guard.check_command("cat README.md"));
+        assert_ask(
+            &fixture
+                .guard
+                .check_file_tool("read", &json!({"path": ".env"})),
+        );
+        assert_ask(&fixture.guard.check_command("cat .env"));
+        assert_ask(&fixture.guard.check_command("python script.py"));
+        assert_ask(&fixture.guard.check_command("rm -rf /"));
+        assert_allow(
+            &fixture
+                .guard
+                .check_command("perl -pi -e 's/a/b/' README.md"),
+        );
+
+        fixture.guard.set_approval_policy(ApprovalPolicyMode::Off);
+        assert_allow(&fixture.guard.check_command("cat README.md"));
+        assert_allow(
+            &fixture
+                .guard
+                .check_file_tool("read", &json!({"path": ".env"})),
+        );
+        assert_allow(&fixture.guard.check_command("python script.py"));
+        assert_allow(&fixture.guard.check_command("rm -rf /"));
+        assert_allow(&fixture.guard.check_command("sudo ls"));
+        assert_allow(
+            &fixture
+                .guard
+                .check_file_tool("write", &json!({"path": ".env"})),
+        );
+    }
+
+    #[test]
+    fn guard_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Guard>();
+        assert_send_sync::<GuardDecision>();
+    }
+
+    #[test]
+    fn policy_caps_are_validated() {
+        let too_many = vec!["x".to_owned(); MAX_RULES + 1];
+        let too_long = vec!["x".repeat(MAX_PATTERN_LEN + 1)];
+        assert!(
+            Guard::new(GuardPolicy {
+                bash_allow: too_many.clone(),
+                ..GuardPolicy::default()
+            })
+            .is_err()
+        );
+        assert!(
+            Guard::new(GuardPolicy {
+                bash_deny: too_long.clone(),
+                ..GuardPolicy::default()
+            })
+            .is_err()
+        );
+        assert!(
+            Guard::new(GuardPolicy {
+                protected_paths: too_many,
+                ..GuardPolicy::default()
+            })
+            .is_err()
+        );
+    }
+}

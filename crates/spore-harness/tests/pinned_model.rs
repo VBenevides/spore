@@ -1,0 +1,252 @@
+use serde_json::{Value, json};
+use spore_harness::{
+    application::{Application, api_proxy_provider},
+    config::Config,
+    default_models::{DefaultModel, DefaultModels},
+    roles::{Role, RoleRoute, RoleTable},
+    settings_store::Store,
+    state,
+};
+use spore_models::{
+    auth::{Credential, Health, now},
+    http::Kind,
+};
+use spore_protocol::settings::Update;
+use std::{collections::BTreeMap, path::Path};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
+use tokio_util::sync::CancellationToken;
+
+fn config(root: &Path) -> Config {
+    std::fs::create_dir_all(root.join("work")).unwrap();
+    state::ensure_private_dir(&root.join("state")).unwrap();
+    Config {
+        workspace: root.join("work"),
+        state_dir: root.join("state"),
+        backend: "none".into(),
+        delegation_enabled: false,
+        provider_retries: 0,
+        provider: Some(Kind::OpenAi),
+        model: Some("gpt-4.1".into()),
+        pinned_model: Some(RoleRoute::parse("openai/gpt-4.1").unwrap()),
+        default_models: Some(DefaultModels {
+            primary: Some(DefaultModel {
+                provider: Kind::OpenAi,
+                model: "gpt-4.1-mini".into(),
+                thinking: None,
+            }),
+            secondary: Some(DefaultModel {
+                provider: Kind::OpenAi,
+                model: "gpt-4.1".into(),
+                thinking: None,
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn pin_round_trips_and_null_restores_auto_without_changing_defaults() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = config(root.path());
+    config.pinned_model = None;
+    let path = state::config_path(&config.state_dir);
+    config.save_yaml(&path).unwrap();
+    let store = Store::new(config.state_dir.join("settings.json"));
+    let snapshot = store.snapshot(&config).unwrap();
+    let pin = snapshot
+        .entries
+        .iter()
+        .find(|entry| entry.key == "pinned_model")
+        .unwrap();
+    assert_eq!(pin.value, "auto");
+    assert_eq!(pin.default, "auto");
+    let primary = snapshot
+        .entries
+        .iter()
+        .find(|entry| entry.key == "default_models.primary")
+        .unwrap();
+    assert!(pin.order < primary.order);
+    for value in [json!("openai/gpt-4.1"), Value::Null] {
+        store
+            .apply(&Update {
+                revision: store.snapshot(&config).unwrap().revision,
+                changes: BTreeMap::from([("pinned_model".into(), value.clone())]),
+            })
+            .unwrap();
+        let saved = Config::load(&path).unwrap();
+        assert_eq!(
+            saved.pinned_model.as_ref().map(RoleRoute::label),
+            value.as_str().map(str::to_owned)
+        );
+        assert_eq!(saved.default_models, config.default_models);
+    }
+}
+
+#[test]
+fn all_roles_and_explicit_proxy_routes_resolve_to_pin() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = config(root.path());
+    config.roles.insert(
+        "default".into(),
+        RoleRoute::parse("claude/other-model").unwrap(),
+    );
+    config.roles.insert(
+        "smol".into(),
+        RoleRoute::parse("codex/other-model").unwrap(),
+    );
+    let table = RoleTable::from_config(&config);
+    for role in Role::ALL {
+        assert_eq!(&table.resolve(role), config.pinned_model.as_ref().unwrap());
+    }
+    state::credential_store(&config.state_dir)
+        .add_account(
+            Kind::OpenAi.credential_id(),
+            Credential::api_key("fixture-key"),
+            None,
+        )
+        .unwrap();
+    let proxy = api_proxy_provider(&config, "claude/other-model").unwrap();
+    assert_eq!(proxy.model().id, "gpt-4.1");
+}
+
+#[tokio::test]
+async fn launch_pin_is_honored_but_a_new_session_uses_default_routes() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    let store = state::credential_store(&config.state_dir);
+    let account = store
+        .add_account(
+            Kind::OpenAi.credential_id(),
+            Credential::api_key("fixture-key"),
+            None,
+        )
+        .unwrap();
+    store
+        .set_health(
+            Kind::OpenAi.credential_id(),
+            &account.id,
+            Health::quota("quota exhausted", now(), Some(0)),
+        )
+        .unwrap();
+    let mut app = Application::open(config, std::env::current_exe().unwrap(), None)
+        .await
+        .unwrap();
+    assert_eq!(app.config.model_id(), "gpt-4.1");
+    app.switch_session(None).await.unwrap();
+    assert_eq!(app.config.model_id(), "gpt-4.1-mini");
+    assert_eq!(app.config.provider, Some(Kind::OpenAi));
+    assert!(app.config.pinned_model.is_none());
+    app.select_model("openai", "gpt-4.1-mini").unwrap();
+    assert_eq!(
+        app.config.pinned_model.as_ref().unwrap().label(),
+        "openai/gpt-4.1-mini"
+    );
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn clearing_the_pin_keeps_the_resumed_session_unpinned() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    state::credential_store(&config.state_dir)
+        .add_account(
+            Kind::OpenAi.credential_id(),
+            Credential::api_key("fixture-key"),
+            None,
+        )
+        .unwrap();
+    let mut app = Application::open(config, std::env::current_exe().unwrap(), None)
+        .await
+        .unwrap();
+    assert!(
+        app.config.pinned_model.is_some(),
+        "the launch pin is active before the change"
+    );
+    let session = app.snapshot()["session"].as_str().unwrap().to_owned();
+
+    app.set_session_pin(None).unwrap();
+    assert!(app.config.pinned_model.is_none(), "the pin is gone at once");
+
+    app.switch_session(None).await.unwrap();
+    app.switch_session(Some(&session)).await.unwrap();
+    assert!(
+        app.config.pinned_model.is_none(),
+        "the resumed session must not restore the cleared pin"
+    );
+    assert_eq!(
+        app.config.model_id(),
+        "gpt-4.1",
+        "the session keeps the route and only drops the pin"
+    );
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn quota_error_never_switches_to_another_model_or_promotes_primary() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = config(root.path());
+    state::credential_store(&config.state_dir)
+        .add_account(
+            Kind::OpenAi.credential_id(),
+            Credential::api_key("fixture-key"),
+            None,
+        )
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    config.endpoint = Some(format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    ));
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let log = seen.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = [0u8; 8192];
+            let count = stream.read(&mut buffer).await.unwrap();
+            log.lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&buffer[..count]).into_owned());
+            let body = json!({"error":{"code":"insufficient_quota"}}).to_string();
+            stream.write_all(format!("HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        }
+    });
+    let mut app = Application::open(config, std::env::current_exe().unwrap(), None)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let (events, mut receiver) = tokio::sync::mpsc::channel(64);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            app.prompt("hello", events, CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_err());
+        assert_eq!(app.config.provider, Some(Kind::OpenAi));
+        assert_eq!(app.config.model_id(), "gpt-4.1");
+        while let Ok(event) = receiver.try_recv() {
+            if let spore_agent::AgentEvent::Notice { message } = event {
+                assert!(
+                    !message.contains("switch") && !message.contains("promot"),
+                    "{message}"
+                );
+            }
+        }
+    }
+    server.abort();
+    // Scope the guard so it never spans the `shutdown` await below.
+    {
+        let requests = seen.lock().unwrap();
+        assert!(!requests.is_empty(), "the pinned route was never called");
+        assert!(
+            requests.iter().all(|r| r.contains("\"model\":\"gpt-4.1\"")),
+            "{requests:?}"
+        );
+    }
+    app.shutdown().await.unwrap();
+}

@@ -1,0 +1,208 @@
+"""Offline release packaging and installer regression checks."""
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class ReleaseInstallerTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.repo = self.root / "repo"
+        (self.repo / "scripts").mkdir(parents=True)
+        for name in ("generate_release.sh", "install_release.sh"):
+            shutil.copy2(ROOT / "scripts" / name, self.repo / "scripts" / name)
+        (self.repo / "VERSION").write_text("1.2.3\n")
+        (self.repo / "CHANGELOG.md").write_text("## [1.2.3] - 2026-11-30\n")
+        (self.repo / ".gitignore").write_text("/target/\n")
+        skill = self.repo / "skills" / "example"
+        (skill / "references").mkdir(parents=True)
+        (skill / "SKILL.md").write_text("Example skill\n")
+        (skill / "references" / "guide.md").write_text("Reference\n")
+        self.tools = self.root / "tools"
+        self.tools.mkdir()
+        # Mock compilation only. Packaging, Git, checksums, and installation are real.
+        self.tool("make", '''#!/bin/sh
+mkdir -p target/x86_64-unknown-linux-musl/release
+for binary in spore-tui spore-server; do
+ printf '#!/bin/sh\\nexit 0\\n' > "target/x86_64-unknown-linux-musl/release/$binary"
+ chmod +x "target/x86_64-unknown-linux-musl/release/$binary"
+done
+''')
+        self.tool("readelf", "#!/bin/sh\n[ \"$1\" != -h ] || echo 'Advanced Micro Devices X86-64'\nexit 0\n")
+        self.env = dict(os.environ, PATH=f"{self.tools}:{os.environ['PATH']}",
+                        HOME=str(self.root / "home"),
+                        SPORE_HOME=str(self.root / "home/.spore"),
+                        LOCAL_BIN=str(self.root / "home/.local/bin"))
+        self.git("init", "-q")
+        self.git("config", "user.name", "Release Test")
+        self.git("config", "user.email", "release@example.invalid")
+        self.commit()
+
+    def tool(self, name, content):
+        path = self.tools / name
+        path.write_text(content)
+        path.chmod(0o755)
+
+    def git(self, *args):
+        return subprocess.run(["git", *args], cwd=self.repo, env=self.env,
+                              check=True, capture_output=True, text=True)
+
+    def commit(self):
+        self.git("add", ".")
+        self.git("commit", "-qm", "test fixture")
+
+    def generate(self):
+        return subprocess.run(["bash", "scripts/generate_release.sh"], cwd=self.repo,
+                              env=self.env, capture_output=True, text=True)
+
+    def extract(self):
+        result = self.generate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.download = self.root / "download"
+        self.download.mkdir()
+        self.archive = self.download / "spore-v1.2.3-linux-x86_64.tar.gz"
+        shutil.copy2(self.repo / "target/releases" / self.archive.name, self.archive)
+        self.checksum = self.archive.with_suffix(".gz.sha256")
+        shutil.copy2(self.repo / "target/releases" / self.checksum.name, self.checksum)
+        with tarfile.open(self.archive) as archive:
+            archive.extractall(self.download, filter="data")
+        self.package = self.download / "spore-v1.2.3-linux-x86_64"
+
+    def install(self):
+        return subprocess.run(["bash", str(self.package / "install.sh")], cwd=self.root,
+                              env=self.env, capture_output=True, text=True)
+
+    def test_release_tag_checksum_and_install(self):
+        self.extract()
+        self.assertEqual(self.git("tag", "--list").stdout.strip(), "v1.2.3")
+        self.assertEqual(self.checksum.read_text().split()[0],
+                         hashlib.sha256(self.archive.read_bytes()).hexdigest())
+        self.assertNotEqual(self.generate().returncode, 0)
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("checksum verified", result.stdout)
+        home = self.root / "home/.spore"
+        self.assertTrue((self.root / "home/.local/bin/spore").is_symlink())
+        self.assertEqual((home.stat().st_mode & 0o777), 0o700)
+        self.assertTrue((home / "skills/example/references/guide.md").is_file())
+        (home / "skills/example/SKILL.md").write_text("custom")
+        self.assertEqual(self.install().returncode, 0)
+        self.assertEqual((home / "skills/example/SKILL.md").read_text(), "custom")
+
+    def test_only_committed_repository_skills_are_packaged(self):
+        with (self.repo / ".gitignore").open("a") as ignore:
+            ignore.write("/skills/local-only/\n/skills/example/references/private.txt\n")
+        self.commit()
+        local = self.repo / "skills/local-only"
+        local.mkdir()
+        (local / "SKILL.md").write_text("Ignored local skill")
+        (self.repo / "skills/example/references/private.txt").write_text("Local fixture")
+        global_skill = Path(self.env["SPORE_HOME"]) / "skills/global-only"
+        global_skill.mkdir(parents=True)
+        (global_skill / "SKILL.md").write_text("Global fixture")
+        self.extract()
+        self.assertTrue((self.package / "skills/example/SKILL.md").is_file())
+        self.assertTrue((self.package / "skills/example/references/guide.md").is_file())
+        self.assertFalse((self.package / "skills/local-only").exists())
+        self.assertFalse((self.package / "skills/global-only").exists())
+        self.assertFalse((self.package / "skills/example/references/private.txt").exists())
+
+    def test_checksum_mismatch_stops_before_installation(self):
+        self.extract()
+        with self.archive.open("ab") as archive:
+            archive.write(b"corrupt")
+        result = self.install()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Checksum mismatch", result.stderr)
+        self.assertFalse((self.root / "home/.spore").exists())
+
+    def test_missing_checksum_installs(self):
+        self.extract()
+        self.checksum.unlink()
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("without checksum", result.stderr)
+
+    def test_missing_archive_with_checksum_fails(self):
+        self.extract()
+        self.archive.unlink()
+        self.assertNotEqual(self.install().returncode, 0)
+
+    def test_changelog_and_clean_tree_are_required(self):
+        (self.repo / "CHANGELOG.md").unlink()
+        self.assertNotEqual(self.generate().returncode, 0)
+        (self.repo / "CHANGELOG.md").write_text("## [1.2.30]\n")
+        self.commit()
+        self.assertNotEqual(self.generate().returncode, 0)
+        (self.repo / "CHANGELOG.md").write_text("## [1.2.3]\n")
+        self.assertNotEqual(self.generate().returncode, 0)
+        self.assertEqual(self.git("tag", "--list").stdout, "")
+
+    def test_dynamic_binary_creates_no_tag(self):
+        self.tool("readelf", "#!/bin/sh\ncase $1 in -h) echo 'Advanced Micro Devices X86-64';; -l) echo INTERP;; esac\n")
+        self.assertNotEqual(self.generate().returncode, 0)
+        self.assertEqual(self.git("tag", "--list").stdout, "")
+
+    def publish_setup(self):
+        remote = self.root / "remote.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+        self.git("remote", "add", "origin", "git@github.com:example/spore.git")
+        self.git("config", f"url.{remote}.insteadOf", "git@github.com:example/spore.git")
+        self.log = self.root / "gh.log"
+        self.tool("gh", f'''#!/bin/sh
+echo "$@" >> "{self.log}"
+case "$1 $2" in "release view") exit 1;; esac
+exit 0
+''')
+        return remote
+
+    def publish(self):
+        return subprocess.run(["bash", "scripts/generate_release.sh", "--publish"], cwd=self.repo,
+                              env=self.env, capture_output=True, text=True)
+
+    def test_publish_pushes_only_tag_and_creates_release(self):
+        remote = self.publish_setup()
+        result = self.publish()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        tags = subprocess.run(["git", "-C", str(remote), "tag", "--list"],
+                              capture_output=True, text=True).stdout
+        self.assertEqual(tags.strip(), "v1.2.3")
+        branches = subprocess.run(["git", "-C", str(remote), "branch", "--list"],
+                                  capture_output=True, text=True).stdout
+        self.assertEqual(branches.strip(), "")
+        create = [line for line in self.log.read_text().splitlines() if line.startswith("release create")]
+        self.assertEqual(len(create), 1)
+        self.assertIn("spore-v1.2.3-linux-x86_64.tar.gz.sha256", create[0])
+        self.assertIn("--verify-tag", create[0])
+
+    def test_publish_stops_before_build_when_release_exists(self):
+        self.publish_setup()
+        self.tool("gh", "#!/bin/sh\nexit 0\n")
+        self.assertNotEqual(self.publish().returncode, 0)
+        self.assertEqual(self.git("tag", "--list").stdout, "")
+
+    def test_publish_resumes_from_local_build_for_same_commit(self):
+        self.publish_setup()
+        self.assertEqual(self.generate().returncode, 0)
+        result = self.publish()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Reusing local tag", result.stdout)
+
+    def test_unknown_option_is_rejected(self):
+        result = subprocess.run(["bash", "scripts/generate_release.sh", "--other"], cwd=self.repo,
+                                env=self.env, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Usage", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

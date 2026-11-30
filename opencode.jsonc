@@ -1,0 +1,38 @@
+
+{
+  "$schema": "https://opencode.ai/config.json",
+  "default_agent": "orchestrator",
+  "agents": {
+    "orchestrator": {
+      "mode": "primary",
+      "model": "opencode-go/deepseek-v4.1-flash#max",
+      "system": "You are the orchestrator. Delegate all coding and exploration tasks to deepseek-worker. Review and coordinate its results. Never override the subagent's configured model.",
+      "permissions": [
+        {
+          "action": "subagent",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "subagent",
+          "resource": "deepseek-worker",
+          "effect": "allow"
+        }
+      ]
+    },
+    "deepseek-worker": {
+      "description": "DeepSeek worker for coding, exploration and testing",
+      "mode": "subagent",
+      "model": "opencode-go/deepseek-v4.1-flash#max",
+      "steps": 25,
+      "permissions": [
+        {
+          "action": "subagent",
+          "resource": "*",
+          "effect": "deny"
+        }
+      ]
+    }
+  }
+}
+

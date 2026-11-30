@@ -1,0 +1,2469 @@
+//! Local settings drafts. Secrets never enter this state.
+use crate::footer::{Segment, StatusPreset};
+use crate::theme::{Theme, ThemeName, Token};
+use crate::{Editor, sanitize};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use ratatui::{
+    Frame,
+    layout::{Constraint, Layout, Rect},
+    text::{Line, Span},
+    widgets::{Block, Borders, Clear, Paragraph, Wrap},
+};
+use serde_json::Value;
+use spore_protocol::settings::{GROUPS, Setting, Snapshot, Update};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+mod editors;
+mod store;
+
+use editors::draw_editor;
+
+/// Short display labels for the protocol tabs, in protocol order.
+pub const TAB_LABELS: [&str; 8] = [
+    "General",
+    "Model",
+    "Auth",
+    "Tools",
+    "Execution",
+    "Interface",
+    "Compaction",
+    "API Proxy",
+];
+/// Index of the Interface tab, which owns the live context preview.
+pub const TAB_INTERFACE: usize = 5;
+/// Index of the Authentication tab, which owns provider and usage sections.
+pub const TAB_AUTH: usize = 2;
+/// Index of the Model & provider tab, which owns the model shortcuts.
+pub const TAB_MODEL: usize = 1;
+
+pub struct Preferences {
+    /// Master color switch. The selected theme only chooses a palette.
+    pub colors: bool,
+    pub theme: ThemeName,
+    pub tool_details: bool,
+    pub footer_details: bool,
+    pub status_preset: StatusPreset,
+    pub status_segments: Vec<Segment>,
+}
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            colors: true,
+            theme: ThemeName::Dark,
+            tool_details: false,
+            footer_details: true,
+            status_preset: StatusPreset::Compact,
+            status_segments: crate::footer::COMPACT_SEGMENTS.to_vec(),
+        }
+    }
+}
+impl Preferences {
+    /// One preferences path for every theme consumer. Call sites that only pass
+    /// `colors` still resolve the saved theme through `Theme::current` defaults.
+    pub fn theme(&self) -> Theme {
+        Theme::from_choice(self.colors, self.theme)
+    }
+
+    pub fn read(&mut self, value: &Value) {
+        for entry in value["entries"].as_array().into_iter().flatten() {
+            let Some(key) = entry["key"].as_str() else {
+                continue;
+            };
+            let value = &entry["value"];
+            match key {
+                "interface.colors" => {
+                    if let Some(value) = value.as_bool() {
+                        self.colors = value;
+                    }
+                }
+                "interface.tool_details" => {
+                    if let Some(value) = value.as_bool() {
+                        self.tool_details = value;
+                    }
+                }
+                "interface.footer_details" => {
+                    if let Some(value) = value.as_bool() {
+                        self.footer_details = value;
+                    }
+                }
+                "interface.theme" => {
+                    if let Some(theme) = value.as_str().and_then(ThemeName::parse) {
+                        self.theme = theme;
+                        crate::theme::set_active_theme(Some(theme));
+                    }
+                }
+                "interface.status_preset" => {
+                    if let Some(preset) = value.as_str().and_then(StatusPreset::parse) {
+                        self.status_preset = preset;
+                    }
+                }
+                "interface.status_segments" => {
+                    if let Some(items) = value.as_array() {
+                        let names = items.iter().filter_map(Value::as_str);
+                        let segments = crate::footer::sanitize_segment_names(names);
+                        // An empty custom list is allowed only when the source
+                        // list was intentionally empty; malformed entries keep
+                        // the previous value.
+                        if !segments.is_empty() || items.is_empty() {
+                            self.status_segments = segments;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Focus {
+    Sections,
+    #[default]
+    Fields,
+}
+
+/// Interface entries own their editor kind in the protocol. This also keeps
+/// older or mocked snapshots from treating theme/preset/segment values as
+/// booleans.
+fn kind_of(entry: &Setting) -> &str {
+    if entry.key.starts_with("interface.") {
+        spore_protocol::settings::kind(&entry.key)
+    } else {
+        &entry.kind
+    }
+}
+fn choices_of(entry: &Setting) -> Vec<Value> {
+    if entry.choices.is_empty() && entry.key.starts_with("interface.") {
+        spore_protocol::settings::choices(&entry.key)
+    } else {
+        entry.choices.clone()
+    }
+}
+
+/// Auth providers list Subscription routes first, then API-key routes.
+/// `opencode-go` offers both and stays under Subscription.
+fn auth_rank(key: &str) -> u8 {
+    match key.strip_prefix("auth.") {
+        Some(provider) => u8::from(
+            !spore_protocol::providers::PROVIDERS
+                .iter()
+                .any(|entry| entry.name == provider && entry.login.is_subscription()),
+        ),
+        None => 0,
+    }
+}
+
+/// Heading rows drawn above entries of the Auth providers list, as
+/// `(entry index, heading)`. Empty outside that list.
+fn auth_headings(entries: &[&Setting], searching: bool) -> Vec<(usize, &'static str)> {
+    if searching || entries.is_empty() || !entries.iter().all(|e| e.key.starts_with("auth.")) {
+        return Vec::new();
+    }
+    let mut headings = Vec::new();
+    let mut last = None;
+    for (index, entry) in entries.iter().enumerate() {
+        let rank = auth_rank(&entry.key);
+        if last != Some(rank) {
+            last = Some(rank);
+            headings.push((index, if rank == 0 { "Subscription:" } else { "API:" }));
+        }
+    }
+    headings
+}
+
+/// Rail section that owns the storage policy rows.
+pub const STORAGE_SECTION: &str = "Storage";
+
+/// Tab that holds [`STORAGE_SECTION`], resolved from the protocol key mapping so
+/// a group rename cannot silently strand `/storage` on another tab.
+pub fn storage_tab() -> usize {
+    key_tab(spore_protocol::settings::STORAGE_KEYS[0])
+}
+
+/// Tab that owns the API proxy controls.
+pub fn api_proxy_tab() -> usize {
+    key_tab("api_proxy.port")
+}
+
+fn key_tab(key: &str) -> usize {
+    let group = spore_protocol::settings::group(key);
+    GROUPS
+        .iter()
+        .position(|candidate| *candidate == group)
+        .unwrap_or(0)
+}
+
+fn section(key: &str) -> &'static str {
+    match key {
+        "pinned_model" => "Default Models",
+        k if spore_protocol::settings::DEFAULT_MODEL_KEYS.contains(&k) => "Default Models",
+        k if spore_protocol::settings::STORAGE_KEYS.contains(&k) => STORAGE_SECTION,
+        k if k.starts_with("interface.") => "Interface",
+        k if k.starts_with("api_proxy.") => "API Proxy",
+        k if k.starts_with("auth.") => "Providers",
+        k if k.starts_with("compact_") => "Compaction",
+        "workspace" | "state_dir" => "Workspace",
+        "auto_resume" | "profile" => "Startup",
+        "tools" | "modules" | "defer_optional_tools" => "Capabilities",
+        "backend"
+        | "container_image"
+        | "sandbox_network"
+        | "sandbox_read_only_home"
+        | "read_only_roots" => "Bubblewrap",
+        "quota" => "Execution",
+        _ => "Other",
+    }
+}
+/// Protocol tab for an entry. Trust the server group first and fall back to the
+/// protocol key mapping so older snapshots still land in a sensible tab.
+fn tab_of(entry: &Setting) -> usize {
+    GROUPS
+        .iter()
+        .position(|group| *group == entry.group)
+        .or_else(|| {
+            GROUPS
+                .iter()
+                .position(|group| *group == spore_protocol::settings::group(&entry.key))
+        })
+        .unwrap_or(3)
+}
+fn display_value(value: &Value) -> String {
+    match value {
+        Value::Null => "none".into(),
+        Value::String(text) => text.clone(),
+        Value::Object(route)
+            if route.get("provider").is_some_and(Value::is_string)
+                && route.get("model").is_some_and(Value::is_string) =>
+        {
+            format!(
+                "{}/{} - {}",
+                route["provider"].as_str().unwrap_or_default(),
+                route["model"].as_str().unwrap_or_default(),
+                route
+                    .get("thinking")
+                    .and_then(Value::as_str)
+                    .unwrap_or("default")
+            )
+        }
+        Value::Array(items) => {
+            if items.is_empty() {
+                "none".into()
+            } else {
+                items
+                    .iter()
+                    .map(display_value)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        }
+        Value::Bool(_) | Value::Number(_) => value.to_string(),
+        _ => value.to_string(),
+    }
+}
+
+/// Tools preset exposed as a derived label. Only the exact sets below are
+/// named profiles; every other enabled set is Custom.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolProfile {
+    Default,
+    Minimal,
+    Custom,
+}
+pub const DEFAULT_TOOLS: [&str; 8] = [
+    "read",
+    "write",
+    "edit",
+    "bash",
+    "jobs",
+    "discover_tools",
+    "web_search",
+    "ask_user_question",
+];
+pub const MINIMAL_TOOLS: [&str; 5] = ["read", "write", "edit", "bash", "jobs"];
+
+fn same_tool_set(given: &[&str], expected: &[&str]) -> bool {
+    if given.len() != expected.len() {
+        return false;
+    }
+    let mut given = given.to_vec();
+    let mut expected = expected.to_vec();
+    given.sort_unstable();
+    expected.sort_unstable();
+    given == expected
+}
+
+impl ToolProfile {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::Minimal => "Minimal",
+            Self::Custom => "Custom",
+        }
+    }
+    /// Exact tool names for a preset. Custom has no preset array.
+    pub fn tools(self) -> &'static [&'static str] {
+        match self {
+            Self::Default => &DEFAULT_TOOLS,
+            Self::Minimal => &MINIMAL_TOOLS,
+            Self::Custom => &[],
+        }
+    }
+    /// Exact, order-insensitive set comparison. Extras, unknown names, and
+    /// duplicates are Custom.
+    pub fn from_tools(tools: &[Value]) -> Self {
+        let names = tools.iter().filter_map(Value::as_str).collect::<Vec<_>>();
+        if names.len() != tools.len() {
+            return Self::Custom;
+        }
+        if same_tool_set(&names, &DEFAULT_TOOLS) {
+            Self::Default
+        } else if same_tool_set(&names, &MINIMAL_TOOLS) {
+            Self::Minimal
+        } else {
+            Self::Custom
+        }
+    }
+}
+
+fn tools_summary(value: &Value) -> String {
+    let tools = value.as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let profile = ToolProfile::from_tools(tools);
+    format!("{} · {} enabled", profile.label(), tools.len())
+}
+/// Case-insensitive fuzzy match. Contiguous matches rank above subsequences.
+fn fuzzy_score(haystack: &str, query: &str) -> Option<i32> {
+    let needle = query
+        .chars()
+        .flat_map(char::to_lowercase)
+        .collect::<Vec<_>>();
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let hay = haystack
+        .chars()
+        .flat_map(char::to_lowercase)
+        .collect::<Vec<_>>();
+    if hay.len() >= needle.len()
+        && let Some(start) = hay
+            .windows(needle.len())
+            .position(|window| window == needle.as_slice())
+    {
+        return Some(2_000 + needle.len() as i32 * 10 - start as i32);
+    }
+    let mut cursor = 0;
+    let mut last = None;
+    let mut score = 0;
+    let mut run = 0;
+    for wanted in needle {
+        let offset = hay[cursor..].iter().position(|c| *c == wanted)?;
+        let found = cursor + offset;
+        if let Some(previous) = last {
+            if found == previous + 1 {
+                run += 1;
+                score += 10 + run.min(8) * 2;
+            } else {
+                run = 0;
+                score += 1;
+            }
+        } else {
+            score += 2;
+        }
+        last = Some(found);
+        cursor = found + 1;
+    }
+    Some(score - (hay.len() as i32 / 40).min(20))
+}
+/// Every whitespace-separated token must match at least one visible field.
+fn entry_score(entry: &Setting, value: &Value, query: &str) -> Option<i32> {
+    let title = spore_protocol::settings::title(&entry.key);
+    let value = display_value(value);
+    let fields = [
+        (entry.key.as_str(), 400),
+        (title.as_str(), 300),
+        (entry.description.as_str(), 200),
+        (value.as_str(), 100),
+    ];
+    let mut total = 0;
+    for token in query.split_whitespace() {
+        total += fields
+            .iter()
+            .filter_map(|(text, weight)| fuzzy_score(text, token).map(|score| score + weight))
+            .max()?;
+    }
+    if query.trim().is_empty() {
+        Some(0)
+    } else {
+        Some(total)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ChoiceMenu {
+    pub key: String,
+    pub title: String,
+    pub current: Option<usize>,
+    pub selected: usize,
+    pub choices: Vec<Value>,
+    pub filter: String,
+}
+impl ChoiceMenu {
+    /// Indices of choices matching the current filter, in original order.
+    pub fn visible(&self) -> Vec<usize> {
+        let needle = self.filter.trim().to_lowercase();
+        self.choices
+            .iter()
+            .enumerate()
+            .filter(|(_, choice)| {
+                needle.is_empty() || display_value(choice).to_lowercase().contains(&needle)
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+    pub fn selected_choice(&self) -> Option<&Value> {
+        let visible = self.visible();
+        visible
+            .get(self.selected.min(visible.len().saturating_sub(1)))
+            .and_then(|index| self.choices.get(*index))
+    }
+}
+
+/// Multi-select list menu. Checked rows are applied in the menu's stable
+/// choice order. Unknown values in the current setting are not offered.
+#[derive(Clone, Debug)]
+pub struct CheckMenu {
+    pub key: String,
+    pub title: String,
+    pub selected: usize,
+    pub choices: Vec<Value>,
+    pub checked: Vec<bool>,
+    pub filter: String,
+    /// Short dependency feedback, also shown after applying.
+    pub note: String,
+}
+impl CheckMenu {
+    /// Indices of choices matching the current filter, in original order.
+    pub fn visible(&self) -> Vec<usize> {
+        let needle = self.filter.trim().to_lowercase();
+        self.choices
+            .iter()
+            .enumerate()
+            .filter(|(_, choice)| {
+                needle.is_empty() || display_value(choice).to_lowercase().contains(&needle)
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+    pub fn selected_choice(&self) -> Option<usize> {
+        let visible = self.visible();
+        visible
+            .get(self.selected.min(visible.len().saturating_sub(1)))
+            .copied()
+    }
+    pub fn checked_count(&self) -> usize {
+        self.checked.iter().filter(|checked| **checked).count()
+    }
+    /// Derived profile for the tools menu; other list menus have none.
+    pub fn profile(&self) -> Option<ToolProfile> {
+        if self.key != "tools" {
+            return None;
+        }
+        let tools = self
+            .choices
+            .iter()
+            .zip(&self.checked)
+            .filter(|(_, checked)| **checked)
+            .map(|(choice, _)| choice.clone())
+            .collect::<Vec<_>>();
+        Some(ToolProfile::from_tools(&tools))
+    }
+    /// Cycle Default -> Minimal -> Default. Custom starts at Default. The preset
+    /// replaces the checked set exactly, without adding dependency tools.
+    pub fn cycle_profile(&mut self) {
+        if self.key != "tools" {
+            return;
+        }
+        let next = match self.profile() {
+            Some(ToolProfile::Default) => ToolProfile::Minimal,
+            _ => ToolProfile::Default,
+        };
+        let wanted = next.tools();
+        for (choice, checked) in self.choices.iter().zip(self.checked.iter_mut()) {
+            *checked = choice.as_str().is_some_and(|name| wanted.contains(&name));
+        }
+        self.note = format!("{} profile applied.", next.label());
+    }
+    fn checked_name(&self, name: &str) -> bool {
+        choice_index(&self.choices, name).is_some_and(|index| self.checked[index])
+    }
+    fn set_name(&mut self, name: &str, value: bool) -> bool {
+        let Some(index) = choice_index(&self.choices, name) else {
+            return false;
+        };
+        let changed = self.checked[index] != value;
+        self.checked[index] = value;
+        changed
+    }
+    /// Toggle one row, applying tool dependencies immediately so removing
+    /// `bash` clears `jobs` and `checks` instead of re-adding them on apply.
+    pub fn toggle(&mut self, index: usize) {
+        let Some(name) = self.choices.get(index).and_then(Value::as_str) else {
+            return;
+        };
+        let name = name.to_owned();
+        let next = !self.checked[index];
+        self.checked[index] = next;
+        if self.key == "tools" {
+            self.apply_tool_dependency(&name, next);
+        }
+    }
+    /// Turn `bash` off together with the tools that need it, or turn those tools
+    /// on together with `bash`.
+    fn apply_tool_dependency(&mut self, name: &str, next: bool) {
+        if name == "bash" {
+            if !next {
+                self.clear_bash_dependents();
+            }
+        } else if next && (name == "checks" || name == "jobs") {
+            self.add_tool_dependency(name);
+        }
+    }
+    fn clear_bash_dependents(&mut self) {
+        let mut cleared = Vec::new();
+        for dependent in ["jobs", "checks"] {
+            if self.set_name(dependent, false) {
+                cleared.push(dependent);
+            }
+        }
+        if !cleared.is_empty() {
+            self.note = format!("Cleared {} because bash is off.", cleared.join(" and "));
+        }
+    }
+    fn add_tool_dependency(&mut self, name: &str) {
+        let mut added = Vec::new();
+        if name == "checks" && self.set_name("jobs", true) {
+            added.push("jobs");
+        }
+        if self.set_name("bash", true) {
+            added.push("bash");
+        }
+        if !added.is_empty() {
+            self.note = format!("Added {} for {name}.", added.join(" and "));
+        }
+    }
+    /// Values to send, in choices order. Tool dependencies are normalized so
+    /// the resulting update still passes protocol validation.
+    fn apply_values(&mut self) -> Vec<Value> {
+        if self.key == "tools" {
+            let mut changed = Vec::new();
+            if !self.checked_name("bash") {
+                for dependent in ["jobs", "checks"] {
+                    if self.set_name(dependent, false) {
+                        changed.push(format!("-{dependent}"));
+                    }
+                }
+            }
+            if self.checked_name("checks") && self.set_name("jobs", true) {
+                changed.push("+jobs".into());
+            }
+            if (self.checked_name("checks") || self.checked_name("jobs"))
+                && self.set_name("bash", true)
+            {
+                changed.push("+bash".into());
+            }
+            if !changed.is_empty() {
+                let added = changed
+                    .iter()
+                    .filter(|change| change.starts_with('+'))
+                    .map(|change| change.trim_start_matches('+'))
+                    .collect::<Vec<_>>();
+                let cleared = changed
+                    .iter()
+                    .filter(|change| change.starts_with('-'))
+                    .map(|change| change.trim_start_matches('-'))
+                    .collect::<Vec<_>>();
+                let mut notes = Vec::new();
+                if !added.is_empty() {
+                    notes.push(format!("Added {} for tool dependencies.", added.join(", ")));
+                }
+                if !cleared.is_empty() {
+                    notes.push(format!(
+                        "Cleared {} because bash is off.",
+                        cleared.join(", ")
+                    ));
+                }
+                if !notes.is_empty() {
+                    self.note = notes.join(" ");
+                }
+            }
+        }
+        self.choices
+            .iter()
+            .zip(&self.checked)
+            .filter(|(_, checked)| **checked)
+            .map(|(choice, _)| choice.clone())
+            .collect()
+    }
+}
+
+fn choice_index(choices: &[Value], name: &str) -> Option<usize> {
+    choices
+        .iter()
+        .position(|choice| choice.as_str() == Some(name))
+}
+
+/// Half-open hit testing, matching ratatui's `Rect` contract.
+fn hit_at(hits: &std::cell::RefCell<Vec<(usize, Rect)>>, column: u16, row: u16) -> Option<usize> {
+    hits.borrow().iter().rev().find_map(|(index, rect)| {
+        (column >= rect.x && column < rect.right() && row >= rect.y && row < rect.bottom())
+            .then_some(*index)
+    })
+}
+
+/// Absolute directory suggestions for one comma-separated path token.
+/// Relative tokens resolve against the workspace and `~` against HOME; only
+/// directories whose names start with the token's leaf are offered.
+fn directory_suggestions(
+    token: &str,
+    workspace: Option<&Path>,
+    home: Option<&Path>,
+) -> Vec<String> {
+    let (base, rest) = if let Some(rest) = token.strip_prefix("~/") {
+        let Some(home) = home else {
+            return Vec::new();
+        };
+        (home.to_path_buf(), rest)
+    } else if token == "~" {
+        let Some(home) = home else {
+            return Vec::new();
+        };
+        (home.to_path_buf(), "")
+    } else if let Some(rest) = token.strip_prefix('/') {
+        (PathBuf::from("/"), rest)
+    } else {
+        let Some(workspace) = workspace else {
+            return Vec::new();
+        };
+        (workspace.to_path_buf(), token)
+    };
+    let (directory_part, leaf) = match rest.rfind('/') {
+        Some(index) => rest.split_at(index + 1),
+        None => ("", rest),
+    };
+    let directory = if directory_part.is_empty() {
+        base
+    } else {
+        base.join(directory_part.trim_end_matches('/'))
+    };
+    let Ok(entries) = std::fs::read_dir(&directory) else {
+        return Vec::new();
+    };
+    let leaf = leaf.to_lowercase();
+    let mut names = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().to_str()?.to_owned();
+            entry.path().is_dir().then_some(name)
+        })
+        .filter(|name| name.to_lowercase().starts_with(&leaf))
+        .collect::<Vec<_>>();
+    names.sort_by(|left, right| {
+        left.to_lowercase()
+            .cmp(&right.to_lowercase())
+            .then_with(|| left.cmp(right))
+    });
+    names.truncate(8);
+    names
+        .into_iter()
+        .map(|name| format!("{}/", directory.join(name).display()))
+        .collect()
+}
+
+#[derive(Default)]
+pub struct Window {
+    pub snapshot: Option<Snapshot>,
+    pub group: usize,
+    /// Index of the selected section in the active tab's section rail.
+    pub section: usize,
+    pub selected: usize,
+    pub focus: Focus,
+    pub details: bool,
+    pub detail_scroll: u16,
+    pub exit_choice: usize,
+    pub drafts: BTreeMap<String, Value>,
+    /// Query text. `search_editor` holds the same text plus its cursor.
+    pub search: Option<String>,
+    pub search_editor: Editor,
+    pub menu: Option<ChoiceMenu>,
+    pub checks: Option<CheckMenu>,
+    pub list_y: std::cell::Cell<u16>,
+    pub list_start: std::cell::Cell<usize>,
+    /// Directory suggestions for the read-only paths editor, and the next
+    /// suggestion Tab will insert. Empty for every other editor.
+    pub path_suggestions: Vec<String>,
+    pub path_suggestion: usize,
+    /// Click targets from the last frame, cleared and refilled by each draw.
+    /// Rows store their index in the pane/menu and a one-line rectangle.
+    pub tab_hits: std::cell::RefCell<Vec<(usize, Rect)>>,
+    pub rail_hits: std::cell::RefCell<Vec<(usize, Rect)>>,
+    pub field_hits: std::cell::RefCell<Vec<(usize, Rect)>>,
+    pub check_hits: std::cell::RefCell<Vec<(usize, Rect)>>,
+    pub choice_hits: std::cell::RefCell<Vec<(usize, Rect)>>,
+    pub editing: Option<(String, Editor)>,
+    pub confirm_discard: bool,
+    pub saving: bool,
+    pub requested: bool,
+    pub message: String,
+    /// Context usage shown by the Interface preview, when known.
+    pub context_used: u64,
+    pub context_limit: u64,
+    pub usage: Option<crate::usage_panel::UsagePanel>,
+    pub usage_requested: bool,
+}
+pub enum Effect {
+    None,
+    Close,
+    Apply(Update),
+    Models,
+    Login,
+    Accounts(String),
+    Usage,
+}
+
+/// Editor key dispatch shared by the inline editor and the search input.
+/// Returns true when the key changed text or cursor position.
+fn editor_key(editor: &mut Editor, key: KeyEvent, digits_only: bool, limit: usize) -> bool {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    match key.code {
+        KeyCode::Char('a') if ctrl && !alt => editor.home(),
+        KeyCode::Char('e') if ctrl && !alt => editor.end(),
+        KeyCode::Char('b') if ctrl && !alt => editor.left(),
+        KeyCode::Char('f') if ctrl && !alt => editor.right(),
+        KeyCode::Char('b') if alt && !ctrl => editor.word_left(),
+        KeyCode::Char('f') if alt && !ctrl => editor.word_right(),
+        KeyCode::Char('w') if ctrl && !alt => editor.kill_word_left(),
+        KeyCode::Char('d') if alt && !ctrl => editor.kill_word_right(),
+        KeyCode::Char('u') if ctrl && !alt => editor.kill_to_line_start(),
+        KeyCode::Char('k') if ctrl && !alt => editor.kill_to_line_end(),
+        KeyCode::Char('y') if ctrl && !alt => editor.yank(),
+        KeyCode::Char('z') | KeyCode::Char('Z') if ctrl => {
+            if shift {
+                editor.redo();
+            } else {
+                editor.undo();
+            }
+        }
+        KeyCode::Backspace if alt || ctrl => editor.kill_word_left(),
+        KeyCode::Delete if ctrl => editor.kill_word_right(),
+        KeyCode::Left if ctrl || alt => editor.word_left(),
+        KeyCode::Right if ctrl || alt => editor.word_right(),
+        KeyCode::Home => editor.home(),
+        KeyCode::End => editor.end(),
+        KeyCode::Left => editor.left(),
+        KeyCode::Right => editor.right(),
+        KeyCode::Backspace => editor.backspace(),
+        KeyCode::Delete => editor.delete(),
+        KeyCode::Char(c) if !ctrl && !alt => {
+            if c.is_control() || (digits_only && !c.is_ascii_digit()) {
+                return false;
+            }
+            if limit > 0 && editor.text().chars().count() >= limit {
+                return false;
+            }
+            editor.insert(c);
+        }
+        _ => return false,
+    }
+    true
+}
+
+impl Window {
+    fn limit(&self, key: &str) -> usize {
+        self.snapshot
+            .as_ref()
+            .and_then(|s| s.entries.iter().find(|entry| entry.key == key))
+            .map(|entry| entry.max_length)
+            .filter(|limit| *limit > 0)
+            .unwrap_or(256)
+    }
+    fn field_visible(&self, entry: &Setting) -> bool {
+        let has_slots = self.snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot.entries.iter().any(|entry| {
+                spore_protocol::settings::DEFAULT_MODEL_KEYS.contains(&entry.key.as_str())
+            })
+        });
+        !has_slots
+            || !matches!(
+                entry.key.as_str(),
+                "provider"
+                    | "model"
+                    | "fallback"
+                    | "reasoning_effort"
+                    | "default_models"
+                    | "provider_rotation"
+            )
+    }
+
+    fn tab_entries(&self, group: usize) -> Vec<&Setting> {
+        let Some(snapshot) = &self.snapshot else {
+            return Vec::new();
+        };
+        let mut entries = snapshot
+            .entries
+            .iter()
+            .filter(|entry| self.field_visible(entry) && tab_of(entry) == group)
+            .collect::<Vec<_>>();
+        entries.sort_by(|a, b| {
+            (section(&a.key), auth_rank(&a.key), a.order, &a.key).cmp(&(
+                section(&b.key),
+                auth_rank(&b.key),
+                b.order,
+                &b.key,
+            ))
+        });
+        entries
+    }
+    /// Unique sections of the active tab, in the order their entries appear.
+    pub fn sections(&self) -> Vec<&'static str> {
+        if self.search.is_some() {
+            return Vec::new();
+        }
+        if self.group == TAB_AUTH {
+            return vec!["Providers", "Usage"];
+        }
+        let mut sections: Vec<&'static str> = Vec::new();
+        for entry in self.tab_entries(self.group) {
+            let name = section(&entry.key);
+            if sections.last().copied() != Some(name) {
+                sections.push(name);
+            }
+        }
+        sections
+    }
+    pub fn active_section(&self) -> Option<&'static str> {
+        let sections = self.sections();
+        sections
+            .get(self.section.min(sections.len().saturating_sub(1)))
+            .copied()
+    }
+    pub fn entries(&self) -> Vec<&Setting> {
+        let Some(_snapshot) = &self.snapshot else {
+            return Vec::new();
+        };
+        if let Some(raw) = self.search.as_deref() {
+            let query = raw.trim();
+            let mut scored = self
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .entries
+                .iter()
+                .filter_map(|entry| {
+                    if !self.field_visible(entry) {
+                        return None;
+                    }
+                    if query.is_empty() {
+                        Some((0, entry))
+                    } else {
+                        entry_score(entry, self.value_of(entry), query).map(|score| (score, entry))
+                    }
+                })
+                .collect::<Vec<_>>();
+            scored.sort_by(|(a_score, a), (b_score, b)| {
+                b_score.cmp(a_score).then_with(|| {
+                    (tab_of(a), section(&a.key), a.order, &a.key).cmp(&(
+                        tab_of(b),
+                        section(&b.key),
+                        b.order,
+                        &b.key,
+                    ))
+                })
+            });
+            return scored.into_iter().map(|(_, entry)| entry).collect();
+        }
+        let sections = self.sections();
+        if sections.is_empty() {
+            return Vec::new();
+        }
+        let active = sections[self.section.min(sections.len() - 1)];
+        self.tab_entries(self.group)
+            .into_iter()
+            .filter(|entry| section(&entry.key) == active)
+            .collect()
+    }
+    pub fn search_matches(&self) -> Option<usize> {
+        self.search.as_ref().map(|_| self.entries().len())
+    }
+    /// Match counts per tab while searching, used by the tab bar badges.
+    pub fn search_counts(&self) -> [usize; TAB_LABELS.len()] {
+        let mut counts = [0; TAB_LABELS.len()];
+        if self.search.is_some() {
+            for entry in self.entries() {
+                counts[tab_of(entry)] += 1;
+            }
+        }
+        counts
+    }
+    fn switch_group(&mut self, forward: bool) {
+        self.group = if forward {
+            (self.group + 1) % GROUPS.len()
+        } else {
+            (self.group + GROUPS.len() - 1) % GROUPS.len()
+        };
+        self.section = 0;
+        self.selected = 0;
+    }
+    fn begin_search(&mut self, seed: Option<char>) {
+        self.search_editor.clear();
+        if let Some(c) = seed
+            && !c.is_control()
+        {
+            self.search_editor.insert(c);
+        }
+        self.search = Some(self.search_editor.text());
+        self.selected = 0;
+    }
+    fn sync_search_editor(&mut self) {
+        let text = self.search.as_deref().unwrap_or_default();
+        if text != self.search_editor.text() {
+            self.search_editor.clear();
+            for c in text.chars() {
+                self.search_editor.insert(c);
+            }
+        }
+    }
+    fn sync_search_from_editor(&mut self) {
+        self.search = Some(self.search_editor.text());
+        self.selected = 0;
+    }
+    /// Append pasted text to the open settings search. A closed search stays
+    /// closed, so paste never starts one behind the user's back.
+    pub fn paste_search(&mut self, text: &str) {
+        if self.search.is_none() {
+            return;
+        }
+        for character in text.chars().filter(|c| !c.is_control()) {
+            if self.search_editor.text().chars().count() >= 128 {
+                break;
+            }
+            self.search_editor.insert(character);
+        }
+        self.sync_search_from_editor();
+    }
+    fn jump_search_tab(&mut self, forward: bool) {
+        let entries = self.entries();
+        let mut tabs = entries
+            .iter()
+            .map(|entry| tab_of(entry))
+            .collect::<Vec<_>>();
+        tabs.sort_unstable();
+        tabs.dedup();
+        if tabs.is_empty() {
+            return;
+        }
+        let target = if forward {
+            tabs.iter()
+                .find(|tab| **tab > self.group)
+                .copied()
+                .unwrap_or(tabs[0])
+        } else {
+            tabs.iter()
+                .rev()
+                .find(|tab| **tab < self.group)
+                .copied()
+                .unwrap_or(*tabs.last().unwrap())
+        };
+        let selected = entries
+            .iter()
+            .position(|entry| tab_of(entry) == target)
+            .unwrap_or(0);
+        self.group = target;
+        self.selected = selected;
+    }
+    fn jump_to_search_result(&mut self) {
+        let Some(entry) = self
+            .entries()
+            .get(self.selected)
+            .map(|entry| (*entry).clone())
+        else {
+            return;
+        };
+        let group = tab_of(&entry);
+        let target_section = section(&entry.key);
+        self.search = None;
+        self.search_editor.clear();
+        self.group = group;
+        self.section = self
+            .sections()
+            .iter()
+            .position(|name| *name == target_section)
+            .unwrap_or(0);
+        self.selected = self
+            .entries()
+            .iter()
+            .position(|candidate| candidate.key == entry.key)
+            .unwrap_or(0);
+        self.focus = Focus::Fields;
+    }
+    fn open_choices(&mut self, entry: &Setting, value: &Value) {
+        let choices = choices_of(entry);
+        if choices.is_empty() {
+            return;
+        }
+        let current = choices.iter().position(|choice| choice == value);
+        self.menu = Some(ChoiceMenu {
+            key: entry.key.clone(),
+            title: format!("Select {}", label(&entry.key)),
+            current,
+            selected: current.unwrap_or(0),
+            choices,
+            filter: String::new(),
+        });
+    }
+    /// List settings with known choices open a checkbox menu instead of the
+    /// comma-separated text editor. Only offered choices survive apply.
+    fn open_check_choices(&mut self, entry: &Setting, value: &Value) {
+        let choices = choices_of(entry);
+        if choices.is_empty() {
+            return;
+        }
+        let current = value.as_array();
+        let checked = choices
+            .iter()
+            .map(|choice| current.is_some_and(|items| items.contains(choice)))
+            .collect();
+        self.checks = Some(CheckMenu {
+            key: entry.key.clone(),
+            title: format!("Select {}", label(&entry.key)),
+            selected: 0,
+            choices,
+            checked,
+            filter: String::new(),
+            note: String::new(),
+        });
+    }
+    fn confirmation_messages(&self) -> Vec<String> {
+        self.snapshot
+            .as_ref()
+            .map(|s| {
+                s.entries
+                    .iter()
+                    .filter(|entry| {
+                        self.drafts.get(&entry.key).is_some_and(|value| {
+                            value != entry.saved.as_ref().unwrap_or(&entry.value)
+                        })
+                    })
+                    .filter_map(|entry| entry.confirmation.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    fn workspace_directory(&self) -> Option<PathBuf> {
+        let snapshot = self.snapshot.as_ref()?;
+        let entry = snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.key == "workspace")?;
+        self.value_of(entry).as_str().map(PathBuf::from)
+    }
+    /// Recompute directory suggestions for the comma token under the editor
+    /// cursor. Only `read_only_roots` has path completion.
+    fn refresh_path_suggestions(&mut self) {
+        self.path_suggestions.clear();
+        self.path_suggestion = 0;
+        let Some((name, text)) = self
+            .editing
+            .as_ref()
+            .map(|(name, editor)| (name.clone(), editor.text()))
+        else {
+            return;
+        };
+        if name != "read_only_roots" {
+            return;
+        }
+        let token = text.rsplit(',').next().unwrap_or("").trim();
+        let workspace = self.workspace_directory();
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        self.path_suggestions = directory_suggestions(token, workspace.as_deref(), home.as_deref());
+    }
+    /// Replace the token after the last comma with the next suggestion. Earlier
+    /// entries and their spacing stay untouched and the cursor moves to the end.
+    fn complete_path_suggestion(&mut self) {
+        if self.path_suggestions.is_empty() {
+            return;
+        }
+        let index = self.path_suggestion % self.path_suggestions.len();
+        let suggestion = self.path_suggestions[index].clone();
+        let Some((name, editor)) = &mut self.editing else {
+            return;
+        };
+        if name != "read_only_roots" {
+            return;
+        }
+        let text = editor.text();
+        let head_end = text.rfind(',').map_or(0, |index| index + 1);
+        let head = &text[..head_end];
+        let tail = &text[head_end..];
+        let leading = tail.len() - tail.trim_start().len();
+        let updated = format!("{}{}{}", head, &tail[..leading], suggestion);
+        editor.clear();
+        for character in updated.chars() {
+            editor.insert(character);
+        }
+        self.path_suggestion = (index + 1) % self.path_suggestions.len();
+    }
+    /// Apply a pointer event and report whether the selection changed.
+    pub fn mouse(&mut self, event: MouseEvent) -> bool {
+        let before = self.selected;
+        let menu_before = self.menu.as_ref().map(|menu| menu.selected);
+        let checks_before = self.checks.as_ref().map(|checks| checks.selected);
+        match event.kind {
+            MouseEventKind::ScrollDown => {
+                if let Some(checks) = &mut self.checks {
+                    let count = checks.visible().len().max(1);
+                    checks.selected = (checks.selected + 1) % count;
+                } else if let Some(menu) = &mut self.menu {
+                    let count = menu.visible().len().max(1);
+                    menu.selected = (menu.selected + 1) % count;
+                } else {
+                    self.selected = self
+                        .selected
+                        .saturating_add(1)
+                        .min(self.field_count().saturating_sub(1));
+                }
+            }
+            MouseEventKind::ScrollUp => {
+                if let Some(checks) = &mut self.checks {
+                    let count = checks.visible().len();
+                    checks.selected = checks
+                        .selected
+                        .checked_sub(1)
+                        .unwrap_or(count.saturating_sub(1));
+                } else if let Some(menu) = &mut self.menu {
+                    let count = menu.visible().len();
+                    menu.selected = menu
+                        .selected
+                        .checked_sub(1)
+                        .unwrap_or(count.saturating_sub(1));
+                } else {
+                    self.selected = self.selected.saturating_sub(1);
+                }
+            }
+            MouseEventKind::Down(crossterm::event::MouseButton::Left)
+                if self.checks.is_none()
+                    && self.menu.is_none()
+                    && event.row >= self.list_y.get() =>
+            {
+                if let Some(index) = hit_at(&self.field_hits, event.column, event.row)
+                    && index < self.entries().len()
+                {
+                    self.selected = index;
+                }
+            }
+            _ => {}
+        }
+        self.selected != before
+            || menu_before != self.menu.as_ref().map(|menu| menu.selected)
+            || checks_before != self.checks.as_ref().map(|checks| checks.selected)
+    }
+    /// Map a click from the last drawn frame to the row, section, or tab under
+    /// the pointer. Field rows activate exactly like Enter; open menus stay
+    /// modal, so clicks on rows behind them are ignored.
+    pub fn click(&mut self, column: u16, row: u16) -> Effect {
+        if self.checks.is_some() {
+            self.click_checks(column, row);
+            return Effect::None;
+        }
+        if self.menu.is_some() {
+            return self.click_menu(column, row);
+        }
+        if let Some(index) = hit_at(&self.tab_hits, column, row) {
+            self.select_group(index);
+            return Effect::None;
+        }
+        if let Some(index) = hit_at(&self.rail_hits, column, row) {
+            self.section = index;
+            self.selected = 0;
+            self.focus = Focus::Fields;
+            return self.usage_effect();
+        }
+        if let Some(index) = hit_at(&self.field_hits, column, row) {
+            self.selected = index;
+            self.focus = Focus::Fields;
+            return self.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        }
+        Effect::None
+    }
+
+    fn click_checks(&mut self, column: u16, row: u16) {
+        let Some(position) = hit_at(&self.check_hits, column, row) else {
+            return;
+        };
+        let Some(mut checks) = self.checks.take() else {
+            return;
+        };
+        checks.selected = position;
+        if let Some(index) = checks.selected_choice() {
+            checks.toggle(index);
+        }
+        self.checks = Some(checks);
+    }
+
+    fn click_menu(&mut self, column: u16, row: u16) -> Effect {
+        let Some(position) = hit_at(&self.choice_hits, column, row) else {
+            return Effect::None;
+        };
+        if let Some(mut menu) = self.menu.take() {
+            menu.selected = position;
+            self.menu = Some(menu);
+        }
+        self.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+    }
+
+    fn select_group(&mut self, index: usize) {
+        if index >= GROUPS.len() {
+            return;
+        }
+        self.group = index;
+        self.section = 0;
+        self.selected = 0;
+        self.focus = Focus::Fields;
+    }
+    /// Select an Auth section (0 Providers, 1 Usage) with focus on its rows.
+    pub fn open_auth(&mut self, section: usize) {
+        self.open_group(TAB_AUTH);
+        self.section = section;
+    }
+    /// Open one top-level tab with the first field selected.
+    pub fn open_group(&mut self, group: usize) {
+        self.group = group.min(GROUPS.len() - 1);
+        self.section = 0;
+        self.selected = 0;
+        self.focus = Focus::Fields;
+    }
+    /// Select one named section of the active tab when it is visible.
+    pub fn select_section(&mut self, name: &str) {
+        if let Some(index) = self.sections().iter().position(|section| *section == name) {
+            self.section = index;
+            self.selected = 0;
+            self.focus = Focus::Fields;
+        }
+    }
+    /// Credentials changed outside this window: drop cached counts and quotas.
+    pub fn accounts_stale(&mut self) {
+        self.requested = false;
+        self.usage = None;
+        self.usage_requested = false;
+    }
+    pub fn auth_usage_visible(&self) -> bool {
+        self.group == TAB_AUTH && self.section == 1 && self.search.is_none()
+    }
+    pub fn set_usage(&mut self, accounts: Vec<spore_protocol::UsageAccount>) {
+        self.usage_requested = false;
+        self.usage = Some(crate::usage_panel::UsagePanel::from_accounts(&accounts));
+        self.selected = self.selected.min(self.field_count().saturating_sub(1));
+    }
+    pub fn usage_effect(&mut self) -> Effect {
+        if self.auth_usage_visible() && self.usage.is_none() && !self.usage_requested {
+            self.usage_requested = true;
+            Effect::Usage
+        } else {
+            Effect::None
+        }
+    }
+    fn field_count(&self) -> usize {
+        if self.auth_usage_visible() {
+            self.usage.as_ref().map_or(0, |usage| usage.len())
+        } else {
+            self.entries().len()
+        }
+    }
+    fn move_selection(&mut self, delta: i32) {
+        match self.focus {
+            Focus::Sections => {
+                let count = self.sections().len();
+                if count == 0 {
+                    return;
+                }
+                let current = self.section.min(count - 1) as i32;
+                self.section = (current + delta).clamp(0, count as i32 - 1) as usize;
+                self.selected = 0;
+            }
+            Focus::Fields => {
+                let count = self.field_count();
+                if count == 0 {
+                    return;
+                }
+                let current = self.selected.min(count - 1) as i32;
+                self.selected = (current + delta).clamp(0, count as i32 - 1) as usize;
+            }
+        }
+    }
+    fn edge(&mut self, end: bool) {
+        match self.focus {
+            Focus::Sections => {
+                let count = self.sections().len();
+                self.section = if end { count.saturating_sub(1) } else { 0 };
+                self.selected = 0;
+            }
+            Focus::Fields => {
+                self.selected = if end {
+                    self.field_count().saturating_sub(1)
+                } else {
+                    0
+                };
+            }
+        }
+    }
+    pub fn key(&mut self, key: KeyEvent) -> Effect {
+        if self.saving {
+            return if key.code == KeyCode::Esc {
+                Effect::Close
+            } else {
+                Effect::None
+            };
+        }
+        if self.confirm_discard {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('c') => self.confirm_discard = false,
+                KeyCode::Char('s') => return self.apply(),
+                KeyCode::Char('d') => return Effect::Close,
+                KeyCode::Tab | KeyCode::Right | KeyCode::Down => {
+                    self.exit_choice = (self.exit_choice + 1) % 3
+                }
+                KeyCode::BackTab | KeyCode::Left | KeyCode::Up => {
+                    self.exit_choice = (self.exit_choice + 2) % 3
+                }
+                KeyCode::Enter => match self.exit_choice {
+                    0 => return self.apply(),
+                    1 => return Effect::Close,
+                    _ => self.confirm_discard = false,
+                },
+                _ => {}
+            }
+            return Effect::None;
+        }
+        if self.search.is_some() {
+            self.sync_search_editor();
+            match key.code {
+                KeyCode::Esc => {
+                    self.search = None;
+                    self.search_editor.clear();
+                    self.selected = 0;
+                }
+                KeyCode::Backspace if key.modifiers.is_empty() => {
+                    self.search_editor.backspace();
+                    self.sync_search_from_editor();
+                }
+                KeyCode::Tab => self.jump_search_tab(true),
+                KeyCode::BackTab => self.jump_search_tab(false),
+                KeyCode::Enter => self.jump_to_search_result(),
+                KeyCode::Up => self.selected = self.selected.saturating_sub(1),
+                KeyCode::Down => {
+                    self.selected = self
+                        .selected
+                        .saturating_add(1)
+                        .min(self.field_count().saturating_sub(1))
+                }
+                KeyCode::Home => self.selected = 0,
+                KeyCode::End => self.selected = self.field_count().saturating_sub(1),
+                KeyCode::PageUp => self.selected = self.selected.saturating_sub(5),
+                KeyCode::PageDown => {
+                    self.selected = self
+                        .selected
+                        .saturating_add(5)
+                        .min(self.field_count().saturating_sub(1))
+                }
+                _ => {
+                    if editor_key(&mut self.search_editor, key, false, 64) {
+                        self.sync_search_from_editor();
+                    }
+                }
+            }
+            return Effect::None;
+        }
+        if let Some(mut checks) = self.checks.take() {
+            let visible = checks.visible();
+            let last = visible.len().saturating_sub(1);
+            let mut close = false;
+            match key.code {
+                KeyCode::Esc => close = true,
+                KeyCode::Up | KeyCode::BackTab => {
+                    checks.selected = checks.selected.checked_sub(1).unwrap_or(last);
+                }
+                KeyCode::Down | KeyCode::Tab => {
+                    let count = visible.len().max(1);
+                    checks.selected = (checks.selected + 1) % count;
+                }
+                KeyCode::Home => checks.selected = 0,
+                KeyCode::End => checks.selected = last,
+                KeyCode::PageUp => checks.selected = checks.selected.saturating_sub(5),
+                KeyCode::PageDown => {
+                    checks.selected = checks.selected.saturating_add(5).min(last);
+                }
+                KeyCode::Char(' ') if key.modifiers.is_empty() => {
+                    if let Some(index) = checks.selected_choice() {
+                        checks.toggle(index);
+                    }
+                }
+                KeyCode::Enter => {
+                    let value = Value::Array(checks.apply_values());
+                    if (Update {
+                        revision: 0,
+                        changes: BTreeMap::from([(checks.key.clone(), value.clone())]),
+                    })
+                    .validate()
+                    .is_ok()
+                    {
+                        if !checks.note.is_empty() {
+                            self.message = checks.note.clone();
+                        }
+                        self.drafts.insert(checks.key.clone(), value);
+                        return self.apply();
+                    }
+                    self.message =
+                        "Invalid value. Check allowed choices, tokens, and bounds.".into();
+                }
+                KeyCode::Char('p')
+                    if key.modifiers.is_empty()
+                        && checks.key == "tools"
+                        && checks.filter.is_empty() =>
+                {
+                    checks.cycle_profile();
+                }
+                KeyCode::Backspace => {
+                    checks.filter.pop();
+                    checks.selected = 0;
+                }
+                KeyCode::Char(c)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                        && !c.is_control() =>
+                {
+                    checks.filter.push(c);
+                    checks.selected = 0;
+                }
+                _ => {}
+            }
+            if !close {
+                self.checks = Some(checks);
+            }
+            return Effect::None;
+        }
+        if key.code == KeyCode::Char('/') && key.modifiers.is_empty() && self.editing.is_none() {
+            self.begin_search(None);
+            return Effect::None;
+        }
+        if let Some(mut menu) = self.menu.take() {
+            let mut close = false;
+            match key.code {
+                KeyCode::Esc => close = true,
+                KeyCode::Up | KeyCode::BackTab => {
+                    let count = menu.visible().len();
+                    menu.selected = menu
+                        .selected
+                        .checked_sub(1)
+                        .unwrap_or(count.saturating_sub(1));
+                }
+                KeyCode::Down | KeyCode::Tab => {
+                    let count = menu.visible().len().max(1);
+                    menu.selected = (menu.selected + 1) % count;
+                }
+                KeyCode::Home => menu.selected = 0,
+                KeyCode::End => menu.selected = menu.visible().len().saturating_sub(1),
+                KeyCode::Enter => {
+                    if let Some(choice) = menu.selected_choice().cloned() {
+                        self.drafts.insert(menu.key.clone(), choice);
+                        return self.apply();
+                    }
+                }
+                KeyCode::Backspace => {
+                    menu.filter.pop();
+                    menu.selected = 0;
+                }
+                KeyCode::Char(c)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                        && !c.is_control() =>
+                {
+                    menu.filter.push(c);
+                    menu.selected = 0;
+                }
+                _ => {}
+            }
+            if !close {
+                self.menu = Some(menu);
+            }
+            return Effect::None;
+        }
+        let edit_limit = self
+            .editing
+            .as_ref()
+            .map(|(name, _)| self.limit(name))
+            .unwrap_or(0);
+        let edit_kind = self
+            .editing
+            .as_ref()
+            .map(|(name, _)| self.kind_of_key(name).to_owned())
+            .unwrap_or_default();
+        if self
+            .editing
+            .as_ref()
+            .is_some_and(|(name, _)| name == "read_only_roots")
+            && key.code == KeyCode::Tab
+            && key.modifiers.is_empty()
+        {
+            self.complete_path_suggestion();
+            return Effect::None;
+        }
+        let mut refresh_paths = false;
+        let was_editing = self.editing.is_some();
+        if let Some((name, editor)) = &mut self.editing {
+            match key.code {
+                KeyCode::Esc => {
+                    self.editing = None;
+                    self.path_suggestions.clear();
+                    self.path_suggestion = 0;
+                }
+                KeyCode::Enter => {
+                    let value = match edit_kind.as_str() {
+                        "list" if name == "interface.status_segments" => Value::Array(
+                            crate::footer::sanitize_segment_names(
+                                editor.text().split(',').map(str::trim),
+                            )
+                            .into_iter()
+                            .map(|segment| Value::String(segment.as_str().into()))
+                            .collect(),
+                        ),
+                        "list" => Value::Array(
+                            editor
+                                .text()
+                                .split(',')
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(|s| Value::String(s.into()))
+                                .collect(),
+                        ),
+                        "number" => match editor.text().trim().parse::<u64>() {
+                            Ok(number) => Value::from(number),
+                            Err(_) => Value::String(editor.text()),
+                        },
+                        _ => Value::String(editor.text()),
+                    };
+                    let changes = BTreeMap::from([(name.clone(), value.clone())]);
+                    if (Update {
+                        revision: 0,
+                        changes,
+                    })
+                    .validate()
+                    .is_ok()
+                    {
+                        self.drafts.insert(name.clone(), value);
+                        self.editing = None;
+                        self.path_suggestions.clear();
+                        self.path_suggestion = 0;
+                        return self.apply();
+                    } else {
+                        self.message =
+                            "Invalid value. Check allowed choices, tokens, and bounds.".into();
+                    }
+                }
+                _ => {
+                    if editor_key(editor, key, edit_kind == "number", edit_limit)
+                        && name == "read_only_roots"
+                    {
+                        refresh_paths = true;
+                    }
+                }
+            }
+        }
+        if refresh_paths {
+            self.refresh_path_suggestions();
+        }
+        if was_editing {
+            return Effect::None;
+        }
+        match key.code {
+            KeyCode::Esc => {
+                if self.drafts.is_empty() {
+                    return Effect::Close;
+                }
+                self.confirm_discard = true;
+                self.exit_choice = 2;
+                return Effect::None;
+            }
+            KeyCode::Char('m') if self.group == TAB_MODEL && key.modifiers.is_empty() => {
+                return Effect::Models;
+            }
+            KeyCode::Char('l') if self.group == TAB_MODEL && key.modifiers.is_empty() => {
+                return Effect::Login;
+            }
+            KeyCode::Tab | KeyCode::BackTab => {
+                self.focus = match self.focus {
+                    Focus::Sections => Focus::Fields,
+                    Focus::Fields => Focus::Sections,
+                };
+            }
+            KeyCode::Left => self.switch_group(false),
+            KeyCode::Right => self.switch_group(true),
+            KeyCode::Up => self.move_selection(-1),
+            KeyCode::Down => self.move_selection(1),
+            KeyCode::Home => self.edge(false),
+            KeyCode::End => self.edge(true),
+            KeyCode::PageDown if self.details => {
+                self.detail_scroll = self.detail_scroll.saturating_add(2)
+            }
+            KeyCode::PageUp if self.details => {
+                self.detail_scroll = self.detail_scroll.saturating_sub(2)
+            }
+            KeyCode::PageDown => match self.focus {
+                Focus::Sections => self.move_selection(3),
+                Focus::Fields => self.move_selection(5),
+            },
+            KeyCode::PageUp => match self.focus {
+                Focus::Sections => self.move_selection(-3),
+                Focus::Fields => self.move_selection(-5),
+            },
+            KeyCode::Enter if self.focus == Focus::Sections => {
+                self.focus = Focus::Fields;
+                self.selected = 0;
+            }
+            KeyCode::Char('d') if key.modifiers.is_empty() => {
+                self.details = !self.details;
+                self.detail_scroll = 0;
+            }
+            KeyCode::Char('r') if key.modifiers.is_empty() && self.auth_usage_visible() => {
+                self.usage_requested = true;
+                return Effect::Usage;
+            }
+            KeyCode::Char(' ') | KeyCode::Enter if self.auth_usage_visible() => {
+                if let Some(usage) = self.usage.as_mut() {
+                    usage.toggle_expanded(self.selected);
+                }
+            }
+            KeyCode::Char('r') if key.modifiers.is_empty() => {
+                if let Some(entry) = self.entries().get(self.selected).copied().cloned()
+                    && entry.restriction.is_none()
+                {
+                    self.drafts.insert(entry.key, Value::Null);
+                    self.message = "Restore default ready. Press a to save it.".into();
+                }
+            }
+            KeyCode::Char('x') if key.modifiers.is_empty() && self.focus == Focus::Fields => {
+                if let Some(entry) = self.entries().get(self.selected).copied().cloned()
+                    && (entry.key == "pinned_model"
+                        || spore_protocol::settings::DEFAULT_MODEL_KEYS
+                            .contains(&entry.key.as_str()))
+                    && entry.restriction.is_none()
+                {
+                    self.drafts.insert(entry.key, Value::Null);
+                    return self.apply();
+                }
+            }
+            KeyCode::Char('a') if key.modifiers.is_empty() => return self.apply(),
+            KeyCode::Enter => {
+                let entry = self
+                    .entries()
+                    .get(self.selected)
+                    .map(|entry| (*entry).clone());
+                if let Some(entry) = entry {
+                    if entry.group == GROUPS[2] {
+                        if let Some(provider) = entry
+                            .key
+                            .strip_prefix("auth.")
+                            .filter(|provider| spore_protocol::providers::is_known(provider))
+                        {
+                            return Effect::Accounts(provider.into());
+                        }
+                        return Effect::Login;
+                    }
+                    if let Some(reason) = &entry.restriction {
+                        self.message = reason.clone();
+                    } else {
+                        if matches!(entry.key.as_str(), "provider" | "model" | "pinned_model")
+                            || spore_protocol::settings::DEFAULT_MODEL_KEYS
+                                .contains(&entry.key.as_str())
+                            || entry.key == "api_proxy.provider_model"
+                        {
+                            return Effect::Models;
+                        }
+                        let value = self.effective_value(&entry);
+                        let kind = self.kind_of_key(&entry.key).to_owned();
+                        if kind == "boolean" {
+                            let next = !value.as_bool().unwrap_or(false);
+                            self.drafts.insert(entry.key.clone(), Value::Bool(next));
+                            return self.apply();
+                        }
+                        if !choices_of(&entry).is_empty() {
+                            if kind == "list" {
+                                self.open_check_choices(&entry, &value);
+                            } else {
+                                self.open_choices(&entry, &value);
+                            }
+                            return Effect::None;
+                        }
+                        let mut editor = Editor::default();
+                        let text = match (kind.as_str(), &value) {
+                            ("list", Value::Array(items)) => items
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join(","),
+                            (_, Value::String(text)) => text.clone(),
+                            (_, Value::Number(number)) => number.to_string(),
+                            _ => String::new(),
+                        };
+                        for c in text.chars() {
+                            editor.insert(c);
+                        }
+                        self.editing = Some((entry.key.clone(), editor));
+                        if entry.key == "read_only_roots" {
+                            self.refresh_path_suggestions();
+                        }
+                    }
+                }
+            }
+            KeyCode::Char(c)
+                if key.modifiers.is_empty() && !c.is_control() && !c.is_ascii_control() =>
+            {
+                self.begin_search(Some(c));
+            }
+            _ => {}
+        }
+        self.confirm_discard = false;
+        self.usage_effect()
+    }
+}
+
+pub fn draw_nested(
+    frame: &mut Frame,
+    interaction: &crate::commands::Interaction,
+    editor: &Editor,
+    state: &crate::ClientState,
+) {
+    crate::components::draw(frame, interaction, editor, state);
+}
+
+fn truncate(text: &str, width: usize) -> String {
+    let text = sanitize(text);
+    if width == 0 {
+        return String::new();
+    }
+    if text.width() <= width {
+        return text;
+    }
+    let budget = width.saturating_sub(1);
+    let mut out = String::new();
+    let mut used = 0;
+    for c in text.chars() {
+        let cw = UnicodeWidthChar::width(c).unwrap_or(0);
+        if used + cw > budget {
+            break;
+        }
+        out.push(c);
+        used += cw;
+    }
+    out.push('…');
+    out
+}
+
+/// Left label, right-aligned value, with one column of space between them.
+fn align_pair(left: &str, right: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let max_left = width.saturating_sub(8).max(width / 2).min(width);
+    let left = truncate(left, max_left);
+    let left_width = left.width();
+    let right = if left_width >= width {
+        return left;
+    } else {
+        truncate(right, width.saturating_sub(left_width + 1))
+    };
+    let right_width = right.width();
+    let gap = width.saturating_sub(left_width + right_width);
+    format!("{left}{}{right}", " ".repeat(gap))
+}
+
+fn format_tokens(value: u64) -> String {
+    if value >= 1_000_000 {
+        format!("{:.1}m", value as f64 / 1_000_000.0)
+    } else if value >= 1_000 {
+        format!("{:.1}k", value as f64 / 1_000.0)
+    } else {
+        value.to_string()
+    }
+}
+
+pub fn draw(frame: &mut Frame, window: &Window, colors: bool) {
+    let theme = Theme::current(colors);
+    window.tab_hits.borrow_mut().clear();
+    window.rail_hits.borrow_mut().clear();
+    window.field_hits.borrow_mut().clear();
+    window.check_hits.borrow_mut().clear();
+    window.choice_hits.borrow_mut().clear();
+    let screen = frame.area();
+    // Large centered modal: leave the base conversation visible above it.
+    // At 100x40 this is 96x24 at y=8, so rows 0..7 keep rendering chat.
+    let rows = screen.height.saturating_sub(16).clamp(18, 30);
+    let rect = crate::theme::panel_below(screen, rows, crate::theme::MODAL_RESERVED_TOP);
+    let title = if window.drafts.is_empty() {
+        "Settings"
+    } else {
+        "Settings * unsaved"
+    };
+    let inner = crate::components::panel(frame, rect, title, theme, Token::Border);
+    if inner.width < 20 || inner.height < 6 {
+        frame.render_widget(
+            Paragraph::new("Settings: terminal too small. Resize or Esc.")
+                .wrap(Wrap { trim: false }),
+            inner,
+        );
+        return;
+    }
+    let detail_height = if window.details {
+        inner.height.saturating_sub(8).min(6)
+    } else {
+        0
+    };
+    let editor_height = if window.editing.is_some() { 7 } else { 1 };
+    let rows = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(detail_height),
+        Constraint::Length(editor_height),
+        Constraint::Length(2),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .split(inner);
+    let (tabs, tab_hits) = tab_line(window, theme, rows[0]);
+    window.tab_hits.borrow_mut().extend(tab_hits);
+    frame.render_widget(Paragraph::new(tabs), rows[0]);
+    let divider = theme.separator().repeat(usize::from(inner.width));
+    frame.render_widget(
+        Paragraph::new(divider).style(theme.style(Token::Divider)),
+        rows[1],
+    );
+    let entries = window.entries();
+    let selected = entries.get(window.selected).copied();
+    let body = rows[2];
+    if window.search.is_some() {
+        draw_fields(frame, window, theme, body, &entries);
+    } else {
+        let mut rail_width = (body.width / 4).clamp(20, 26);
+        rail_width = rail_width.min(body.width.saturating_sub(24));
+        if rail_width < 14 {
+            rail_width = body.width.saturating_sub(1).min(14);
+        }
+        let columns = Layout::horizontal([
+            Constraint::Length(rail_width),
+            Constraint::Length(1),
+            Constraint::Min(1),
+        ])
+        .split(body);
+        draw_rail(frame, window, theme, columns[0]);
+        frame.render_widget(
+            Paragraph::new(if theme.ascii { "|" } else { "│" }).style(theme.style(Token::Divider)),
+            columns[1],
+        );
+        draw_fields(frame, window, theme, columns[2], &entries);
+    }
+    if detail_height > 0 {
+        let details = selected.map(|entry| {
+            format!(
+                "Source: {}\nScope: {}\nApplies: {}\nSaved default: {}\n{}\nActive: {}",
+                entry.source,
+                entry.scope,
+                entry.application,
+                entry
+                    .saved
+                    .as_ref()
+                    .map(Value::to_string)
+                    .unwrap_or_else(|| "not saved".into()),
+                entry
+                    .restriction
+                    .as_deref()
+                    .unwrap_or("Startup defaults take effect when the server restarts."),
+                window.effective_value(entry)
+            )
+        });
+        frame.render_widget(
+            Paragraph::new(sanitize(details.as_deref().unwrap_or("")))
+                .wrap(Wrap { trim: false })
+                .scroll((window.detail_scroll, 0))
+                .style(theme.style(Token::Muted)),
+            rows[3],
+        );
+    }
+    if let Some((name, editor)) = &window.editing {
+        draw_editor(frame, window, theme, rows[4], name, editor);
+    } else {
+        let message = if window.saving {
+            "Saving...".into()
+        } else {
+            window.message.clone()
+        };
+        frame.render_widget(
+            Paragraph::new(sanitize(&message)).style(theme.style(Token::Muted)),
+            rows[4],
+        );
+    }
+    let mut description = selected
+        .map(|entry| {
+            let mut text = entry.description.clone();
+            if window.changed(entry)
+                && let Some(confirmation) = &entry.confirmation
+            {
+                text.push_str(" Risk: ");
+                text.push_str(confirmation);
+            }
+            text
+        })
+        .unwrap_or_else(|| {
+            if window.search.is_some() {
+                "No settings match. Backspace or Esc clears search.".into()
+            } else if window.snapshot.is_none() {
+                "Loading settings...".into()
+            } else {
+                "No settings in this section. Press / to search all settings.".into()
+            }
+        });
+    if window
+        .editing
+        .as_ref()
+        .is_some_and(|(name, _)| name == "read_only_roots")
+        && !window.path_suggestions.is_empty()
+    {
+        description = window
+            .path_suggestions
+            .iter()
+            .take(2)
+            .map(|suggestion| format!("Tab: {suggestion}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    frame.render_widget(
+        Paragraph::new(sanitize(&description))
+            .wrap(Wrap { trim: false })
+            .style(theme.style(Token::Muted)),
+        rows[5],
+    );
+    frame.render_widget(
+        Paragraph::new("Enter change · Tab sections · ←/→ tabs · Type to search · Esc close")
+            .style(theme.style(Token::Muted)),
+        rows[6],
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                "a Save",
+                if window.drafts.is_empty() {
+                    theme.style(Token::Teal)
+                } else {
+                    theme.selected()
+                },
+            ),
+            Span::styled(
+                if window.auth_usage_visible() {
+                    " · r Refresh · Space account details"
+                } else {
+                    " · r Default · d Details"
+                },
+                theme.style(Token::Muted),
+            ),
+        ])),
+        rows[7],
+    );
+    if let Some(menu) = &window.menu {
+        draw_choice_menu(frame, menu, theme, &window.choice_hits);
+    }
+    if let Some(checks) = &window.checks {
+        draw_check_menu(frame, checks, theme, &window.check_hits);
+    }
+    if window.confirm_discard {
+        let dialog = crate::theme::panel_below(frame.area(), 9, crate::theme::MODAL_RESERVED_TOP);
+        frame.render_widget(Clear, dialog);
+        let block = Block::default()
+            .title(" Unsaved edits ")
+            .borders(Borders::ALL)
+            .style(theme.surface())
+            .border_style(theme.style(Token::Warning));
+        let inner = block.inner(dialog);
+        frame.render_widget(block, dialog);
+        let mut lines = vec![Line::from(
+            "Save changes, discard them, or continue editing?",
+        )];
+        for (i, label) in ["s Save", "d Discard", "c Continue editing (Esc)"]
+            .iter()
+            .enumerate()
+        {
+            lines.push(Line::styled(
+                format!(
+                    "{} {label}",
+                    if i == window.exit_choice {
+                        theme.marker()
+                    } else {
+                        " "
+                    }
+                ),
+                if i == window.exit_choice {
+                    theme.selected()
+                } else {
+                    theme.style(Token::Text)
+                },
+            ));
+        }
+        frame.render_widget(Paragraph::new(lines), inner);
+    }
+}
+
+fn tab_line(window: &Window, theme: Theme, area: Rect) -> (Line<'static>, Vec<(usize, Rect)>) {
+    let counts = window.search_counts();
+    let searching = window.search.is_some();
+    let mut spans = Vec::new();
+    let mut hits = Vec::new();
+    let mut x = area.x;
+    for (index, label) in TAB_LABELS.iter().enumerate() {
+        let active = index == window.group;
+        let marker = if active { theme.marker() } else { "  " };
+        let mut text = format!("{marker}{label}");
+        if searching {
+            text.push_str(&format!(" ({})", counts[index]));
+        }
+        let text_width = text.width() as u16;
+        let available = area.width.saturating_sub(x.saturating_sub(area.x));
+        if available > 0 && area.height > 0 {
+            hits.push((index, Rect::new(x, area.y, text_width.min(available), 1)));
+        }
+        x = x.saturating_add(text_width);
+        spans.push(Span::styled(
+            text,
+            if active {
+                theme.accent()
+            } else {
+                theme.style(Token::Muted)
+            },
+        ));
+        if index + 1 < TAB_LABELS.len() {
+            spans.push(Span::styled("  ", theme.style(Token::Muted)));
+            x = x.saturating_add(2);
+        }
+    }
+    (Line::from(spans), hits)
+}
+
+fn draw_rail(frame: &mut Frame, window: &Window, theme: Theme, area: Rect) {
+    window.rail_hits.borrow_mut().clear();
+    let sections = window.sections();
+    let capacity = usize::from(area.height.max(1));
+    let mut lines = Vec::new();
+    if sections.is_empty() {
+        lines.push(Line::styled(
+            if window.snapshot.is_none() {
+                "Loading settings..."
+            } else {
+                "No sections"
+            },
+            theme.style(Token::Muted),
+        ));
+    }
+    for (index, name) in sections.iter().enumerate().take(capacity) {
+        let selected = index == window.section.min(sections.len().saturating_sub(1));
+        let focused = selected && window.focus == Focus::Sections;
+        lines.push(Line::styled(
+            truncate(
+                &format!("{}{name}", if selected { theme.marker() } else { " " }),
+                usize::from(area.width),
+            ),
+            if focused {
+                theme.selected()
+            } else if selected {
+                theme.style(Token::Cyan)
+            } else {
+                theme.style(Token::Muted)
+            },
+        ));
+        if area.height > 0 && area.width > 0 {
+            window.rail_hits.borrow_mut().push((
+                index,
+                Rect::new(area.x, area.y.saturating_add(index as u16), area.width, 1),
+            ));
+        }
+    }
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn draw_fields(frame: &mut Frame, window: &Window, theme: Theme, area: Rect, entries: &[&Setting]) {
+    window.field_hits.borrow_mut().clear();
+    if window.auth_usage_visible() {
+        if let Some(usage) = &window.usage {
+            *window.field_hits.borrow_mut() =
+                crate::usage_panel::draw_embedded(frame, usage, window.selected, theme, area);
+        } else {
+            frame.render_widget(
+                Paragraph::new("Loading account quotas...").style(theme.style(Token::Muted)),
+                area,
+            );
+        }
+        return;
+    }
+    let searching = window.search.is_some();
+    let show_preview = !searching && window.group == TAB_INTERFACE;
+    let parts = if show_preview {
+        Layout::vertical([Constraint::Min(1), Constraint::Length(3)]).split(area)
+    } else {
+        Layout::vertical([Constraint::Min(1)]).split(area)
+    };
+    let list_area = parts[0];
+    let capacity = usize::from(list_area.height.max(1));
+    let selected_index = window.selected.min(entries.len().saturating_sub(1));
+    let headings = auth_headings(entries, searching);
+    // Headings take rows, so scroll by visual row rather than entry index.
+    let visual = |index: usize| index + headings.iter().filter(|(at, _)| *at <= index).count();
+    let top_row = visual(selected_index).saturating_sub(capacity - 1);
+    let mut start = 0;
+    while start < selected_index && visual(start) < top_row {
+        start += 1;
+    }
+    window.list_y.set(list_area.y);
+    window.list_start.set(start);
+    let mut lines = Vec::new();
+    for (index, entry) in entries.iter().enumerate().skip(start) {
+        if lines.len() >= capacity {
+            break;
+        }
+        if let Some((_, heading)) = headings.iter().find(|(at, _)| *at == index) {
+            lines.push(Line::styled(*heading, theme.style(Token::Muted)));
+            if lines.len() >= capacity {
+                break;
+            }
+        }
+        let selected = index == selected_index;
+        let style = if selected {
+            theme.selected()
+        } else if entry.restriction.is_some() {
+            theme.style(Token::Disabled)
+        } else {
+            theme.style(Token::Text)
+        };
+        let mut prefix = String::new();
+        if searching {
+            prefix.push_str(&format!(
+                "{} · {} · ",
+                TAB_LABELS[tab_of(entry)],
+                section(&entry.key)
+            ));
+        }
+        let marker = if selected { theme.marker() } else { " " };
+        let left = format!("{marker} {prefix}{}", label(&entry.key));
+        let value = window.effective_value(entry);
+        let mut right = if entry.key == "tools" {
+            tools_summary(&value)
+        } else {
+            display_value(&value)
+        };
+        if window.changed(entry) {
+            right.push_str(" [unsaved]");
+        }
+        if entry.restriction.is_some() && !entry.key.starts_with("auth.") {
+            // Launch-only values are literally read-only; anything else is marked
+            // as not applicable so a backend switch never looks blocked.
+            right.push_str(if kind_of(entry) == "read-only" {
+                " [read-only]"
+            } else {
+                " [n/a]"
+            });
+        }
+        lines.push(Line::styled(
+            align_pair(&left, &right, usize::from(list_area.width)),
+            style,
+        ));
+        if list_area.width > 0 {
+            window.field_hits.borrow_mut().push((
+                index,
+                Rect::new(
+                    list_area.x,
+                    list_area.y.saturating_add((lines.len() - 1) as u16),
+                    list_area.width,
+                    1,
+                ),
+            ));
+        }
+    }
+    if entries.is_empty() {
+        let empty = if window.snapshot.is_none() {
+            "Loading settings...".to_string()
+        } else if let Some(query) = &window.search {
+            format!("No settings match \"{query}\". Esc clears search.")
+        } else {
+            "No editable controls in this section.".to_string()
+        };
+        lines.push(Line::styled(empty, theme.style(Token::Muted)));
+    }
+    frame.render_widget(Paragraph::new(lines), list_area);
+    if show_preview && parts.len() > 1 {
+        let provider = window
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| {
+                snapshot
+                    .entries
+                    .iter()
+                    .find(|entry| entry.key == "provider")
+            })
+            .map(|entry| display_value(window.value_of(entry)))
+            .unwrap_or_else(|| "-".into());
+        let model = window
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.entries.iter().find(|entry| entry.key == "model"))
+            .map(|entry| display_value(window.value_of(entry)))
+            .unwrap_or_else(|| "-".into());
+        let workspace = window
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| {
+                snapshot
+                    .entries
+                    .iter()
+                    .find(|entry| entry.key == "workspace")
+            })
+            .map(|entry| display_value(window.value_of(entry)))
+            .unwrap_or_else(|| "-".into());
+        let ctx = if window.context_limit > 0 {
+            format!(
+                "ctx {}/{}",
+                format_tokens(window.context_used),
+                format_tokens(window.context_limit)
+            )
+        } else {
+            "ctx -/--".to_string()
+        };
+        let width = usize::from(parts[1].width);
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::styled(truncate("Preview", width), theme.style(Token::Muted)),
+                Line::styled(
+                    truncate(&format!("{provider}/{model} · {workspace}"), width),
+                    theme.style(Token::Cyan),
+                ),
+                Line::styled(truncate(&ctx, width), theme.style(Token::Muted)),
+            ]),
+            parts[1],
+        );
+    }
+}
+
+fn checks_menu_title(
+    title: &str,
+    choices: usize,
+    checked: usize,
+    filtered: Option<usize>,
+) -> String {
+    match filtered {
+        Some(visible) => format!("{title} ({visible}/{choices}) · {checked} selected"),
+        None => format!("{title} ({choices}) · {checked} selected"),
+    }
+}
+
+fn choice_row(
+    text: &str,
+    position: usize,
+    selected: usize,
+    checked: bool,
+    width: u16,
+    theme: Theme,
+) -> Line<'static> {
+    let check = if checked { "[x]" } else { "[ ]" };
+    let marker = if position == selected {
+        theme.marker()
+    } else {
+        " "
+    };
+    let rendered = format!("{marker} {check} {text}");
+    let style = if position == selected {
+        theme.selected()
+    } else {
+        theme.style(Token::Text)
+    };
+    Line::styled(truncate(&rendered, usize::from(width)), style)
+}
+
+fn draw_check_menu(
+    frame: &mut Frame,
+    menu: &CheckMenu,
+    theme: Theme,
+    hits: &std::cell::RefCell<Vec<(usize, Rect)>>,
+) {
+    hits.borrow_mut().clear();
+    let visible = menu.visible();
+    let selected = menu.selected.min(visible.len().saturating_sub(1));
+    let profile = (menu.key == "tools").then(|| menu.profile().unwrap_or(ToolProfile::Custom));
+    // Filter, optional profile header, optional note, and hint are fixed rows
+    // inside the border. Grow the panel so presets never clip a choice row.
+    let extras = usize::from(profile.is_some()) + usize::from(!menu.note.is_empty());
+    let height = (visible.len() as u16)
+        .saturating_add(7)
+        .saturating_add(extras as u16)
+        .max(8);
+    let dialog = crate::theme::panel_below(frame.area(), height, crate::theme::MODAL_RESERVED_TOP);
+    frame.render_widget(Clear, dialog);
+    let title = checks_menu_title(
+        &menu.title,
+        menu.choices.len(),
+        menu.checked_count(),
+        (!menu.filter.is_empty()).then_some(visible.len()),
+    );
+    let block = Block::default()
+        .title(format!(" {} ", sanitize(&title)))
+        .borders(Borders::ALL)
+        .style(theme.surface())
+        .border_style(theme.style(Token::Cyan));
+    let inner = block.inner(dialog);
+    frame.render_widget(block, dialog);
+    let mut lines = vec![Line::styled(
+        truncate(
+            &format!("Filter: {}", menu.filter),
+            usize::from(inner.width),
+        ),
+        theme.style(Token::Muted),
+    )];
+    if let Some(profile) = profile {
+        lines.push(Line::styled(
+            truncate(
+                &format!("Profile: {}", profile.label()),
+                usize::from(inner.width),
+            ),
+            theme.style(Token::Cyan),
+        ));
+    }
+    let capacity = usize::from(inner.height.saturating_sub(4 + extras as u16).max(1));
+    let start = selected.saturating_sub(capacity - 1);
+    let choice_y = inner.y.saturating_add(1 + u16::from(profile.is_some()));
+    if visible.is_empty() {
+        lines.push(Line::styled(
+            "No matching choices",
+            theme.style(Token::Muted),
+        ));
+    }
+    for (position, index) in visible.iter().enumerate().skip(start).take(capacity) {
+        let choice = &menu.choices[*index];
+        lines.push(choice_row(
+            &display_value(choice),
+            position,
+            selected,
+            menu.checked[*index],
+            inner.width,
+            theme,
+        ));
+        let row = choice_y.saturating_add((position - start) as u16);
+        if inner.width > 0 && row < inner.bottom() {
+            hits.borrow_mut()
+                .push((position, Rect::new(inner.x, row, inner.width, 1)));
+        }
+    }
+    if !menu.note.is_empty() {
+        lines.push(Line::styled(
+            truncate(&menu.note, usize::from(inner.width)),
+            theme.style(Token::Warning),
+        ));
+    }
+    let hint = if menu.key == "tools" {
+        "Space toggle · p profile · Enter apply · Esc cancel"
+    } else {
+        "Space toggle · Enter apply · Esc cancel"
+    };
+    lines.push(Line::styled(
+        truncate(hint, usize::from(inner.width)),
+        theme.style(Token::Muted),
+    ));
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_choice_menu(
+    frame: &mut Frame,
+    menu: &ChoiceMenu,
+    theme: Theme,
+    hits: &std::cell::RefCell<Vec<(usize, Rect)>>,
+) {
+    hits.borrow_mut().clear();
+    let visible = menu.visible();
+    let selected = menu.selected.min(visible.len().saturating_sub(1));
+    let height = (visible.len() as u16).saturating_add(6).max(7);
+    let dialog = crate::theme::panel_below(frame.area(), height, crate::theme::MODAL_RESERVED_TOP);
+    frame.render_widget(Clear, dialog);
+    let title = if menu.filter.is_empty() {
+        format!("{} ({})", menu.title, menu.choices.len())
+    } else {
+        format!("{} ({}/{})", menu.title, visible.len(), menu.choices.len())
+    };
+    let block = Block::default()
+        .title(format!(" {} ", sanitize(&title)))
+        .borders(Borders::ALL)
+        .style(theme.surface())
+        .border_style(theme.style(Token::Cyan));
+    let inner = block.inner(dialog);
+    frame.render_widget(block, dialog);
+    let mut lines = vec![Line::styled(
+        truncate(
+            &format!("Filter: {}", menu.filter),
+            usize::from(inner.width),
+        ),
+        theme.style(Token::Muted),
+    )];
+    let capacity = usize::from(inner.height.saturating_sub(3).max(1));
+    let start = selected.saturating_sub(capacity - 1);
+    let choice_y = inner.y.saturating_add(1);
+    if visible.is_empty() {
+        lines.push(Line::styled(
+            "No matching choices",
+            theme.style(Token::Muted),
+        ));
+    }
+    for (position, index) in visible.iter().enumerate().skip(start).take(capacity) {
+        let choice = &menu.choices[*index];
+        let current = if menu.current == Some(*index) {
+            "  current"
+        } else {
+            ""
+        };
+        let text = format!(
+            "{} {}{current}",
+            if position == selected {
+                theme.marker()
+            } else {
+                " "
+            },
+            display_value(choice)
+        );
+        lines.push(Line::styled(
+            truncate(&text, usize::from(inner.width)),
+            if position == selected {
+                theme.selected()
+            } else {
+                theme.style(Token::Text)
+            },
+        ));
+        let row = choice_y.saturating_add((position - start) as u16);
+        if inner.width > 0 && row < inner.bottom() {
+            hits.borrow_mut()
+                .push((position, Rect::new(inner.x, row, inner.width, 1)));
+        }
+    }
+    lines.push(Line::styled(
+        "↑↓ move · Enter select · Esc back",
+        theme.style(Token::Muted),
+    ));
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn label(key: &str) -> String {
+    spore_protocol::settings::title(key)
+}

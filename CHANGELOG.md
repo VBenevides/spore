@@ -1,0 +1,86 @@
+# Changelog
+
+All notable changes to Spore are documented here.
+
+## [0.1.0] - 2026-11-30
+
+### Features
+
+- Added a loopback-only API proxy with OpenAI Chat Completions, Responses, and Anthropic Messages endpoints, streaming, tool-call transport, model listing, and token-count estimates.
+- Added proxy authentication, request limits, compatibility modes, saved settings, lifecycle commands, and a status panel with copy shortcuts.
+- Added detached conversation continuations on one page and restored detached threads after restart without adding them to main context.
+- Added session-scoped model selection and pins, seven ordered Default Models slots, quota route notices, and recovery to available primary routes.
+- Added automatic goal continuation and pause/resume controls with cumulative token and retry budgets.
+- Added the General settings tab with Startup, Storage, and Workspace sections, plus `/storage clean` for immediate cleanup.
+- Added session-owned scratch directories and configurable retention for sessions, images, saved jobs, scratch, and archived tool output.
+- Added eight-character base62 session names, workspace titles, billing-route provider groups, and filtering of empty sessions.
+- Added clipboard image downscaling for oversized attachments and clearer cache-hit and context metrics.
+- Created a modular Rust workspace that separates provider, execution, protocol, policy, agent, harness, server and TUI crates.
+- Added streaming OpenAI, Anthropic and subscription responses, model discovery with a bounded cache, and multiple stored provider accounts with rotation.
+- Added private credential storage, Codex and Pi-compatible Claude OAuth, and accounts under `~/.spore/auth`.
+- Defined versioned client commands and events for the headless server and the terminal client.
+- Added a JSON-RPC server that owns sessions, snapshots and execution, plus a separate terminal client.
+- Added one full-screen page per interaction, with favorites, archive markers, durable page identities and page counts.
+- Added a read-only page for a `/btw` side answer, and accepted a trailing `/btw` or a doubled slash before a known command in the input line.
+- Added a per-request timer with token counts above the transcript.
+- Added a settings window over the transcript with search, typed metadata, editors, section jumps, mouse selection and factory restore.
+- Added a width-aware two-row footer, transcript scrolling, queued follow-ups, inline question prompts, native Kitty image attachments and detached `/request` documents.
+- Added remote client transport through verified SSH stdio.
+- Added deterministic permission modes, exact tool authorization, ASK mode for fixed read-only command forms, and server-owned single-call approval requests.
+- Added persisted exact approval grants and an explicit approval policy as a second layer, with `--approval-policy off|lax|strict` for one session.
+- Added aggregate and per-operation resource quotas, verified file-version edits, atomic batch edits and a destructive git guard.
+- Added Bubblewrap isolation, Docker and Podman worker backends, session-scoped code workers and a bounded sandboxed debug adapter session.
+- Added context budgets, interaction archiving with durable checkpoints, pruning of stale tool output, preparation of compaction summaries, and a trigger that compares provider usage with the configured limit.
+- Added validated file and shell tools, edit receipts bound to read ranges, code and AST search, durable background jobs and recoverable `cargo test` output reduction.
+- Added durable goals and phased tasks, bounded subagents, a bounded stdio MCP host, optional LSP intelligence, post-edit checks, reviewed project instructions and reviewed skills.
+- Added optional public HTTPS search, URL context and a bounded browser automation session.
+- Added validated reasoning effort controls, streamed provider thinking traces, typed image attachments, model discovery and opt-in pre-stream provider recovery.
+- Added native per-request and tool latency events.
+- Added capability-aware reasoning, account rotation with secondary model fallback on quota, and tool profiles.
+- Added `--version`, man-page help, `--thinking-level`, tools-profile and ADHD launch overrides, and workspace auto-resume.
+- Added `make install`, a static musl install, and authentication and request directories in the install layout.
+
+### Bugfixes
+
+- Preserved sessions after provider or task panics and displayed failed-turn reasons and server-exit diagnostics.
+- Fixed completion inside command prefixes, history navigation through popups, skill word ranking, inline draft preservation, indentation, and first-line page loading.
+- Reduced composer redraw delays and debounced draft saves by 200 ms.
+- Retried a stale settings save once after reloading its revision and kept cleared model pins cleared after session resume.
+- Stabilized Codex session headers, project snapshots, reduced tool output, and context pruning to preserve prompt-cache reuse.
+- Enabled Anthropic and Claude prompt caching and corrected DeepSeek cache-hit accounting.
+- Restored routes after quota recovery, refreshed expired subscription credentials before quota reads, and updated footer quota each minute.
+- Accepted completed provider streams with a done sentinel and rejected tool-call markup presented as an answer.
+- Returned a failure exit code when the benchmark runner fails.
+- Held Enter messages until the active turn finished and added Alt+Up recall of queued follow-ups.
+- Closed an interrupted tool call instead of refusing the session, and reconciled journals from the normal state directory.
+- Counted cached prompt tokens once, and rotated accounts after retry-wrapped quota exhaustion.
+- Removed false approval prompts for a write to the null device and for a pattern passed to `grep`.
+- Refused sandboxed features on the `none` backend and bounded streams against the worker quota.
+- Released verified edit locks despite inherited descriptors, and carried read ranges across a successful edit.
+- Reported truncated tool calls clearly and made truncated-read recovery actionable.
+- Honored the color preference in the settings window and kept semantic states distinct in reduced color modes.
+- Kept modal overlays above page chrome and kept the native greeting behind overlays.
+- Kept `ask_user_question` eager and kept idle question cleanup silent.
+- Used Parallel and Exa MCP without API keys, and updated `url` past the blob origin overflow advisory.
+- Made offline benchmark tooling testable and kept it out of project-wide type checks.
+
+### Other
+
+- Documented API proxy behavior, detached continuations, model routes, goal continuation, and storage controls.
+- Split provider payload builders, stream handlers, TUI state and rendering, and benchmark analysis into smaller helpers.
+- Expanded regression coverage for proxy security, panic recovery, caching, route selection, detached pages, storage cleanup, and settings navigation.
+- Documented permissions, approvals, sandboxing, context, history, browser, code workers, MCP, LSP, skills, models and the TUI.
+- Added acceptance workflows, scripted provider and execution fixtures, and offline coding benchmarks.
+- Added a local harness comparison suite and offline trace analysis.
+- Split the TUI client, command, settings and protocol modules, and shared write and edit preview rendering.
+- Adopted a harness-oriented structured prompt and one batch edit per file.
+- Cleared lint, security and coverage findings.
+
+### Breaking Changes
+
+- Startup deletes closed sessions untouched for seven days, including favorite pages, and truncates archived tool output to 32 KB.
+  Set `session_retention_days` and `archived_tool_limit_kb` to `0` in `config.yml` before startup to disable these defaults.
+- `/model` now changes only the current session. Configure Default Models in `/settings` to select routes for new sessions.
+- `/send-queue` and `/send-steer` require the first-word position or a double-slash form after prompt text. Add `always` for a session-wide mode change.
+- Goals no longer enforce time or turn limits, and the default token budget is 50,000,000. Use `--tokens` for a smaller budget.
+- `Workers::new` now takes a shared `ExecutionEnvironment` instead of a backend and profile. Update worker constructors, and handle OpenCode and OpenCodeGo in exhaustive `Kind` matches.

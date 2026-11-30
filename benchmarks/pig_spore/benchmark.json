@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "experiment": "pig-plugins-minimal-vs-spore-minimal",
+  "provider": "opencode-go",
+  "model": "deepseek-v4.1-flash",
+  "reasoning": "medium",
+  "harnesses": [
+    "pig-plugins (minimal)",
+    "spore"
+  ],
+  "attempts": 1,
+  "batching": {
+    "task_batch_size": 1,
+    "workers_per_harness": 1,
+    "poll_seconds": 5,
+    "stop_on_rate_limit": true,
+    "batch_timeout_seconds": null
+  },
+  "dataset": {
+    "repository": "https://github.com/scaleapi/SWE-bench_Pro-os.git",
+    "revision": "66f92766bba642462d4bbe5479e83f91f9211862",
+    "path": ".agent-work/swebench-pro/repo/v2/tasks",
+    "selection": "The two tasks used by the existing pig-minimal versus Spore-minimal throughput experiment. This is a smoke-sized comparison, not a statistically powered benchmark.",
+    "pilot_tasks": [
+      "instance_ansible__ansible-ea04e0048dbb3b63f876aad7020e1de8eee9f362-v1055803c3a812189a1133297f7f5468579283f86",
+      "instance_flipt-io__flipt-f743945d599b178293e89e784b3b2374b1026430"
+    ]
+  },
+  "external": {
+    "repo": "../../../harness-benchmark",
+    "config": "benchmark/config.json"
+  },
+  "auth": {
+    "file_env": "SPORE_BENCH_AUTH_FILE",
+    "min_login_hours": 12
+  },
+  "output_root": "runs"
+}

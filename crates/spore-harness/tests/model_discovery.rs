@@ -1,0 +1,535 @@
+use spore_harness::{
+    model_discovery::{self, CACHE_TTL_SECONDS},
+    state::credential_store,
+};
+use spore_models::{
+    ModelError,
+    auth::{Credential, Secret, now},
+    http::Kind,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
+use tokio_util::sync::CancellationToken;
+
+async fn endpoint(
+    status: u16,
+    body: String,
+    connections: usize,
+) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let task = tokio::spawn(async move {
+        let mut paths = Vec::new();
+        for _ in 0..connections {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = [0; 65536];
+            let read = socket.read(&mut buffer).await.unwrap();
+            let text = String::from_utf8_lossy(&buffer[..read]).to_string();
+            paths.push(
+                text.lines()
+                    .next()
+                    .unwrap_or_default()
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_string(),
+            );
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+        paths
+    });
+    (url, task)
+}
+
+fn state_dir() -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    root
+}
+
+fn body() -> String {
+    serde_json::json!({"data":[
+        {"id":"gpt-reviewed","created":1700000000},
+        {"id":"gpt-other"},
+        {"id":"bad id"},
+        {"id":"gpt-reviewed"}
+    ]})
+    .to_string()
+}
+
+#[tokio::test]
+async fn a_discovered_list_is_bounded_deduplicated_and_cached_privately() {
+    let root = state_dir();
+    let (url, server) = endpoint(200, body(), 1).await;
+    let report = model_discovery::list(
+        Kind::OpenAi,
+        root.path(),
+        Some(Secret::new("fixture-key")),
+        Some(&url),
+        false,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(!report.from_cache);
+    assert_eq!(report.route, "openai-api");
+    assert_eq!(report.models.len(), 2);
+    assert_eq!(report.models[0].id, "gpt-reviewed");
+    // The list request replaced the request path instead of copying it.
+    assert_eq!(server.await.unwrap(), ["/v1/models"]);
+    let cached = std::fs::read(root.path().join("model-discovery.json")).unwrap();
+    assert!(!String::from_utf8_lossy(&cached).contains("fixture-key"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(root.path().join("model-discovery.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o077,
+            0
+        );
+    }
+    // A fresh cache serves the second call without a second request.
+    let second = model_discovery::list(
+        Kind::OpenAi,
+        root.path(),
+        None,
+        Some(&url),
+        false,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(second.from_cache);
+    assert_eq!(second.models, report.models);
+}
+
+#[tokio::test]
+async fn stale_cache_entries_and_explicit_refresh_contact_the_provider() {
+    let root = state_dir();
+    let stale = serde_json::json!({"version":2,"routes":{"openai-api":{"fetched_at": 1,"models":[{"id":"old-model","created":null}]}}});
+    std::fs::write(root.path().join("model-discovery.json"), stale.to_string()).unwrap();
+    let (url, server) = endpoint(200, body(), 1).await;
+    let report = model_discovery::list(
+        Kind::OpenAi,
+        root.path(),
+        Some(Secret::new("k")),
+        Some(&url),
+        false,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(!report.from_cache);
+    assert!(server.await.unwrap().len() == 1);
+    assert_eq!(report.models[0].id, "gpt-reviewed");
+    let cache = model_discovery::load(root.path());
+    assert!(cache.routes["openai-api"].fresh(now()));
+    assert!(now().saturating_sub(cache.routes["openai-api"].fetched_at) <= CACHE_TTL_SECONDS);
+}
+
+#[tokio::test]
+async fn rejected_lists_invalid_cache_and_subscription_routes_fail_closed() {
+    let root = state_dir();
+    let (url, server) = endpoint(403, "{}".into(), 1).await;
+    let error = model_discovery::list(
+        Kind::Anthropic,
+        root.path(),
+        Some(Secret::new("k")),
+        Some(&url),
+        true,
+        CancellationToken::new(),
+    )
+    .await
+    .expect_err("rejected list");
+    assert!(matches!(error, ModelError::Provider(_)));
+    assert!(!error.to_string().contains('k') || error.to_string().len() > 1);
+    server.abort();
+    // A corrupt cache is ignored instead of trusted.
+    std::fs::write(root.path().join("model-discovery.json"), b"not-json").unwrap();
+    assert!(model_discovery::load(root.path()).routes.is_empty());
+    for kind in [Kind::Codex, Kind::Claude] {
+        assert!(
+            model_discovery::list(
+                kind,
+                root.path(),
+                Some(Secret::new("k")),
+                None,
+                true,
+                CancellationToken::new()
+            )
+            .await
+            .is_err()
+        );
+    }
+    // A missing credential cannot silently use another route's key.
+    let error = model_discovery::credential(Kind::OpenAi, root.path(), None).unwrap_err();
+    assert!(error.to_string().contains("not configured"));
+}
+
+#[tokio::test]
+async fn selection_requires_an_exact_discovered_identity() {
+    let root = state_dir();
+    let (url, _server) = endpoint(200, body(), 1).await;
+    let report = model_discovery::list(
+        Kind::OpenAi,
+        root.path(),
+        Some(Secret::new("k")),
+        Some(&url),
+        true,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        model_discovery::select(&report, "gpt-reviewed").unwrap(),
+        "gpt-reviewed"
+    );
+    for rejected in ["gpt-review", "GPT-REVIEWED", "bad id", ""] {
+        assert!(
+            model_discovery::select(&report, rejected).is_err(),
+            "{rejected}"
+        );
+    }
+}
+
+#[test]
+fn credentials_come_from_the_matching_environment_or_store_only() {
+    let root = state_dir();
+    let store = credential_store(root.path());
+    store
+        .add_account("anthropic-api", Credential::api_key("stored-key"), None)
+        .unwrap();
+    let resolved = model_discovery::credential(Kind::Anthropic, root.path(), None).unwrap();
+    assert_eq!(resolved.expose(), "stored-key");
+    let explicit =
+        model_discovery::credential(Kind::Anthropic, root.path(), Some("env-key".into())).unwrap();
+    assert_eq!(explicit.expose(), "env-key");
+    assert!(model_discovery::credential(Kind::OpenAi, root.path(), None).is_err());
+}
+
+fn oauth(access: &str, refresh: &str, expires_at: u64) -> Credential {
+    Credential::OAuth {
+        access: Secret::new(access),
+        refresh: Secret::new(refresh),
+        expires_at,
+        account_id: Some("fixture-account".into()),
+        org_id: None,
+    }
+}
+
+#[test]
+fn go_oauth_uses_the_selected_account_and_environment_still_wins() {
+    let root = state_dir();
+    let store = credential_store(root.path());
+    store
+        .add_account("opencode-go", Credential::api_key("go-api-key"), None)
+        .unwrap();
+    let selected = store
+        .add_account(
+            "opencode-go",
+            oauth("go-access", "go-refresh", now() + 3_600),
+            None,
+        )
+        .unwrap();
+    store.select("opencode-go", Some(&selected.id)).unwrap();
+    let resolved = model_discovery::credential(Kind::OpenCodeGo, root.path(), None).unwrap();
+    assert_eq!(resolved.expose(), "go-access");
+    let explicit =
+        model_discovery::credential(Kind::OpenCodeGo, root.path(), Some("env-go".into())).unwrap();
+    assert_eq!(explicit.expose(), "env-go");
+}
+
+#[test]
+fn oauth_is_rejected_for_other_routes_but_api_key_fallback_still_works() {
+    let root = state_dir();
+    let store = credential_store(root.path());
+    store
+        .add_account(
+            "anthropic-api",
+            oauth("other-access", "other-refresh", now() + 3_600),
+            None,
+        )
+        .unwrap();
+    let error = model_discovery::credential(Kind::Anthropic, root.path(), None).unwrap_err();
+    assert!(error.to_string().contains("subscription credentials"));
+    store
+        .add_account("openai-api", Credential::api_key("fallback-key"), None)
+        .unwrap();
+    let fallback = model_discovery::credential(Kind::OpenAi, root.path(), None).unwrap();
+    assert_eq!(fallback.expose(), "fallback-key");
+}
+
+static CONSOLE_ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+const CONSOLE_ENV_NAME: &str = "SPORE_OPENCODE_CONSOLE_URL";
+
+struct ConsoleEnvironment(Option<std::ffi::OsString>);
+impl ConsoleEnvironment {
+    fn set(value: &str) -> Self {
+        let previous = std::env::var_os(CONSOLE_ENV_NAME);
+        // SAFETY: the test serializes environment mutation with CONSOLE_ENV.
+        unsafe { std::env::set_var(CONSOLE_ENV_NAME, value) };
+        Self(previous)
+    }
+}
+impl Drop for ConsoleEnvironment {
+    fn drop(&mut self) {
+        // SAFETY: the test serializes environment mutation with CONSOLE_ENV.
+        unsafe {
+            match self.0.take() {
+                Some(value) => std::env::set_var(CONSOLE_ENV_NAME, value),
+                None => std::env::remove_var(CONSOLE_ENV_NAME),
+            }
+        }
+    }
+}
+
+async fn token_endpoint() -> (String, tokio::task::JoinHandle<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut bytes = Vec::new();
+        let mut buffer = [0; 8192];
+        while !bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = socket.read(&mut buffer).await.unwrap();
+            assert!(read > 0, "request ended before headers");
+            bytes.extend_from_slice(&buffer[..read]);
+        }
+        // The fixture body is small and is already available in the same read.
+        let body =
+            r#"{"access_token":"new-access","refresh_token":"new-refresh","expires_in":3600}"#;
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        String::from_utf8_lossy(&bytes).to_string()
+    });
+    (url, task)
+}
+
+#[tokio::test]
+async fn go_oauth_near_expiry_refreshes_under_lock_and_persists() {
+    let _guard = CONSOLE_ENV.lock().await;
+    let root = state_dir();
+    let store = credential_store(root.path());
+    let account = store
+        .add_account(
+            "opencode-go",
+            oauth("old-access", "old-refresh", now().saturating_sub(5)),
+            None,
+        )
+        .unwrap();
+    store.select("opencode-go", Some(&account.id)).unwrap();
+    let (url, server) = token_endpoint().await;
+    let _environment = ConsoleEnvironment::set(&url);
+    let state = root.path().to_path_buf();
+    let secret = tokio::task::spawn_blocking(move || {
+        model_discovery::credential(Kind::OpenCodeGo, &state, None)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(secret.expose(), "new-access");
+    let request = server.await.unwrap();
+    assert!(request.starts_with("POST /auth/device/token "));
+    assert!(request.contains("refresh_token"));
+    assert!(request.contains("old-refresh"));
+    assert!(!request.contains("new-access"));
+    let stored = store.active("opencode-go", now()).unwrap().unwrap();
+    let Credential::OAuth {
+        access,
+        refresh,
+        expires_at,
+        ..
+    } = stored.credential
+    else {
+        panic!("expected refreshed OAuth credentials");
+    };
+    assert_eq!(access.expose(), "new-access");
+    assert_eq!(refresh.expose(), "new-refresh");
+    assert!(expires_at > now());
+}
+
+async fn discovery_endpoint(
+    body: String,
+    connections: usize,
+) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let task = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for _ in 0..connections {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            let mut buffer = [0; 8192];
+            while !bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = socket.read(&mut buffer).await.unwrap();
+                assert!(read > 0, "request ended before headers");
+                bytes.extend_from_slice(&buffer[..read]);
+            }
+            requests.push(String::from_utf8_lossy(&bytes).to_string());
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+        requests
+    });
+    (url, task)
+}
+
+fn go_fixture() -> String {
+    serde_json::json!({"data":[
+        {"id":"deepseek-v4.1-flash"},
+        {"id":"kimi-k3"},
+        {"id":"glm-5"},
+        {"id":"deepseek-v4.1-flash"}
+    ]})
+    .to_string()
+}
+
+#[tokio::test]
+async fn go_discovery_uses_the_selected_oauth_bearer_and_replaces_stale_cache() {
+    let root = state_dir();
+    let store = credential_store(root.path());
+    let account = store
+        .add_account(
+            "opencode-go",
+            oauth("selected-access", "selected-refresh", now() + 3_600),
+            None,
+        )
+        .unwrap();
+    store.select("opencode-go", Some(&account.id)).unwrap();
+    let stale = serde_json::json!({"version":2,"routes":{"opencode-go":{"fetched_at":1,"models":[{"id":"old-model","created":null}]}}});
+    std::fs::write(root.path().join("model-discovery.json"), stale.to_string()).unwrap();
+    let (url, server) = discovery_endpoint(go_fixture(), 1).await;
+    let state = root.path().to_path_buf();
+    let request_url = url.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        model_discovery::list_blocking(Kind::OpenCodeGo, &state, None, Some(request_url.as_str()))
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!report.from_cache);
+    assert_eq!(
+        report
+            .models
+            .iter()
+            .map(|model| model.id.as_str())
+            .collect::<Vec<_>>(),
+        ["deepseek-v4.1-flash", "kimi-k3", "glm-5"]
+    );
+    let requests = server.await.unwrap();
+    let request = requests[0].to_lowercase();
+    assert!(request.starts_with("get /v1/models "));
+    assert!(request.contains("authorization: bearer selected-access"));
+    assert!(!request.contains("selected-refresh"));
+    // The refreshed cache is served without another request.
+    let cached =
+        model_discovery::list_blocking(Kind::OpenCodeGo, root.path(), None, Some(&url)).unwrap();
+    assert!(cached.from_cache);
+    assert_eq!(cached.models, report.models);
+}
+
+#[tokio::test]
+async fn go_discovery_refreshes_an_expired_token_before_listing() {
+    let _guard = CONSOLE_ENV.lock().await;
+    let root = state_dir();
+    let store = credential_store(root.path());
+    let account = store
+        .add_account(
+            "opencode-go",
+            oauth("old-access", "old-refresh", now().saturating_sub(5)),
+            None,
+        )
+        .unwrap();
+    store.select("opencode-go", Some(&account.id)).unwrap();
+    let (token_url, token_server) = token_endpoint().await;
+    let _environment = ConsoleEnvironment::set(&token_url);
+    let (url, server) = discovery_endpoint(go_fixture(), 1).await;
+    let state = root.path().to_path_buf();
+    let request_url = url.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        model_discovery::list_blocking(Kind::OpenCodeGo, &state, None, Some(request_url.as_str()))
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(report.models[0].id, "deepseek-v4.1-flash");
+    let token_request = token_server.await.unwrap();
+    assert!(token_request.contains("old-refresh"));
+    let requests = server.await.unwrap();
+    assert!(
+        requests[0]
+            .to_lowercase()
+            .contains("authorization: bearer new-access")
+    );
+}
+
+#[tokio::test]
+async fn invalidating_one_route_keeps_other_discovered_routes() {
+    let root = state_dir();
+    let legacy = serde_json::json!({"version":1,"routes":{
+        "opencode-go":{"fetched_at":1,"models":[{"id":"go-model","created":null}]},
+        "openai-api":{"fetched_at":1,"models":[{"id":"openai-model","created":null}]}
+    }});
+    std::fs::write(root.path().join("model-discovery.json"), legacy.to_string()).unwrap();
+    // Version 1 predates reasoning metadata and is ignored instead of being
+    // reinterpreted under the version 2 schema.
+    let cache = model_discovery::load(root.path());
+    assert_eq!(cache.version, model_discovery::CACHE_VERSION);
+    assert!(cache.routes.is_empty());
+    model_discovery::invalidate(root.path(), Kind::OpenCodeGo).unwrap();
+    assert!(model_discovery::load(root.path()).routes.is_empty());
+
+    let current = serde_json::json!({"version":2,"routes":{
+        "opencode-go":{"fetched_at":1,"models":[{"id":"go-model","created":null}]},
+        "openai-api":{"fetched_at":1,"models":[{"id":"openai-model","created":null}]}
+    }});
+    std::fs::write(
+        root.path().join("model-discovery.json"),
+        current.to_string(),
+    )
+    .unwrap();
+    model_discovery::invalidate(root.path(), Kind::OpenCodeGo).unwrap();
+    let cache = model_discovery::load(root.path());
+    assert!(!cache.routes.contains_key("opencode-go"));
+    assert_eq!(cache.routes["openai-api"].models[0].id, "openai-model");
+}

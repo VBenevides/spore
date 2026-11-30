@@ -1,0 +1,262 @@
+//! Settings metadata and trusted update validation.
+use crate::config::Config;
+use serde_json::Value;
+use spore_protocol::settings::{self, Setting, Snapshot};
+
+/// The stdio host is trusted; model/tool calls never enter this control path.
+/// Passing validation permits persistence only, never live environment mutation.
+pub fn authorize(
+    update: &settings::Update,
+    revision: u64,
+    busy: bool,
+    trusted: bool,
+) -> Result<(), &'static str> {
+    if !trusted {
+        return Err("settings require the trusted client control channel");
+    }
+    if busy {
+        return Err("wait for the active operation before saving settings");
+    }
+    if update.revision != revision {
+        return Err("settings changed; reload before applying");
+    }
+    update.validate()
+}
+
+pub fn inventory(config: &Config) -> Snapshot {
+    let values = serde_json::to_value(config).expect("serializable configuration");
+    let mut entries = Vec::new();
+    for key in settings::CONFIG_KEYS {
+        let editable = [
+            "provider",
+            "pinned_model",
+            "model",
+            "backend",
+            "mode",
+            "permission_mode",
+            "tools",
+            "defer_optional_tools",
+            "modules",
+            "delegation_enabled",
+            "max_agents",
+            "provider_rotation",
+            "auto_continue_on_quota",
+            "fallback",
+            "adhd",
+            "compact_threshold_percent",
+            "compact_after_tokens",
+            "compact_background",
+            "sandbox_network",
+            "sandbox_read_only_home",
+            "read_only_roots",
+            "session_retention_days",
+            "archived_tool_limit_kb",
+        ]
+        .contains(&key);
+        let mut value = values[key].clone();
+        if key == "pinned_model" {
+            value = Value::String(
+                config
+                    .pinned_model
+                    .as_ref()
+                    .map(|route| route.label())
+                    .unwrap_or_else(|| "auto".into()),
+            );
+        }
+        if key == "fallback" {
+            value = config
+                .fallback
+                .as_ref()
+                .map(|route| {
+                    Value::String(format!(
+                        "{}/{}",
+                        crate::roles::provider_name(route.provider),
+                        route.model
+                    ))
+                })
+                .unwrap_or(Value::Null);
+        }
+        if key == "project_trust" {
+            value = Value::String(format!(
+                "{} reviewed configuration(s)",
+                config.project_trust.len()
+            ));
+        }
+        if key == "post_edit_diagnostics" {
+            value = Value::String(format!(
+                "{} file extension mapping(s)",
+                config.post_edit_diagnostics.len()
+            ));
+        }
+        if key == "background_checks" {
+            value = Value::String(format!(
+                "{} configured check(s)",
+                config.background_checks.len()
+            ));
+        }
+        if key == "modules" {
+            let modules = crate::modules::Modules::shipped()
+                .map(|modules| modules.names())
+                .unwrap_or_default();
+            value = Value::String(format!(
+                "{} available: {}",
+                modules.len(),
+                modules.join(", ")
+            ));
+        }
+        if key == "provider" {
+            value = Value::String(
+                config
+                    .selected_provider()
+                    .map(crate::roles::provider_name)
+                    .unwrap_or_default()
+                    .into(),
+            );
+        }
+        if key == "model" {
+            value = Value::String(config.model.clone().unwrap_or_default());
+        }
+        if key == "endpoint" {
+            value = Value::String(
+                if config.endpoint.is_some() {
+                    "custom endpoint (redacted)"
+                } else {
+                    "provider default"
+                }
+                .into(),
+            );
+        }
+        if key == "script" {
+            value = Value::String(
+                if config.script.is_some() {
+                    "configured (redacted)"
+                } else {
+                    "not configured"
+                }
+                .into(),
+            );
+        }
+        // Sandbox defaults that only the Bubblewrap backend consumes stay
+        // greyed out instead of blocking a backend switch with edits.
+        let inapplicable = (matches!(key, "sandbox_network" | "sandbox_read_only_home")
+            && config.backend != "bubblewrap")
+            .then(|| {
+                format!(
+                    "Not used by the {} backend; sandbox network and read-only home apply only to Bubblewrap",
+                    config.backend
+                )
+            });
+        entries.push(Setting {
+            key: key.into(),
+            group: settings::group(key).into(),
+            value,
+            saved: None,
+            source: "active configuration".into(),
+            scope: "user default".into(),
+            application: if settings::RESTART_KEYS.contains(&key) {
+                "applied by an automatic restart".into()
+            } else if key == "state_dir" {
+                "new trusted launch".into()
+            } else if settings::STORAGE_KEYS.contains(&key) {
+                "next automatic cleanup or /storage clean".into()
+            } else {
+                "immediate after Apply".into()
+            },
+            restriction: inapplicable.or_else(|| {
+                (!editable).then(|| "Set through explicit launch configuration".into())
+            }),
+            choices: if key == "modules" {
+                crate::modules::Modules::shipped()
+                    .map(|modules| modules.names().into_iter().map(Value::String).collect())
+                    .unwrap_or_default()
+            } else {
+                settings::choices(key)
+            },
+            kind: settings::kind(key).into(),
+            description: settings::description(key).into(),
+            default: settings::default_value(key),
+            max_length: settings::max_length(key),
+            order: settings::order(key),
+            confirmation: match key {
+                "delegation_enabled" => Some("Delegation can incur extra provider usage. Child results require review. This setting changes on the restart that Apply performs.".into()),
+                "backend" => Some("Sandbox defaults change on the restart that Apply performs. The none backend has no filesystem or network isolation; Bubblewrap isolates both.".into()),
+                "sandbox_network" => Some("Sandbox network shares the host network inside Bubblewrap isolation. It changes on the restart that Apply performs and is separate from web tool network access.".into()),
+                "sandbox_read_only_home" => Some("Read-only home exposes the host HOME inside the sandbox for inspection but keeps it read-only. The workspace stays writable at /workspace, Spore state stays readable, and the account store plus known credentials are masked. Not available with the none backend.".into()),
+                "read_only_roots" => Some("Read-only paths expose host files to sandboxed tools on the restart that Apply performs. Mount only directories that are safe to read; the paths remain read-only.".into()),
+                "mode" => Some("Tool mode changes immediately after Apply. ACT permits configured write and execution tools; ASK restricts mutations. Existing policy checks remain active.".into()),
+                "permission_mode" => Some("Permission mode changes the command approval posture on the restart that Apply performs. Strict is hard ASK, guarded applies deterministic guard decisions with one-call approvals, permissive keeps current ACT behavior, and yolo disables approvals. The sandbox backend does not change.".into()),
+                "tools" => Some("Enabled tools change on the restart that Apply performs. Write, edit, and bash can change files or execute commands. The active sandbox and policy do not change now.".into()),
+                "defer_optional_tools" => Some("Optional tool schemas stay hidden until discover_tools loads them. This setting changes on the restart that Apply performs; bare tools and discovery remain advertised.".into()),
+                "modules" => Some("Modules add trusted compiled tools on the restart that Apply performs. A module's tools still need policy grants and can execute commands.".into()),
+                _ => None,
+            },
+        });
+    }
+    let defaults =
+        serde_json::to_value(config.effective_default_models()).expect("serializable defaults");
+    for (index, key) in settings::DEFAULT_MODEL_KEYS.into_iter().enumerate() {
+        let slot = key.strip_prefix("default_models.").expect("slot key");
+        entries.push(Setting {
+            key: key.into(),
+            group: settings::GROUPS[1].into(),
+            value: defaults[slot].clone(),
+            saved: None,
+            source: "active configuration".into(),
+            scope: "user default".into(),
+            application: "new trusted launch".into(),
+            restriction: None,
+            choices: vec![],
+            kind: settings::kind(key).into(),
+            description: settings::description(key).into(),
+            default: Value::Null,
+            max_length: 256,
+            order: index as u32 + 1,
+            confirmation: None,
+        });
+    }
+    let proxy = serde_json::to_value(&config.api_proxy).expect("serializable proxy configuration");
+    for (index, key) in spore_protocol::api_proxy::KEYS.into_iter().enumerate() {
+        let field = key.strip_prefix("api_proxy.").expect("proxy key");
+        entries.push(Setting {
+            key: key.into(),
+            group: settings::GROUPS[7].into(),
+            value: proxy[field].clone(),
+            saved: None,
+            source: "active configuration".into(),
+            scope: "user default".into(),
+            application: "next proxy enable".into(),
+            restriction: None,
+            choices: settings::choices(key),
+            confirmation: None,
+            kind: settings::kind(key).into(),
+            description: "Configure the local API proxy. Disable the proxy before edits.".into(),
+            default: settings::default_value(key),
+            max_length: settings::max_length(key),
+            order: index as u32,
+        });
+    }
+    for key in settings::INTERFACE_KEYS {
+        let default = settings::default_value(key);
+        entries.push(Setting {
+            key: key.into(),
+            group: settings::GROUPS[5].into(),
+            value: default.clone(),
+            saved: None,
+            source: "default".into(),
+            scope: "user default".into(),
+            application: "immediate after Apply".into(),
+            restriction: None,
+            choices: settings::choices(key),
+            kind: settings::kind(key).into(),
+            description: settings::description(key).into(),
+            default,
+            max_length: settings::max_length(key),
+            order: settings::order(key),
+            confirmation: None,
+        });
+    }
+    Snapshot {
+        revision: 0,
+        entries,
+    }
+}

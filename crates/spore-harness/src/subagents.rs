@@ -1,0 +1,392 @@
+//! Isolated workspace copies for bounded subagents. A child change reaches the parent only through
+//! an explicit apply that detects concurrent parent edits.
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{self, Read, Write},
+    path::{Component, Path, PathBuf},
+};
+
+pub const MAX_FILES: usize = 2_000;
+pub const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_APPLY_FILES: usize = 64;
+pub const RESULT_VERSION: u32 = 1;
+
+/// Names that are never copied into a child workspace.
+pub const SECRET_NAMES: [&str; 12] = [
+    ".env",
+    ".netrc",
+    ".npmrc",
+    ".pgpass",
+    ".aws",
+    ".ssh",
+    ".gnupg",
+    ".git",
+    "id_rsa",
+    "id_ed25519",
+    "credentials",
+    "auth.json",
+];
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+/// Copy a file, or clone it when the file system supports a reflink.
+fn clone_or_copy(source: &Path, target: &Path) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        // FICLONE shares the data extents, so a large workspace copy costs almost no I/O.
+        const FICLONE: libc::c_ulong = 0x4004_9409;
+        let input = fs::File::open(source)?;
+        let output = fs::File::create(target)?;
+        let cloned = unsafe {
+            libc::ioctl(
+                output.as_raw_fd(),
+                FICLONE as libc::Ioctl,
+                input.as_raw_fd() as libc::c_ulong,
+            )
+        };
+        if cloned == 0 {
+            return Ok(());
+        }
+        drop(output);
+    }
+    fs::copy(source, target).map(|_| ())
+}
+
+fn digest(path: &Path) -> io::Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn secret_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    SECRET_NAMES.contains(&lower.as_str())
+        || lower.starts_with(".env.")
+        || lower.ends_with(".pem")
+        || lower.ends_with(".key")
+        || lower.ends_with(".p12")
+        || lower.starts_with("id_rsa")
+        || lower.starts_with("id_ed25519")
+        || lower == "goal.json"
+        || lower == "models.json"
+        || lower == "settings.json"
+}
+
+fn relative(root: &Path, path: &Path) -> io::Result<String> {
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| invalid("path is outside the workspace"))?;
+    let mut text = String::new();
+    for component in relative.components() {
+        let Component::Normal(part) = component else {
+            return Err(invalid("path contains an unsupported component"));
+        };
+        if !text.is_empty() {
+            text.push('/');
+        }
+        text.push_str(&part.to_string_lossy());
+    }
+    if text.is_empty() {
+        return Err(invalid("path is the workspace root"));
+    }
+    Ok(text)
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeKind {
+    Added,
+    Modified,
+    Deleted,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Change {
+    /// Workspace-relative path with forward slashes.
+    pub path: String,
+    pub kind: ChangeKind,
+    pub digest: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Result {
+    version: u32,
+    id: String,
+    created_at: u64,
+    base: BTreeMap<String, String>,
+    applied: Vec<Change>,
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// One isolated copy of the parent workspace plus the digests that it started from.
+pub struct Subagent {
+    id: String,
+    root: PathBuf,
+    base: BTreeMap<String, String>,
+    applied: bool,
+}
+
+fn private_directory(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)?;
+    }
+    #[cfg(not(unix))]
+    fs::create_dir_all(path)?;
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(invalid("subagent directory must be a real directory"));
+    }
+    Ok(())
+}
+
+impl Subagent {
+    /// Copy regular files from the parent into a private directory and record their digests.
+    /// Secret-like names, symbolic links, and special files are skipped and counted.
+    pub fn prepare(state_dir: &Path, parent: &Path) -> io::Result<Self> {
+        if !parent.is_dir() {
+            return Err(invalid("parent workspace is not a directory"));
+        }
+        let id = format!("agent-{:016x}", rand::random::<u64>());
+        let root = state_dir.join("agents").join(&id);
+        private_directory(&state_dir.join("agents"))?;
+        private_directory(&root)?;
+        let mut base = BTreeMap::new();
+        let mut total = 0u64;
+        let mut stack = vec![parent.to_path_buf()];
+        while let Some(directory) = stack.pop() {
+            for entry in fs::read_dir(&directory)? {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().to_string();
+                if secret_name(&name) {
+                    continue;
+                }
+                let path = entry.path();
+                let metadata = fs::symlink_metadata(&path)?;
+                if metadata.file_type().is_symlink() {
+                    continue;
+                }
+                if metadata.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if !metadata.is_file() {
+                    continue;
+                }
+                total = total.saturating_add(metadata.len());
+                if total > MAX_TOTAL_BYTES || base.len() >= MAX_FILES {
+                    let _ = fs::remove_dir_all(&root);
+                    return Err(invalid(
+                        "workspace exceeds the subagent copy limits; reduce the workspace",
+                    ));
+                }
+                let relative = relative(parent, &path)?;
+                let target = root.join(&relative);
+                if let Some(parent) = target.parent() {
+                    private_directory(parent)?;
+                }
+                clone_or_copy(&path, &target)?;
+                base.insert(relative, digest(&path)?);
+            }
+        }
+        Ok(Self {
+            id,
+            root,
+            base,
+            applied: false,
+        })
+    }
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    /// The child workspace. A child process must be started with this directory as its workspace.
+    pub fn workspace(&self) -> &Path {
+        &self.root
+    }
+    pub fn base(&self) -> &BTreeMap<String, String> {
+        &self.base
+    }
+    /// Changes in the child copy compared with the recorded base.
+    pub fn changed(&self) -> io::Result<Vec<Change>> {
+        let mut current = BTreeMap::new();
+        if !self.root.is_dir() {
+            return Err(invalid("subagent workspace was removed"));
+        }
+        let mut stack = vec![self.root.clone()];
+        while let Some(directory) = stack.pop() {
+            for entry in fs::read_dir(&directory)? {
+                let entry = entry?;
+                let path = entry.path();
+                let metadata = fs::symlink_metadata(&path)?;
+                if metadata.file_type().is_symlink() {
+                    return Err(invalid("subagent workspace contains a symbolic link"));
+                }
+                if metadata.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if !metadata.is_file() {
+                    continue;
+                }
+                current.insert(relative(&self.root, &path)?, digest(&path)?);
+            }
+        }
+        let mut changes = Vec::new();
+        for (path, hash) in &current {
+            match self.base.get(path) {
+                Some(base) if base == hash => {}
+                Some(_) => changes.push(Change {
+                    path: path.clone(),
+                    kind: ChangeKind::Modified,
+                    digest: Some(hash.clone()),
+                }),
+                None => changes.push(Change {
+                    path: path.clone(),
+                    kind: ChangeKind::Added,
+                    digest: Some(hash.clone()),
+                }),
+            }
+        }
+        for path in self.base.keys() {
+            if !current.contains_key(path) {
+                changes.push(Change {
+                    path: path.clone(),
+                    kind: ChangeKind::Deleted,
+                    digest: None,
+                });
+            }
+        }
+        changes.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(changes)
+    }
+    /// Apply every change or none. A parent edit after the copy refuses the whole apply.
+    pub fn apply(&mut self, parent: &Path) -> io::Result<Vec<Change>> {
+        if self.applied {
+            return Err(invalid("subagent changes were already applied"));
+        }
+        let changes = self.changed()?;
+        if changes.is_empty() {
+            return Err(invalid("subagent produced no changes"));
+        }
+        if changes.len() > MAX_APPLY_FILES {
+            return Err(invalid(
+                "subagent produced more changes than one apply accepts",
+            ));
+        }
+        // Check every target before writing anything.
+        for change in &changes {
+            let target = parent.join(&change.path);
+            let existing = fs::symlink_metadata(&target);
+            match (existing, self.base.get(&change.path)) {
+                (Ok(metadata), _) if metadata.file_type().is_symlink() => {
+                    return Err(invalid("parent target is a symbolic link"));
+                }
+                (Ok(_), Some(base)) => {
+                    if digest(&target)? != *base {
+                        return Err(invalid(
+                            "parent file changed after the subagent started; review is required",
+                        ));
+                    }
+                }
+                (Ok(_), None) => {
+                    return Err(invalid(
+                        "parent gained a file that the subagent did not start from",
+                    ));
+                }
+                (Err(error), Some(_)) if error.kind() == io::ErrorKind::NotFound => {
+                    return Err(invalid(
+                        "parent file was removed after the subagent started; review is required",
+                    ));
+                }
+                (Err(error), _) if error.kind() != io::ErrorKind::NotFound => {
+                    return Err(error);
+                }
+                _ => {}
+            }
+        }
+        for change in &changes {
+            let target = parent.join(&change.path);
+            match change.kind {
+                ChangeKind::Deleted => {
+                    if target.exists() {
+                        fs::remove_file(&target)?;
+                    }
+                }
+                _ => {
+                    if let Some(directory) = target.parent() {
+                        private_directory(directory)?;
+                    }
+                    let source = self.root.join(&change.path);
+                    let mut input = fs::File::open(&source)?;
+                    // Write a neighbour, then rename, so a failure cannot leave a half file.
+                    let temporary =
+                        target.with_extension(format!("spore-apply-{}", std::process::id()));
+                    let mut output = fs::File::create(&temporary)?;
+                    if let Err(error) =
+                        io::copy(&mut input, &mut output).and_then(|_| output.sync_all())
+                    {
+                        let _ = fs::remove_file(&temporary);
+                        return Err(error);
+                    }
+                    drop(output);
+                    fs::rename(&temporary, &target)?;
+                }
+            }
+        }
+        if let Some(directory) = parent.parent() {
+            fs::File::open(directory)?.sync_all()?;
+        }
+        self.applied = true;
+        self.record(&changes)?;
+        Ok(changes)
+    }
+    /// Write a durable provenance record next to the copy.
+    fn record(&self, applied: &[Change]) -> io::Result<()> {
+        let result = Result {
+            version: RESULT_VERSION,
+            id: self.id.clone(),
+            created_at: now(),
+            base: self.base.clone(),
+            applied: applied.to_vec(),
+        };
+        let mut temporary = tempfile::NamedTempFile::new_in(&self.root)?;
+        temporary.write_all(
+            &serde_json::to_vec(&result)
+                .map_err(|_| invalid("subagent provenance serialization failed"))?,
+        )?;
+        temporary.as_file().sync_all()?;
+        temporary
+            .persist(self.root.join("result.json"))
+            .map_err(|error| error.error)?;
+        Ok(())
+    }
+    /// Remove the child copy. A dropped subagent keeps its copy for inspection.
+    pub fn discard(self) -> io::Result<()> {
+        fs::remove_dir_all(&self.root)
+    }
+}

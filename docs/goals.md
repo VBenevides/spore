@@ -1,0 +1,95 @@
+# Bounded persistent goals
+
+A goal is one durable objective with explicit limits. It stops before a loop can run away, and it needs durable output before it can report success.
+
+## Command
+
+TUI commands:
+
+```text
+/goal set OBJECTIVE
+/goal status
+/goal resume
+/goal clear
+```
+
+`set` creates the durable goal and submits its objective as a new turn with the goal-controller instructions, `status` prints the current record, `resume` re-arms a paused or normally stopped goal (or continues an active goal) and sends the user message `Continue your goal` as its next turn, and `clear` removes it. The `/goal` commands must be sent alone. The server schedules the turns: see [Continuation](#continuation).
+
+Server commands:
+
+```text
+spore-server goal start "objective" [--tokens 50000000] [--retries 1]
+spore-server goal status
+spore-server goal complete docs/goals.md
+spore-server goal pause
+spore-server goal resume
+spore-server goal stop "reason"
+```
+
+Every command prints one JSON object. `goal status` prints `null` when no goal is recorded. Every command needs `--state-dir DIR`, like the other server commands.
+
+Only one goal is open at a time. `goal start` is refused while a goal is active or paused. A completed or stopped goal can be replaced by a new one.
+
+## Storage
+
+The record is `goal.json` in the private state directory. It has owner-only permissions and is written with an atomic rename. The file holds one goal with these fields:
+
+| Field | Meaning |
+| --- | --- |
+| `id` | `goal-` plus 16 hexadecimal characters |
+| `objective` | trimmed text, 1 to 2000 characters |
+| `status` | `active`, `paused`, `completed`, or `stopped` |
+| `budget` | token and retry limits |
+| `turns`, `tokens`, `retries` | consumed amounts |
+| `started_at` | UNIX seconds |
+| `task_digest` | optional digest of the task board at the start |
+| `outputs` | durable outputs that prove the result |
+| `stop_reason` | fixed reason text, at most 200 characters |
+| `resume_forbidden` | true after an uncertain effect |
+
+A corrupt, oversized, unknown-version, or non-owner-only file is an error. It is never silently replaced.
+
+## Bounds
+
+Defaults are 50,000,000 tokens and 1 retry. Maximums are 50,000,000 tokens and 3 retries. A zero or oversized value is refused. Goals have no turn limit and no wall-clock limit. Older goal files that contain `max_turns` or `max_seconds` are still read; those fields are ignored, and the old 2,000,000-token default is raised to 50,000,000.
+
+`record_turn` increments the turn count for status and adds the token count. It stops the goal with a fixed reason when the token limit is reached. The stop is durable, so a restart resumes nothing. Resume never resets a token or retry budget. For a budget-stopped goal, `/goal set <objective>` starts a new bounded run.
+
+`record_retry` is separate from the turn budget. When the retry budget is exhausted, the goal stops.
+
+## Continuation
+
+The host, not the model, keeps the goal moving. While a goal is `active`, every finished turn is accounted for before the run settles:
+
+1. The finished turn's text is scanned for a terminal marker of its own: a line starting with `GOAL_COMPLETE:` or `GOAL_BLOCKED:`. A marker quoted inside prose does not count.
+2. `GOAL_COMPLETE: <result>` completes the goal with `<result>` as its output; `GOAL_BLOCKED: <reason>` stops it with that reason.
+3. Without a marker, a failed or cancelled turn pauses the goal instead of retrying it, so a failure cannot loop.
+4. Otherwise the turn is recorded with the output tokens it used, the budget is enforced, and the host starts the next goal turn with a continuation prompt that names the objective and asks for a terminal marker.
+
+A turn the host retries by itself after a quota switch is not counted and does not pause the goal, because its work runs again. Only an explicit marker in it settles the goal, and a settled goal means there is nothing to retry.
+
+The token budget therefore binds across turns, not within one turn. The host keeps starting goal turns until a marker, failure, cancellation, or token limit stops it. `/goal resume` reopens a paused or normally stopped goal and sends `Continue your goal`. It preserves progress and token/retry usage. Completed goals, exhausted token or retry budgets, uncertain effects, and changed task lists cannot be resumed. If a turn is already running, that turn continues the goal instead; resume never starts a second concurrent turn. During login or compaction, resume is refused without changing the goal; retry once that operation finishes. `/goal clear` ends the goal. An active goal drives every turn a user starts while it is active, so pause or clear it before unrelated work.
+
+## Completion
+
+`goal complete` needs at least one output and accepts up to 32 outputs. An output must be non-empty, at most 512 characters, and free of line breaks. Completion records the outputs and sets the status to `completed`.
+
+- Completion of a non-active goal is refused. A second completion fails.
+- A completed goal accepts no further turn, retry, or stop.
+- An empty output list is refused. A goal cannot report success without evidence.
+- Nothing completes a goal automatically. Finishing the task board is not completion.
+
+## Uncertain effects and changed tasks
+
+`stop_uncertain` stops the goal and sets `resume_forbidden`. `resume` then fails with "a decision is required". No automatic continuation runs after an uncertain mutation.
+
+A goal can record the task-board digest at the start. `check_tasks` compares the current digest. A change stops the goal with "task list changed". The controller never edits tasks and never restarts itself.
+
+Cancellation uses `stop` with a reason. The stop and the reason are durable.
+
+## Limits of this controller
+
+- The controller itself schedules nothing. The server schedules the next goal turn; see [Continuation](#continuation).
+- The console does not show the goal. Only the `goal` command reads it.
+- The server reports the output tokens of each finished turn. Nothing else measures usage.
+- `stop_uncertain` sets the flag after the stop, so a crash between the two writes leaves a stopped goal without the flag. The goal still does not resume by itself.

@@ -1,0 +1,29 @@
+[package]
+name = "spore-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+spore-agent = { path = "../spore-agent" }
+spore-models = { path = "../spore-models" }
+spore-policy = { path = "../spore-policy" }
+tokio-util.workspace = true
+spore-protocol = { path = "../spore-protocol" }
+spore-harness = { path = "../spore-harness" }
+serde_json.workspace = true
+tokio.workspace = true
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"
+futures-util = "0.3"
+rand.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+reqwest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

@@ -1,0 +1,339 @@
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::{Terminal, backend::TestBackend};
+use serde_json::json;
+use spore_protocol::settings::{
+    DEFAULT_STATUS_SEGMENTS, GROUPS, STATUS_PRESETS, Setting, Snapshot, THEME_CHOICES,
+};
+use spore_tui::{
+    ClientState, Editor,
+    commands::Interaction,
+    settings::{Effect, Focus, Window},
+};
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+fn setting(key: &str, group: &str, value: serde_json::Value) -> Setting {
+    Setting {
+        key: key.into(),
+        group: group.into(),
+        value,
+        saved: None,
+        source: "launch".into(),
+        scope: "user default".into(),
+        application: "new trusted launch".into(),
+        restriction: None,
+        choices: vec![],
+        confirmation: None,
+        kind: "text".into(),
+        description: format!("{} setting.", spore_protocol::settings::title(key)),
+        default: serde_json::Value::Null,
+        max_length: 256,
+        order: spore_protocol::settings::order(key),
+    }
+}
+
+fn snapshot() -> Snapshot {
+    Snapshot {
+        revision: 7,
+        entries: vec![
+            setting("provider", GROUPS[1], json!("codex")),
+            setting("model", GROUPS[1], json!("gpt-5")),
+            setting("workspace", GROUPS[0], json!("/work")),
+            setting("interface.colors", GROUPS[5], json!(true)),
+        ],
+    }
+}
+
+fn render(window: &Window, width: u16, height: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal
+        .draw(|frame| spore_tui::settings::draw(frame, window, true))
+        .unwrap();
+    terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect()
+}
+
+#[test]
+fn window_has_separate_drafts_and_requires_discard_confirmation() {
+    let mut w = Window::default();
+    w.load(snapshot());
+    w.drafts.insert("model".into(), "saved".into());
+    assert!(matches!(w.key(key(KeyCode::Esc)), Effect::None));
+    assert!(w.confirm_discard);
+    assert!(matches!(w.key(key(KeyCode::Char('d'))), Effect::Close));
+    let mut w = Window::default();
+    w.load(snapshot());
+    w.drafts.insert("model".into(), "saved".into());
+    let Effect::Apply(update) = w.key(key(KeyCode::Char('a'))) else {
+        panic!("Apply")
+    };
+    assert_eq!(update.revision, 7);
+    assert_eq!(update.changes["model"], "saved");
+    assert_eq!(w.snapshot.as_ref().unwrap().entries[1].value, "gpt-5");
+}
+
+#[test]
+fn full_screen_sheet_renders_tab_bar_section_rail_and_value_pane() {
+    let mut w = Window::default();
+    w.load(snapshot());
+    w.open_group(1);
+    let text = render(&w, 120, 32);
+    assert!(text.contains("Settings"));
+    assert!(!text.contains("Settings * unsaved"));
+    for tab in [
+        "General",
+        "Model",
+        "Auth",
+        "Tools",
+        "Execution",
+        "Interface",
+        "Compaction",
+    ] {
+        assert!(text.contains(tab), "tab bar shows {tab}");
+    }
+    assert!(text.contains("General"), "tab bar shows General");
+    assert!(text.contains("Other"), "section rail shows Other");
+    assert!(text.contains("Model"), "right pane shows the Model row");
+    assert!(text.contains("gpt-5"), "value is rendered");
+    assert!(text.contains("Enter change · Tab sections"));
+    assert!(text.contains("a Save · r Default · d Details"));
+    assert!(!text.contains("Tab focus |"));
+    assert!(!text.contains("[a Save]"));
+}
+
+#[test]
+fn the_general_tab_owns_storage_workspace_and_startup_rows() {
+    let mut w = Window::default();
+    w.load(Snapshot {
+        revision: 1,
+        entries: vec![
+            setting("session_retention_days", GROUPS[0], json!(7)),
+            setting("archived_tool_limit_kb", GROUPS[0], json!(32)),
+            setting("workspace", GROUPS[0], json!("/work")),
+            setting("state_dir", GROUPS[0], json!("/state")),
+            setting("auto_resume", GROUPS[0], json!(true)),
+            setting("profile", GROUPS[0], json!("default")),
+            setting("model", GROUPS[1], json!("gpt-5")),
+        ],
+    });
+    assert_eq!(w.group, 0, "a fresh window opens on General");
+    assert_eq!(w.sections(), ["Startup", "Storage", "Workspace"]);
+    for (section, keys) in [
+        ("Startup", ["auto_resume", "profile"]),
+        (
+            "Storage",
+            ["session_retention_days", "archived_tool_limit_kb"],
+        ),
+        ("Workspace", ["workspace", "state_dir"]),
+    ] {
+        w.select_section(section);
+        assert_eq!(
+            w.entries()
+                .iter()
+                .map(|entry| entry.key.as_str())
+                .collect::<Vec<_>>(),
+            keys,
+            "{section} owns its rows"
+        );
+    }
+    w.select_section("Storage");
+    let text = render(&w, 110, 30);
+    assert!(text.contains("Startup"), "{text}");
+    assert!(text.contains("Keep sessions for (days)"), "{text}");
+    assert!(text.contains("Prune archived tools (KB)"), "{text}");
+    assert!(
+        !text.contains("168"),
+        "the retention row shows days, not hours: {text}"
+    );
+    assert!(
+        !text.contains("32768"),
+        "the archive cap shows KB, not bytes: {text}"
+    );
+    assert_eq!(spore_tui::settings::storage_tab(), w.group);
+}
+
+#[test]
+fn unsaved_title_marks_drafts() {
+    let mut w = Window::default();
+    w.load(snapshot());
+    w.open_group(1);
+    w.drafts.insert("model".into(), json!("claude"));
+    let text = render(&w, 100, 24);
+    assert!(text.contains("Settings * unsaved"));
+    assert!(text.contains("[unsaved]"));
+}
+
+#[test]
+fn overlay_renders_at_small_and_standard_sizes_without_panicking() {
+    for (width, height) in [(120, 40), (80, 24), (60, 16), (40, 15), (12, 5)] {
+        let mut w = Window::default();
+        w.load(snapshot());
+        let text = render(&w, width, height);
+        assert!(
+            text.contains("Settings") || text.contains("small"),
+            "{width}x{height}"
+        );
+    }
+}
+
+#[test]
+fn ui_draw_interactive_opens_the_full_screen_sheet() {
+    let mut terminal = Terminal::new(TestBackend::new(100, 32)).unwrap();
+    let state = ClientState::default();
+    let mut i = Interaction::default();
+    let mut w = Window::default();
+    w.load(snapshot());
+    i.settings = Some(w);
+    terminal
+        .draw(|f| spore_tui::ui::draw_interactive(f, &state, &Editor::default(), 0, &i))
+        .unwrap();
+    let text = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect::<String>();
+    assert!(text.contains("Settings"));
+    assert!(text.contains("Enter change"));
+}
+
+fn interface_setting(
+    key: &str,
+    kind: &str,
+    value: serde_json::Value,
+    choices: Vec<serde_json::Value>,
+) -> Setting {
+    Setting {
+        key: key.into(),
+        group: GROUPS[5].into(),
+        value: value.clone(),
+        saved: None,
+        source: "default".into(),
+        scope: "user default".into(),
+        application: "immediate after Apply".into(),
+        restriction: None,
+        choices,
+        confirmation: None,
+        kind: kind.into(),
+        description: format!("{} setting.", spore_protocol::settings::title(key)),
+        default: spore_protocol::settings::default_value(key),
+        max_length: spore_protocol::settings::max_length(key),
+        order: spore_protocol::settings::order(key),
+    }
+}
+
+fn interface_window() -> Window {
+    let mut window = Window::default();
+    window.load(Snapshot {
+        revision: 1,
+        entries: vec![
+            interface_setting(
+                "interface.theme",
+                "enum",
+                json!("dark"),
+                THEME_CHOICES.iter().map(|choice| json!(choice)).collect(),
+            ),
+            interface_setting(
+                "interface.status_preset",
+                "enum",
+                json!("compact"),
+                STATUS_PRESETS.iter().map(|choice| json!(choice)).collect(),
+            ),
+            interface_setting(
+                "interface.status_segments",
+                "list",
+                json!(["mode", "provider", "model"]),
+                vec![],
+            ),
+        ],
+    });
+    window.group = 5;
+    window.focus = Focus::Fields;
+    window
+}
+
+#[test]
+fn interface_theme_and_preset_enums_render_and_change() {
+    let mut window = interface_window();
+    let text = render(&window, 120, 32);
+    assert!(text.contains("Theme"));
+    assert!(text.contains("dark"));
+    assert!(text.contains("Status line preset"));
+    assert!(text.contains("compact"));
+    assert!(text.contains("Status line segments"));
+    assert!(text.contains("mode, provider, model"));
+
+    window.key(key(KeyCode::Enter));
+    let menu = window.menu.as_ref().expect("theme choice menu");
+    assert_eq!(menu.choices.len(), THEME_CHOICES.len());
+    window.key(key(KeyCode::Down));
+    let Effect::Apply(update) = window.key(key(KeyCode::Enter)) else {
+        panic!("theme choice applies");
+    };
+    assert_eq!(update.changes["interface.theme"], "light");
+}
+
+#[test]
+fn malformed_interface_defaults_are_normalized_and_use_protocol_editors() {
+    let mut window = Window::default();
+    window.load(Snapshot {
+        revision: 2,
+        entries: vec![
+            interface_setting("interface.theme", "boolean", json!(true), vec![]),
+            interface_setting("interface.status_segments", "boolean", json!(true), vec![]),
+        ],
+    });
+    window.group = 5;
+    window.focus = Focus::Fields;
+    let text = render(&window, 120, 32);
+    assert!(text.contains("dark"));
+    assert!(!text.contains("true"), "{text}");
+
+    window.key(key(KeyCode::Enter));
+    assert!(
+        window.menu.is_some(),
+        "protocol enum choices override a bogus boolean kind"
+    );
+    window.key(key(KeyCode::Esc));
+    window.key(key(KeyCode::Down));
+    window.key(key(KeyCode::Enter));
+    let editor = window
+        .editing
+        .as_ref()
+        .expect("segment list opens the inline editor");
+    assert_eq!(
+        editor.1.text(),
+        DEFAULT_STATUS_SEGMENTS.join(","),
+        "normalized defaults open as a comma-separated list"
+    );
+    let mut replacement = Editor::default();
+    for character in "mode, ctx, mode".chars() {
+        replacement.insert(character);
+    }
+    window.editing = Some(("interface.status_segments".into(), replacement));
+    let Effect::Apply(update) = window.key(key(KeyCode::Enter)) else {
+        panic!("segment list applies");
+    };
+    assert_eq!(
+        update.changes["interface.status_segments"],
+        json!(["mode", "ctx"])
+    );
+}
+
+#[test]
+fn ctrl_v_targets_the_settings_window_before_the_composer() {
+    let mut ui = Interaction::default();
+    assert!(!ui.menu_accepts_paste());
+    ui.settings = Some(spore_tui::settings::Window::default());
+    assert!(ui.menu_accepts_paste());
+    // With no active field the text is consumed, not sent to the hidden composer.
+    assert!(ui.paste_into_menu("read_only_roots"));
+}

@@ -1,0 +1,1558 @@
+//! Built-in tools behind execution contracts.
+
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use spore_agent::Tool;
+use spore_models::ToolDefinition;
+use spore_policy::{
+    ExecutionEnvironment, ExecutionError, MAX_COMMAND_TIMEOUT_MS, Operation, inspection::Inspection,
+};
+use std::{
+    collections::BTreeMap,
+    fmt::Write as _,
+    sync::{Arc, Mutex},
+};
+use tokio_util::sync::CancellationToken;
+
+/// Enough room for the longest marker (`usize` digits plus fixed text).
+const PREVIEW_MARKER_RESERVE: usize = 64;
+
+fn push_preview(out: &mut String, text: &str, limit: usize) {
+    if text.len() <= limit {
+        out.push_str(text);
+        return;
+    }
+    // The command itself is in the tool call, so diagnostics at the end of a
+    // long result are more useful than a head-and-tail split.
+    let tail = limit.saturating_sub(PREVIEW_MARKER_RESERVE);
+    let mut start = text.len().saturating_sub(tail);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    writeln!(out, "[preview truncated: first {start} bytes omitted]")
+        .expect("writing to a String cannot fail");
+    out.push_str(&text[start..]);
+}
+
+mod reduction;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ShellStatus {
+    Ok,
+    NoMatch,
+    SigPipe,
+    Failed,
+}
+
+impl ShellStatus {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::NoMatch => "no_match",
+            Self::SigPipe => "sigpipe",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+fn command_contains(command: &str, phrase: &str) -> bool {
+    let mut offset = 0;
+    while let Some(index) = command[offset..].find(phrase) {
+        let index = offset + index;
+        let before = command[..index].chars().next_back();
+        let after = command[index + phrase.len()..].chars().next();
+        let word = |character: Option<char>| {
+            character.is_some_and(|character| character.is_ascii_alphanumeric() || character == '_')
+        };
+        if !word(before) && !word(after) {
+            return true;
+        }
+        offset = index + 1;
+    }
+    false
+}
+
+const SLEEP_POLLING_MESSAGE: &str =
+    "Long-running work must use jobs start + jobs wait; sleep-polling is not allowed.";
+
+fn is_env_assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn sleep_seconds(value: &str) -> Option<u64> {
+    let split = value
+        .find(|character: char| !character.is_ascii_digit())
+        .unwrap_or(value.len());
+    let number = value[..split].parse::<u64>().ok()?;
+    let multiplier = match &value[split..] {
+        "" | "s" => 1,
+        "m" => 60,
+        "h" => 3_600,
+        _ => return None,
+    };
+    number.checked_mul(multiplier)
+}
+
+/// Reject long sleeps and compound sleep-polling loops before execution. This
+/// runs in the bash tool rather than only the guard because an `off` approval
+/// policy bypasses `Guard::check_command`.
+fn tail_follows(segment: &str) -> bool {
+    segment.to_ascii_lowercase().split('|').any(|stage| {
+        let mut words = stage.split_whitespace();
+        let mut program = words.next().unwrap_or("");
+        while is_env_assignment(program) {
+            program = words.next().unwrap_or("");
+        }
+        let program = program.rsplit('/').next().unwrap_or(program);
+        program == "tail"
+            && words.any(|word| {
+                matches!(word, "-f" | "-F" | "--follow") || word.starts_with("--follow=")
+            })
+    })
+}
+
+fn sleep_polling_denied(command: &str) -> bool {
+    let normalized = command.replace("&&", ";").replace("||", ";");
+    let segments: Vec<_> = normalized.split([';', '\n']).collect();
+    let mut has_sleep = false;
+    for segment in &segments {
+        let mut words = segment.split_whitespace();
+        let mut program = words.next().unwrap_or("");
+        while is_env_assignment(program) {
+            program = words.next().unwrap_or("");
+        }
+        if program == "sleep" || program.ends_with("/sleep") {
+            has_sleep = true;
+            if words
+                .next()
+                .and_then(sleep_seconds)
+                .is_some_and(|seconds| seconds >= 60)
+            {
+                return true;
+            }
+        }
+    }
+    if !has_sleep {
+        return false;
+    }
+    let lower = command.to_ascii_lowercase();
+    lower.contains(".complete")
+        || lower.contains("test -f")
+        || lower.contains("pgrep")
+        || lower.contains("ps -p")
+        || lower.contains("kill -0")
+        || segments.iter().any(|segment| tail_follows(segment))
+        || segments.iter().any(|segment| {
+            let mut words = segment.split_whitespace();
+            let mut program = words.next().unwrap_or("");
+            while is_env_assignment(program) {
+                program = words.next().unwrap_or("");
+            }
+            program == "ls" && words.any(|word| word.contains("runs"))
+        })
+}
+
+fn shell_status(command: &str, exit_code: i32) -> ShellStatus {
+    match exit_code {
+        0 => ShellStatus::Ok,
+        141 => ShellStatus::SigPipe,
+        1 if (command_contains(command, "grep") || command_contains(command, "rg"))
+            && !test_command(command) =>
+        {
+            ShellStatus::NoMatch
+        }
+        _ => ShellStatus::Failed,
+    }
+}
+
+const TEST_MARKERS: &[&str] = &[
+    "pytest",
+    "cargo test",
+    "go test",
+    "npm test",
+    "pnpm test",
+    "yarn test",
+    "bun test",
+    "make test",
+    "ansible-test",
+];
+
+fn test_command(command: &str) -> bool {
+    TEST_MARKERS
+        .iter()
+        .any(|phrase| command_contains(command, phrase))
+}
+
+/// True when the shell command appears to read a file's contents directly.
+/// Commands outside the simple parser keep a hint that they create no receipt.
+fn file_read_command(command: &str) -> bool {
+    command.split([';', '&', '|']).any(|segment| {
+        let mut words = segment.split_whitespace();
+        let Some(program) = words.next() else {
+            return false;
+        };
+        if !matches!(program, "cat" | "sed" | "head" | "tail") {
+            return false;
+        }
+        if program == "sed" && segment.contains("-i") {
+            return false;
+        }
+        words.any(|word| {
+            !word.starts_with('-')
+                && !word.starts_with('\'')
+                && !word.starts_with('"')
+                && !word.chars().all(|character| character.is_ascii_digit())
+        })
+    })
+}
+
+struct ShellRead {
+    path: String,
+    offset: usize,
+    limit: usize,
+}
+
+fn unquote(value: &str) -> &str {
+    value
+        .strip_prefix('\'')
+        .and_then(|value| value.strip_suffix('\''))
+        .or_else(|| {
+            value
+                .strip_prefix('"')
+                .and_then(|value| value.strip_suffix('"'))
+        })
+        .unwrap_or(value)
+}
+
+/// `sed` writes files with `-i`, clustered short forms such as `-ni`, or the
+/// long `--in-place` form. None of them may be treated as a read.
+fn sed_writes_in_place(token: &str) -> bool {
+    token == "--in-place"
+        || token.starts_with("--in-place=")
+        || (token.starts_with('-') && !token.starts_with("--") && token[1..].contains('i'))
+}
+
+fn sed_range(value: &str) -> Option<(usize, usize)> {
+    let value = value.strip_suffix('p').unwrap_or(value);
+    let Some((start, end)) = value.split_once(',') else {
+        let line = value.parse::<usize>().ok()?;
+        return (line > 0).then_some((line, line));
+    };
+    if end == "$" {
+        return None;
+    }
+    let start = start.parse::<usize>().ok()?;
+    let end = end.parse::<usize>().ok()?;
+    (start > 0 && end >= start).then_some((start, end))
+}
+
+fn join_shell_path(prefix: &str, path: &str) -> String {
+    if path.starts_with('/') || prefix.is_empty() {
+        path.to_owned()
+    } else {
+        format!("{prefix}/{path}")
+    }
+}
+
+/// Detect a command that only reads file contents through `cat` or `sed -n`.
+/// Such commands are better served by the `read` tool, which creates a receipt.
+fn simple_shell_reads(command: &str) -> Option<Vec<ShellRead>> {
+    if command.is_empty() || command.contains(['|', '>', '<', '`', '\n']) || command.contains("$(")
+    {
+        return None;
+    }
+    let mut reads = Vec::new();
+    let mut prefix = String::new();
+    for segment in command.split("&&").flat_map(|part| part.split(';')) {
+        let segment = segment.trim();
+        if segment.is_empty() {
+            continue;
+        }
+        let tokens = segment.split_whitespace().collect::<Vec<_>>();
+        let program = unquote(tokens.first()?);
+        match program {
+            "cd" => {
+                let target = tokens.get(1).map(|token| unquote(token)).unwrap_or("");
+                if target.is_empty() || target == "." {
+                    prefix.clear();
+                } else if target.starts_with('/') || prefix.is_empty() {
+                    prefix = target.to_owned();
+                } else {
+                    prefix = format!("{prefix}/{target}");
+                }
+            }
+            "echo" => {}
+            "cat" => {
+                let paths = tokens[1..]
+                    .iter()
+                    .filter(|token| !token.starts_with('-'))
+                    .map(|token| unquote(token))
+                    .collect::<Vec<_>>();
+                if paths.len() != 1 || paths[0].is_empty() || paths[0] == "-" {
+                    return None;
+                }
+                reads.push(ShellRead {
+                    path: join_shell_path(&prefix, paths[0]),
+                    offset: 1,
+                    limit: 2000,
+                });
+            }
+            "sed" => {
+                if tokens.iter().any(|token| sed_writes_in_place(token))
+                    || !tokens
+                        .iter()
+                        .any(|token| *token == "-n" || token.starts_with("-n"))
+                {
+                    return None;
+                }
+                let mut range = None;
+                let mut paths = Vec::new();
+                for token in &tokens[1..] {
+                    let token = unquote(token);
+                    if token.starts_with('-') {
+                        continue;
+                    }
+                    if range.is_none()
+                        && let Some(parsed) = sed_range(token)
+                    {
+                        range = Some(parsed);
+                    } else {
+                        paths.push(token);
+                    }
+                }
+                let (start, end) = range?;
+                if paths.len() != 1 || paths[0].is_empty() {
+                    return None;
+                }
+                reads.push(ShellRead {
+                    path: join_shell_path(&prefix, paths[0]),
+                    offset: start,
+                    limit: end.saturating_sub(start).saturating_add(1).min(2000),
+                });
+            }
+            _ => return None,
+        }
+    }
+    (!reads.is_empty()).then_some(reads)
+}
+
+async fn readable_shell_paths(
+    environment: &dyn ExecutionEnvironment,
+    reads: &[ShellRead],
+    cancel: &CancellationToken,
+) -> bool {
+    for read in reads {
+        let accessible = matches!(
+            environment
+                .execute(
+                    Operation::Read {
+                        path: read.path.clone(),
+                        offset: 1,
+                        limit: 1,
+                    },
+                    cancel.clone(),
+                )
+                .await,
+            Ok(output) if output.exit_code == 0
+        );
+        if !accessible {
+            return false;
+        }
+    }
+    true
+}
+
+fn shell_read_denial(reads: &[ShellRead]) -> String {
+    let mut message = String::from(
+        "shell file reads do not create edit receipts and are disabled for readable files. Use the `read` tool instead:\n",
+    );
+    for read in reads {
+        message.push_str(&format!(
+            "  read {:?} offset={} limit={}\n",
+            read.path, read.offset, read.limit
+        ));
+    }
+    message
+}
+
+/// Key used for receipt bookkeeping. The same workspace file must share a key
+/// whether the caller names it relatively or by its absolute workspace path.
+fn receipt_key(environment: &dyn ExecutionEnvironment, path: &str) -> String {
+    let Some(workspace) = environment.workspace() else {
+        return path.to_owned();
+    };
+    let path = std::path::Path::new(path);
+    if !path.is_absolute() {
+        return path.to_string_lossy().into_owned();
+    }
+    match path.strip_prefix(workspace) {
+        Ok(relative) => relative.to_string_lossy().into_owned(),
+        Err(_) => path.to_string_lossy().into_owned(),
+    }
+}
+
+/// Re-read each displayed range to obtain the authoritative version and the
+/// range actually returned (which is clamped at end of file). A failure only
+/// skips the receipt; the shell command itself already succeeded.
+async fn record_shell_read_receipts(
+    environment: &dyn ExecutionEnvironment,
+    receipts: &Receipts,
+    reads: &[ShellRead],
+    cancel: &CancellationToken,
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    for read in reads {
+        let Ok(output) = environment
+            .execute(
+                Operation::Read {
+                    path: read.path.clone(),
+                    offset: read.offset,
+                    limit: read.limit,
+                },
+                cancel.clone(),
+            )
+            .await
+        else {
+            continue;
+        };
+        if output.exit_code != 0 {
+            continue;
+        }
+        let Some(receipt) = parse_read_receipt(&output.stdout) else {
+            continue;
+        };
+        let range = (receipt.start, receipt.end);
+        let key = receipt_key(environment, &read.path);
+        let Ok(mut book) = receipts.lock() else {
+            continue;
+        };
+        let event = book.begin_read(&key);
+        book.record_read(&key, receipt, event);
+        notes.push(format!(
+            "note: recorded edit receipt for {:?} Read-Range: {}-{}\n",
+            read.path, range.0, range.1
+        ));
+    }
+    notes
+}
+
+fn push_shell_status(rendered: &mut String, command: &str, status: ShellStatus) {
+    writeln!(rendered, "status: {}", status.label()).expect("writing to a String cannot fail");
+    match status {
+        ShellStatus::NoMatch => {
+            rendered.push_str("note: no matches; exit status 1 is a normal search result\n")
+        }
+        ShellStatus::SigPipe => {
+            rendered.push_str("note: a pipeline reader exited early; output may be truncated\n")
+        }
+        ShellStatus::Failed
+            if command.contains(';') || command.contains("&&") || command.contains("||") =>
+        {
+            rendered.push_str(
+                "note: a compound shell's final or short-circuited command determined this status\n",
+            );
+        }
+        ShellStatus::Ok | ShellStatus::Failed => {}
+    }
+}
+
+#[derive(Clone)]
+struct Receipt {
+    version: String,
+    start: usize,
+    end: usize,
+}
+
+/// Maximum distinct read ranges retained for one file version.
+const MAX_RECEIPTS_PER_PATH: usize = 16;
+
+#[derive(Default)]
+struct ReceiptBook {
+    receipts: BTreeMap<String, Vec<Receipt>>,
+    events: BTreeMap<String, u64>,
+    next_event: u64,
+}
+
+impl ReceiptBook {
+    /// Reads of one file may overlap, so they share the current generation and
+    /// append distinct ranges instead of replacing each other.
+    fn begin_read(&mut self, path: &str) -> u64 {
+        *self.events.entry(path.to_owned()).or_insert(0)
+    }
+
+    /// A write or edit starts a new generation and consumes every range for
+    /// the path. On a no-change failure the ranges can be restored.
+    fn begin_mutation(&mut self, path: &str) -> (Vec<Receipt>, u64) {
+        self.next_event = self.next_event.wrapping_add(1);
+        let event = self.next_event;
+        self.events.insert(path.to_owned(), event);
+        (self.receipts.remove(path).unwrap_or_default(), event)
+    }
+
+    fn record_read(&mut self, path: &str, receipt: Receipt, event: u64) {
+        // A newer write or edit started for this path; drop the stale read.
+        if self.events.get(path).copied().unwrap_or(0) != event {
+            return;
+        }
+        if !self.receipts.contains_key(path) && self.receipts.len() >= 128 {
+            self.receipts.clear();
+            self.events.clear();
+            self.events.insert(path.to_owned(), event);
+        }
+        let entry = self.receipts.entry(path.to_owned()).or_default();
+        if entry
+            .first()
+            .is_some_and(|existing| existing.version != receipt.version)
+        {
+            entry.clear();
+        }
+        entry.push(receipt);
+        entry.sort_by_key(|receipt| receipt.start);
+        let mut merged: Vec<Receipt> = Vec::with_capacity(entry.len());
+        for receipt in entry.drain(..) {
+            if let Some(existing) = merged.last_mut()
+                && receipt.start <= existing.end.saturating_add(1)
+                && existing.start <= receipt.end.saturating_add(1)
+            {
+                existing.start = existing.start.min(receipt.start);
+                existing.end = existing.end.max(receipt.end);
+            } else {
+                merged.push(receipt);
+            }
+        }
+        if merged.len() > MAX_RECEIPTS_PER_PATH {
+            merged.drain(..merged.len() - MAX_RECEIPTS_PER_PATH);
+        }
+        *entry = merged;
+    }
+
+    fn restore(&mut self, path: &str, receipts: &[Receipt], event: u64) {
+        // Only restore if no newer activity for the path replaced the ranges.
+        if self.events.get(path).copied() != Some(event) || self.receipts.contains_key(path) {
+            return;
+        }
+        if self.receipts.len() >= 128 {
+            self.receipts.clear();
+            self.events.clear();
+            self.events.insert(path.to_owned(), event);
+        }
+        self.receipts.insert(path.to_owned(), receipts.to_vec());
+    }
+
+    fn clear(&mut self) {
+        self.receipts.clear();
+        self.events.clear();
+        self.next_event = 0;
+    }
+}
+
+type Receipts = Arc<Mutex<ReceiptBook>>;
+
+fn parse_read_receipt(stdout: &str) -> Option<Receipt> {
+    let mut lines = stdout.lines();
+    let version = lines.next()?.strip_prefix("Version: ")?;
+    let (start, end) = lines
+        .next()?
+        .strip_prefix("Read-Range: ")?
+        .split_once('-')?;
+    let start = start.parse::<usize>().ok()?;
+    let end = end.parse::<usize>().ok()?;
+    let empty = start == 1 && end == 0;
+    if version.len() != 64
+        || !version.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || start == 0
+        || !(end >= start || empty)
+    {
+        return None;
+    }
+    Some(Receipt {
+        version: version.into(),
+        start,
+        end,
+    })
+}
+
+fn missing_receipt_error(path: &str, reason: &str) -> ExecutionError {
+    ExecutionError::Denied(format!(
+        "read receipt missing for {path:?}: {reason}. Use the `read` tool for {path:?} with an offset and limit whose returned Read-Range covers every line of old_text, then retry. The required read range must include the entire edit (a verified empty file reports Read-Range: 1-0 and requires empty old_text)."
+    ))
+}
+
+async fn internal_read_receipt(
+    environment: &dyn ExecutionEnvironment,
+    path: &str,
+    cancel: CancellationToken,
+) -> Result<Receipt, ExecutionError> {
+    let output = match environment
+        .execute(
+            Operation::Read {
+                path: path.to_owned(),
+                offset: 1,
+                limit: 2000,
+            },
+            cancel,
+        )
+        .await
+    {
+        Ok(output) => output,
+        Err(ExecutionError::Cancelled) => return Err(ExecutionError::Cancelled),
+        Err(error) => {
+            return Err(missing_receipt_error(
+                path,
+                &format!("automatic read failed: {error}"),
+            ));
+        }
+    };
+    if output.exit_code != 0 {
+        return Err(missing_receipt_error(
+            path,
+            &format!("automatic read exited with code {}", output.exit_code),
+        ));
+    }
+    let receipt = parse_read_receipt(&output.stdout).ok_or_else(|| {
+        missing_receipt_error(
+            path,
+            "automatic read returned invalid Version/Read-Range headers",
+        )
+    })?;
+    if output.truncated {
+        let next = receipt.end.saturating_add(1);
+        return Err(missing_receipt_error(
+            path,
+            &format!(
+                "automatic read was truncated at Read-Range: {}-{}; a truncated automatic read cannot authorize an edit. Read the exact old_text range with `read`, or continue from offset {} with limit 2000 and repeat until the returned range covers old_text, then retry the edit",
+                receipt.start, receipt.end, next
+            ),
+        ));
+    }
+    Ok(receipt)
+}
+
+fn restore_edit_receipt(
+    receipts: &Receipts,
+    path: &str,
+    receipt: &[Receipt],
+    explicit: bool,
+    event: u64,
+) {
+    // Only ranges consumed from the book may return to it. An automatic read
+    // exists solely for the current edit and must not become reusable.
+    if !explicit || receipt.is_empty() {
+        return;
+    }
+    if let Ok(mut book) = receipts.lock() {
+        book.restore(path, receipt, event);
+    }
+}
+
+fn edit_failure(path: &str, receipts: &[Receipt], error: ExecutionError) -> ExecutionError {
+    let (message, failed) = match &error {
+        ExecutionError::Denied(message) => (message.as_str(), false),
+        ExecutionError::Failed(message) => (message.as_str(), true),
+        _ => return error,
+    };
+    let core = message
+        .strip_prefix("execution denied: ")
+        .or_else(|| message.strip_prefix("execution failed: "))
+        .unwrap_or(message);
+    let range = if receipts.is_empty() {
+        "the last read range".to_owned()
+    } else if receipts.len() == 1 {
+        format!("Read-Range: {}-{}", receipts[0].start, receipts[0].end)
+    } else {
+        format!(
+            "Read-Ranges: {}",
+            receipts
+                .iter()
+                .map(|receipt| format!("{}-{}", receipt.start, receipt.end))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    let detail = match core {
+        "edit text was not found" => format!(
+            "edit text was not found in {path:?}: the file version is unchanged, but old_text did not match the last read range ({range}). Retry with old_text inside one of those ranges or read {path:?} again."
+        ),
+        "edit match must occur exactly once" => format!(
+            "edit match must occur exactly once in {path:?} within {range}; add surrounding context or read {path:?} again."
+        ),
+        "edit is outside the last authorized read range" => format!(
+            "edit is outside the last authorized read range in {path:?} ({range}); read the affected range of {path:?} again."
+        ),
+        "file version changed; reread before editing" => {
+            format!("file version changed for {path:?}; read {path:?} again before editing.")
+        }
+        // Policy errors name the failing hunk and keep the actionable match
+        // span and suggested read range, so pass them through intact.
+        core if core.starts_with("edit ") => core.to_owned(),
+        _ => return error,
+    };
+    if failed {
+        ExecutionError::Failed(detail)
+    } else {
+        ExecutionError::Denied(detail)
+    }
+}
+
+fn validate_edit_arguments(map: &serde_json::Map<String, Value>) -> Result<bool, ExecutionError> {
+    if let Some(key) = map
+        .keys()
+        .find(|key| !["path", "old_text", "new_text", "edits"].contains(&key.as_str()))
+    {
+        return Err(ExecutionError::Denied(format!(
+            "unexpected edit field {key:?}; use old_text/new_text or edits[]"
+        )));
+    }
+    let has_old_text = map.contains_key("old_text");
+    let has_new_text = map.contains_key("new_text");
+    if !map.contains_key("edits") {
+        return match (has_old_text, has_new_text) {
+            (true, true) => Ok(false),
+            (true, false) => Err(ExecutionError::Denied(
+                "edit is missing new_text; provide both old_text and new_text".into(),
+            )),
+            (false, true) => Err(ExecutionError::Denied(
+                "edit is missing old_text; provide both old_text and new_text".into(),
+            )),
+            (false, false) => Err(ExecutionError::Denied(
+                "edit requires either old_text and new_text, or a non-empty edits array".into(),
+            )),
+        };
+    }
+    if has_old_text || has_new_text {
+        return Err(ExecutionError::Denied(
+            "edit accepts either old_text/new_text or edits[], not both".into(),
+        ));
+    }
+    let edits = map.get("edits").and_then(Value::as_array).ok_or_else(|| {
+        ExecutionError::Denied("edits must be an array of {old_text,new_text} objects".into())
+    })?;
+    if edits.is_empty() {
+        return Err(ExecutionError::Denied("edits must not be empty".into()));
+    }
+    if edits.len() > 64 {
+        return Err(ExecutionError::Denied(format!(
+            "edits has {} entries; the maximum is 64",
+            edits.len()
+        )));
+    }
+    for (index, edit) in edits.iter().enumerate() {
+        let edit = edit.as_object().ok_or_else(|| {
+            ExecutionError::Denied(format!(
+                "edits[{index}] must be an object with old_text and new_text"
+            ))
+        })?;
+        if let Some(key) = edit
+            .keys()
+            .find(|key| !["old_text", "new_text"].contains(&key.as_str()))
+        {
+            return Err(ExecutionError::Denied(format!(
+                "edits[{index}] has unexpected field {key:?}; only old_text and new_text are allowed"
+            )));
+        }
+        for field in ["old_text", "new_text"] {
+            if !edit.get(field).is_some_and(Value::is_string) {
+                return Err(ExecutionError::Denied(format!(
+                    "edits[{index}] is missing string field {field}"
+                )));
+            }
+        }
+    }
+    Ok(true)
+}
+
+struct Builtin(&'static str, Receipts);
+pub fn builtins() -> Vec<Arc<dyn Tool>> {
+    let receipts = Arc::new(Mutex::new(ReceiptBook::default()));
+    ["read", "write", "edit", "bash", "search", "ast_search"]
+        .into_iter()
+        .map(|name| Arc::new(Builtin(name, receipts.clone())) as Arc<dyn Tool>)
+        .collect()
+}
+
+#[async_trait]
+impl Tool for Builtin {
+    fn definition(&self) -> ToolDefinition {
+        let (description, properties, required) = match self.0 {
+            "read" => (
+                "Read bounded UTF-8 text or list a directory with 1-based entry numbers. Directory listings are non-recursive and sorted, scan at most 10000 entries, and do not issue edit receipts. Paths are relative to the workspace unless absolute. Use this instead of cat or sed for file contents. A file read issues the edit receipt for the returned Read-Range and file version; an empty file reads as Read-Range: 1-0.",
+                json!({"path":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1,"maximum":2000}}),
+                vec!["path"],
+            ),
+            "ast_search" => (
+                "Read-only parser-backed AST pattern search through host-installed ast-grep. Optional: enable in trusted tool configuration. Never loads project parser configuration. Ranges are zero-based.",
+                json!({"path":{"type":"string"},"pattern":{"type":"string","maxLength":4096},"language":{"type":"string","enum":["rust","python","javascript","typescript","go","json"]},"limit":{"type":"integer","minimum":1,"maximum":200}}),
+                vec!["path", "pattern", "language"],
+            ),
+            "search" => (
+                "Search files, literal text, regular expressions, or declaration-prefix heuristics. Not AST search. Exclusions are relative path prefixes. Results and work are bounded. Workspace-local .gitignore, .ignore, and .git/info/exclude rules are honored.",
+                json!({"path":{"type":"string"},"query":{"type":"string","maxLength":1024},"kind":{"type":"string","enum":["files","text","declarations"]},"limit":{"type":"integer","minimum":1,"maximum":200},"exclude":{"type":"array","maxItems":64,"items":{"type":"string"}},"regex":{"type":"boolean","description":"Interpret query as a bounded regular expression. Default false."},"case_insensitive":{"type":"boolean","description":"Match without case sensitivity. Default false."}}),
+                vec!["path", "query"],
+            ),
+            "write" => (
+                "Create or fully replace a UTF-8 file. The parent directory must already exist.",
+                json!({"path":{"type":"string"},"content":{"type":"string"}}),
+                vec!["path", "content"],
+            ),
+            "edit" => (
+                "Edit one unique exact match with old_text/new_text, or make one atomic multi-hunk edit with edits[] (up to 64 non-overlapping {old_text,new_text} entries). Every match must be inside a read range recorded for that exact file version. Use one edits[] call for multiple regions of the same file; separate edit calls change the version and require new reads. Read the affected path first. Every edit attempt consumes the recorded ranges by default: a successful edit always consumes them, and a failed edit restores them only while they are still the newest activity for that path. Read the file again after any edit attempt unless the error says the same range is retryable. A verified empty file can be filled by passing old_text \"\" after a read reports Read-Range: 1-0; empty old_text is rejected for non-empty files and batch entries. Stale versions, ambiguous matches, overlaps, and wrong ranges are rejected and leave the file unchanged.",
+                json!({"path":{"type":"string"},"old_text":{"type":"string","description":"Exact text to replace. Use this single-edit form together with new_text; empty is allowed only for a verified empty file whose read reported Read-Range: 1-0."},"new_text":{"type":"string","description":"Replacement for the single old_text match."},"edits":{"type":"array","maxItems":64,"description":"Alternative multi-hunk form: non-overlapping exact replacements applied atomically in one call. Do not combine with old_text or new_text.","items":{"type":"object","properties":{"old_text":{"type":"string","description":"Exact text to replace; must occur exactly once and must not be empty."},"new_text":{"type":"string","description":"Replacement text."}},"required":["old_text","new_text"],"additionalProperties":false}}}),
+                vec!["path"],
+            ),
+            _ => (
+                "Run a shell command in the selected execution environment. Prefer `read` for file contents and this tool for searches, builds, tests, and filesystem work. timeout_ms defaults to 120000 and may not exceed 3600000 (one hour). A background '&' process is not a managed job: its process group is killed when the call returns. Use the jobs tool for longer commands. When /bin/bash is available, commands run with pipefail so a failing pipeline stage is not hidden by head/tail; otherwise pipeline status is the last command. Results start with status: ok|no_match|sigpipe|failed; a search with no matches exits 1 but is reported as no_match. Bounded reduction is automatic for recognized test/build commands and creates a private raw capture; set reduce_output:false to keep raw output.",
+                json!({"command":{"type":"string"},"timeout_ms":{"type":"integer","minimum":1,"maximum":MAX_COMMAND_TIMEOUT_MS,"default":120000,"description":"Command deadline. Defaults to 120000 ms; use jobs for longer work."},"reduce_output":{"type":"boolean","description":"Default true for recognized single test/build/list/search commands; bounded reduction creates a private raw capture. Set false to keep raw output. Unknown, compound, and pipeline commands stay raw."}}),
+                vec!["command"],
+            ),
+        };
+        ToolDefinition {
+            name: self.0.into(),
+            description: description.into(),
+            parameters: json!({"type":"object","properties":properties,"required":required,"additionalProperties":false}),
+        }
+    }
+    fn reset_session(&self) {
+        if let Ok(mut receipts) = self.1.lock() {
+            receipts.clear();
+        }
+    }
+    fn read_only(&self) -> bool {
+        matches!(self.0, "read" | "search" | "ast_search")
+    }
+    fn parallel_safe(&self) -> bool {
+        // Receipt updates are mutex-guarded, and search only reads through the
+        // bounded content cache. AST search shells out, so it remains a barrier.
+        matches!(self.0, "read" | "search")
+    }
+    fn early_start(&self) -> bool {
+        // Search has no edit receipt or other observable session side effect.
+        self.0 == "search"
+    }
+    fn prompt_snippet(&self) -> Option<&'static str> {
+        Some(match self.0 {
+            "read" => {
+                "Read bounded UTF-8 text or list a directory with 1-based entries instead of cat or sed. Only file reads issue edit receipts for their Read-Range and version."
+            }
+            "write" => "Create or fully replace a UTF-8 file.",
+            "edit" => {
+                "Edit old_text/new_text in any recorded read range, or use edits[] (max 64) for one atomic multi-hunk edit at that version. Use one edits[] call for multiple regions; separate edits change the version. Read first. A successful or failed edit consumes the receipt, so read again after any edit attempt unless retry is allowed. Empty old_text only for Read-Range: 1-0."
+            }
+            "bash" => {
+                "Run shell searches, builds, tests, and filesystem work; timeout_ms defaults to 120000. Use read for file contents. Background '&' processes die with the call; use jobs for longer commands. Reduced output keeps a private raw capture."
+            }
+            "search" => "Search files, text, regexes, or declarations.",
+            "ast_search" => "Parser-backed AST pattern search through installed ast-grep.",
+            _ => return None,
+        })
+    }
+    async fn execute(
+        &self,
+        arguments: Value,
+        environment: &dyn ExecutionEnvironment,
+        cancel: CancellationToken,
+    ) -> Result<String, ExecutionError> {
+        let mut map = arguments
+            .as_object()
+            .cloned()
+            .ok_or_else(|| ExecutionError::Denied("tool arguments must be an object".into()))?;
+        if map.contains_key("operation") {
+            return Err(ExecutionError::Denied(
+                "operation is not a tool argument".into(),
+            ));
+        }
+        let path = map
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let receipt_path = receipt_key(environment, &path);
+        let mut edit_receipt: Vec<Receipt> = Vec::new();
+        let mut edit_receipt_explicit = false;
+        let mut edit_event = 0u64;
+        let mut read_event = 0u64;
+        let mut edit_batch = false;
+        if self.0 == "edit" {
+            edit_batch = validate_edit_arguments(&map)?;
+            let (receipts, event) = self
+                .1
+                .lock()
+                .map_err(|_| ExecutionError::Denied("read receipt lock failed".into()))?
+                .begin_mutation(&receipt_path);
+            let receipts = if receipts.is_empty() {
+                vec![internal_read_receipt(environment, &path, cancel.clone()).await?]
+            } else {
+                edit_receipt_explicit = true;
+                receipts
+            };
+            let first = receipts
+                .first()
+                .ok_or_else(|| ExecutionError::Denied("edit has no read range".into()))?;
+            map.insert("expected_sha256".into(), json!(first.version.clone()));
+            map.insert("read_start".into(), json!(first.start));
+            map.insert("read_end".into(), json!(first.end));
+            map.insert(
+                "read_ranges".into(),
+                json!(
+                    receipts
+                        .iter()
+                        .map(|receipt| json!({"start":receipt.start,"end":receipt.end}))
+                        .collect::<Vec<_>>()
+                ),
+            );
+            edit_event = event;
+            edit_receipt = receipts;
+        } else if self.0 == "read" {
+            read_event = self
+                .1
+                .lock()
+                .map_err(|_| ExecutionError::Denied("read receipt lock failed".into()))?
+                .begin_read(&receipt_path);
+        } else if self.0 == "write" {
+            let _ = self
+                .1
+                .lock()
+                .map_err(|_| ExecutionError::Denied("read receipt lock failed".into()))?
+                .begin_mutation(&receipt_path);
+        }
+        if self.0 == "read" {
+            map.entry("offset").or_insert(json!(1));
+            map.entry("limit").or_insert(json!(200));
+        }
+        if self.0 == "ast_search" {
+            map.entry("limit").or_insert(json!(100));
+        }
+        if self.0 == "search" {
+            map.entry("kind").or_insert(json!("text"));
+            map.entry("limit").or_insert(json!(100));
+            map.entry("exclude").or_insert(json!([]));
+            map.entry("regex").or_insert(json!(false));
+            map.entry("case_insensitive").or_insert(json!(false));
+        }
+        let reduce_output = if self.0 == "bash" {
+            map.entry("timeout_ms").or_insert(json!(120_000));
+            match map.remove("reduce_output") {
+                Some(Value::Bool(value)) => value,
+                None => true,
+                _ => {
+                    return Err(ExecutionError::Denied(
+                        "reduce_output must be boolean".into(),
+                    ));
+                }
+            }
+        } else {
+            false
+        };
+        let reduction = reduce_output
+            .then(|| {
+                map.get("command")
+                    .and_then(Value::as_str)
+                    .and_then(reduction::classify)
+            })
+            .flatten();
+        let shell_command = (self.0 == "bash")
+            .then(|| {
+                map.get("command")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .flatten();
+        map.insert(
+            "operation".into(),
+            json!(match self.0 {
+                "bash" => "shell",
+                "edit" if edit_batch => "verified_edit_batch",
+                "edit" => "verified_edit",
+                name => name,
+            }),
+        );
+        let operation: Operation = match serde_json::from_value(Value::Object(map)) {
+            Ok(operation) => operation,
+            Err(error) => {
+                restore_edit_receipt(
+                    &self.1,
+                    &receipt_path,
+                    &edit_receipt,
+                    edit_receipt_explicit,
+                    edit_event,
+                );
+                return Err(ExecutionError::Denied(format!(
+                    "arguments do not match the tool schema: {error}"
+                )));
+            }
+        };
+        if let Operation::Shell {
+            ref command,
+            timeout_ms,
+        } = operation
+        {
+            if command.is_empty() {
+                return Err(ExecutionError::Denied(
+                    "shell command must not be empty".into(),
+                ));
+            }
+            if command.len() > 65_536 {
+                return Err(ExecutionError::Denied(format!(
+                    "shell command is {} bytes; the maximum is 65536",
+                    command.len()
+                )));
+            }
+            if sleep_polling_denied(command) {
+                return Err(ExecutionError::Denied(SLEEP_POLLING_MESSAGE.into()));
+            }
+            if !(1..=MAX_COMMAND_TIMEOUT_MS).contains(&timeout_ms) {
+                return Err(ExecutionError::Denied(format!(
+                    "shell timeout_ms must be between 1 and {MAX_COMMAND_TIMEOUT_MS}; got {timeout_ms}. Use jobs for commands that need longer than {MAX_COMMAND_TIMEOUT_MS} ms."
+                )));
+            }
+        }
+        // Shell reads of files the `read` tool can access either become edit
+        // receipts when the output is complete, or are redirected to `read`
+        // when it is truncated. Probe before running so the denial path has no
+        // side effects.
+        let shell_reads = match operation {
+            Operation::Shell { ref command, .. } => match simple_shell_reads(command) {
+                Some(reads) if readable_shell_paths(environment, &reads, &cancel).await => {
+                    Some(reads)
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let operation = match operation {
+            Operation::Shell {
+                command,
+                timeout_ms,
+            } => match spore_policy::inspection::classify(&command) {
+                Some(command) => Operation::Inspect {
+                    command,
+                    timeout_ms,
+                },
+                None => Operation::Shell {
+                    command,
+                    timeout_ms,
+                },
+            },
+            operation => operation,
+        };
+        let mut output = match environment.execute(operation, cancel.clone()).await {
+            Ok(output) => output,
+            Err(error) => {
+                restore_edit_receipt(
+                    &self.1,
+                    &receipt_path,
+                    &edit_receipt,
+                    edit_receipt_explicit,
+                    edit_event,
+                );
+                return Err(if self.0 == "edit" {
+                    edit_failure(&path, &edit_receipt, error)
+                } else {
+                    error
+                });
+            }
+        };
+        if self.0 == "read"
+            && output.exit_code == 0
+            && let Some(receipt) = parse_read_receipt(&output.stdout)
+        {
+            let mut book = self
+                .1
+                .lock()
+                .map_err(|_| ExecutionError::Denied("read receipt lock failed".into()))?;
+            book.record_read(&receipt_path, receipt, read_event);
+        }
+        if self.0 == "edit" && output.exit_code == 0 && edit_receipt_explicit {
+            // A successful edit changes the version but leaves the previously
+            // read, unedited ranges meaningful. Carry those ranges forward so a
+            // separate follow-up edit does not need a redundant reread.
+            if let Ok(fingerprint) = environment
+                .execute(
+                    Operation::Fingerprint { path: path.clone() },
+                    cancel.clone(),
+                )
+                .await
+                && fingerprint.exit_code == 0
+            {
+                let version = fingerprint.stdout.trim().to_owned();
+                if version.len() == 64
+                    && version
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                    && let Ok(mut book) = self.1.lock()
+                {
+                    for receipt in &edit_receipt {
+                        if receipt.start == 1 && receipt.end == 0 {
+                            continue;
+                        }
+                        book.record_read(
+                            &receipt_path,
+                            Receipt {
+                                version: version.clone(),
+                                start: receipt.start,
+                                end: receipt.end,
+                            },
+                            edit_event,
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(profile) = reduction
+            && let Err(error) = reduction::reduce(profile, &mut output)
+        {
+            output.stderr.push_str(&format!(
+                "\nOutput reduction failed. Raw output is unchanged: {error}"
+            ));
+        }
+        // Keep stderr and its recovery reference before the bounded stdout preview.
+        let truncated =
+            output.truncated || output.stdout.len() > 48_000 || output.stderr.len() > 12_000;
+        let mut receipt_notes = Vec::new();
+        if output.exit_code == 0
+            && let Some(reads) = &shell_reads
+        {
+            if truncated {
+                return Err(ExecutionError::Denied(shell_read_denial(reads)));
+            }
+            receipt_notes = record_shell_read_receipts(environment, &self.1, reads, &cancel).await;
+        }
+        let mut rendered = String::with_capacity(
+            64 + output.stderr.len().min(12_000) + output.stdout.len().min(48_000),
+        );
+        let status = shell_command
+            .as_deref()
+            .map(|command| shell_status(command, output.exit_code));
+        if let (Some(command), Some(status)) = (shell_command.as_deref(), status) {
+            push_shell_status(&mut rendered, command, status);
+            if matches!(status, ShellStatus::Ok) && test_command(command) {
+                rendered.push_str(
+                    "note: check passed. Stop when the requested behavior is implemented; report optional tests, changelogs, or adjacent changes as follow-ups.\n",
+                );
+            }
+            if shell_reads.is_none() && file_read_command(command) {
+                rendered.push_str(
+                    "note: shell file reads do not create edit receipts; use `read` for files you intend to edit\n",
+                );
+            }
+        }
+        for note in &receipt_notes {
+            rendered.push_str(note);
+        }
+        writeln!(rendered, "exit_code: {}", output.exit_code)
+            .expect("writing to a String cannot fail");
+        if truncated {
+            rendered.push_str("truncated: true\n");
+        }
+        let has_stderr = !output.stderr.trim().is_empty();
+        if has_stderr {
+            rendered.push_str("stderr:\n");
+            push_preview(&mut rendered, &output.stderr, 12_000);
+        }
+        if !output.stdout.trim().is_empty() {
+            if has_stderr && !rendered.ends_with('\n') {
+                rendered.push('\n');
+            }
+            rendered.push_str("stdout:\n");
+            push_preview(&mut rendered, &output.stdout, 48_000);
+        }
+        let failed = match status {
+            Some(ShellStatus::Ok | ShellStatus::NoMatch | ShellStatus::SigPipe) => false,
+            Some(ShellStatus::Failed) => true,
+            None => output.exit_code != 0,
+        };
+        if failed {
+            restore_edit_receipt(
+                &self.1,
+                &receipt_path,
+                &edit_receipt,
+                edit_receipt_explicit,
+                edit_event,
+            );
+            return Err(ExecutionError::Failed(rendered));
+        }
+        if matches!(self.0, "search" | "ast_search") {
+            return Ok(output.stdout);
+        }
+        Ok(rendered)
+    }
+}
+
+const INSPECT_OPERATIONS: [&str; 10] = [
+    "uname",
+    "whoami",
+    "id",
+    "os_release",
+    "disk_usage",
+    "memory",
+    "uptime",
+    "processes",
+    "list_dir",
+    "systemctl_status",
+];
+
+const INSPECT_OUTPUT_LIMIT: usize = 32_768;
+
+fn inspect_operation_list() -> String {
+    INSPECT_OPERATIONS
+        .iter()
+        .map(|name| format!("{name:?}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+struct Inspect;
+
+/// Read-only host inspection with fixed argv. Deliberately absent from
+/// `builtins()`; the host appends it only in forced inspection mode.
+pub fn inspect() -> Arc<dyn Tool> {
+    Arc::new(Inspect)
+}
+
+#[async_trait]
+impl Tool for Inspect {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "inspect".into(),
+            description: "Read-only host inspection with fixed operations: uname, whoami, id, os_release, disk_usage, memory, uptime, processes, list_dir, systemctl_status. No shell, no file writes, and no arbitrary command execution are available. list_dir is limited to system roots (/etc, /proc, /sys, /var/log, /usr, /opt, /srv) and rejects the home directory and workspace.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "operation": {
+                        "type": "string",
+                        "enum": INSPECT_OPERATIONS,
+                        "description": "Fixed inspection to run."
+                    },
+                    "path": {
+                        "type": "string",
+                        "maxLength": 1024,
+                        "description": "Required for list_dir: an absolute path under /etc, /proc, /sys, /var/log, /usr, /opt, or /srv. Not accepted for any other operation."
+                    },
+                    "unit": {
+                        "type": "string",
+                        "maxLength": 256,
+                        "description": "Required for systemctl_status: a unit name. Not accepted for any other operation."
+                    }
+                },
+                "required": ["operation"],
+                "additionalProperties": false
+            }),
+        }
+    }
+    fn read_only(&self) -> bool {
+        true
+    }
+    fn parallel_safe(&self) -> bool {
+        true
+    }
+    fn prompt_snippet(&self) -> Option<&'static str> {
+        Some(
+            "Read-only host inspection with fixed operations; no shell, writes, or arbitrary commands, and list_dir stays inside system roots.",
+        )
+    }
+    async fn execute(
+        &self,
+        arguments: Value,
+        environment: &dyn ExecutionEnvironment,
+        cancel: CancellationToken,
+    ) -> Result<String, ExecutionError> {
+        let map = arguments.as_object().ok_or_else(|| {
+            ExecutionError::Denied(
+                "inspect arguments must be an object with an \"operation\" field".into(),
+            )
+        })?;
+        if let Some(field) = map
+            .keys()
+            .find(|key| !["operation", "path", "unit"].contains(&key.as_str()))
+        {
+            return Err(ExecutionError::Denied(format!(
+                "inspect does not accept argument {field:?}; expected only \"operation\", optional \"path\" for list_dir, and optional \"unit\" for systemctl_status"
+            )));
+        }
+        let expected = inspect_operation_list();
+        let name = match map.get("operation") {
+            Some(Value::String(name)) => name.as_str(),
+            Some(_) => {
+                return Err(ExecutionError::Denied(format!(
+                    "inspect argument \"operation\" must be a string; expected one of: {expected}"
+                )));
+            }
+            None => {
+                return Err(ExecutionError::Denied(format!(
+                    "inspect is missing required argument \"operation\"; expected one of: {expected}"
+                )));
+            }
+        };
+        let path = match map.get("path") {
+            Some(Value::String(path)) => Some(path.as_str()),
+            Some(_) => {
+                return Err(ExecutionError::Denied(
+                    "inspect argument \"path\" must be a string".into(),
+                ));
+            }
+            None => None,
+        };
+        let unit = match map.get("unit") {
+            Some(Value::String(unit)) => Some(unit.as_str()),
+            Some(_) => {
+                return Err(ExecutionError::Denied(
+                    "inspect argument \"unit\" must be a string".into(),
+                ));
+            }
+            None => None,
+        };
+        if !INSPECT_OPERATIONS.contains(&name) {
+            return Err(ExecutionError::Denied(format!(
+                "inspect operation {name:?} is not supported; expected one of: {expected}"
+            )));
+        }
+        if name != "list_dir" && path.is_some() {
+            return Err(ExecutionError::Denied(format!(
+                "inspect operation {name:?} does not accept \"path\"; only list_dir accepts \"path\""
+            )));
+        }
+        if name != "systemctl_status" && unit.is_some() {
+            return Err(ExecutionError::Denied(format!(
+                "inspect operation {name:?} does not accept \"unit\"; only systemctl_status accepts \"unit\""
+            )));
+        }
+        let command = match name {
+            "uname" => Inspection::Uname,
+            "whoami" => Inspection::WhoAmI,
+            "id" => Inspection::Id,
+            "os_release" => Inspection::OsRelease,
+            "disk_usage" => Inspection::DiskUsage,
+            "memory" => Inspection::Memory,
+            "uptime" => Inspection::Uptime,
+            "processes" => Inspection::Processes,
+            "list_dir" => {
+                let path = path.ok_or_else(|| {
+                    ExecutionError::Denied(format!(
+                        "inspect operation \"list_dir\" requires argument \"path\"; expected an absolute path under one of: {}",
+                        spore_policy::inspection::LIST_DIR_ROOTS.join(", ")
+                    ))
+                })?;
+                spore_policy::inspection::validate_list_dir_path(path).map_err(|reason| {
+                    ExecutionError::Denied(format!(
+                        "inspect argument \"path\" is not allowed for list_dir: {reason}"
+                    ))
+                })?;
+                Inspection::ListDir {
+                    path: path.to_owned(),
+                }
+            }
+            "systemctl_status" => {
+                let unit = unit.ok_or_else(|| {
+                    ExecutionError::Denied(
+                        "inspect operation \"systemctl_status\" requires argument \"unit\"; expected a unit name such as \"nginx.service\""
+                            .into(),
+                    )
+                })?;
+                spore_policy::inspection::validate_systemctl_unit(unit).map_err(|reason| {
+                    ExecutionError::Denied(format!(
+                        "inspect argument \"unit\" is not allowed for systemctl_status: {reason}"
+                    ))
+                })?;
+                Inspection::SystemctlStatus {
+                    unit: unit.to_owned(),
+                }
+            }
+            _ => {
+                return Err(ExecutionError::Denied(format!(
+                    "inspect operation {name:?} is not supported; expected one of: {expected}"
+                )));
+            }
+        };
+        let output = environment
+            .execute(
+                Operation::Inspect {
+                    command,
+                    timeout_ms: 10_000,
+                },
+                cancel,
+            )
+            .await?;
+        let truncated = output.truncated
+            || output.stdout.len() > INSPECT_OUTPUT_LIMIT
+            || output.stderr.len() > INSPECT_OUTPUT_LIMIT;
+        let mut rendered = String::with_capacity(
+            64 + output.stdout.len().min(INSPECT_OUTPUT_LIMIT)
+                + output.stderr.len().min(INSPECT_OUTPUT_LIMIT),
+        );
+        writeln!(rendered, "operation: {name}").expect("writing to a String cannot fail");
+        if !output.stdout.is_empty() {
+            push_preview(&mut rendered, &output.stdout, INSPECT_OUTPUT_LIMIT);
+            if !rendered.ends_with('\n') {
+                rendered.push('\n');
+            }
+        }
+        if !output.stderr.is_empty() {
+            rendered.push_str("stderr:\n");
+            push_preview(&mut rendered, &output.stderr, INSPECT_OUTPUT_LIMIT);
+            if !rendered.ends_with('\n') {
+                rendered.push('\n');
+            }
+        }
+        if truncated {
+            rendered.push_str("truncated: true\n");
+        }
+        if output.exit_code != 0 {
+            return Err(ExecutionError::Failed(rendered));
+        }
+        Ok(rendered)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Receipt, ReceiptBook, parse_read_receipt, simple_shell_reads};
+
+    const VERSION: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn parse(version: &str, range: &str) -> Option<Receipt> {
+        parse_read_receipt(&format!("Version: {version}\nRead-Range: {range}\n"))
+    }
+
+    #[test]
+    fn accepts_canonical_non_empty_and_exact_empty_ranges() {
+        let receipt = parse(VERSION, "2-9").expect("canonical non-empty range");
+        assert_eq!(receipt.version, VERSION);
+        assert_eq!((receipt.start, receipt.end), (2, 9));
+
+        let receipt = parse(VERSION, "1-0").expect("exact empty-file range");
+        assert_eq!(receipt.version, VERSION);
+        assert_eq!((receipt.start, receipt.end), (1, 0));
+    }
+
+    #[test]
+    fn rejects_non_hex_versions() {
+        let version = format!("{}g", "0".repeat(63));
+        assert_eq!(version.len(), 64);
+        assert!(parse(&version, "1-1").is_none());
+    }
+
+    #[test]
+    fn rejects_inverted_impossible_and_malformed_ranges() {
+        for range in ["0-1", "5-4", "2-1", "1-2-3", "1-", "-1", "1--2", "1 -2"] {
+            assert!(parse(VERSION, range).is_none(), "accepted {range:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_missing_or_malformed_headers() {
+        for text in [
+            String::new(),
+            format!("Version: {VERSION}\n"),
+            "Read-Range: 1-1\n".to_owned(),
+            format!("Version: {VERSION}\nRange: 1-1\n"),
+            format!("Version:{VERSION}\nRead-Range: 1-1\n"),
+            format!("Version: {VERSION}\nRead-Range:1-1\n"),
+        ] {
+            assert!(parse_read_receipt(&text).is_none(), "accepted {text:?}");
+        }
+    }
+
+    #[test]
+    fn in_place_sed_forms_are_never_treated_as_reads() {
+        for command in [
+            "sed --in-place -n '1,2p' file",
+            "sed --in-place=.bak -n '1,2p' file",
+            "sed -ni '1,2p' file",
+            "sed -Ei 's/a/b/' file",
+        ] {
+            assert!(
+                simple_shell_reads(command).is_none(),
+                "accepted {command:?}"
+            );
+        }
+        assert!(simple_shell_reads("sed -n '1,2p' file").is_some());
+    }
+
+    #[test]
+    fn adjacent_and_overlapping_ranges_merge() {
+        let mut book = ReceiptBook::default();
+        let event = book.begin_read("file");
+        for (start, end) in [(1, 3), (4, 6), (10, 12), (11, 15)] {
+            book.record_read(
+                "file",
+                Receipt {
+                    version: VERSION.into(),
+                    start,
+                    end,
+                },
+                event,
+            );
+        }
+        let ranges = book.receipts.get("file").expect("recorded ranges");
+        assert_eq!(
+            ranges
+                .iter()
+                .map(|receipt| (receipt.start, receipt.end))
+                .collect::<Vec<_>>(),
+            vec![(1, 6), (10, 15)]
+        );
+    }
+
+    #[test]
+    fn a_new_version_replaces_old_ranges_instead_of_merging() {
+        let mut book = ReceiptBook::default();
+        let first = book.begin_read("file");
+        book.record_read(
+            "file",
+            Receipt {
+                version: VERSION.into(),
+                start: 1,
+                end: 3,
+            },
+            first,
+        );
+        let second = book.begin_read("file");
+        book.record_read(
+            "file",
+            Receipt {
+                version: "f".repeat(64),
+                start: 4,
+                end: 6,
+            },
+            second,
+        );
+        let ranges = book.receipts.get("file").expect("recorded ranges");
+        assert_eq!(ranges.len(), 1);
+        assert_eq!((ranges[0].start, ranges[0].end), (4, 6));
+        assert_eq!(ranges[0].version, "f".repeat(64));
+    }
+
+    #[test]
+    fn sleep_polling_is_rejected_without_banning_short_backoff() {
+        for command in [
+            "sleep 115; test -f .ouro/runs/x/.complete",
+            "sleep 60",
+            "sleep 2m",
+            "sleep 1; pgrep foo",
+            "FOO=bar sleep 60 && true",
+            "sleep 1 || ps -p 42",
+            "sleep 1\nls .ouro/runs",
+            "sleep 1; tail -f run.log",
+        ] {
+            assert!(super::sleep_polling_denied(command), "accepted {command:?}");
+        }
+        for command in [
+            "sleep 2; retry",
+            "sleep 1",
+            "cargo test",
+            "echo sleep 60",
+            "sleep 30; cargo check",
+            "sleep 2; cargo test 2>&1 | tail -20",
+        ] {
+            assert!(
+                !super::sleep_polling_denied(command),
+                "rejected {command:?}"
+            );
+        }
+    }
+}

@@ -1,0 +1,1041 @@
+use crate::{
+    ExecutionBackend, ExecutionEnvironment, ExecutionError, ExecutionOutput, ExecutionProfile,
+    Isolation, Operation, quota,
+};
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
+
+pub struct BubblewrapBackend {
+    worker: PathBuf,
+    scan_limit: usize,
+    container: Option<crate::container::Runtime>,
+}
+pub const DEFAULT_SCAN_LIMIT: usize = 1_000_000;
+pub const MAX_SCAN_LIMIT: usize = 1_000_000;
+pub struct BubblewrapEnvironment {
+    profile: ExecutionProfile,
+    worker: PathBuf,
+    masks: Vec<(PathBuf, bool)>,
+    output: PathBuf,
+    lifetime: CancellationToken,
+    lsp: tokio::sync::Semaphore,
+    container: Option<crate::container::Runtime>,
+    ledger: std::sync::Arc<quota::QuotaLedger>,
+    quota: quota::QuotaReport,
+    /// Host paths that the sandbox maps read-only, resolved once per environment.
+    system: Vec<(PathBuf, Option<PathBuf>)>,
+    /// Minimal resolver files exposed read-only when shell networking is enabled.
+    /// Each entry is `(host_source, sandbox_target)` so a host symlink still
+    /// appears at the path glibc expects.
+    resolver: Vec<(PathBuf, PathBuf)>,
+    /// Canonical host `$HOME` mounted read-only at `/home/agent`.
+    home: Option<PathBuf>,
+    toolchains: crate::toolchains::Toolchains,
+    toolchain_masks: Vec<(PathBuf, bool)>,
+}
+impl BubblewrapBackend {
+    pub fn with_container(mut self, runtime: crate::container::Runtime) -> Self {
+        self.container = Some(runtime);
+        self
+    }
+    pub fn new(worker: PathBuf) -> Self {
+        Self {
+            worker,
+            scan_limit: DEFAULT_SCAN_LIMIT,
+            container: None,
+        }
+    }
+    pub fn with_scan_limit(worker: PathBuf, scan_limit: usize) -> Result<Self, ExecutionError> {
+        if !(1..=MAX_SCAN_LIMIT).contains(&scan_limit) {
+            return Err(ExecutionError::Denied(
+                "sandbox scan limit must be between 1 and 1000000".into(),
+            ));
+        }
+        Ok(Self {
+            worker,
+            scan_limit,
+            container: None,
+        })
+    }
+}
+
+pub(super) fn protected(name: &str) -> bool {
+    name == ".env"
+        || name.starts_with(".env.")
+        || [
+            ".ssh",
+            ".aws",
+            ".azure",
+            ".kube",
+            ".gnupg",
+            ".netrc",
+            ".npmrc",
+            "npmrc",
+            "pip.conf",
+            "pip.ini",
+            ".pypirc",
+            ".git-credentials",
+            "credentials.toml",
+        ]
+        .contains(&name)
+}
+fn scan(
+    root: &Path,
+    target: &Path,
+    masks: &mut Vec<(PathBuf, bool)>,
+    count: &mut usize,
+    limit: usize,
+) -> Result<(), ExecutionError> {
+    for entry in fs::read_dir(root)? {
+        *count += 1;
+        if *count > limit {
+            return Err(ExecutionError::Denied(format!(
+                "secret-path scan exceeds {limit} entries; narrow mounted roots or explicitly set --sandbox-scan-limit (maximum {MAX_SCAN_LIMIT})"
+            )));
+        }
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let destination = target.join(entry.file_name());
+        if protected(&entry.file_name().to_string_lossy()) {
+            masks.push((destination, kind.is_dir()));
+        } else if kind.is_dir() {
+            scan(&entry.path(), &destination, masks, count, limit)?;
+        }
+    }
+    Ok(())
+}
+
+#[async_trait]
+impl ExecutionBackend for BubblewrapBackend {
+    fn name(&self) -> &'static str {
+        self.container
+            .as_ref()
+            .map_or("bubblewrap", |runtime| runtime.name())
+    }
+    async fn create(
+        &self,
+        profile: ExecutionProfile,
+    ) -> Result<Arc<dyn ExecutionEnvironment>, ExecutionError> {
+        let environment = Arc::new(self.prepare(profile)?);
+        // Exercise the real runtime before any provider or project action starts.
+        environment
+            .execute(
+                Operation::Shell {
+                    command: "true".into(),
+                    timeout_ms: 2000,
+                },
+                CancellationToken::new(),
+            )
+            .await?;
+        Ok(environment)
+    }
+}
+
+impl BubblewrapBackend {
+    /// Validate a profile and build the confinement view. No process starts here.
+    fn prepare(
+        &self,
+        mut profile: ExecutionProfile,
+    ) -> Result<BubblewrapEnvironment, ExecutionError> {
+        crate::environment::validate_environment(&profile)?;
+        profile.workspace = profile.workspace.canonicalize()?;
+        if !profile.workspace.is_dir() || profile.workspace == Path::new("/") {
+            return Err(ExecutionError::Denied(
+                "workspace must be a non-root directory".into(),
+            ));
+        }
+        profile.read_only_roots = profile
+            .read_only_roots
+            .iter()
+            .map(|p| p.canonicalize())
+            .collect::<Result<_, _>>()?;
+        let worker = self.worker.canonicalize()?;
+        let mut masks = vec![];
+        let mut count = 0;
+        scan(
+            &profile.workspace,
+            Path::new("/workspace"),
+            &mut masks,
+            &mut count,
+            self.scan_limit,
+        )?;
+        for (index, root) in profile.read_only_roots.iter().enumerate() {
+            if !root.is_dir() {
+                return Err(ExecutionError::Denied(
+                    "read-only root must be a directory".into(),
+                ));
+            }
+            scan(
+                root,
+                &PathBuf::from(format!("/references/{index}")),
+                &mut masks,
+                &mut count,
+                self.scan_limit,
+            )?;
+        }
+        let home = if profile.read_only_home {
+            if self.container.is_some() {
+                return Err(ExecutionError::Denied(
+                    "read-only home is available only with the bubblewrap backend".into(),
+                ));
+            }
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .ok_or_else(|| ExecutionError::Denied("HOME is not set".into()))?
+                .canonicalize()?;
+            if home == Path::new("/") || !home.is_dir() {
+                return Err(ExecutionError::Denied(
+                    "read-only home must be a non-root directory".into(),
+                ));
+            }
+            masks.extend(home_masks(&home));
+            Some(home)
+        } else {
+            None
+        };
+        let toolchains = if self.container.is_none() {
+            crate::toolchains::Toolchains::discover(&profile.workspace, &profile.read_only_roots)?
+        } else {
+            crate::toolchains::Toolchains::default()
+        };
+        let mut toolchain_masks = Vec::new();
+        for (source, target) in &toolchains.mounts {
+            if source.is_dir() {
+                scan(
+                    source,
+                    target,
+                    &mut toolchain_masks,
+                    &mut count,
+                    self.scan_limit,
+                )?;
+            }
+        }
+        let output = crate::process::private_directory_in(
+            profile.scratch.as_deref(),
+            "spore-sandbox-output-",
+        )?
+        .keep();
+        if self.container.is_none() {
+            toolchains.prepare(&output)?;
+        }
+        let backend = self
+            .container
+            .as_ref()
+            .map_or("bubblewrap", |runtime| runtime.name());
+        let quota = quota::QuotaReport::refuse(
+            profile.quota,
+            backend,
+            if self.container.is_some() {
+                quota::QuotaCapabilities {
+                    aggregate_processes: true,
+                    memory: true,
+                    cpu: true,
+                    tmp: true,
+                }
+            } else {
+                quota::QuotaCapabilities {
+                    aggregate_processes: true,
+                    ..Default::default()
+                }
+            },
+        )
+        .map_err(ExecutionError::Denied)?;
+        Ok(BubblewrapEnvironment {
+            profile,
+            worker,
+            masks,
+            output,
+            lifetime: CancellationToken::new(),
+            lsp: tokio::sync::Semaphore::new(1),
+            container: self.container.clone(),
+            ledger: std::sync::Arc::new(quota::QuotaLedger::default()),
+            quota,
+            system: system_paths()?,
+            resolver: resolver_paths(),
+            home,
+            toolchains,
+            toolchain_masks,
+        })
+    }
+}
+
+/// Sensitive host-home entries that stay hidden even when the rest of HOME is
+/// mounted read-only for repo inspection. Targets are sandbox paths.
+///
+/// Spore state stays readable so session journals can be inspected; only the
+/// account store is masked, in both the current and the legacy layout.
+fn home_masks(home: &Path) -> Vec<(PathBuf, bool)> {
+    let mut masks = Vec::new();
+    for relative in [
+        ".spore/auth",
+        ".spore/auth.json",
+        ".local/share/spore/auth",
+        ".local/share/spore/auth.json",
+        ".ssh",
+        ".aws",
+        ".config/gh",
+        ".cargo/credentials",
+        ".cargo/credentials.toml",
+        ".npmrc",
+        ".netrc",
+        ".git-credentials",
+        ".pypirc",
+        ".kube/config",
+    ] {
+        let source = home.join(relative);
+        let Ok(metadata) = source.symlink_metadata() else {
+            continue;
+        };
+        let is_dir = metadata.file_type().is_dir();
+        masks.push((PathBuf::from("/home/agent").join(relative), is_dir));
+    }
+    masks
+}
+impl BubblewrapEnvironment {
+    fn sandbox_command(&self, empty: &Path) -> Result<Command, ExecutionError> {
+        let mut command = sandbox_mounts(
+            &self.profile,
+            &self.output,
+            &self.masks,
+            empty,
+            &self.system,
+            &self.resolver,
+            self.home.as_deref(),
+        )?;
+        self.toolchains.apply(&mut command);
+        // Apply masks after all installation mounts so a later parent mount
+        // cannot expose a credential hidden by an earlier child mount.
+        for (path, is_dir) in &self.toolchain_masks {
+            command
+                .arg("--ro-bind")
+                .arg(if *is_dir {
+                    empty
+                } else {
+                    Path::new("/dev/null")
+                })
+                .arg(path);
+        }
+        command.args([
+            "--setenv",
+            "HOME",
+            "/output/home",
+            "--setenv",
+            "TMPDIR",
+            "/output",
+        ]);
+        Ok(command)
+    }
+
+    fn translate(&self, path: &str) -> Result<String, ExecutionError> {
+        let path = Path::new(path);
+        if !path.is_absolute() {
+            return Ok(path.display().to_string());
+        }
+        if let Ok(relative) = path.strip_prefix(&self.profile.workspace) {
+            return Ok(Path::new("/workspace").join(relative).display().to_string());
+        }
+        if let Some(home) = &self.home
+            && let Ok(relative) = path.strip_prefix(home)
+        {
+            return Ok(Path::new("/home/agent")
+                .join(relative)
+                .display()
+                .to_string());
+        }
+        for (index, root) in self.profile.read_only_roots.iter().enumerate() {
+            if let Ok(relative) = path.strip_prefix(root) {
+                return Ok(PathBuf::from(format!("/references/{index}"))
+                    .join(relative)
+                    .display()
+                    .to_string());
+            }
+        }
+        if path.starts_with("/workspace")
+            || path.starts_with("/references")
+            || path.starts_with("/output")
+            || (self.home.is_some() && path.starts_with("/home/agent"))
+        {
+            return Ok(path.display().to_string());
+        }
+        Err(ExecutionError::Denied(
+            "absolute path is outside sandbox roots".into(),
+        ))
+    }
+}
+#[async_trait]
+impl ExecutionEnvironment for BubblewrapEnvironment {
+    async fn code_session(
+        &self,
+        runtime: crate::session::Runtime,
+    ) -> Result<Box<dyn crate::session::CodeSession>, ExecutionError> {
+        if self.lifetime.is_cancelled() {
+            return Err(ExecutionError::Denied("environment is closed".into()));
+        }
+        if self.container.is_some() {
+            return Err(ExecutionError::Denied(
+                "persistent code workers need the bubblewrap runtime, and container backends refuse it".into(),
+            ));
+        }
+        let permit = self.ledger.acquire(self.quota.aggregate_processes)?;
+        let empty = crate::process::private_directory("spore-empty-")?;
+        let mut command = self.sandbox_command(empty.path())?;
+        command
+            .args(["--chdir", "/workspace", "--", runtime.program()])
+            .args(runtime.launch_arguments());
+        Ok(crate::session::admitted(
+            crate::session::spawn_command(runtime, command, vec![empty])?,
+            permit,
+        ))
+    }
+    fn isolation(&self) -> Isolation {
+        Isolation {
+            backend: self
+                .container
+                .as_ref()
+                .map_or("bubblewrap", |runtime| runtime.name())
+                .into(),
+            filesystem: true,
+            network: true,
+        }
+    }
+    fn workspace(&self) -> Option<&std::path::Path> {
+        Some(std::path::Path::new("/workspace"))
+    }
+    fn quota(&self) -> quota::QuotaReport {
+        self.quota.clone()
+    }
+    async fn execute(
+        &self,
+        mut operation: Operation,
+        cancel: CancellationToken,
+    ) -> Result<ExecutionOutput, ExecutionError> {
+        if self.lifetime.is_cancelled() {
+            return Err(ExecutionError::Denied("environment is closed".into()));
+        }
+        let _permit = self.ledger.acquire(self.quota.aggregate_processes)?;
+        let _lsp = if matches!(
+            operation,
+            Operation::Lsp { .. }
+                | Operation::Mcp { .. }
+                | Operation::Debug { .. }
+                | Operation::Browser { .. }
+        ) {
+            Some(
+                self.lsp
+                    .try_acquire()
+                    .map_err(|_| ExecutionError::Denied("language server is busy".into()))?,
+            )
+        } else {
+            None
+        };
+        match &mut operation {
+            Operation::VerifiedEdit { path, .. } | Operation::VerifiedEditBatch { path, .. } => {
+                crate::verified_edit::validate_path(&self.profile, path)?;
+                *path = self.translate(path)?;
+            }
+            Operation::Read { path, .. }
+            | Operation::Fingerprint { path }
+            | Operation::Write { path, .. }
+            | Operation::Edit { path, .. }
+            | Operation::Search { path, .. }
+            | Operation::AstSearch { path, .. }
+            | Operation::Lsp { path, .. } => *path = self.translate(path)?,
+            // The adapter program is resolved inside the sandbox by its own absolute path.
+            Operation::Debug { .. } | Operation::Browser { .. } => {}
+            Operation::Shell { .. }
+            | Operation::Inspect { .. }
+            | Operation::ManagedShell { .. }
+            | Operation::Mcp { .. } => {}
+        }
+        let timeout = match &operation {
+            Operation::Inspect { timeout_ms, .. } => timeout_ms.min(&10_000).saturating_add(2000),
+            Operation::Shell { timeout_ms, .. } => timeout_ms
+                .saturating_add(2000)
+                .min(crate::MAX_COMMAND_TIMEOUT_MS + 2000),
+            Operation::ManagedShell { timeout_ms, .. } => {
+                timeout_ms.saturating_add(4000).min(86_400_000)
+            }
+            Operation::Debug { timeout_ms, .. } | Operation::Browser { timeout_ms, .. } => {
+                timeout_ms
+                    .saturating_add(4000)
+                    .min(crate::MAX_COMMAND_TIMEOUT_MS + 4000)
+            }
+            _ => 5000,
+        };
+        let mut environment = self.toolchains.environment.clone();
+        environment.extend(self.profile.environment.clone());
+        let worker_profile = ExecutionProfile {
+            allow_unsandboxed: true,
+            workspace: "/workspace".into(),
+            read_only_roots: (0..self.profile.read_only_roots.len())
+                .map(|i| PathBuf::from(format!("/references/{i}")))
+                .chain([PathBuf::from("/output")])
+                .chain(self.home.as_ref().map(|_| PathBuf::from("/home/agent")))
+                .collect(),
+            environment,
+            inherit_environment: false,
+            host_paths: false,
+            home: self
+                .container
+                .is_none()
+                .then(|| PathBuf::from("/output/home")),
+            read_only_home: false,
+            network: false,
+            quota: quota::QuotaRequest::default(),
+            scratch: None,
+        };
+        let request = WorkerRequest {
+            profile: worker_profile,
+            operation,
+        };
+        let request_dir = crate::process::private_directory("spore-request-")?;
+        let request_path = request_dir.path().join("request.json");
+        let bytes =
+            serde_json::to_vec(&request).map_err(|e| ExecutionError::Failed(e.to_string()))?;
+        if bytes.len() > 2 * 1024 * 1024 {
+            return Err(ExecutionError::Denied(
+                "worker request exceeds 2 MiB".into(),
+            ));
+        }
+        fs::File::create(&request_path)?.write_all(&bytes)?;
+        let empty = crate::process::private_directory("spore-empty-")?;
+        let mut command = self.sandbox_command(empty.path())?;
+        command
+            .arg("--ro-bind")
+            .arg(&request_path)
+            .arg("/run/spore-request.json")
+            .arg("--ro-bind")
+            .arg(&self.worker)
+            .arg("/spore-worker");
+        command.args([
+            "--chdir",
+            "/workspace",
+            "--",
+            "/spore-worker",
+            "--execution-worker",
+        ]);
+        let output = if let Some(runtime) = &self.container {
+            runtime
+                .execute(
+                    &self.profile,
+                    &self.worker,
+                    &self.output,
+                    &request_path,
+                    &self.masks,
+                    empty.path(),
+                    timeout,
+                    self.quota.request,
+                    cancel,
+                    self.lifetime.clone(),
+                )
+                .await?
+        } else {
+            crate::process::supervise(command, timeout, cancel, self.lifetime.clone(), 1_048_576)
+                .await?
+        };
+        if output.exit_code != 0 {
+            return Err(ExecutionError::Failed(format!(
+                "sandbox worker failed: {}",
+                output.stderr
+            )));
+        }
+        let result: WorkerResponse = serde_json::from_str(&output.stdout).map_err(|_| {
+            ExecutionError::Failed("sandbox worker returned invalid or oversized output".into())
+        })?;
+        result.output.ok_or_else(|| {
+            ExecutionError::Failed(
+                result
+                    .error
+                    .unwrap_or_else(|| "worker returned no result".into()),
+            )
+        })
+    }
+    async fn shutdown(&self) -> Result<(), ExecutionError> {
+        self.lifetime.cancel();
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct WorkerRequest {
+    profile: ExecutionProfile,
+    operation: Operation,
+}
+#[derive(Serialize, Deserialize)]
+struct WorkerResponse {
+    output: Option<ExecutionOutput>,
+    error: Option<String>,
+}
+
+/// Called before loading credentials or starting the ordinary server.
+pub async fn worker_main() -> Result<(), ExecutionError> {
+    use std::io::Read;
+    let mut bytes = vec![];
+    fs::File::open("/run/spore-request.json")?
+        .take(2 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > 2 * 1024 * 1024 {
+        return Err(ExecutionError::Denied(
+            "worker request exceeds size limit".into(),
+        ));
+    }
+    let request: WorkerRequest = serde_json::from_slice(&bytes)
+        .map_err(|_| ExecutionError::Denied("invalid worker request".into()))?;
+    let environment = crate::direct::DirectBackend.create(request.profile).await?;
+    let result = environment
+        .execute(request.operation, CancellationToken::new())
+        .await;
+    let response = match result {
+        Ok(mut output) => {
+            for text in [&mut output.stdout, &mut output.stderr] {
+                if text.len() > 65536 {
+                    let mut end = 65536;
+                    while !text.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    text.truncate(end);
+                    output.truncated = true;
+                }
+            }
+            WorkerResponse {
+                output: Some(output),
+                error: None,
+            }
+        }
+        Err(error) => WorkerResponse {
+            output: None,
+            error: Some(error.to_string()),
+        },
+    };
+    let rendered =
+        serde_json::to_string(&response).map_err(|e| ExecutionError::Failed(e.to_string()))?;
+    println!("{rendered}");
+    Ok(())
+}
+
+/// Confinement mounts shared by the one-shot worker and a session runtime.
+/// Resolve the system paths once. They do not change while a session runs.
+fn system_paths() -> Result<Vec<(PathBuf, Option<PathBuf>)>, ExecutionError> {
+    let mut paths = Vec::new();
+    for name in ["bin", "sbin", "lib", "lib64"] {
+        let host = PathBuf::from(format!("/{name}"));
+        if host.exists() {
+            let target = host.symlink_metadata()?.file_type().is_symlink();
+            paths.push((
+                host.clone(),
+                target.then(|| fs::read_link(&host)).transpose()?,
+            ));
+        }
+    }
+    Ok(paths)
+}
+
+fn resolved_regular_file(path: &Path) -> Option<PathBuf> {
+    let target = path.canonicalize().ok()?;
+    target.metadata().ok()?.is_file().then_some(target)
+}
+
+fn resolved_real_directory(path: &Path) -> Option<PathBuf> {
+    let target = path.canonicalize().ok()?;
+    target.metadata().ok()?.is_dir().then_some(target)
+}
+
+/// Host resolver data for a networked sandbox. Trusted symlinks such as
+/// `/etc/resolv.conf -> /run/systemd/resolve/stub-resolv.conf` are followed
+/// before checking the type, but only regular files and real directories are
+/// selected so a socket or device cannot be bound into the sandbox.
+fn resolver_paths() -> Vec<(PathBuf, PathBuf)> {
+    let mut paths = Vec::new();
+    for candidate in ["/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"] {
+        let target = Path::new(candidate);
+        if let Some(source) = resolved_regular_file(target) {
+            paths.push((source, target.to_path_buf()));
+        }
+    }
+    let ssl = Path::new("/etc/ssl");
+    if let Some(source) = resolved_real_directory(ssl) {
+        paths.push((source, ssl.to_path_buf()));
+    }
+    paths
+}
+
+fn sandbox_mounts(
+    profile: &ExecutionProfile,
+    output: &Path,
+    masks: &[(PathBuf, bool)],
+    empty: &Path,
+    system: &[(PathBuf, Option<PathBuf>)],
+    resolver: &[(PathBuf, PathBuf)],
+    home: Option<&Path>,
+) -> Result<Command, ExecutionError> {
+    let mut command = Command::new("bwrap");
+    command.env_clear().env("PATH", "/usr/bin:/bin").args([
+        "--unshare-all",
+        "--unshare-user",
+        "--disable-userns",
+        "--die-with-parent",
+        "--new-session",
+        "--cap-drop",
+        "ALL",
+        "--clearenv",
+        "--ro-bind",
+        "/usr",
+        "/usr",
+    ]);
+    if profile.network {
+        // `--unshare-all` includes a private network namespace. Sharing the
+        // host namespace must be requested immediately afterwards.
+        command.arg("--share-net");
+        // Resolver files are mounted under a root that otherwise has no /etc.
+        command.args(["--dir", "/etc"]);
+        for (source, target) in resolver {
+            command.arg("--ro-bind").arg(source).arg(target);
+        }
+    }
+    for (host, target) in system {
+        match target {
+            Some(target) => {
+                command.arg("--symlink").arg(target).arg(host);
+            }
+            None => {
+                command.arg("--ro-bind").arg(host).arg(host);
+            }
+        }
+    }
+    command
+        .args([
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--tmpfs",
+            "/tmp",
+            "--dir",
+            "/home",
+            "--dir",
+            "/home/agent",
+            "--dir",
+            "/run",
+            "--bind",
+        ])
+        .arg(&profile.workspace)
+        .arg("/workspace");
+    if let Some(home) = home {
+        command.arg("--ro-bind").arg(home).arg("/home/agent");
+    }
+    command.arg("--bind").arg(output).arg("/output");
+    for (index, root) in profile.read_only_roots.iter().enumerate() {
+        command
+            .arg("--ro-bind")
+            .arg(root)
+            .arg(format!("/references/{index}"));
+    }
+    for (path, is_dir) in masks {
+        command
+            .arg("--ro-bind")
+            .arg(if *is_dir {
+                empty
+            } else {
+                Path::new("/dev/null")
+            })
+            .arg(path);
+    }
+    Ok(command)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn installation_scans_mask_package_manager_credentials() {
+        let root = tempfile::tempdir().unwrap();
+        for name in [
+            "npmrc",
+            "pip.conf",
+            "pip.ini",
+            ".pypirc",
+            ".git-credentials",
+        ] {
+            fs::write(root.path().join(name), "fake credential").unwrap();
+        }
+        fs::write(root.path().join("package.json"), "{}").unwrap();
+        let mut masks = Vec::new();
+        let mut count = 0;
+        scan(root.path(), Path::new("/tools"), &mut masks, &mut count, 10).unwrap();
+        assert_eq!(count, 6);
+        assert_eq!(masks.len(), 5);
+        assert!(!masks.iter().any(|(path, _)| path.ends_with("package.json")));
+    }
+
+    fn arguments(command: &Command) -> Vec<String> {
+        command
+            .as_std()
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// Build the argument list without starting Bubblewrap.
+    fn mounts(network: bool, resolver: &[(PathBuf, PathBuf)]) -> Vec<String> {
+        let workspace = tempfile::tempdir().unwrap();
+        let output = tempfile::tempdir().unwrap();
+        let empty = tempfile::tempdir().unwrap();
+        let profile = ExecutionProfile {
+            workspace: workspace.path().into(),
+            network,
+            ..Default::default()
+        };
+        arguments(
+            &sandbox_mounts(
+                &profile,
+                output.path(),
+                &[],
+                empty.path(),
+                &[],
+                resolver,
+                None,
+            )
+            .unwrap(),
+        )
+    }
+
+    fn binds_read_only(arguments: &[String], source: &Path, target: &Path) -> bool {
+        let source = source.to_string_lossy();
+        let target = target.to_string_lossy();
+        arguments
+            .windows(3)
+            .any(|window| window[0] == "--ro-bind" && window[1] == source && window[2] == target)
+    }
+
+    #[test]
+    fn network_sharing_follows_unshare_and_binds_resolvers_read_only() {
+        let resolver = [
+            (
+                PathBuf::from("/run/systemd/resolve/stub-resolv.conf"),
+                PathBuf::from("/etc/resolv.conf"),
+            ),
+            (PathBuf::from("/etc/ssl"), PathBuf::from("/etc/ssl")),
+        ];
+        let arguments = mounts(true, &resolver);
+        let unshare = arguments
+            .iter()
+            .position(|argument| argument == "--unshare-all")
+            .unwrap();
+        let share = arguments
+            .iter()
+            .position(|argument| argument == "--share-net")
+            .unwrap();
+        assert!(share > unshare, "--share-net follows --unshare-all");
+        for (source, target) in &resolver {
+            assert!(
+                binds_read_only(&arguments, source, target),
+                "{source:?} is mounted read-only at {target:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn disabled_network_omits_sharing_and_resolvers() {
+        let resolver = [
+            (
+                PathBuf::from("/run/systemd/resolve/stub-resolv.conf"),
+                PathBuf::from("/etc/resolv.conf"),
+            ),
+            (PathBuf::from("/etc/ssl"), PathBuf::from("/etc/ssl")),
+        ];
+        let arguments = mounts(false, &resolver);
+        assert!(!arguments.iter().any(|argument| argument == "--share-net"));
+        for (source, target) in &resolver {
+            assert!(
+                !binds_read_only(&arguments, source, target),
+                "{source:?} is not mounted at {target:?} without network"
+            );
+        }
+    }
+
+    #[test]
+    fn enabled_network_keeps_workspace_writable_at_sandbox_path() {
+        let workspace = tempfile::tempdir().unwrap();
+        let output = tempfile::tempdir().unwrap();
+        let empty = tempfile::tempdir().unwrap();
+        let profile = ExecutionProfile {
+            workspace: workspace.path().into(),
+            network: true,
+            ..Default::default()
+        };
+        let arguments = arguments(
+            &sandbox_mounts(&profile, output.path(), &[], empty.path(), &[], &[], None).unwrap(),
+        );
+        let host = workspace.path().to_string_lossy().into_owned();
+        assert!(
+            arguments.windows(3).any(|window| {
+                window[0] == "--bind" && window[1] == host && window[2] == "/workspace"
+            }),
+            "workspace stays a writable bind at /workspace"
+        );
+        assert!(
+            !arguments.windows(3).any(|window| {
+                window[0] == "--ro-bind" && window[1] == host && window[2] == "/workspace"
+            }),
+            "network sharing does not make the workspace read-only"
+        );
+    }
+
+    #[test]
+    fn resolver_selection_follows_trusted_symlinks_and_rejects_wrong_file_types() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("resolv.conf");
+        fs::write(&file, "nameserver 127.0.0.53\n").unwrap();
+        let directory = root.path().join("ssl");
+        fs::create_dir(&directory).unwrap();
+        let file_link = root.path().join("hosts");
+        std::os::unix::fs::symlink(&file, &file_link).unwrap();
+        let directory_link = root.path().join("ssl-link");
+        std::os::unix::fs::symlink(&directory, &directory_link).unwrap();
+        let broken_link = root.path().join("broken");
+        std::os::unix::fs::symlink(root.path().join("missing"), &broken_link).unwrap();
+        let socket = root.path().join("resolver.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+
+        let canonical_file = file.canonicalize().unwrap();
+        assert_eq!(resolved_regular_file(&file), Some(canonical_file.clone()));
+        assert_eq!(
+            resolved_regular_file(&file_link),
+            Some(canonical_file.clone()),
+            "a symlink to a regular file resolves to its target"
+        );
+        assert_eq!(
+            resolved_real_directory(&directory_link),
+            Some(directory.canonicalize().unwrap()),
+            "a symlink to a real directory is accepted for /etc/ssl"
+        );
+        assert_eq!(resolved_regular_file(&root.path().join("missing")), None);
+        assert_eq!(resolved_real_directory(&root.path().join("missing")), None);
+        assert_eq!(resolved_regular_file(&broken_link), None);
+        assert_eq!(resolved_real_directory(&broken_link), None);
+        assert_eq!(resolved_regular_file(&directory), None);
+        assert_eq!(resolved_real_directory(&file), None);
+        assert_eq!(resolved_regular_file(&socket), None);
+        assert_eq!(resolved_real_directory(&socket), None);
+        assert_eq!(
+            resolved_real_directory(&resolved_regular_file(&file_link).unwrap()),
+            None,
+            "a resolved regular file is not a directory"
+        );
+    }
+
+    #[test]
+    fn symlinked_resolv_conf_is_bound_at_etc_resolv_conf() {
+        let root = tempfile::tempdir().unwrap();
+        let stub = root.path().join("stub-resolv.conf");
+        fs::write(&stub, "nameserver 127.0.0.53\n").unwrap();
+        let link = root.path().join("resolv.conf");
+        std::os::unix::fs::symlink(&stub, &link).unwrap();
+
+        let source = resolved_regular_file(&link).expect("symlinked resolver is a regular file");
+        let expected = stub.canonicalize().unwrap();
+        assert_eq!(source, expected, "the source is the symlink target");
+        let target = PathBuf::from("/etc/resolv.conf");
+        let arguments = mounts(true, &[(source.clone(), target.clone())]);
+        assert!(
+            binds_read_only(&arguments, &expected, &target),
+            "the symlink target is bound at /etc/resolv.conf"
+        );
+        let expected = expected.to_string_lossy().into_owned();
+        assert!(
+            !arguments.windows(3).any(|window| {
+                window[0] == "--ro-bind" && window[1] == expected && window[2] == expected
+            }),
+            "the mount target stays /etc/resolv.conf, not the symlink target"
+        );
+    }
+
+    #[test]
+    fn read_only_home_mounts_home_and_masks_hidden_paths() {
+        let workspace = tempfile::tempdir().unwrap();
+        let output = tempfile::tempdir().unwrap();
+        let empty = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join(".ssh")).unwrap();
+        std::fs::create_dir_all(home.path().join(".spore/auth")).unwrap();
+        std::fs::create_dir_all(home.path().join(".spore/sessions")).unwrap();
+        std::fs::write(home.path().join(".npmrc"), "token\n").unwrap();
+        let masks = home_masks(home.path());
+        assert!(
+            masks
+                .iter()
+                .any(|(path, is_dir)| path.ends_with(".ssh") && *is_dir)
+        );
+        assert!(
+            masks
+                .iter()
+                .any(|(path, is_dir)| path.ends_with(".spore/auth") && *is_dir),
+            "the account store is masked"
+        );
+        assert!(
+            !masks
+                .iter()
+                .any(|(path, _)| path.as_path() == Path::new("/home/agent/.spore")),
+            "Spore state itself stays readable"
+        );
+        assert!(
+            !masks
+                .iter()
+                .any(|(path, _)| path.ends_with(".spore/sessions")),
+            "session journals stay readable"
+        );
+        assert!(
+            masks
+                .iter()
+                .any(|(path, is_dir)| path.ends_with(".npmrc") && !*is_dir)
+        );
+        let profile = ExecutionProfile {
+            workspace: workspace.path().into(),
+            read_only_home: true,
+            ..Default::default()
+        };
+        let arguments = arguments(
+            &sandbox_mounts(
+                &profile,
+                output.path(),
+                &masks,
+                empty.path(),
+                &[],
+                &[],
+                Some(home.path()),
+            )
+            .unwrap(),
+        );
+        assert!(
+            binds_read_only(&arguments, home.path(), Path::new("/home/agent")),
+            "home is mounted read-only at /home/agent: {arguments:?}"
+        );
+        let host = workspace.path().to_string_lossy().into_owned();
+        assert!(arguments.windows(3).any(|window| {
+            window[0] == "--bind" && window[1] == host && window[2] == "/workspace"
+        }));
+        for (target, is_dir) in &masks {
+            let source = if *is_dir {
+                empty.path().to_string_lossy().into_owned()
+            } else {
+                "/dev/null".into()
+            };
+            let target = target.to_string_lossy().into_owned();
+            assert!(
+                arguments.windows(3).any(|window| {
+                    window[0] == "--ro-bind" && window[1] == source && window[2] == target
+                }),
+                "mask {target} is applied"
+            );
+        }
+    }
+}

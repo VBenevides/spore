@@ -1,0 +1,4985 @@
+//! Local command menus. No engine or credential-store dependency.
+use crate::{
+    ClientState, sanitize,
+    usage_panel::{UsagePanel, account_label},
+};
+use crossterm::event::{KeyCode, KeyModifiers};
+use ratatui::layout::Rect;
+use serde_json::Value;
+use spore_protocol::{
+    AccountSummary, AgentMessage, AgentSummary, Command, JobEntry, JobStatus, JobSummary,
+    SensitiveInput, UsageAccount,
+};
+use std::{
+    cell::RefCell,
+    time::{Duration, Instant},
+};
+
+mod attachments;
+mod login;
+mod pickers;
+mod session;
+
+pub use attachments::MAX_ATTACHMENTS;
+pub use login::LoginCategory;
+use login::{
+    accounts_picker, add_model_choices, custom_model_choice, login_category_choices,
+    login_provider_choices, provider_choices,
+};
+use pickers::safe_text;
+pub use pickers::{ModelMeta, PickerKind, ProviderRow, Rail, RailFocus};
+pub use session::session_summary;
+use session::{TreeRows, current_page, route_label, session_id, tree_picker, valid_branch_label};
+
+/// Browser/clipboard actions available while a login URL is displayed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoginShortcut {
+    Open,
+    Copy,
+}
+
+/// Shared clickable login actions. `CopyCode` copies the device code when one
+/// is shown and otherwise copies the authorization URL (for redirect logins).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoginAction {
+    Open,
+    CopyCode,
+}
+
+/// A screen-space hit region registered while login UI is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoginHit {
+    pub rect: Rect,
+    pub action: LoginAction,
+}
+
+/// Where a slash command is offered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandContext {
+    /// The chat composer, where slash commands are submitted.
+    Chat,
+    /// Picker/filter input. Reserved for commands that operate open menus.
+    Picker,
+}
+
+/// Commands that stay available while a turn is running.
+const BUSY_COMMANDS: &[CommandKind] = &[
+    CommandKind::Settings,
+    CommandKind::Storage,
+    CommandKind::Model,
+    CommandKind::Usage,
+    CommandKind::Accounts,
+    CommandKind::Jobs,
+    CommandKind::Agents,
+    CommandKind::Branch,
+    CommandKind::Rewind,
+    CommandKind::Tree,
+    CommandKind::SendQueue,
+    CommandKind::SendSteer,
+];
+
+fn command_allowed_while_busy(kind: CommandKind) -> bool {
+    BUSY_COMMANDS.contains(&kind)
+}
+
+/// Dispatch identity for a slash command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandKind {
+    New,
+    Resume,
+    Model,
+    Thinking,
+    Login,
+    Settings,
+    Storage,
+    ApiProxy,
+    Jobs,
+    Agents,
+    Attach,
+    Clear,
+    Fs,
+    Help,
+    Hotkeys,
+    Mode,
+    ApprovalPolicy,
+    Session,
+    Usage,
+    Compact,
+    Goal,
+    Delegate,
+    SendQueue,
+    SendSteer,
+    Adhd,
+    Accounts,
+    Branch,
+    Rewind,
+    Tree,
+    Btw,
+    Request,
+    Exec,
+}
+
+impl CommandKind {
+    /// Every dispatch path must have at most one advertised command.
+    pub const ALL: [Self; 32] = [
+        Self::New,
+        Self::Resume,
+        Self::Model,
+        Self::Thinking,
+        Self::Login,
+        Self::Settings,
+        Self::Storage,
+        Self::ApiProxy,
+        Self::Jobs,
+        Self::Agents,
+        Self::Attach,
+        Self::Clear,
+        Self::Fs,
+        Self::Help,
+        Self::Hotkeys,
+        Self::Mode,
+        Self::ApprovalPolicy,
+        Self::Session,
+        Self::Usage,
+        Self::Compact,
+        Self::Delegate,
+        Self::SendQueue,
+        Self::SendSteer,
+        Self::Adhd,
+        Self::Accounts,
+        Self::Branch,
+        Self::Rewind,
+        Self::Tree,
+        Self::Btw,
+        Self::Request,
+        Self::Exec,
+        Self::Goal,
+    ];
+}
+
+/// One slash command. This table is the single source for discovery, help,
+/// filter suggestions, and dispatch.
+#[derive(Clone, Copy, Debug)]
+pub struct CommandSpec {
+    pub kind: CommandKind,
+    pub name: &'static str,
+    pub usage: &'static str,
+    pub description: &'static str,
+    pub context: CommandContext,
+    pub aliases: &'static [&'static str],
+}
+
+pub const COMMAND_SPECS: [CommandSpec; 32] = [
+    CommandSpec {
+        kind: CommandKind::New,
+        name: "/new",
+        usage: "/new",
+        description: "Start a new session",
+        context: CommandContext::Chat,
+        aliases: &[],
+    },
+    CommandSpec {
+        kind: CommandKind::Resume,
+        name: "/resume",
+        usage: "/resume [SESSION]",
+        description: "Resume a saved session",
+        context: CommandContext::Chat,
+        aliases: &[],
+    },
+    CommandSpec {
+        kind: CommandKind::Model,
+        name: "/model",
+        usage: "/model [PROVIDER MODEL]",
+        description: "Select or add a model",
+        context: CommandContext::Chat,
+        aliases: &["/models"],
+    },
+    CommandSpec {
+        kind: CommandKind::Thinking,
+        name: "/thinking",
+        usage: "/thinking [level|default]",
+        description: "Cycle or set the model thinking level",
+        aliases: &[],
+        context: CommandContext::Chat,
+    },
+    CommandSpec {
+        kind: CommandKind::Login,
+        name: "/login",
+        usage: "/login [PROVIDER]",
+        description: "Log in to a provider",
+        context: CommandContext::Chat,
+        aliases: &[],
+    },
+    CommandSpec {
+        kind: CommandKind::ApiProxy,
+        name: "/api-proxy",
+        usage: "/api-proxy {configure,set name=value...,status,enable,disable}",
+        description: "Configure or control the local API proxy",
+        context: CommandContext::Chat,
+        aliases: &[],
+    },
+    CommandSpec {
+        kind: CommandKind::Settings,
+        name: "/settings",
+        usage: "/settings",
+        description: "Open settings",
+        context: CommandContext::Chat,
+        aliases: &[],
+    },
+    CommandSpec {
+        kind: CommandKind::Storage,
+        name: "/storage",
+        usage: "/storage [clean]",
+        description: "Open storage settings or remove old state now",
+        context: CommandContext::Chat,
+        aliases: &[],
+    },
+    CommandSpec {
+        kind: CommandKind::Jobs,
+        name: "/jobs",
+        usage: "/jobs",
+        description: "List background jobs across sessions",
+        context: CommandContext::Chat,
+        aliases: &[],
+    },
+    CommandSpec {
+        kind: CommandKind::Agents,
+        name: "/agents",
+        usage: "/agents",
+        description: "Inspect delegated agents across sessions",
+        context: CommandContext::Chat,
+        aliases: &[],
+    },
+    CommandSpec {
+        kind: CommandKind::Attach,
+        name: "/attach",
+        usage: "/attach [PATH]",
+        description: "Attach a path to the next prompt; no path clears pending attachments",
+        context: CommandContext::Chat,
+        aliases: &[],
+    },
+    CommandSpec {
+        kind: CommandKind::Clear,
+        name: "/clear",
+        usage: "/clear",
+        description: "Clear the composer without sending a prompt",
+        context: CommandContext::Chat,
+        aliases: &[],
+    },
+    CommandSpec {
+        kind: CommandKind::Fs,
+        name: "/fs",
+        usage: "/fs [PATH]",
+        description: "Insert a quoted path into the composer, or append it to a prompt",
+        context: CommandContext::Chat,
+        aliases: &[],
+    },
+    CommandSpec {
+        kind: CommandKind::Help,
+        name: "/help",
+        usage: "/help",
+        description: "Show this command table",
+        context: CommandContext::Chat,
+        aliases: &["/?"],
+    },
+    CommandSpec {
+        kind: CommandKind::Hotkeys,
+        name: "/hotkeys",
+        usage: "/hotkeys",
+        description: "Show the active keyboard shortcuts",
+        context: CommandContext::Chat,
+        aliases: &["/keys"],
+    },
+    CommandSpec {
+        kind: CommandKind::Mode,
+        name: "/mode",
+        usage: "/mode [ask|act]",
+        description: "Show or set ASK/ACT tool mode",
+        context: CommandContext::Chat,
+        aliases: &[],
+    },
+    CommandSpec {
+        kind: CommandKind::ApprovalPolicy,
+        name: "/approval-policy",
+        usage: "/approval-policy [status|off|lax|strict]",
+        description: "Show or set the approval policy",
+        context: CommandContext::Chat,
+        aliases: &[],
+    },
+    CommandSpec {
+        kind: CommandKind::Session,
+        name: "/session",
+        usage: "/session",
+        description: "Show the current session, workspace, and usage",
+        context: CommandContext::Chat,
+        aliases: &["/status"],
+    },
+    CommandSpec {
+        kind: CommandKind::Usage,
+        name: "/usage",
+        usage: "/usage",
+        description: "Show every signed-in account's quota, reset, and status",
+        context: CommandContext::Chat,
+        aliases: &[],
+    },
+    CommandSpec {
+        kind: CommandKind::Compact,
+        name: "/compact",
+        usage: "/compact",
+        description: "Summarize older interactions now",
+        context: CommandContext::Chat,
+        aliases: &[],
+    },
+    CommandSpec {
+        kind: CommandKind::Goal,
+        name: "/goal",
+        usage: "/goal [set OBJECTIVE|status|pause|resume|clear]",
+        description: "Start, show, pause, resume, or clear the durable goal",
+        context: CommandContext::Chat,
+        aliases: &[],
+    },
+    CommandSpec {
+        kind: CommandKind::Delegate,
+        name: "/delegate",
+        usage: "/delegate [on|off|status]",
+        description: "Toggle delegated sub-agents",
+        context: CommandContext::Chat,
+        aliases: &[],
+    },
+    CommandSpec {
+        kind: CommandKind::SendQueue,
+        name: "/send-queue",
+        usage: "/send-queue [always]",
+        description: "Queue this message, or make Enter queue with always",
+        context: CommandContext::Chat,
+        aliases: &[],
+    },
+    CommandSpec {
+        kind: CommandKind::SendSteer,
+        name: "/send-steer",
+        usage: "/send-steer [always]",
+        description: "Steer with this message, or make Enter steer with always",
+        context: CommandContext::Chat,
+        aliases: &[],
+    },
+    CommandSpec {
+        kind: CommandKind::Adhd,
+        name: "/adhd",
+        usage: "/adhd [on|off|status]",
+        description: "Toggle ADHD-friendly output rules for subsequent turns",
+        context: CommandContext::Chat,
+        aliases: &[],
+    },
+    CommandSpec {
+        kind: CommandKind::Accounts,
+        name: "/accounts",
+        usage: "/accounts [provider]",
+        description: "Manage provider accounts and active identity",
+        context: CommandContext::Chat,
+        aliases: &[],
+    },
+    CommandSpec {
+        kind: CommandKind::Branch,
+        name: "/branch",
+        usage: "/branch [NAME]",
+        description: "Fork at the current page and switch to the new branch",
+        context: CommandContext::Chat,
+        aliases: &[],
+    },
+    CommandSpec {
+        kind: CommandKind::Rewind,
+        name: "/rewind",
+        usage: "/rewind [PAGE]",
+        description: "Fork at an earlier page and switch to the new branch",
+        context: CommandContext::Chat,
+        aliases: &[],
+    },
+    CommandSpec {
+        kind: CommandKind::Tree,
+        name: "/tree",
+        usage: "/tree",
+        description: "Browse session pages and branches",
+        context: CommandContext::Chat,
+        aliases: &[],
+    },
+    CommandSpec {
+        kind: CommandKind::Btw,
+        name: "/btw",
+        usage: "/btw QUESTION",
+        description: "Ask a detached side question without entering context",
+        context: CommandContext::Chat,
+        aliases: &[],
+    },
+    CommandSpec {
+        kind: CommandKind::Exec,
+        name: "/exec",
+        usage: "/exec COMMAND (or !COMMAND)",
+        description: "Run a shell command with the agent's environment and sandbox",
+        context: CommandContext::Chat,
+        aliases: &[],
+    },
+    CommandSpec {
+        kind: CommandKind::Request,
+        name: "/request",
+        usage: "/request TEXT",
+        description: "Save a detached FEAT/BUG request document",
+        context: CommandContext::Chat,
+        aliases: &[],
+    },
+];
+
+/// Advertised command names, derived from [`COMMAND_SPECS`].
+pub const COMMANDS: [&str; COMMAND_SPECS.len()] = {
+    let mut names = [""; COMMAND_SPECS.len()];
+    let mut index = 0;
+    while index < COMMAND_SPECS.len() {
+        names[index] = COMMAND_SPECS[index].name;
+        index += 1;
+    }
+    names
+};
+
+pub fn command_spec(name: &str) -> Option<&'static CommandSpec> {
+    COMMAND_SPECS
+        .iter()
+        .find(|spec| spec.name == name || spec.aliases.contains(&name))
+}
+
+/// Commands that always need the composer to themselves: they open a picker,
+/// switch sessions, begin a login, or replace the conversation.
+fn requires_solo_prompt(kind: CommandKind) -> bool {
+    matches!(
+        kind,
+        CommandKind::New
+            | CommandKind::Resume
+            | CommandKind::Model
+            | CommandKind::Thinking
+            | CommandKind::Login
+            | CommandKind::Settings
+            | CommandKind::Usage
+            | CommandKind::Compact
+            | CommandKind::Goal
+            | CommandKind::Delegate
+            | CommandKind::Mode
+            | CommandKind::ApprovalPolicy
+            | CommandKind::Accounts
+            | CommandKind::Jobs
+            | CommandKind::Agents
+            | CommandKind::Branch
+            | CommandKind::Rewind
+            | CommandKind::Tree
+            | CommandKind::Attach
+            | CommandKind::Btw
+            | CommandKind::Request
+            | CommandKind::Exec
+    )
+}
+
+/// Directives that can be extracted from the end of the last prompt line
+/// without consuming an argument.
+const NO_ARG_DIRECTIVES: [&str; 7] = [
+    "/clear",
+    "/help",
+    "/hotkeys",
+    "/session",
+    "/adhd",
+    "/send-queue",
+    "/send-steer",
+];
+
+fn is_no_arg_directive(word: &str) -> bool {
+    NO_ARG_DIRECTIVES.contains(&word)
+}
+
+/// Send-mode commands share their spelling with the trailing directive, so a
+/// position rule decides which of the two paths reads them.
+fn is_send_mode_command(name: &str) -> bool {
+    matches!(name, "/send-queue" | "/send-steer")
+}
+
+/// `/skill:<name>` is prompt syntax, not a TUI command. The server expands the
+/// token; the client must keep every occurrence intact.
+fn has_skill_token(text: &str) -> bool {
+    text.split_whitespace().any(|word| {
+        word.strip_prefix("/skill:")
+            .is_some_and(|name| !name.is_empty())
+    })
+}
+
+/// Remove exactly one slash from a `//` escape, preserving surrounding text.
+fn unescape_double_slash(text: &str) -> String {
+    let Some(index) = text.find('/') else {
+        return text.to_owned();
+    };
+    let mut literal = String::with_capacity(text.len().saturating_sub(1));
+    literal.push_str(&text[..index]);
+    literal.push_str(&text[index + 1..]);
+    literal
+}
+
+/// Collapse extra leading slashes before a known command name. `/clear` and
+/// `//clear` both mean the command; any other `//` stays a literal escape.
+fn collapsed_command_token(word: &str) -> &str {
+    match word.strip_prefix("//") {
+        Some(_) if command_spec(&word[1..]).is_some() => &word[1..],
+        _ => word,
+    }
+}
+
+/// A known command written with an extra leading slash at the start of a
+/// message is that command, not a literal prompt.
+fn collapsed_leading_command(text: &str) -> Option<String> {
+    let trimmed = text.trim_start();
+    trimmed.strip_prefix("//")?;
+    // `&trimmed[1..]` is the same text with one slash removed, so the first token
+    // still reads as `/clear` for the command lookup.
+    command_spec(trimmed[1..].split_whitespace().next()?)?;
+    Some(unescape_double_slash(text))
+}
+
+/// A closing `/btw` turns the whole message into a detached side question, so
+/// `what changed /btw` means the same as `/btw what changed`.
+fn trailing_btw_question(text: &str) -> Option<String> {
+    let trimmed = text.trim_end();
+    let boundary = trimmed.rfind(char::is_whitespace)?;
+    let (head, tail) = trimmed.split_at(boundary);
+    if collapsed_command_token(tail.trim()) != "/btw" {
+        return None;
+    }
+    let question = head.trim();
+    (!question.is_empty()).then(|| format!("/btw {question}"))
+}
+
+/// Find an explicit inline command and remove it from the draft. Send-mode
+/// commands are excluded: after prompt text they read as the trailing one-shot
+/// directive rather than as a change to the default mode.
+fn inline_command(text: &str) -> Option<(&str, String)> {
+    let tokens = input_tokens(text);
+    let first = tokens.first()?;
+    if command_spec(first.word).is_some() {
+        return None;
+    }
+    for token in tokens.iter().skip(1) {
+        let Some(command) = token.word.strip_prefix('/').filter(|word| {
+            word.starts_with('/') && command_spec(word).is_some() && !is_send_mode_command(word)
+        }) else {
+            continue;
+        };
+        let before = &text[..token.start];
+        let after = text[token.end..].trim_start_matches([' ', '\t']);
+        let draft = if after.is_empty() {
+            before.trim_end_matches([' ', '\t']).to_owned()
+        } else {
+            format!("{before}{after}")
+        };
+        return Some((command, draft));
+    }
+    None
+}
+
+struct InputToken<'a> {
+    start: usize,
+    end: usize,
+    word: &'a str,
+}
+
+fn input_tokens(line: &str) -> Vec<InputToken<'_>> {
+    let mut tokens = Vec::new();
+    let mut start = None;
+    for (index, character) in line.char_indices() {
+        if character.is_whitespace() {
+            if let Some(token_start) = start.take() {
+                tokens.push(InputToken {
+                    start: token_start,
+                    end: index,
+                    word: &line[token_start..index],
+                });
+            }
+        } else if start.is_none() {
+            start = Some(index);
+        }
+    }
+    if let Some(token_start) = start {
+        tokens.push(InputToken {
+            start: token_start,
+            end: line.len(),
+            word: &line[token_start..],
+        });
+    }
+    tokens
+}
+
+/// True when `text` begins with an explicit detached command token. The rest
+/// of the message is literal argument text, including slash tokens and newlines.
+fn starts_with_detached_command(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    ["/btw", "/request", "/exec"].into_iter().any(|name| {
+        trimmed
+            .strip_prefix(name)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    })
+}
+
+/// Parse a trailing directive run from `tokens`. `/fs` consumes the path up to
+/// the next no-argument directive so `Fix /fs /tmp/x /help` keeps both.
+fn filesystem_directive(line: &str, tokens: &[InputToken<'_>], index: usize) -> (String, usize) {
+    let mut path_end = tokens.len();
+    for (offset, token) in tokens.iter().enumerate().skip(index + 1) {
+        if is_no_arg_directive(token.word) {
+            path_end = offset;
+            break;
+        }
+    }
+    let end = tokens
+        .get(path_end)
+        .map(|token| token.start)
+        .unwrap_or(line.len());
+    let path = line[tokens[index].end..end].trim();
+    if path.is_empty() {
+        return ("/fs".into(), path_end);
+    }
+    (format!("/fs {path}"), path_end)
+}
+
+fn directives_from_tokens(
+    line: &str,
+    tokens: &[InputToken<'_>],
+    leading: bool,
+) -> Option<Vec<String>> {
+    let mut directives = Vec::new();
+    let mut index = 0;
+    while index < tokens.len() {
+        // `//clear` is `/clear`: extra slashes never send a command as text.
+        let raw = tokens[index].word;
+        let word = collapsed_command_token(raw);
+        // A send-mode command reads as one only where it opens the message.
+        // Later in the text the double slash is what marks the command, so a
+        // sentence that mentions `/send-queue` stays a sentence.
+        let opens_message = leading && index == 0;
+        if matches!(word, "/send-queue" | "/send-steer") {
+            if !opens_message && !raw.starts_with("//") {
+                return None;
+            }
+            if tokens
+                .get(index + 1)
+                .is_some_and(|token| token.word == "always")
+            {
+                directives.push(format!("{word} always"));
+                index += 2;
+                continue;
+            }
+            directives.push(word.to_owned());
+            index += 1;
+            continue;
+        }
+        if is_no_arg_directive(word) {
+            directives.push(word.to_owned());
+            index += 1;
+            continue;
+        }
+        if word != "/fs" {
+            return None;
+        }
+        let (directive, next) = filesystem_directive(line, tokens, index);
+        directives.push(directive);
+        index = next;
+    }
+    (!directives.is_empty()).then_some(directives)
+}
+
+/// Split the trailing directives from a line of prompt text. The first token
+/// that starts a valid run is the boundary, so unknown slash tokens before it
+/// stay literal. `leading` marks the line as the one that opens the input.
+fn trailing_line_directives(line: &str, leading: bool) -> Option<(String, Vec<String>)> {
+    let tokens = input_tokens(line);
+    for start in 0..tokens.len() {
+        if let Some(directives) =
+            directives_from_tokens(line, &tokens[start..], leading && start == 0)
+        {
+            let prompt = line[..tokens[start].start].trim_end().to_owned();
+            return Some((prompt, directives));
+        }
+    }
+    None
+}
+
+struct ParsedInput {
+    prompt: String,
+    directives: Vec<String>,
+}
+
+/// Commands may trail a prompt as whole lines or as the last tokens of its
+/// final line. Directives are returned in textual order so they execute in the
+/// order the user typed them.
+fn parse_trailing_commands(text: &str) -> ParsedInput {
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    while lines.last().is_some_and(|line| line.trim().is_empty()) {
+        lines.pop();
+    }
+    let mut lower_directives = Vec::new();
+    while let Some(last) = lines.last() {
+        let trimmed = last.trim().to_owned();
+        if trimmed.is_empty() {
+            lines.pop();
+            continue;
+        }
+        let first = trimmed.split_whitespace().next().unwrap_or_default();
+        // On its own line a send-mode command still needs the double slash once
+        // it follows prompt text: only the message opener may use one slash.
+        let line_command =
+            command_spec(first).is_some() && (lines.len() == 1 || !is_send_mode_command(first));
+        if line_command {
+            lower_directives.push(trimmed);
+            lines.pop();
+            continue;
+        }
+        break;
+    }
+    let mut prefix_directives = Vec::new();
+    if let Some(last) = lines.last()
+        && let Some((prompt, directives)) = trailing_line_directives(last, lines.len() == 1)
+    {
+        if prompt.trim().is_empty() {
+            lines.pop();
+        } else if let Some(last) = lines.last_mut() {
+            *last = prompt;
+        }
+        prefix_directives = directives;
+    }
+    let mut directives = prefix_directives;
+    directives.extend(lower_directives.into_iter().rev());
+    // Preserve the prompt's internal indentation and blank lines; only the
+    // directive boundary and outer whitespace are trimmed.
+    while lines.first().is_some_and(|line| line.trim().is_empty()) {
+        lines.remove(0);
+    }
+    let prompt = lines.join("\n").trim_end().to_owned();
+    ParsedInput { prompt, directives }
+}
+
+/// Quote a path containing whitespace so it stays one composer token. Embedded
+/// backslashes and quotes are escaped.
+fn quote_path(path: &str) -> String {
+    if !path.chars().any(char::is_whitespace) {
+        return path.to_owned();
+    }
+    let escaped = path.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+pub fn commands_in(context: CommandContext) -> impl Iterator<Item = &'static CommandSpec> {
+    COMMAND_SPECS
+        .iter()
+        .filter(move |spec| spec.context == context)
+}
+
+/// Help text for unknown commands and `/help`, derived from the same table as
+/// discovery. Descriptions stay contiguous so the table remains readable in a
+/// notice and in plain output.
+pub fn help(context: CommandContext) -> String {
+    let specs = commands_in(context).collect::<Vec<_>>();
+    let width = specs.iter().map(|spec| spec.usage.len()).max().unwrap_or(0);
+    let rows = specs
+        .iter()
+        .map(|spec| {
+            let aliases = if spec.aliases.is_empty() {
+                String::new()
+            } else {
+                format!(" · aliases: {}", spec.aliases.join(" "))
+            };
+            format!("  {:<width$}  {}{}", spec.usage, spec.description, aliases)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("Commands:\n{rows}\n\nPrompt syntax: /skill:NAME applies a skill.")
+}
+
+/// Prefix suggestions for the composer, derived from the same table as help.
+/// Aliases resolve to their advertised primary name.
+pub fn filter_suggestions(input: &str, context: CommandContext) -> Vec<&'static str> {
+    let prefix = input.trim();
+    commands_in(context)
+        .filter(|spec| {
+            spec.name.starts_with(prefix)
+                || spec.aliases.iter().any(|alias| alias.starts_with(prefix))
+        })
+        .map(|spec| spec.name)
+        .collect()
+}
+
+/// Complete a unique command prefix and leave a space for subsequent input.
+pub fn tab_completion(input: &str) -> Option<String> {
+    let mut matches = COMMANDS.iter().filter(|name| name.starts_with(input));
+    let command = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    let mut completed = (*command).to_owned();
+    completed.push(' ');
+    Some(completed)
+}
+
+/// Keyboard shortcuts implemented by the current terminal client. This table
+/// documents existing bindings only; it does not configure or add bindings.
+#[derive(Clone, Copy, Debug)]
+pub struct HotkeySpec {
+    pub context: &'static str,
+    pub keys: &'static str,
+    pub action: &'static str,
+}
+
+pub const HOTKEYS: [HotkeySpec; 34] = [
+    HotkeySpec {
+        context: "Global",
+        keys: "Ctrl+D",
+        action: "exit with an empty composer; delete the character right when the composer has text",
+    },
+    HotkeySpec {
+        context: "Global",
+        keys: "Ctrl+C",
+        action: "cancel the active turn or clear typed input; press three times within 1.5 s on an idle empty composer to quit",
+    },
+    HotkeySpec {
+        context: "Global",
+        keys: "Esc",
+        action: "cancel or clear input; close a menu or panel",
+    },
+    HotkeySpec {
+        context: "Chat",
+        keys: "Enter",
+        action: "send the prompt",
+    },
+    HotkeySpec {
+        context: "Chat",
+        keys: "Alt+Enter",
+        action: "steer the active turn now; send normally when idle",
+    },
+    HotkeySpec {
+        context: "Chat",
+        keys: "Shift+Enter / Ctrl+J",
+        action: "insert a newline",
+    },
+    HotkeySpec {
+        context: "Chat",
+        keys: "Up / Down",
+        action: "browse input history; move by line when the composer is multiline",
+    },
+    HotkeySpec {
+        context: "Chat",
+        keys: "PageUp / PageDown",
+        action: "scroll the transcript",
+    },
+    HotkeySpec {
+        context: "Chat",
+        keys: "Tab",
+        action: "complete a unique slash command",
+    },
+    HotkeySpec {
+        context: "Chat",
+        keys: "Ctrl+O",
+        action: "toggle the focused block's details",
+    },
+    HotkeySpec {
+        context: "Chat",
+        keys: "Ctrl+T",
+        action: "toggle the task board",
+    },
+    HotkeySpec {
+        context: "Chat",
+        keys: "Ctrl+G",
+        action: "open the session page/branch tree",
+    },
+    HotkeySpec {
+        context: "Chat",
+        keys: "Ctrl+S",
+        action: "toggle the current page favorite",
+    },
+    HotkeySpec {
+        context: "Chat",
+        keys: "Alt+Left/Right, Alt+H/L",
+        action: "previous or next page",
+    },
+    HotkeySpec {
+        context: "Chat",
+        keys: "Ctrl+Alt+Left/Right, Ctrl+Alt+H/L",
+        action: "previous or next favorite",
+    },
+    HotkeySpec {
+        context: "Chat",
+        keys: "Alt+End",
+        action: "return to the latest page",
+    },
+    HotkeySpec {
+        context: "Chat",
+        keys: "Ctrl+N / Ctrl+P",
+        action: "next or previous page chunk",
+    },
+    HotkeySpec {
+        context: "Composer",
+        keys: "Ctrl+A / Home, Ctrl+E / End",
+        action: "move to the start or end of the current line",
+    },
+    HotkeySpec {
+        context: "Composer",
+        keys: "Ctrl+B / Left, Ctrl+F / Right",
+        action: "move one character left or right",
+    },
+    HotkeySpec {
+        context: "Composer",
+        keys: "Alt+B / Ctrl+Left, Alt+F / Ctrl+Right",
+        action: "move one word left or right (letters, digits, and _ are word characters)",
+    },
+    HotkeySpec {
+        context: "Output",
+        keys: "Ctrl+Home / Ctrl+End",
+        action: "scroll the transcript to its first or latest line",
+    },
+    HotkeySpec {
+        context: "Composer",
+        keys: "Ctrl+Alt+Home / Ctrl+Alt+End",
+        action: "move to the start or end of the whole composer",
+    },
+    HotkeySpec {
+        context: "Composer",
+        keys: "Backspace, Delete / Ctrl+D",
+        action: "delete one character left or right",
+    },
+    HotkeySpec {
+        context: "Composer",
+        keys: "Ctrl+W / Ctrl+Backspace / Alt+Backspace",
+        action: "delete the word left into the kill buffer",
+    },
+    HotkeySpec {
+        context: "Composer",
+        keys: "Alt+D / Ctrl+Delete",
+        action: "delete the word right into the kill buffer",
+    },
+    HotkeySpec {
+        context: "Composer",
+        keys: "Ctrl+U, Ctrl+K",
+        action: "delete from the cursor to the line start or end into the kill buffer",
+    },
+    HotkeySpec {
+        context: "Composer",
+        keys: "Ctrl+Y",
+        action: "yank the kill buffer at the cursor",
+    },
+    HotkeySpec {
+        context: "Chat",
+        keys: "Shift+Tab",
+        action: "cycle the model's supported thinking levels",
+    },
+    HotkeySpec {
+        context: "Composer",
+        keys: "Ctrl+Z, Ctrl+Shift+Z",
+        action: "undo or redo the last text change",
+    },
+    HotkeySpec {
+        context: "Picker",
+        keys: "Up/Down, PageUp/PageDown, Home/End",
+        action: "move the selection",
+    },
+    HotkeySpec {
+        context: "Picker",
+        keys: "Enter, /, a, Backspace",
+        action: "choose, search, add a model, or edit search",
+    },
+    HotkeySpec {
+        context: "Login",
+        keys: "Ctrl+O / Ctrl+X",
+        action: "open or copy the authorization URL",
+    },
+    HotkeySpec {
+        context: "Settings",
+        keys: "Tab, Left/Right, Up/Down, /, Enter, m, l, Esc",
+        action: "focus, switch tabs, select, search, edit, models, login, close",
+    },
+    HotkeySpec {
+        context: "Approval / question",
+        keys: "Ctrl+Y, Ctrl+A / Ctrl+Shift+Y, Ctrl+N, Ctrl+C, Esc, Tab",
+        action: "allow once, allow always, deny, cancel, or edit a custom answer",
+    },
+];
+
+/// Bounded `/hotkeys` text, derived from [`HOTKEYS`].
+pub fn hotkeys() -> String {
+    std::iter::once("Keys:".to_string())
+        .chain(
+            HOTKEYS
+                .iter()
+                .map(|spec| format!("  {} · {}: {}", spec.context, spec.keys, spec.action)),
+        )
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Which list an operations panel shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpsKind {
+    Jobs,
+    Agents,
+}
+
+impl OpsKind {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Jobs => "Jobs",
+            Self::Agents => "Agents",
+        }
+    }
+}
+
+/// Session scope selected in an operations panel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OpsTab {
+    #[default]
+    Current,
+    All,
+}
+
+/// One row in the jobs/agents panel. The stored order is newest first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpsRow {
+    Job(JobEntry),
+    Agent(AgentSummary),
+}
+
+impl OpsRow {
+    pub fn session_id(&self) -> &str {
+        match self {
+            Self::Job(row) => &row.session_id,
+            Self::Agent(row) => &row.session_id,
+        }
+    }
+
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Job(row) => &row.id,
+            Self::Agent(row) => &row.id,
+        }
+    }
+
+    pub fn started_at(&self) -> u64 {
+        match self {
+            Self::Job(row) => row.started_at,
+            Self::Agent(row) => row.started_at,
+        }
+    }
+
+    pub fn finished_at(&self) -> u64 {
+        match self {
+            Self::Job(row) => row.finished_at,
+            Self::Agent(row) => row.finished_at,
+        }
+    }
+
+    fn key(&self) -> String {
+        format!("{}\u{1f}{}", self.session_id(), self.id())
+    }
+}
+
+/// Screen-space row target registered while the operations panel is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpsHit {
+    pub rect: Rect,
+    pub index: usize,
+}
+
+/// Visible row window for a fixed 16-row overlay. The draw path recomputes the
+/// exact window from the available height, while this constant keeps selection
+/// scrolling conservative before the first frame.
+pub const OPS_VISIBLE_ROWS: usize = 11;
+
+/// One jobs/agents overlay. `rows` holds every session; `tab` filters them.
+#[derive(Clone, Debug)]
+pub struct OpsPanel {
+    pub kind: OpsKind,
+    pub tab: OpsTab,
+    pub selected: usize,
+    pub scroll: usize,
+    pub rows: Vec<OpsRow>,
+    /// Session used by the Current tab, captured when the panel was opened.
+    pub session: Option<String>,
+}
+
+impl OpsPanel {
+    pub fn new(kind: OpsKind, mut rows: Vec<OpsRow>, session: Option<String>) -> Self {
+        sort_ops_rows(&mut rows);
+        Self {
+            kind,
+            tab: OpsTab::Current,
+            selected: 0,
+            scroll: 0,
+            rows,
+            session,
+        }
+    }
+
+    pub fn counts(&self) -> (usize, usize) {
+        let current = self
+            .session
+            .as_deref()
+            .map(|session| {
+                self.rows
+                    .iter()
+                    .filter(|row| row.session_id() == session)
+                    .count()
+            })
+            .unwrap_or(0);
+        (current, self.rows.len())
+    }
+
+    pub fn visible(&self) -> Vec<&OpsRow> {
+        match self.tab {
+            OpsTab::All => self.rows.iter().collect(),
+            OpsTab::Current => {
+                let Some(session) = self.session.as_deref() else {
+                    return Vec::new();
+                };
+                self.rows
+                    .iter()
+                    .filter(|row| row.session_id() == session)
+                    .collect()
+            }
+        }
+    }
+
+    pub fn visible_len(&self) -> usize {
+        self.visible().len()
+    }
+
+    pub fn selected_row(&self) -> Option<&OpsRow> {
+        self.visible().into_iter().nth(self.selected)
+    }
+
+    fn sync_scroll(&mut self) {
+        let len = self.visible_len();
+        if len == 0 {
+            self.selected = 0;
+            self.scroll = 0;
+            return;
+        }
+        self.selected = self.selected.min(len - 1);
+        if self.selected < self.scroll {
+            self.scroll = self.selected;
+        } else if self.selected >= self.scroll.saturating_add(OPS_VISIBLE_ROWS) {
+            self.scroll = self.selected + 1 - OPS_VISIBLE_ROWS;
+        }
+    }
+}
+
+fn sort_ops_rows(rows: &mut [OpsRow]) {
+    rows.sort_by(|left, right| {
+        right
+            .started_at()
+            .cmp(&left.started_at())
+            .then_with(|| left.id().cmp(right.id()))
+    });
+}
+
+/// Merge one delegation row into the agents panel, adding it when the row is new.
+fn merge_agent_row(panel: &mut OpsPanel, session: &str, agent: &crate::AgentRow, now: u64) {
+    let terminal = matches!(agent.status.as_str(), "completed" | "failed" | "cancelled");
+    let position = panel.rows.iter().position(|row| {
+        matches!(row, OpsRow::Agent(entry) if entry.session_id == session && entry.id == agent.id)
+    });
+    let Some(index) = position else {
+        panel.rows.push(OpsRow::Agent(AgentSummary {
+            session_id: session.to_owned(),
+            id: agent.id.clone(),
+            task: agent.task.clone(),
+            status: agent.status.clone(),
+            started_at: agent.started,
+            finished_at: if terminal { now.max(agent.started) } else { 0 },
+            output: agent.output.clone(),
+            output_truncated: false,
+            error: agent.error.clone(),
+        }));
+        return;
+    };
+    let OpsRow::Agent(entry) = &mut panel.rows[index] else {
+        return;
+    };
+    entry.task.clone_from(&agent.task);
+    entry.status.clone_from(&agent.status);
+    entry.error.clone_from(&agent.error);
+    if !agent.output.is_empty() {
+        entry.output.clone_from(&agent.output);
+    }
+    if terminal && entry.finished_at == 0 {
+        entry.finished_at = now.max(entry.started_at);
+    }
+}
+
+/// Put the panel back on the row the reader had selected and keep it scrolled.
+fn restore_selection(panel: &mut OpsPanel, selected_key: Option<String>) {
+    if let Some(key) = selected_key
+        && let Some(index) = panel.visible().iter().position(|row| row.key() == key)
+    {
+        panel.selected = index;
+    }
+    panel.sync_scroll();
+}
+
+fn parse_ops_rows(value: &Value, kind: OpsKind) -> Option<Vec<OpsRow>> {
+    match kind {
+        OpsKind::Jobs => {
+            let items = value["jobs"].as_array()?;
+            Some(
+                items
+                    .iter()
+                    .take(1024)
+                    .filter_map(|item| {
+                        serde_json::from_value::<JobEntry>(item.clone())
+                            .ok()
+                            .map(OpsRow::Job)
+                    })
+                    .collect(),
+            )
+        }
+        OpsKind::Agents => {
+            let items = value["agents"].as_array()?;
+            Some(
+                items
+                    .iter()
+                    .take(1024)
+                    .filter_map(|item| {
+                        serde_json::from_value::<AgentSummary>(item.clone())
+                            .ok()
+                            .map(OpsRow::Agent)
+                    })
+                    .collect(),
+            )
+        }
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+/// Compact elapsed label: seconds below one minute, whole minutes below one
+/// hour, then whole hours.
+pub fn ops_elapsed(started_at: u64, finished_at: u64, now: u64) -> String {
+    let end = if finished_at > started_at {
+        finished_at
+    } else {
+        now
+    };
+    let seconds = end.saturating_sub(started_at);
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else if seconds < 3_600 {
+        format!("{}m", seconds / 60)
+    } else {
+        format!("{}h", seconds / 3_600)
+    }
+}
+
+/// Full detail for one delegated agent, rendered instead of the conversation.
+#[derive(Clone, Debug)]
+pub struct AgentView {
+    pub summary: AgentSummary,
+    pub transcript: Vec<AgentMessage>,
+    pub scroll: u16,
+    /// Set for a job's output. The summary then holds the command in `task`,
+    /// stdout in `output` and stderr in `error`.
+    pub job: bool,
+    /// Jobs panel to restore when this view closes.
+    pub back: Option<OpsPanel>,
+    /// A running job's view stays pinned to the newest output.
+    pub follow: bool,
+    /// Scroll offset of the last line, set by the renderer.
+    pub bottom: std::cell::Cell<u16>,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum SettingsRetry {
+    #[default]
+    None,
+    /// Request a fresh settings snapshot.
+    Reload,
+    /// Save the kept drafts again with the fresh revision.
+    Save,
+}
+
+#[derive(Default)]
+pub struct Interaction {
+    pub mode: Mode,
+    pub settings: Option<crate::settings::Window>,
+    /// Jobs or agents list, drawn as a centered overlay.
+    pub ops_panel: Option<OpsPanel>,
+    /// Delegated agent detail replacing the conversation until Ctrl+B/Esc.
+    pub agent_view: Option<AgentView>,
+    /// Destructive branch/rewind action awaiting explicit confirmation.
+    pub confirmation: Option<Confirmation>,
+    pending: Option<(String, Pending)>,
+    pending_window_at: Option<Instant>,
+    login_attempt: Option<String>,
+    history_requested: bool,
+    /// When the open output of a running job is next re-read.
+    job_refresh_at: Option<Instant>,
+    initial_settings_requested: bool,
+    favorite_session: Option<String>,
+    ignored_login_reply: Option<String>,
+    return_picker: Option<Picker>,
+    /// Provider/account identity kept only for picker focus across refreshes.
+    account_focus: Option<(String, String)>,
+    account_provider: Option<String>,
+    /// Auth section to select when the settings snapshot arrives.
+    settings_section: Option<usize>,
+    /// Named section to select after the settings snapshot loads.
+    settings_section_name: Option<&'static str>,
+    /// Top-level settings tab a command asked for, applied with the snapshot.
+    settings_tab: Option<usize>,
+    /// Next step of the stale-revision recovery, if one runs.
+    settings_retry: SettingsRetry,
+    /// The automatic retry ran, so a second rejection reports itself.
+    settings_retried: bool,
+    /// A `/btw` request is in flight: its reply registers the side page.
+    btw_pending: bool,
+    /// Session a session-qualified page read was issued against.
+    pub page_session: Option<String>,
+    /// Provider/model identity kept across model-list refreshes.
+    model_focus: Option<(String, String)>,
+    default_model_key: Option<String>,
+    /// Workspace-relative or `spore-session://` image labels that the server
+    /// validates for the next prompt.
+    attachments: Vec<String>,
+    /// What plain Enter does while a turn is active.
+    send_mode: SendMode,
+    /// Automatic queued main prompt: never routed to a detached page.
+    queued_submission: bool,
+    /// One-shot Alt+Enter queue override for the next submission. Never changes
+    /// the persistent `send_mode`.
+    queue_once: bool,
+    /// One-shot steering override from a trailing `/send-steer` directive.
+    steer_once: bool,
+    /// Monotonic steering identity for this client session.
+    steer_counter: u64,
+    /// A local directive asked to clear the composer instead of sending.
+    clear_composer: bool,
+    /// A local `/fs` directive replaces the composer with this text.
+    composer_replacement: Option<String>,
+    /// One-shot text inserted into the composer after a successful local
+    /// command, such as the marker for a newly attached image.
+    composer_insert: Option<String>,
+    /// Prompt retained while a server-backed trailing directive runs.
+    deferred_prompt: Option<String>,
+    /// Provider whose account windows the status line last requested.
+    quota_provider: Option<String>,
+    /// Account selection reported by the host when that request went out.
+    quota_account: Option<String>,
+    /// Next one-minute status-line quota refresh.
+    quota_refresh_at: Option<Instant>,
+    /// Background quota request, independent of interactive command replies.
+    quota_pending: Option<String>,
+    /// Click regions registered by the current draw. Interior mutability keeps
+    /// rendering borrows shared while the event loop remains the sole router.
+    login_hits: RefCell<Vec<LoginHit>>,
+    /// Row targets for the jobs/agents overlay.
+    ops_hits: RefCell<Vec<OpsHit>>,
+}
+#[derive(Default)]
+pub enum Mode {
+    #[default]
+    Chat,
+    Picker(Picker),
+    Login {
+        provider: String,
+        url: Option<String>,
+        automatic: bool,
+        user_code: Option<String>,
+        expires_in: Option<u64>,
+    },
+    ModelInput {
+        provider: String,
+    },
+    Waiting(String),
+}
+#[derive(Clone)]
+pub struct Picker {
+    pub title: String,
+    pub items: Vec<Choice>,
+    pub selected: usize,
+    pub kind: PickerKind,
+    pub filter: String,
+    pub searching: bool,
+    pub rail: Rail,
+    pub focus: RailFocus,
+    /// All-account dashboard rows. Present only for `PickerKind::Usage`.
+    pub usage: Option<UsagePanel>,
+}
+impl Picker {
+    /// Provider rows are derived from the full model list, not the filtered
+    /// result, so counts stay stable while a provider or search is active.
+    pub fn rail_rows(&self) -> Vec<ProviderRow> {
+        if self.kind != PickerKind::Models {
+            return Vec::new();
+        }
+        let current_provider = self
+            .items
+            .iter()
+            .find(|choice| choice.model.as_ref().is_some_and(|model| model.current))
+            .and_then(|choice| choice.model.as_ref())
+            .map(|model| model.provider.as_str());
+        let mut providers: Vec<(String, usize, bool)> = Vec::new();
+        for choice in &self.items {
+            let Some(model) = &choice.model else {
+                continue;
+            };
+            match providers
+                .iter_mut()
+                .find(|(provider, _, _)| provider == &model.provider)
+            {
+                Some((_, count, _)) => *count += 1,
+                None => providers.push((model.provider.clone(), 1, model.configured)),
+            }
+        }
+        let mut rows = vec![ProviderRow {
+            provider: None,
+            label: "All".into(),
+            count: self.items.len(),
+            current: false,
+            section: None,
+            active: false,
+        }];
+        // Subscription routes first, then API-billed routes. `opencode-go`
+        // offers both and is listed under Subscription.
+        let subscription = |provider: &str| {
+            spore_protocol::providers::PROVIDERS
+                .iter()
+                .any(|entry| entry.name == provider && entry.login.is_subscription())
+        };
+        let (subscribed, api): (Vec<_>, Vec<_>) = providers
+            .into_iter()
+            .partition(|(provider, _, _)| subscription(provider));
+        for (section, group) in [("Subscription", subscribed), ("API", api)] {
+            rows.extend(
+                group
+                    .into_iter()
+                    .map(|(provider, count, active)| ProviderRow {
+                        current: current_provider == Some(provider.as_str()),
+                        label: provider.clone(),
+                        provider: Some(provider),
+                        count,
+                        section: Some(section),
+                        active,
+                    }),
+            );
+        }
+        rows
+    }
+
+    /// True while a concrete provider row (not `All`) filters the list.
+    pub fn rail_filtered(&self) -> bool {
+        self.active_provider().is_some()
+    }
+
+    pub fn active_provider(&self) -> Option<String> {
+        if self.kind != PickerKind::Models {
+            return None;
+        }
+        self.rail_rows()
+            .get(self.rail.selected)
+            .and_then(|row| row.provider.clone())
+    }
+
+    /// Model search always spans every provider and bypasses the rail.
+    pub fn is_searching_all(&self) -> bool {
+        self.kind == PickerKind::Models && (self.searching || !self.filter.is_empty())
+    }
+
+    pub fn search_all(&mut self) {
+        if self.kind == PickerKind::Models {
+            let focus = self.selected_model();
+            self.searching = true;
+            self.filter.clear();
+            self.selected = 0;
+            self.restore_model_focus(focus);
+        }
+    }
+
+    pub fn visible(&self) -> Vec<usize> {
+        if self.kind == PickerKind::Usage {
+            return (0..self.usage.as_ref().map_or(0, |panel| panel.rows.len())).collect();
+        }
+        if self.kind == PickerKind::Models {
+            if self.is_searching_all() {
+                let query = self.filter.to_lowercase();
+                return self
+                    .items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, choice)| match &choice.model {
+                        Some(model) => {
+                            model.provider.to_lowercase().contains(&query)
+                                || model.model_id.to_lowercase().contains(&query)
+                                || choice.label.to_lowercase().contains(&query)
+                        }
+                        None => choice.label.to_lowercase().contains(&query),
+                    })
+                    .map(|(index, _)| index)
+                    .collect();
+            }
+            return self.visible_for_rail();
+        }
+        let filter = self.filter.to_lowercase();
+        self.items
+            .iter()
+            .enumerate()
+            .filter(|(_, choice)| choice.label.to_lowercase().contains(&filter))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// Models allowed by the selected rail row. Search is intentionally ignored.
+    pub fn visible_for_rail(&self) -> Vec<usize> {
+        if self.kind != PickerKind::Models {
+            return self.visible();
+        }
+        let provider = self.active_provider();
+        self.items
+            .iter()
+            .enumerate()
+            .filter(|(_, choice)| match (&provider, &choice.model) {
+                (None, _) => true,
+                (Some(provider), Some(model)) => &model.provider == provider,
+                (Some(_), None) => false,
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    pub fn focus_rail(&mut self) {
+        if self.kind == PickerKind::Models && !self.is_searching_all() {
+            self.focus = RailFocus::Providers;
+        }
+    }
+
+    pub fn focus_models(&mut self) {
+        if self.kind == PickerKind::Models {
+            self.focus = RailFocus::Models;
+        }
+    }
+
+    pub fn rail_focused(&self) -> bool {
+        self.kind == PickerKind::Models
+            && self.focus == RailFocus::Providers
+            && !self.is_searching_all()
+    }
+
+    pub fn toggle_focus(&mut self) {
+        if self.is_searching_all() {
+            return;
+        }
+        match self.focus {
+            RailFocus::Providers => self.focus_models(),
+            RailFocus::Models => self.focus_rail(),
+        }
+    }
+
+    pub fn rail_up(&mut self) {
+        if !self.rail_focused() {
+            return;
+        }
+        let len = self.rail_rows().len();
+        if len > 0 {
+            let focus = self.selected_model();
+            self.rail.selected = if self.rail.selected == 0 {
+                len - 1
+            } else {
+                self.rail.selected - 1
+            };
+            self.selected = 0;
+            self.restore_model_focus(focus);
+        }
+    }
+
+    pub fn rail_down(&mut self) {
+        if !self.rail_focused() {
+            return;
+        }
+        let len = self.rail_rows().len();
+        if len > 0 {
+            let focus = self.selected_model();
+            self.rail.selected = (self.rail.selected + 1) % len;
+            self.selected = 0;
+            self.restore_model_focus(focus);
+        }
+    }
+
+    pub fn model_up(&mut self) {
+        let len = self.visible().len();
+        if len == 0 {
+            self.selected = 0;
+        } else {
+            self.selected = if self.selected == 0 {
+                len - 1
+            } else {
+                self.selected - 1
+            };
+        }
+    }
+
+    pub fn model_down(&mut self) {
+        let len = self.visible().len();
+        if len == 0 {
+            self.selected = 0;
+        } else {
+            self.selected = (self.selected + 1) % len;
+        }
+    }
+
+    pub fn selected_model(&self) -> Option<(String, String)> {
+        let index = *self.visible().get(self.selected)?;
+        let model = self.items.get(index)?.model.as_ref()?;
+        Some((model.provider.clone(), model.model_id.clone()))
+    }
+
+    pub fn restore_model_focus(&mut self, focus: Option<(String, String)>) {
+        if let Some((provider, model_id)) = focus
+            && let Some(position) = self.visible().iter().position(|index| {
+                self.items[*index]
+                    .model
+                    .as_ref()
+                    .is_some_and(|model| model.provider == provider && model.model_id == model_id)
+            })
+        {
+            self.selected = position;
+            return;
+        }
+        self.selected = self.selected.min(self.visible().len().saturating_sub(1));
+    }
+}
+#[derive(Clone)]
+pub struct Choice {
+    pub label: String,
+    pub model: Option<ModelMeta>,
+    action: ChoiceAction,
+}
+#[derive(Clone)]
+enum ChoiceAction {
+    Send(Command, Pending),
+    Provider(String),
+    AddModelInput(String),
+    LoginCategory(LoginCategory),
+    DefaultModel(String, Value),
+    Close,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendMode {
+    /// Hold follow-ups until the current turn finishes, then send them as new prompts.
+    Queue,
+    /// Send the text as a steering input to the active turn.
+    Steer,
+}
+
+impl Default for SendMode {
+    /// Plain Enter holds the text until the active turn finishes. Steering is
+    /// the explicit choice: Alt+Enter or `/send-steer`.
+    fn default() -> Self {
+        Self::Queue
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Pending {
+    State,
+    /// A prompt, side question, or request that the server answers as a turn.
+    Turn,
+    Exec,
+    Settings,
+    /// An explicit `/storage clean` pass; the result carries its report.
+    Storage,
+    ApiProxy,
+    Favorite {
+        prompt_id: u64,
+        favorite: bool,
+    },
+    Page {
+        latest: bool,
+        submission: u64,
+        /// True when the page belongs to the session a detached agent writes.
+        detached: bool,
+    },
+    NewSession,
+    Resume,
+    Model,
+    Thinking,
+    Sessions,
+    Models,
+    Challenge,
+    Login,
+    Accounts,
+    AccountSelect,
+    AccountLogout,
+    Usage,
+    AuthUsage,
+    /// Account usage fetched only to refresh the status-line quota windows.
+    QuotaRefresh,
+    Compact,
+    Goal {
+        set: bool,
+    },
+    Delegate,
+    Steer,
+    Mode,
+    ApprovalPolicy,
+    Branch,
+    Rewind,
+    Tree,
+    RewindPicker,
+    Jobs,
+    Agents,
+    AgentDetail,
+    JobOutput,
+}
+pub struct Action {
+    pub command: Command,
+    pub pending: Pending,
+}
+pub struct Confirmation {
+    pub prompt: String,
+    pub action: Action,
+}
+impl Interaction {
+    /// Current behavior for Enter while a turn is active.
+    pub fn send_mode(&self) -> SendMode {
+        self.send_mode
+    }
+    /// Pending images for the next prompt, for the composer preview.
+    pub fn pending_attachments(&self) -> &[String] {
+        &self.attachments
+    }
+    /// Consume a local `/clear` request. The caller clears the editor.
+    pub fn take_clear_composer(&mut self) -> bool {
+        std::mem::take(&mut self.clear_composer)
+    }
+    /// Consume a local `/fs` replacement for the composer.
+    pub fn take_composer_replacement(&mut self) -> Option<String> {
+        self.composer_replacement.take()
+    }
+    /// Consume one-shot text for the composer, such as an `/attach` marker.
+    pub fn take_composer_insert(&mut self) -> Option<String> {
+        self.composer_insert.take()
+    }
+    /// Consume a prompt that waited for a server-backed trailing directive.
+    pub fn take_deferred_prompt(&mut self) -> Option<String> {
+        self.deferred_prompt.take()
+    }
+    pub fn can_send_queued(&self) -> bool {
+        matches!(self.mode, Mode::Chat) && self.pending.is_none() && self.confirmation.is_none()
+    }
+    pub fn is_chat(&self) -> bool {
+        matches!(self.mode, Mode::Chat)
+            && self.pending.is_none()
+            && self.settings.is_none()
+            && self.confirmation.is_none()
+            && self.ops_panel.is_none()
+            && self.agent_view.is_none()
+    }
+    /// True when an open menu owns pasted text: a picker search, a settings
+    /// field, or a settings search. Ctrl+V must then fill the menu, not the
+    /// composer that the overlay covers.
+    pub fn menu_accepts_paste(&self) -> bool {
+        if matches!(&self.mode, Mode::Picker(p) if p.kind != PickerKind::Usage) {
+            return true;
+        }
+        matches!(self.mode, Mode::Chat) && self.settings.is_some()
+    }
+    pub fn masked(&self) -> bool {
+        matches!(self.mode, Mode::Login { .. })
+    }
+    /// True when pasted text belongs in the editor: plain chat, the hidden input
+    /// of a pending sign-in, or a manual model entry. Those modes have no menu
+    /// field, so the editor is their only text sink.
+    pub fn accepts_composer_paste(&self) -> bool {
+        self.is_chat() || matches!(self.mode, Mode::Login { .. } | Mode::ModelInput { .. })
+    }
+    pub fn login_url(&self) -> Option<&str> {
+        match &self.mode {
+            Mode::Login { url, .. } => url.as_deref(),
+            _ => None,
+        }
+    }
+    /// The value the clickable copy action should place on the clipboard.
+    /// Device codes take precedence; redirect logins copy their URL.
+    pub fn login_copy_text(&self) -> Option<&str> {
+        match &self.mode {
+            Mode::Login {
+                user_code: Some(code),
+                ..
+            } => Some(code),
+            Mode::Login { url: Some(url), .. } => Some(url),
+            _ => None,
+        }
+    }
+    /// Resolve one click action to the exact text it operates on.
+    pub fn login_action_value(&self, action: LoginAction) -> Option<&str> {
+        match action {
+            LoginAction::Open => self.login_url(),
+            LoginAction::CopyCode => self.login_copy_text(),
+        }
+    }
+    /// Mouse capture is required by every modal pointer target. Motion events
+    /// are ignored, so this does not enable continuous redraw.
+    pub fn captures_mouse(&self) -> bool {
+        self.settings.is_some()
+            || self.ops_panel.is_some()
+            || self.agent_view.is_some()
+            || matches!(self.mode, Mode::Picker(_) | Mode::Login { .. })
+    }
+    pub fn clear_login_hits(&self) {
+        self.login_hits.borrow_mut().clear();
+    }
+    pub fn add_login_hits(&self, hits: impl IntoIterator<Item = LoginHit>) {
+        self.login_hits.borrow_mut().extend(hits);
+    }
+    pub fn login_hits(&self) -> Vec<LoginHit> {
+        self.login_hits.borrow().clone()
+    }
+    /// Map a terminal cell to a registered login action. Rectangles are
+    /// half-open, matching ratatui's `Rect` contract.
+    pub fn login_action_at(&self, column: u16, row: u16) -> Option<LoginAction> {
+        self.login_hits.borrow().iter().rev().find_map(|hit| {
+            (column >= hit.rect.x
+                && column < hit.rect.right()
+                && row >= hit.rect.y
+                && row < hit.rect.bottom())
+            .then_some(hit.action)
+        })
+    }
+    pub fn clear_ops_hits(&self) {
+        self.ops_hits.borrow_mut().clear();
+    }
+    pub fn add_ops_hits(&self, hits: impl IntoIterator<Item = OpsHit>) {
+        self.ops_hits.borrow_mut().extend(hits);
+    }
+    pub fn ops_hits(&self) -> Vec<OpsHit> {
+        self.ops_hits.borrow().clone()
+    }
+    pub fn ops_row_at(&self, column: u16, row: u16) -> Option<usize> {
+        self.ops_hits.borrow().iter().rev().find_map(|hit| {
+            (column >= hit.rect.x
+                && column < hit.rect.right()
+                && row >= hit.rect.y
+                && row < hit.rect.bottom())
+            .then_some(hit.index)
+        })
+    }
+    /// Clicking a job selects its row. Clicking an agent selects the row and
+    /// returns the detail request.
+    pub fn ops_click(&mut self, column: u16, row: u16) -> Option<Action> {
+        let index = self.ops_row_at(column, row)?;
+        {
+            let panel = self.ops_panel.as_mut()?;
+            if index >= panel.visible_len() {
+                return None;
+            }
+            panel.selected = index;
+            panel.sync_scroll();
+        }
+        self.open_selected_agent()
+    }
+    pub fn ops_scroll(&mut self, delta: isize) {
+        if let Some(panel) = &mut self.ops_panel {
+            panel.selected = panel
+                .selected
+                .saturating_add_signed(delta)
+                .min(panel.visible_len().saturating_sub(1));
+            panel.sync_scroll();
+        } else if let Some(view) = &mut self.agent_view {
+            let base = if view.follow {
+                view.bottom.get()
+            } else {
+                view.scroll
+            };
+            let scroll = i32::from(base).saturating_add(delta as i32);
+            view.scroll = scroll.clamp(0, i32::from(u16::MAX)) as u16;
+            if view.job {
+                // Scrolling away from the end stops following; reaching it
+                // again resumes while the job still runs.
+                view.follow = view.summary.status == "running" && view.scroll >= view.bottom.get();
+            }
+        }
+    }
+    pub fn close_ops(&mut self) {
+        self.ops_panel = None;
+        self.ops_hits.borrow_mut().clear();
+    }
+    pub fn close_agent_view(&mut self) {
+        let view = self.agent_view.take();
+        // A job's output returns to the jobs list.
+        if let Some(panel) = view.and_then(|view| view.back) {
+            self.ops_panel = Some(panel);
+        }
+    }
+    pub fn ops_switch_tab(&mut self, forward: bool) {
+        if let Some(panel) = &mut self.ops_panel {
+            panel.tab = match (panel.tab, forward) {
+                (OpsTab::Current, true) | (OpsTab::All, false) => OpsTab::All,
+                _ => OpsTab::Current,
+            };
+            panel.selected = 0;
+            panel.scroll = 0;
+        }
+    }
+    pub fn ops_move(&mut self, delta: isize) {
+        let Some(panel) = &mut self.ops_panel else {
+            return;
+        };
+        let len = panel.visible_len();
+        if len == 0 {
+            panel.selected = 0;
+            panel.scroll = 0;
+            return;
+        }
+        panel.selected = if delta == 1 {
+            (panel.selected + 1).min(len - 1)
+        } else if delta == -1 {
+            panel.selected.saturating_sub(1)
+        } else {
+            panel.selected.saturating_add_signed(delta).min(len - 1)
+        };
+        panel.sync_scroll();
+    }
+    pub fn ops_home(&mut self) {
+        if let Some(panel) = &mut self.ops_panel {
+            panel.selected = 0;
+            panel.scroll = 0;
+        }
+    }
+    pub fn ops_end(&mut self) {
+        if let Some(panel) = &mut self.ops_panel {
+            panel.selected = panel.visible_len().saturating_sub(1);
+            panel.sync_scroll();
+        }
+    }
+    pub fn open_selected_agent(&mut self) -> Option<Action> {
+        if self.pending.is_some() {
+            return None;
+        }
+        let panel = self.ops_panel.as_ref()?;
+        match panel.selected_row()? {
+            OpsRow::Agent(agent) => Some(Action {
+                command: Command::AgentDetail {
+                    session: agent.session_id.clone(),
+                    agent: agent.id.clone(),
+                },
+                pending: Pending::AgentDetail,
+            }),
+            OpsRow::Job(job) => Some(Action {
+                command: Command::JobOutput {
+                    session: job.session_id.clone(),
+                    id: job.id.clone(),
+                },
+                pending: Pending::JobOutput,
+            }),
+        }
+    }
+    /// Ctrl+O/Ctrl+X are meaningful only while a device/login URL is shown.
+    pub fn login_shortcut(&self, code: KeyCode, modifiers: KeyModifiers) -> Option<LoginShortcut> {
+        if !modifiers.contains(KeyModifiers::CONTROL) || self.login_url().is_none() {
+            return None;
+        }
+        match code {
+            KeyCode::Char('o') => Some(LoginShortcut::Open),
+            KeyCode::Char('x') => Some(LoginShortcut::Copy),
+            _ => None,
+        }
+    }
+    fn rebuild_ops(&mut self, kind: OpsKind, rows: Vec<OpsRow>, session: Option<String>) {
+        let previous = self.ops_panel.take();
+        let previous = previous.filter(|panel| panel.kind == kind);
+        let tab = previous.as_ref().map(|panel| panel.tab).unwrap_or_default();
+        let selected_key = previous
+            .as_ref()
+            .and_then(|panel| panel.selected_row().map(OpsRow::key));
+        let mut panel = OpsPanel::new(kind, rows, session);
+        panel.tab = tab;
+        if let Some(key) = selected_key
+            && let Some(index) = panel.visible().iter().position(|row| row.key() == key)
+        {
+            panel.selected = index;
+        }
+        panel.sync_scroll();
+        self.ops_panel = Some(panel);
+    }
+    /// Update an open jobs panel from a `JobCompleted` event. The selected row
+    /// stays selected when it still exists; unmatched jobs are ignored.
+    pub fn job_completed(&mut self, job: &JobSummary) {
+        let Some(panel) = self.ops_panel.as_mut() else {
+            return;
+        };
+        if panel.kind != OpsKind::Jobs {
+            return;
+        }
+        let selected_key = panel.selected_row().map(OpsRow::key);
+        let now = unix_now();
+        let mut found = false;
+        for row in &mut panel.rows {
+            let OpsRow::Job(entry) = row else {
+                continue;
+            };
+            if entry.session_id != job.session_id || entry.id != job.id {
+                continue;
+            }
+            entry.status = job.status;
+            entry.finished_at = if job.status == JobStatus::Running {
+                0
+            } else {
+                now.max(entry.started_at)
+            };
+            found = true;
+        }
+        if !found {
+            return;
+        }
+        sort_ops_rows(&mut panel.rows);
+        if let Some(key) = selected_key
+            && let Some(index) = panel.visible().iter().position(|row| row.key() == key)
+        {
+            panel.selected = index;
+        }
+        panel.sync_scroll();
+    }
+    /// Merge the current-session delegation snapshot into an open agents panel.
+    /// Rows from other sessions are retained for the All tab.
+    pub fn sync_agents(&mut self, agents: &[crate::AgentRow], session: Option<&str>) {
+        let Some(session) = session else {
+            return;
+        };
+        let Some(panel) = self.ops_panel.as_mut() else {
+            return;
+        };
+        if panel.kind != OpsKind::Agents {
+            return;
+        }
+        let selected_key = panel.selected_row().map(OpsRow::key);
+        let now = unix_now();
+        for agent in agents {
+            merge_agent_row(panel, session, agent, now);
+        }
+        sort_ops_rows(&mut panel.rows);
+        restore_selection(panel, selected_key);
+    }
+    /// Feed a server frame into an open operations panel after `ClientState`
+    /// has applied it.
+    pub fn observe_event(&mut self, value: &Value, state: &ClientState) {
+        if value["method"] != "event" {
+            return;
+        }
+        match value["params"]["event"].as_str() {
+            Some("job_completed") => {
+                if let Ok(job) =
+                    serde_json::from_value::<JobSummary>(value["params"]["data"]["job"].clone())
+                {
+                    self.job_completed(&job);
+                }
+            }
+            Some("state") => {
+                let session = state.snapshot["session"].as_str().map(str::to_owned);
+                self.sync_agents(&state.agents, session.as_deref());
+            }
+            _ => {}
+        }
+    }
+    pub fn cancel(&mut self) {
+        if let Some((id, Pending::Login)) = self.pending.take() {
+            self.ignored_login_reply = Some(id);
+        }
+        self.login_attempt = None;
+        let return_accounts = self.return_picker.take().filter(|picker| {
+            self.account_provider.is_some() && picker.kind == PickerKind::Accounts
+        });
+        self.confirmation = None;
+        self.clear_composer = false;
+        self.composer_replacement = None;
+        self.composer_insert = None;
+        self.deferred_prompt = None;
+        self.mode = return_accounts.map_or(Mode::Chat, Mode::Picker);
+    }
+    pub fn confirming(&self) -> bool {
+        self.confirmation.is_some()
+    }
+    /// Resolve the confirmation overlay. Declining keeps the source session.
+    pub fn confirm(&mut self, accept: bool) -> Option<Action> {
+        let confirmation = self.confirmation.take()?;
+        if accept {
+            Some(confirmation.action)
+        } else {
+            self.mode = Mode::Chat;
+            None
+        }
+    }
+    pub fn back(&mut self) -> bool {
+        if let Mode::Picker(p) = &mut self.mode
+            && p.searching
+        {
+            let focus = p.selected_model();
+            p.searching = false;
+            p.filter.clear();
+            p.selected = 0;
+            p.restore_model_focus(focus);
+            return true;
+        }
+        if (matches!(self.mode, Mode::ModelInput { .. })
+            || matches!(&self.mode, Mode::Picker(p) if matches!(p.kind, PickerKind::Providers | PickerKind::LoginProviders | PickerKind::AddModel)))
+            && let Some(picker) = self.return_picker.take()
+        {
+            self.mode = Mode::Picker(picker);
+            return true;
+        }
+        false
+    }
+    fn auth_state(&self, provider: &str) -> Option<String> {
+        let key = format!("auth.{provider}");
+        self.settings
+            .as_ref()?
+            .snapshot
+            .as_ref()?
+            .entries
+            .iter()
+            .find(|entry| entry.key == key)
+            .and_then(|entry| entry.value.as_str())
+            .map(str::to_owned)
+    }
+    /// The Models picker accepts `a` from either pane. Search must stay a
+    /// literal filter so typing `a` never opens the add flow.
+    pub fn can_add_model(&self) -> bool {
+        matches!(&self.mode, Mode::Picker(p) if p.kind == PickerKind::Models && !p.searching)
+    }
+    /// Mark the highlighted model as the fallback route, or clear the slot.
+    /// Model search text is never captured because the caller uses Ctrl+F.
+    pub fn set_fallback_selected(&mut self, clear: bool) -> Option<Action> {
+        let Mode::Picker(picker) = &self.mode else {
+            return None;
+        };
+        if picker.kind != PickerKind::Models || picker.searching {
+            return None;
+        }
+        if clear {
+            return Some(Action {
+                command: Command::SetFallback { route: None },
+                pending: Pending::State,
+            });
+        }
+        if picker.rail_focused() {
+            return None;
+        }
+        let index = *picker.visible().get(picker.selected)?;
+        let model = picker.items.get(index)?.model.as_ref()?;
+        Some(Action {
+            command: Command::SetFallback {
+                route: Some(format!("{}/{}", model.provider, model.model_id)),
+            },
+            pending: Pending::State,
+        })
+    }
+    pub fn add_model_form(&mut self) {
+        if !self.can_add_model() {
+            return;
+        }
+        let items = provider_choices(false, |provider| self.auth_state(provider));
+        let Mode::Picker(picker) = std::mem::take(&mut self.mode) else {
+            return;
+        };
+        self.model_focus = picker.selected_model();
+        self.return_picker = Some(picker);
+        self.mode = Mode::Picker(Picker {
+            title: "Add model · select Provider".into(),
+            selected: 0,
+            kind: PickerKind::Providers,
+            filter: String::new(),
+            searching: false,
+            rail: Rail::default(),
+            focus: RailFocus::Models,
+            usage: None,
+            items,
+        });
+    }
+    pub fn picker_text(&mut self, character: char) {
+        let Mode::Picker(p) = &mut self.mode else {
+            return;
+        };
+        if p.kind == PickerKind::Usage {
+            return;
+        }
+        if p.searching {
+            if p.filter.chars().count() < 128 && !character.is_control() {
+                let focus = p.selected_model();
+                p.filter.push(character);
+                p.selected = 0;
+                p.restore_model_focus(focus);
+            }
+        } else if character == '/' {
+            if p.kind == PickerKind::Models {
+                p.search_all();
+            } else {
+                p.searching = true;
+            }
+        } else if p.kind == PickerKind::Models && !character.is_control() {
+            let focus = p.selected_model();
+            p.searching = true;
+            p.filter.push(character);
+            p.selected = 0;
+            p.restore_model_focus(focus);
+        }
+    }
+    /// Insert pasted text into an open picker's search. Paste always searches,
+    /// because a menu without a text field would otherwise drop the text.
+    pub fn picker_paste(&mut self, text: &str) {
+        let Mode::Picker(p) = &mut self.mode else {
+            return;
+        };
+        if p.kind == PickerKind::Usage {
+            return;
+        }
+        let characters: Vec<char> = text.chars().filter(|c| !c.is_control()).collect();
+        if characters.is_empty() {
+            return;
+        }
+        if p.kind == PickerKind::Models && !p.is_searching_all() {
+            p.search_all();
+        }
+        p.searching = true;
+        let focus = p.selected_model();
+        for character in characters {
+            if p.filter.chars().count() >= 128 {
+                break;
+            }
+            p.filter.push(character);
+        }
+        p.selected = 0;
+        p.restore_model_focus(focus);
+    }
+    /// Route pasted text to the active menu input. Returns true when a menu owns
+    /// the text, so it never lands in a hidden composer behind an overlay.
+    pub fn paste_into_menu(&mut self, text: &str) -> bool {
+        if matches!(self.mode, Mode::Chat) {
+            let Some(window) = self.settings.as_mut() else {
+                return false;
+            };
+            if let Some((_, editor)) = &mut window.editing {
+                let mut room = 256usize.saturating_sub(editor.text().len());
+                for character in text.chars().filter(|c| !c.is_control()) {
+                    if room == 0 {
+                        break;
+                    }
+                    editor.insert(character);
+                    room -= 1;
+                }
+                return true;
+            }
+            window.paste_search(text);
+            return true;
+        }
+        if matches!(self.mode, Mode::Picker(_)) {
+            self.picker_paste(text);
+            return true;
+        }
+        false
+    }
+    pub fn picker_backspace(&mut self) {
+        if let Mode::Picker(p) = &mut self.mode
+            && p.kind != PickerKind::Usage
+            && p.searching
+        {
+            let focus = p.selected_model();
+            p.filter.pop();
+            p.selected = 0;
+            p.restore_model_focus(focus);
+        }
+    }
+    pub fn consume_login_notification(&mut self, message: &Value, state: &mut ClientState) -> bool {
+        if message["id"]
+            .as_str()
+            .is_some_and(|id| self.ignored_login_reply.as_deref() == Some(id))
+        {
+            self.ignored_login_reply = None;
+            return true;
+        }
+        if message["method"] != "login" {
+            return false;
+        }
+        let params = &message["params"];
+        if self.login_attempt.is_none()
+            || params["login_id"].as_str() != self.login_attempt.as_deref()
+        {
+            return true;
+        }
+        match params["status"].as_str() {
+            Some("completing") => {
+                if let Some((id, Pending::Login)) = self.pending.take() {
+                    self.ignored_login_reply = Some(id);
+                }
+                self.wait("Completing browser login…");
+            }
+            Some("success") => {
+                self.pending = None;
+                self.login_attempt = None;
+                self.mode = Mode::Chat;
+                state.command_note(params["message"].as_str().unwrap_or("Login finished."));
+            }
+            Some("failed") => {
+                self.pending = None;
+                self.login_attempt = None;
+                self.mode = Mode::Chat;
+                state.note(params["message"].as_str().unwrap_or("Login failed."));
+            }
+            Some("manual") => {
+                if let Mode::Login { automatic, .. } = &mut self.mode {
+                    *automatic = false;
+                }
+                state.note(
+                    params["message"]
+                        .as_str()
+                        .unwrap_or("Paste the redirect URL to complete login."),
+                );
+            }
+            _ => {}
+        }
+        true
+    }
+    pub fn favorite_action(&mut self, state: &mut ClientState) -> Result<Action, &'static str> {
+        if self.pending.is_some() || state.pages.favorite_pending {
+            return Err("Wait for the pending display request.");
+        }
+        if state.pages.detached || state.pages.session.is_some() {
+            return Err("Detached pages cannot be favorited; open a prompt page first.");
+        }
+        let session = state.snapshot["session"]
+            .as_str()
+            .ok_or("Session is not ready.")?
+            .to_owned();
+        let prompt_id = state
+            .pages
+            .prompt_id
+            .ok_or("No confirmed page is selected.")?;
+        let favorite = !state.pages.favorite;
+        state.pages.favorite_pending = true;
+        self.favorite_session = Some(session.clone());
+        state.command_note("Saving favorite... Waiting for durable confirmation.");
+        Ok(Action {
+            command: Command::SetFavorite(spore_protocol::FavoriteUpdate {
+                session,
+                prompt_id,
+                favorite,
+            }),
+            pending: Pending::Favorite {
+                prompt_id,
+                favorite,
+            },
+        })
+    }
+    pub fn history_request(&mut self, state: &ClientState) -> Option<Action> {
+        if !state.ready
+            || state.busy
+            || !self.is_chat()
+            || self.history_requested
+            || !state.pages.follow_latest
+            || state.snapshot["messages"]
+                .as_array()
+                .is_none_or(|a| a.is_empty())
+        {
+            return None;
+        }
+        self.history_requested = true;
+        self.page_session = None;
+        Some(Action {
+            command: Command::ReadInteraction {
+                index: None,
+                direction: 0,
+                offset: 0,
+                tail: true,
+                session: None,
+            },
+            pending: Pending::Page {
+                latest: true,
+                submission: state.submissions,
+                detached: false,
+            },
+        })
+    }
+    /// Follow a just-saved side answer onto its own page. The side agent writes a
+    /// separate session, so this read is session-qualified and never disturbs the
+    /// primary page.
+    pub fn detached_request(&mut self, state: &mut ClientState) -> Option<Action> {
+        if !state.ready || !self.is_chat() || self.pending.is_some() {
+            return None;
+        }
+        let (session, index) = state.pages.take_detached_read()?;
+        self.page_session = Some(session.clone());
+        Some(Action {
+            command: Command::ReadInteraction {
+                index: Some(index),
+                direction: 0,
+                offset: 0,
+                tail: true,
+                session: Some(session),
+            },
+            pending: Pending::Page {
+                latest: false,
+                submission: state.submissions,
+                detached: true,
+            },
+        })
+    }
+    pub fn refresh_settings(&mut self) -> Option<Action> {
+        if !matches!(self.mode, Mode::Chat) || self.pending.is_some() {
+            return None;
+        }
+        if let Some(window) = &mut self.settings {
+            if matches!(window.usage_effect(), crate::settings::Effect::Usage) {
+                return Some(Action {
+                    command: Command::Usage,
+                    pending: Pending::AuthUsage,
+                });
+            }
+            if window.requested {
+                return None;
+            }
+            window.requested = true;
+        } else if self.initial_settings_requested {
+            return None;
+        }
+        self.initial_settings_requested = true;
+        Some(Action {
+            command: Command::GetSettings,
+            pending: Pending::Settings,
+        })
+    }
+    /// Recover from a save that the server rejected because its revision moved.
+    /// The client refreshes the snapshot first, then sends the same drafts again.
+    pub fn settings_retry_request(&mut self) -> Option<Action> {
+        if self.pending.is_some() {
+            return None;
+        }
+        match self.settings_retry {
+            SettingsRetry::None => None,
+            SettingsRetry::Reload => {
+                self.settings_retry = SettingsRetry::Save;
+                Some(Action {
+                    command: Command::GetSettings,
+                    pending: Pending::Settings,
+                })
+            }
+            SettingsRetry::Save => {
+                self.settings_retry = SettingsRetry::None;
+                // A failed save keeps its drafts, so the retry sends the same
+                // changes with the revision of the fresh snapshot.
+                let window = self
+                    .settings
+                    .as_mut()
+                    .filter(|window| !window.drafts.is_empty())?;
+                window.resave().map(|update| Action {
+                    command: Command::ApplySettings(update),
+                    pending: Pending::Settings,
+                })
+            }
+        }
+    }
+    /// Fetch quota on route selection and every minute thereafter.
+    /// Failures retain the last values and retry at the next interval.
+    pub fn quota_refresh(&mut self, state: &ClientState) -> Option<Action> {
+        self.quota_refresh_at_time(state, Instant::now())
+    }
+
+    fn quota_refresh_at_time(&mut self, state: &ClientState, now: Instant) -> Option<Action> {
+        if !state.ready || self.quota_pending.is_some() {
+            return None;
+        }
+        let provider = state.snapshot["provider"].as_str().unwrap_or_default();
+        if provider.is_empty() {
+            return None;
+        }
+        let route_changed = self.quota_provider.as_deref() != Some(provider);
+        // Selection can yield to a sibling account without any route change, so
+        // the account the host reports must also force a fresh fetch.
+        let account_changed = self.quota_account.as_deref() != state.active_account();
+        let retry = self.quota_refresh_at.is_none_or(|at| now >= at);
+        if !route_changed && !account_changed && !retry {
+            return None;
+        }
+        self.quota_provider = Some(provider.to_owned());
+        self.quota_account = state.active_account().map(str::to_owned);
+        self.quota_refresh_at = Some(now + Duration::from_secs(60));
+        Some(Action {
+            command: Command::Usage,
+            pending: Pending::QuotaRefresh,
+        })
+    }
+    fn wait(&mut self, message: &str) {
+        self.mode = Mode::Waiting(message.into());
+        self.pending_window_at = Some(Instant::now() + Duration::from_secs(2));
+    }
+
+    pub fn job_refresh_deadline(&self) -> Option<Instant> {
+        self.job_refresh_at
+            .filter(|_| self.agent_view.as_ref().is_some_and(|view| view.job))
+    }
+
+    /// Re-read the open running job's output once its refresh time passes.
+    pub fn job_refresh(&mut self) -> Option<Action> {
+        if self.pending.is_some()
+            || self
+                .job_refresh_deadline()
+                .is_none_or(|at| Instant::now() < at)
+        {
+            return None;
+        }
+        self.job_refresh_at = None;
+        let view = self.agent_view.as_ref()?;
+        Some(Action {
+            command: Command::JobOutput {
+                session: view.summary.session_id.clone(),
+                id: view.summary.id.clone(),
+            },
+            pending: Pending::JobOutput,
+        })
+    }
+
+    pub fn pending_window_deadline(&self) -> Option<Instant> {
+        matches!(self.mode, Mode::Waiting(_))
+            .then_some(self.pending_window_at)
+            .flatten()
+    }
+
+    pub fn reveal_pending_window(&mut self, now: Instant) -> bool {
+        if self.pending_window_deadline().is_some_and(|at| now >= at) {
+            self.pending_window_at = None;
+            return true;
+        }
+        false
+    }
+
+    pub fn mode_panel_visible(&self) -> bool {
+        !matches!(self.mode, Mode::Chat) && self.pending_window_deadline().is_none()
+    }
+
+    pub fn track(&mut self, id: String, pending: Pending) {
+        if matches!(pending, Pending::QuotaRefresh) {
+            self.quota_pending = Some(id);
+            return;
+        }
+        if matches!(pending, Pending::Models)
+            && let Mode::Picker(picker) = &self.mode
+        {
+            self.model_focus = picker.selected_model();
+        }
+        if matches!(pending, Pending::Settings)
+            && let Some(window) = &mut self.settings
+        {
+            window.requested = true;
+        }
+        self.pending = Some((id, pending));
+        // Quick commands, turns, and steering replies arrive in milliseconds and
+        // must not replace the conversation with a one-frame modal.
+        if !matches!(
+            pending,
+            Pending::Turn
+                | Pending::Settings
+                | Pending::Page { .. }
+                | Pending::Favorite { .. }
+                | Pending::AccountLogout
+                | Pending::AgentDetail
+                | Pending::JobOutput
+                | Pending::Delegate
+                | Pending::Steer
+                | Pending::Mode
+                | Pending::ApprovalPolicy
+                | Pending::Goal { .. }
+        ) {
+            self.wait("Please wait…");
+        }
+    }
+    pub fn focus_models(&mut self) {
+        if let Mode::Picker(picker) = &mut self.mode {
+            picker.focus_models();
+        }
+    }
+    pub fn toggle_focus(&mut self) {
+        if let Mode::Picker(picker) = &mut self.mode {
+            picker.toggle_focus();
+        }
+    }
+    pub fn move_selection(&mut self, delta: isize) {
+        if let Mode::Picker(picker) = &mut self.mode {
+            if picker.kind == PickerKind::Usage {
+                let len = picker.visible().len();
+                if len == 0 {
+                    picker.selected = 0;
+                } else if delta == 1 {
+                    picker.selected = (picker.selected + 1).min(len - 1);
+                } else if delta == -1 {
+                    picker.selected = picker.selected.saturating_sub(1);
+                } else {
+                    picker.selected = picker.selected.saturating_add_signed(delta).min(len - 1);
+                }
+                return;
+            }
+            if picker.kind == PickerKind::Models && !picker.is_searching_all() {
+                if picker.focus == RailFocus::Providers {
+                    if delta == 1 {
+                        picker.rail_down();
+                    } else if delta == -1 {
+                        picker.rail_up();
+                    } else if delta < 0 {
+                        picker.rail.selected = 0;
+                        picker.selected = 0;
+                    } else if delta > 0 {
+                        picker.rail.selected = picker.rail_rows().len().saturating_sub(1);
+                        picker.selected = 0;
+                    }
+                    return;
+                }
+                if delta == 1 {
+                    picker.model_down();
+                    return;
+                }
+                if delta == -1 {
+                    picker.model_up();
+                    return;
+                }
+            }
+            let len = picker.visible().len();
+            if len == 0 {
+                picker.selected = 0;
+            } else if delta == 1 {
+                picker.selected = (picker.selected + 1) % len;
+            } else if delta == -1 {
+                picker.selected = if picker.selected == 0 {
+                    len - 1
+                } else {
+                    picker.selected - 1
+                };
+            } else {
+                picker.selected = picker.selected.saturating_add_signed(delta).min(len - 1);
+            }
+        }
+    }
+    /// Space on the usage dashboard expands or collapses the selected row's
+    /// local details. Other pickers never handle Space here.
+    pub fn toggle_usage_detail(&mut self) -> bool {
+        let Mode::Picker(picker) = &mut self.mode else {
+            return false;
+        };
+        if picker.kind != PickerKind::Usage {
+            return false;
+        }
+        let selected = picker.selected;
+        let Some(panel) = picker.usage.as_mut() else {
+            return false;
+        };
+        panel.toggle_expanded(selected);
+        true
+    }
+    fn selected_account(&self) -> Option<(String, String)> {
+        let Mode::Picker(picker) = &self.mode else {
+            return None;
+        };
+        if picker.kind != PickerKind::Accounts {
+            return None;
+        }
+        let index = *picker.visible().get(picker.selected)?;
+        let ChoiceAction::Send(
+            Command::SelectAccount {
+                provider,
+                account_id,
+            },
+            Pending::AccountSelect,
+        ) = &picker.items.get(index)?.action
+        else {
+            return None;
+        };
+        Some((provider.clone(), account_id.clone()))
+    }
+
+    /// Rebuild an open account manager, or populate it while its list request
+    /// is still pending. The account id stays internal and never reaches a row.
+    fn restore_account_picker(&mut self) {
+        if self.account_provider.is_some()
+            && self
+                .return_picker
+                .as_ref()
+                .is_some_and(|picker| picker.kind == PickerKind::Accounts)
+            && let Some(picker) = self.return_picker.take()
+        {
+            self.mode = Mode::Picker(picker);
+        }
+    }
+    fn account_picker(
+        &self,
+        accounts: &[AccountSummary],
+        focus: Option<&(String, String)>,
+    ) -> Picker {
+        if let Some(provider) = &self.account_provider {
+            login::provider_accounts_picker(accounts, provider, focus)
+        } else {
+            accounts_picker(accounts, focus)
+        }
+    }
+    pub fn can_add_account(&self) -> bool {
+        self.account_provider.is_some()
+            && matches!(&self.mode, Mode::Picker(picker) if picker.kind == PickerKind::Accounts)
+    }
+    pub fn add_account(&mut self) -> Option<Action> {
+        if !self.can_add_account() {
+            return None;
+        }
+        if let Mode::Picker(picker) = &mut self.mode {
+            picker.selected = picker.items.iter().position(|choice| {
+                matches!(choice.action, ChoiceAction::Send(Command::Login { .. }, _))
+            })?;
+        }
+        self.choose()
+    }
+    pub fn accounts_changed(&mut self, accounts: &[AccountSummary], state: &mut ClientState) {
+        if let Some(window) = self.settings.as_mut() {
+            window.accounts_stale();
+        }
+        let interested = matches!(&self.mode, Mode::Picker(picker) if picker.kind == PickerKind::Accounts)
+            || matches!(
+                &self.pending,
+                Some((_, Pending::Accounts | Pending::AccountLogout))
+            );
+        if !interested {
+            return;
+        }
+        if accounts.is_empty() && self.account_provider.is_none() {
+            self.mode = Mode::Chat;
+            state.note("No accounts available.");
+            return;
+        }
+        let focus = self
+            .account_focus
+            .clone()
+            .or_else(|| self.selected_account());
+        self.mode = Mode::Picker(self.account_picker(accounts, focus.as_ref()));
+    }
+
+    /// Log out the account under the cursor. A provider-scoped refresh follows;
+    /// the manager stays open and focus is restored by `accounts_changed`.
+    pub fn logout_selected(&mut self) -> Option<Action> {
+        let Mode::Picker(picker) = &self.mode else {
+            return None;
+        };
+        if picker.kind != PickerKind::Accounts {
+            return None;
+        }
+        let index = *picker.visible().get(picker.selected)?;
+        let choice = picker.items.get(index)?;
+        let ChoiceAction::Send(
+            Command::SelectAccount {
+                provider,
+                account_id,
+            },
+            Pending::AccountSelect,
+        ) = &choice.action
+        else {
+            return None;
+        };
+        self.account_focus = Some((provider.clone(), account_id.clone()));
+        Some(Action {
+            command: Command::LogoutAccount {
+                provider: provider.clone(),
+                account_id: account_id.clone(),
+            },
+            pending: Pending::AccountLogout,
+        })
+    }
+
+    fn choose_explicit_model(&mut self, provider: String, model: String) -> Option<Action> {
+        // Explicit routes skip the thinking step used by default slots.
+        let key = self.default_model_key.take().expect("model route");
+        if let Some(window) = self.settings.as_mut() {
+            window.drafts.insert(
+                key.clone(),
+                serde_json::json!(format!("{provider}/{model}")),
+            );
+            window.message = if key == "pinned_model" {
+                "Pinned model ready. Press a to save it, x for auto.".into()
+            } else {
+                "Provider model ready. Press a to save it, d for current.".into()
+            };
+        }
+        self.return_picker = None;
+        self.mode = Mode::Chat;
+        None
+    }
+
+    fn choose_default_thinking(
+        &mut self,
+        provider: String,
+        model: String,
+        picker: &Picker,
+        index: usize,
+    ) -> Option<Action> {
+        let key = self.default_model_key.take().expect("default slot");
+        let levels = picker.items[index]
+            .model
+            .as_ref()
+            .map(|model| model.reasoning_efforts.clone())
+            .unwrap_or_default();
+        let mut items = vec![Choice {
+            label: "default (provider default)".into(),
+            model: None,
+            action: ChoiceAction::DefaultModel(
+                key.clone(),
+                serde_json::json!({
+                    "provider":provider, "model":model, "thinking":null,
+                }),
+            ),
+        }];
+        items.extend(levels.into_iter().map(|level| Choice {
+            label: level.clone(),
+            model: None,
+            action: ChoiceAction::DefaultModel(
+                key.clone(),
+                serde_json::json!({
+                    "provider":provider, "model":model, "thinking":level,
+                }),
+            ),
+        }));
+        self.mode = Mode::Picker(Picker {
+            title: format!("{} thinking", spore_protocol::settings::title(&key)),
+            items,
+            selected: 0,
+            kind: PickerKind::DefaultThinking,
+            filter: String::new(),
+            searching: false,
+            rail: Rail::default(),
+            focus: RailFocus::Models,
+            usage: None,
+        });
+        None
+    }
+
+    fn choose_default_model(&mut self, key: String, value: Value) -> Option<Action> {
+        if let Some(window) = self.settings.as_mut() {
+            window.drafts.insert(key, value);
+            window.message = "Default model ready. Press a to save it.".into();
+        }
+        self.return_picker = None;
+        self.mode = Mode::Chat;
+        None
+    }
+
+    fn choose_send(
+        &mut self,
+        command: Command,
+        pending: Pending,
+        mut picker: Picker,
+        index: usize,
+    ) -> Option<Action> {
+        let keep_picker = picker.kind == PickerKind::Accounts
+            && self.account_provider.is_some()
+            && matches!(command, Command::Login { .. });
+        if keep_picker {
+            self.return_picker = Some(picker);
+        } else {
+            picker.items.remove(index);
+            self.return_picker = None;
+        }
+        Some(Action { command, pending })
+    }
+
+    fn choose_provider(&mut self, provider: String) -> Option<Action> {
+        let known = self
+            .return_picker
+            .as_ref()
+            .map(|models| add_model_choices(models, &provider))
+            .unwrap_or_default();
+        if known.is_empty() {
+            self.mode = Mode::ModelInput { provider };
+            return None;
+        }
+        let mut items = known;
+        items.push(custom_model_choice(&provider));
+        self.mode = Mode::Picker(Picker {
+            title: format!("Add model · {provider} · select Model"),
+            items,
+            selected: 0,
+            kind: PickerKind::AddModel,
+            filter: String::new(),
+            searching: false,
+            rail: Rail::default(),
+            focus: RailFocus::Models,
+            usage: None,
+        });
+        None
+    }
+
+    pub fn choose(&mut self) -> Option<Action> {
+        let Mode::Picker(picker) = &self.mode else {
+            return None;
+        };
+        if picker.rail_focused() {
+            return None;
+        }
+        let index = *picker.visible().get(picker.selected)?;
+        let action = picker.items.get(index)?.action.clone();
+        let Mode::Picker(mut picker) = std::mem::take(&mut self.mode) else {
+            return None;
+        };
+        match action {
+            ChoiceAction::Send(Command::SelectModel { provider, model }, _)
+                if matches!(
+                    self.default_model_key.as_deref(),
+                    Some("api_proxy.provider_model" | "pinned_model")
+                ) =>
+            {
+                self.choose_explicit_model(provider, model)
+            }
+            ChoiceAction::Send(Command::SelectModel { provider, model }, _)
+                if self.default_model_key.is_some() =>
+            {
+                self.choose_default_thinking(provider, model, &picker, index)
+            }
+            ChoiceAction::DefaultModel(key, value) => self.choose_default_model(key, value),
+            ChoiceAction::Send(command, pending) => {
+                self.choose_send(command, pending, picker, index)
+            }
+            ChoiceAction::Provider(provider) => {
+                picker.items.remove(index);
+                self.choose_provider(provider)
+            }
+            ChoiceAction::AddModelInput(provider) => {
+                self.mode = Mode::ModelInput { provider };
+                None
+            }
+            ChoiceAction::LoginCategory(category) => {
+                self.return_picker = Some(picker);
+                self.mode = Mode::Picker(Picker {
+                    title: category.title().into(),
+                    items: login_provider_choices(category),
+                    selected: 0,
+                    kind: PickerKind::LoginProviders,
+                    filter: String::new(),
+                    searching: false,
+                    rail: Rail::default(),
+                    focus: RailFocus::Models,
+                    usage: None,
+                });
+                None
+            }
+            ChoiceAction::Close => {
+                self.mode = Mode::Chat;
+                None
+            }
+        }
+    }
+    pub fn submit(
+        &mut self,
+        text: &str,
+        state: &mut ClientState,
+    ) -> Result<Option<Action>, String> {
+        // Modal input (login, model entry) and an in-flight command keep the
+        // original single-purpose submission path.
+        if self.pending.is_some() || !matches!(self.mode, Mode::Chat) {
+            return self.submit_core(text, state);
+        }
+        self.clear_composer = false;
+        self.composer_replacement = None;
+        self.composer_insert = None;
+        self.deferred_prompt = None;
+        // Only a literal first-character bang invokes the shell. Do not parse
+        // slash directives or skill mentions in the command's arguments.
+        if let Some(command) = text.strip_prefix('!') {
+            return self.submit_core(&format!("/exec {command}"), state);
+        }
+        // A known command written with an extra slash runs the command instead of
+        // escaping it, so `//clear` clears the composer.
+        let rewritten = collapsed_leading_command(text);
+        let text = rewritten.as_deref().unwrap_or(text);
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        // `//` means a literal prompt. Only the escape slash is removed; no
+        // trailing directive is parsed from the rest of the line.
+        if trimmed.starts_with("//") {
+            let literal = unescape_double_slash(text);
+            return self.send_prompt(&literal, state);
+        }
+        // `/btw` and `/request` are explicit commands: only the first token is
+        // recognized, and everything after it stays literal argument text,
+        // including other slash tokens and newlines.
+        if starts_with_detached_command(text) {
+            return self.submit_core(text, state);
+        }
+        // A leading solo command cannot take a detached command as an argument.
+        // `/question /btw` stays literal because the first token is no command.
+        let first = trimmed.split_whitespace().next().unwrap_or_default();
+        if let Some(spec) = command_spec(first)
+            && requires_solo_prompt(spec.kind)
+            && let Some(trailing) = trimmed
+                .split_whitespace()
+                .skip(1)
+                .find(|word| matches!(*word, "/btw" | "/request"))
+        {
+            return Err(format!(
+                "{trailing} must be sent alone; the prompt was retained."
+            ));
+        }
+        // A closing `/btw` turns the message into a detached side question, so
+        // `what changed /btw` means the same as `/btw what changed`.
+        if let Some(question) = trailing_btw_question(trimmed) {
+            return self.submit_core(&question, state);
+        }
+        if let Some((command, draft)) = inline_command(text) {
+            let action = self.submit_core(command, state)?;
+            if !self.clear_composer && self.composer_replacement.is_none() {
+                self.composer_replacement = Some(draft);
+            }
+            return Ok(action);
+        }
+        let parsed = parse_trailing_commands(text);
+        if parsed.directives.is_empty() {
+            if has_skill_token(trimmed) {
+                return self.send_prompt(text, state);
+            }
+            // Unknown slash input is ordinary prompt text, matching pig/OpenCode:
+            // only known commands execute. `//` was handled as an escape above.
+            let first = trimmed.split_whitespace().next().unwrap_or_default();
+            if trimmed.starts_with('/') && command_spec(first).is_none() {
+                return self.send_prompt(text, state);
+            }
+            return self.submit_core(text, state);
+        }
+        let mut prompt = parsed.prompt;
+        if !prompt.is_empty() {
+            for directive in &parsed.directives {
+                let Some(spec) = directive.split_whitespace().next().and_then(command_spec) else {
+                    continue;
+                };
+                if requires_solo_prompt(spec.kind) {
+                    return Err(format!(
+                        "{} must be sent alone; the prompt was retained.",
+                        spec.name
+                    ));
+                }
+            }
+        }
+        let mut clear = false;
+        let mut replacement = None;
+        let mut action = None;
+        for directive in parsed.directives {
+            let words: Vec<_> = directive.split_whitespace().collect();
+            let Some(spec) = words.first().and_then(|word| command_spec(word)) else {
+                continue;
+            };
+            match spec.kind {
+                CommandKind::Clear => {
+                    if words.len() != 1 {
+                        return Err(format!("Usage: {}", spec.usage));
+                    }
+                    clear = true;
+                    replacement = None;
+                    prompt.clear();
+                }
+                CommandKind::Fs => {
+                    let path = directive.strip_prefix(spec.name).unwrap_or_default().trim();
+                    if path.is_empty() {
+                        state.command_note(format!("Usage: {}", spec.usage));
+                        replacement = None;
+                    } else {
+                        let quoted = quote_path(path);
+                        if prompt.trim().is_empty() {
+                            replacement = Some(quoted);
+                        } else {
+                            prompt.push('\n');
+                            prompt.push_str(&quoted);
+                        }
+                    }
+                }
+                CommandKind::Adhd => {
+                    self.ensure_command_allowed(spec, state)?;
+                    if let Some(result) = self.submit_core(&directive, state)? {
+                        action = Some(result);
+                    }
+                }
+                CommandKind::Help
+                | CommandKind::Hotkeys
+                | CommandKind::Session
+                | CommandKind::Attach => {
+                    let _ = self.submit_core(&directive, state)?;
+                }
+                CommandKind::SendQueue | CommandKind::SendSteer => {
+                    if directive.split_whitespace().nth(1).is_some() || prompt.trim().is_empty() {
+                        let _ = self.submit_core(&directive, state)?;
+                    } else {
+                        self.queue_once = spec.kind == CommandKind::SendQueue;
+                        self.steer_once = spec.kind == CommandKind::SendSteer;
+                    }
+                }
+                CommandKind::New
+                | CommandKind::Resume
+                | CommandKind::Model
+                | CommandKind::Thinking
+                | CommandKind::Login
+                | CommandKind::Settings
+                | CommandKind::Storage
+                | CommandKind::ApiProxy
+                | CommandKind::Usage
+                | CommandKind::Compact
+                | CommandKind::Delegate
+                | CommandKind::Mode
+                | CommandKind::ApprovalPolicy
+                | CommandKind::Accounts
+                | CommandKind::Jobs
+                | CommandKind::Agents
+                | CommandKind::Branch
+                | CommandKind::Rewind
+                | CommandKind::Tree
+                | CommandKind::Btw
+                | CommandKind::Request
+                | CommandKind::Exec
+                | CommandKind::Goal => {
+                    // A remainder was rejected above. A bare interactive
+                    // directive is a normal command and opens its menu.
+                    if prompt.is_empty() {
+                        if !matches!(
+                            spec.kind,
+                            CommandKind::Btw | CommandKind::Request | CommandKind::Exec
+                        ) {
+                            self.ensure_command_allowed(spec, state)?;
+                        }
+                        if let Some(result) = self.submit_core(&directive, state)? {
+                            return Ok(Some(result));
+                        }
+                    }
+                }
+            }
+        }
+        if clear {
+            self.clear_composer = true;
+            return Ok(None);
+        }
+        if let Some(action) = action {
+            if !prompt.trim().is_empty() {
+                self.deferred_prompt = Some(prompt);
+            }
+            return Ok(Some(action));
+        }
+        if let Some(replacement) = replacement {
+            self.composer_replacement = Some(replacement);
+            return Ok(None);
+        }
+        if prompt.trim().is_empty() {
+            return Ok(None);
+        }
+        self.send_prompt(&prompt, state)
+    }
+    /// Submit an automatic queued main follow-up. It keeps the one-shot queue
+    /// override and stays on the main session even when the reader is on a
+    /// detached page. When idle this behaves exactly like [`Self::submit`].
+    pub fn submit_queued(
+        &mut self,
+        text: &str,
+        state: &mut ClientState,
+    ) -> Result<Option<Action>, String> {
+        self.queue_once = true;
+        self.queued_submission = true;
+        let result = self.submit(text, state);
+        self.queued_submission = false;
+        self.queue_once = false;
+        result
+    }
+
+    /// Submit with a one-shot steering override: while a turn is active the text
+    /// steers it regardless of the persistent send mode. When idle this behaves
+    /// exactly like [`Self::submit`]. The persistent mode is never changed, and
+    /// the override is cleared even when submission fails or stays local.
+    pub fn submit_steer(
+        &mut self,
+        text: &str,
+        state: &mut ClientState,
+    ) -> Result<Option<Action>, String> {
+        self.steer_once = true;
+        let result = self.submit(text, state);
+        self.steer_once = false;
+        result
+    }
+    fn ensure_command_allowed(
+        &self,
+        spec: &CommandSpec,
+        state: &ClientState,
+    ) -> Result<(), String> {
+        if !state.busy {
+            return Ok(());
+        }
+        if command_allowed_while_busy(spec.kind) {
+            return Ok(());
+        }
+        Err("Cancel or finish the active turn before using a command.".into())
+    }
+    fn send_prompt(
+        &mut self,
+        text: &str,
+        state: &mut ClientState,
+    ) -> Result<Option<Action>, String> {
+        // A normal prompt typed while a detached page is on screen continues
+        // that side context instead of starting a main-session turn. Automatic
+        // queued main follow-ups bypass this routing.
+        if !self.queued_submission
+            && let Some(session) = state.pages.viewing_detached_session()
+        {
+            return self.send_detached_prompt(text, state, session);
+        }
+        let queued_once = std::mem::take(&mut self.queue_once);
+        let steer_once = std::mem::take(&mut self.steer_once);
+        if !state.busy {
+            return Ok(Some(Action {
+                command: Command::Prompt {
+                    text: text.into(),
+                    attachments: std::mem::take(&mut self.attachments),
+                },
+                pending: Pending::Turn,
+            }));
+        }
+        let send_mode = if queued_once {
+            SendMode::Queue
+        } else if steer_once {
+            SendMode::Steer
+        } else {
+            self.send_mode
+        };
+        match send_mode {
+            SendMode::Queue => Self::queue_follow_up(text, state),
+            SendMode::Steer => self.steer(text, state),
+        }
+    }
+
+    fn queue_follow_up(text: &str, state: &mut ClientState) -> Result<Option<Action>, String> {
+        if state.queued.len() >= 8 {
+            return Err("Follow-up queue is full; input was retained.".into());
+        }
+        state.queued.push_back(text.into());
+        state.command_note("Queued for after the current turn.");
+        Ok(None)
+    }
+
+    fn steer(&mut self, text: &str, state: &mut ClientState) -> Result<Option<Action>, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(None);
+        }
+        if text.len() > 8192 {
+            return Err("Steering messages are limited to 8192 bytes; use /send-queue.".into());
+        }
+        let session = state.snapshot["session"]
+            .as_str()
+            .filter(|session| !session.is_empty())
+            .ok_or("Session is not ready for steering.")?
+            .to_owned();
+        let turn_id = state
+            .active_turn
+            .clone()
+            .ok_or("Wait for the active turn to start, then press Enter to steer.")?;
+        self.steer_counter = self.steer_counter.wrapping_add(1);
+        let id = format!("steer-{:x}", self.steer_counter);
+        // Show the text now: the engine applies it at the next model
+        // request, which can be many seconds away.
+        state.steering_sent(&id, text);
+        Ok(Some(Action {
+            command: Command::Steer(spore_protocol::SteeringInput {
+                session,
+                turn_id,
+                id,
+                text: text.into(),
+            }),
+            pending: Pending::Steer,
+        }))
+    }
+    /// Continue the detached context whose page is on screen. The side answer
+    /// is written in that same session and followed once its page is saved.
+    fn send_detached_prompt(
+        &mut self,
+        text: &str,
+        state: &mut ClientState,
+        session: String,
+    ) -> Result<Option<Action>, String> {
+        if state.detached_turn.is_some() {
+            return Err("Wait for the detached answer to finish.".into());
+        }
+        if !self.attachments.is_empty() {
+            return Err(
+                "Detached pages do not carry attachments; clear them or open a prompt page first."
+                    .into(),
+            );
+        }
+        self.btw_pending = true;
+        Ok(Some(Action {
+            command: Command::Btw {
+                text: text.into(),
+                session: Some(session),
+            },
+            pending: Pending::Turn,
+        }))
+    }
+    fn submit_core(
+        &mut self,
+        text: &str,
+        state: &mut ClientState,
+    ) -> Result<Option<Action>, String> {
+        if self.pending.is_some() {
+            return Err("Wait for the command to finish, or press Esc.".into());
+        }
+        if let Mode::ModelInput { provider } = &self.mode {
+            let model = text.trim();
+            if model.is_empty()
+                || model.len() > 256
+                || model.chars().any(|c| c.is_whitespace() || c.is_control())
+            {
+                return Err("Enter a model identifier without spaces (at most 256 bytes).".into());
+            }
+            return Ok(Some(Action {
+                command: Command::AddModel {
+                    provider: provider.clone(),
+                    model: model.into(),
+                },
+                pending: Pending::Models,
+            }));
+        }
+        if let Mode::Login {
+            user_code: Some(_), ..
+        } = &self.mode
+        {
+            return Err(
+                "This device login finishes automatically; wait for approval or press Esc.".into(),
+            );
+        }
+        if self.masked() {
+            if text.trim().is_empty() || text.len() > 16384 {
+                return Err("Enter the requested login input (at most 16 KiB).".into());
+            }
+            return Ok(Some(Action {
+                command: Command::LoginComplete {
+                    input: SensitiveInput::new(text.into()),
+                },
+                pending: Pending::Login,
+            }));
+        }
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        if !trimmed.starts_with('/') {
+            return self.send_prompt(text, state);
+        }
+        let words: Vec<_> = trimmed.split_whitespace().collect();
+        let Some(spec) = words.first().and_then(|word| command_spec(word)) else {
+            return Err(help(CommandContext::Chat));
+        };
+        if !matches!(
+            spec.kind,
+            CommandKind::Btw | CommandKind::Request | CommandKind::Exec
+        ) {
+            self.ensure_command_allowed(spec, state)?;
+        }
+        if matches!(spec.kind, CommandKind::Model | CommandKind::Login) {
+            let window = self
+                .settings
+                .get_or_insert_with(crate::settings::Window::default);
+            // The API Proxy tab picks its route through the same picker, so it
+            // keeps the tab it was opened on.
+            let proxy_route = window
+                .entries()
+                .get(window.selected)
+                .is_some_and(|entry| entry.key == "api_proxy.provider_model");
+            if !proxy_route {
+                window.group = crate::settings::TAB_MODEL;
+            }
+        }
+        let (command, pending) = match spec.kind {
+            CommandKind::Exec => {
+                if !state.supports("exec") {
+                    return Err("This server does not support /exec.".into());
+                }
+                let command = trimmed.strip_prefix(spec.name).unwrap_or_default().trim();
+                if command.is_empty() || command.len() > 16_384 || command.contains('\0') {
+                    return Err(
+                        "Enter a command after /exec or ! (at most 16 KiB, without NUL).".into(),
+                    );
+                }
+                (
+                    Command::Exec {
+                        command: command.into(),
+                    },
+                    Pending::Exec,
+                )
+            }
+            CommandKind::Btw => {
+                // A side question is accepted during a turn: the server starts it
+                // as soon as the active turn finishes, because one application
+                // owns the context and cannot answer two turns at once.
+                let text = trimmed.strip_prefix(spec.name).unwrap_or_default().trim();
+                if text.is_empty() {
+                    return Err("Enter a message after /btw.".into());
+                }
+                // Capture the main page this side question was asked from, so
+                // its detached answer stays interleaved there as pages grow.
+                state.pages.begin_detached();
+                self.btw_pending = true;
+                (
+                    Command::Btw {
+                        text: text.into(),
+                        session: None,
+                    },
+                    Pending::Turn,
+                )
+            }
+            CommandKind::Request => {
+                let text = trimmed.strip_prefix(spec.name).unwrap_or_default().trim();
+                if state.busy {
+                    return Err("Cancel or finish the active turn before using /request.".into());
+                }
+                if text.is_empty() {
+                    return Err("Enter a message after /request.".into());
+                }
+                (Command::Request { text: text.into() }, Pending::Turn)
+            }
+            CommandKind::New => {
+                if words.len() != 1 {
+                    return Err(format!("Usage: {}", spec.usage));
+                }
+                (Command::NewSession, Pending::NewSession)
+            }
+            CommandKind::Resume => match words.as_slice() {
+                [_] => (Command::ListSessions, Pending::Sessions),
+                [_, session] => (
+                    Command::Resume {
+                        session: (*session).into(),
+                    },
+                    Pending::Resume,
+                ),
+                _ => return Err(format!("Usage: {}", spec.usage)),
+            },
+            CommandKind::Thinking => {
+                let effort = match words.as_slice() {
+                    [_] => {
+                        let levels = state.snapshot["reasoning_efforts"]
+                            .as_array()
+                            .filter(|levels| !levels.is_empty())
+                            .ok_or("This model has no selectable thinking levels.")?;
+                        let current = &state.snapshot["reasoning_effort"];
+                        let next = levels
+                            .iter()
+                            .position(|level| level == current)
+                            .map_or(0, |index| (index + 1) % levels.len());
+                        Some(
+                            levels[next]
+                                .as_str()
+                                .ok_or("Invalid thinking levels.")?
+                                .to_owned(),
+                        )
+                    }
+                    [_, "default"] => None,
+                    [_, level] => Some(if *level == "off" { "none" } else { level }.to_string()),
+                    _ => return Err("Usage: /thinking [level|default]".into()),
+                };
+                (Command::SetThinking { effort }, Pending::Thinking)
+            }
+            CommandKind::Model => match words.as_slice() {
+                [_] => {
+                    self.default_model_key = self.settings.as_ref().and_then(|window| {
+                        window
+                            .entries()
+                            .get(window.selected)
+                            .filter(|entry| {
+                                spore_protocol::settings::DEFAULT_MODEL_KEYS
+                                    .contains(&entry.key.as_str())
+                                    || matches!(
+                                        entry.key.as_str(),
+                                        "api_proxy.provider_model" | "pinned_model"
+                                    )
+                            })
+                            .map(|entry| entry.key.clone())
+                    });
+                    (Command::ListModels, Pending::Models)
+                }
+                [_, provider, model] => (
+                    Command::SelectModel {
+                        provider: (*provider).into(),
+                        model: (*model).into(),
+                    },
+                    Pending::Model,
+                ),
+                _ => return Err(format!("Usage: {}", spec.usage)),
+            },
+            CommandKind::Login => match words.as_slice() {
+                [_] => {
+                    self.mode = Mode::Picker(Picker {
+                        title: "Log in".into(),
+                        selected: 0,
+                        kind: PickerKind::LoginCategory,
+                        filter: String::new(),
+                        searching: false,
+                        rail: Rail::default(),
+                        focus: RailFocus::Models,
+                        usage: None,
+                        items: login_category_choices(),
+                    });
+                    return Ok(None);
+                }
+                [_, provider] if spore_protocol::providers::is_known(provider) => (
+                    Command::Login {
+                        provider: (*provider).into(),
+                    },
+                    Pending::Challenge,
+                ),
+                _ => return Err(format!("Usage: {}", spec.usage)),
+            },
+            CommandKind::ApiProxy => {
+                // `configure` belongs to the window, not to the listener, so it
+                // never reaches the protocol parser.
+                if words.len() == 2 && words[1] == "configure" {
+                    self.settings = Some(crate::settings::Window::default());
+                    self.settings_section = None;
+                    self.settings_section_name = None;
+                    self.settings_tab = Some(crate::settings::api_proxy_tab());
+                    (Command::GetSettings, Pending::Settings)
+                } else {
+                    let action =
+                        spore_protocol::api_proxy::parse(&words[1..]).map_err(str::to_string)?;
+                    (Command::ApiProxy(action), Pending::ApiProxy)
+                }
+            }
+            CommandKind::Settings => {
+                if words.len() != 1 {
+                    return Err(format!("Usage: {}", spec.usage));
+                }
+                self.settings = Some(crate::settings::Window::default());
+                self.settings_section = None;
+                self.settings_section_name = None;
+                self.settings_tab = None;
+                (Command::GetSettings, Pending::Settings)
+            }
+            CommandKind::Storage => match words.as_slice() {
+                ["/storage"] => {
+                    self.settings = Some(crate::settings::Window::default());
+                    self.settings_section = None;
+                    self.settings_section_name = Some(crate::settings::STORAGE_SECTION);
+                    self.settings_tab = Some(crate::settings::storage_tab());
+                    (Command::GetSettings, Pending::Settings)
+                }
+                ["/storage", "clean"] => (Command::CleanStorage, Pending::Storage),
+                _ => return Err(format!("Usage: {}", spec.usage)),
+            },
+            CommandKind::Jobs => {
+                if words.len() != 1 {
+                    return Err(format!("Usage: {}", spec.usage));
+                }
+                (Command::ListJobs { session: None }, Pending::Jobs)
+            }
+            CommandKind::Agents => {
+                if words.len() != 1 {
+                    return Err(format!("Usage: {}", spec.usage));
+                }
+                (Command::ListAgents { session: None }, Pending::Agents)
+            }
+            CommandKind::Clear => {
+                if words.len() != 1 {
+                    return Err(format!("Usage: {}", spec.usage));
+                }
+                self.clear_composer = true;
+                return Ok(None);
+            }
+            CommandKind::Fs => {
+                let path = trimmed.strip_prefix(spec.name).unwrap_or_default().trim();
+                if path.is_empty() {
+                    state.command_note(format!("Usage: {}", spec.usage));
+                } else {
+                    self.composer_replacement = Some(quote_path(path));
+                }
+                return Ok(None);
+            }
+            CommandKind::Attach => {
+                let path = trimmed.strip_prefix(spec.name).unwrap_or_default().trim();
+                if path.is_empty() {
+                    let cleared = std::mem::take(&mut self.attachments).len();
+                    state.command_note(format!("Cleared {cleared} pending attachment(s)."));
+                    return Ok(None);
+                }
+                if path.len() > 512 || path.contains(['\0', '\n']) {
+                    return Err("Attachment path is invalid.".into());
+                }
+                if self.attachments.len() >= MAX_ATTACHMENTS {
+                    return Err(format!(
+                        "At most {MAX_ATTACHMENTS} attachments are allowed for one message."
+                    ));
+                }
+                if self.attachments.iter().any(|pending| pending == path) {
+                    state.command_note("Attachment is already pending.");
+                    return Ok(None);
+                }
+                self.attachments.push(path.into());
+                self.composer_insert = Some(format!("[Image {}] ", self.attachments.len()));
+                state.command_note(format!(
+                    "Attachment pending: {path} ({} of {MAX_ATTACHMENTS}).",
+                    self.attachments.len()
+                ));
+                return Ok(None);
+            }
+            CommandKind::Help => {
+                if words.len() != 1 {
+                    return Err(format!("Usage: {}", spec.usage));
+                }
+                state.command_note(help(CommandContext::Chat));
+                return Ok(None);
+            }
+            CommandKind::Hotkeys => {
+                if words.len() != 1 {
+                    return Err(format!("Usage: {}", spec.usage));
+                }
+                state.command_note(hotkeys());
+                return Ok(None);
+            }
+            CommandKind::Mode => match words.as_slice() {
+                [_] => {
+                    let mode = state.snapshot["mode"]
+                        .as_str()
+                        .map(str::to_ascii_uppercase)
+                        .unwrap_or_else(|| "unknown".into());
+                    state.command_note(format!("Tool mode: {mode}"));
+                    return Ok(None);
+                }
+                [_, "ask"] => (Command::SetMode { mode: "ask".into() }, Pending::Mode),
+                [_, "act"] => (Command::SetMode { mode: "act".into() }, Pending::Mode),
+                _ => return Err(format!("Usage: {}", spec.usage)),
+            },
+            CommandKind::ApprovalPolicy => match words.as_slice() {
+                [_] | [_, "status"] => (
+                    Command::SetApprovalPolicy { mode: None },
+                    Pending::ApprovalPolicy,
+                ),
+                [_, mode @ ("off" | "lax" | "strict")] => (
+                    Command::SetApprovalPolicy {
+                        mode: Some((*mode).into()),
+                    },
+                    Pending::ApprovalPolicy,
+                ),
+                _ => return Err(format!("Usage: {}", spec.usage)),
+            },
+            CommandKind::Session => {
+                if words.len() != 1 {
+                    return Err(format!("Usage: {}", spec.usage));
+                }
+                let summary = session_summary(state);
+                state.command_note(summary);
+                return Ok(None);
+            }
+            CommandKind::Usage => {
+                if words.len() != 1 {
+                    return Err(format!("Usage: {}", spec.usage));
+                }
+                self.settings = Some(crate::settings::Window::default());
+                self.settings_section = Some(1);
+                (Command::GetSettings, Pending::Settings)
+            }
+            CommandKind::Compact => {
+                if words.len() != 1 {
+                    return Err(format!("Usage: {}", spec.usage));
+                }
+                (Command::Compact, Pending::Compact)
+            }
+            CommandKind::Goal => match words.as_slice() {
+                [_] | [_, "status"] => (Command::GoalStatus, Pending::Goal { set: false }),
+                [_, "clear"] => (Command::GoalClear, Pending::Goal { set: false }),
+                [_, "resume"] => (Command::GoalResume, Pending::Goal { set: false }),
+                [_, "pause"] => (Command::GoalPause, Pending::Goal { set: false }),
+                [_, "set", objective @ ..] if !objective.is_empty() => (
+                    Command::GoalSet {
+                        objective: objective.join(" "),
+                    },
+                    Pending::Goal { set: true },
+                ),
+                _ => return Err(format!("Usage: {}", spec.usage)),
+            },
+            CommandKind::Delegate => match words.as_slice() {
+                [_] => (Command::SetDelegation { enabled: None }, Pending::Delegate),
+                [_, "on"] => (
+                    Command::SetDelegation {
+                        enabled: Some(true),
+                    },
+                    Pending::Delegate,
+                ),
+                [_, "off"] => (
+                    Command::SetDelegation {
+                        enabled: Some(false),
+                    },
+                    Pending::Delegate,
+                ),
+                [_, "status"] => {
+                    let enabled = state.snapshot["delegation"]["enabled"]
+                        .as_bool()
+                        .unwrap_or(false);
+                    state.command_note(if enabled {
+                        "Sub-agents: ON"
+                    } else {
+                        "Sub-agents: OFF"
+                    });
+                    return Ok(None);
+                }
+                _ => return Err(format!("Usage: {}", spec.usage)),
+            },
+            CommandKind::Adhd => match words.as_slice() {
+                [_] => {
+                    let enabled = state.snapshot["adhd"].as_bool().unwrap_or(false);
+                    (Command::SetAdhd { enabled: !enabled }, Pending::State)
+                }
+                [_, "on"] => (Command::SetAdhd { enabled: true }, Pending::State),
+                [_, "off"] => (Command::SetAdhd { enabled: false }, Pending::State),
+                [_, "status"] => {
+                    state.command_note(if state.snapshot["adhd"].as_bool().unwrap_or(false) {
+                        "ADHD ON"
+                    } else {
+                        "ADHD OFF"
+                    });
+                    return Ok(None);
+                }
+                _ => return Err(format!("Usage: {}", spec.usage)),
+            },
+            CommandKind::SendQueue | CommandKind::SendSteer => {
+                match words.as_slice() {
+                    [_] => {
+                        return Err(format!(
+                            "Add {} after a message, or use {} always to change the send mode.",
+                            spec.name, spec.name
+                        ));
+                    }
+                    [_, "always"] => {}
+                    _ => return Err(format!("Usage: {}", spec.usage)),
+                }
+                self.send_mode = if spec.kind == CommandKind::SendQueue {
+                    state.command_note("Send mode: queue.");
+                    SendMode::Queue
+                } else {
+                    state.command_note("Send mode: steer (Enter steers the active turn).");
+                    SendMode::Steer
+                };
+                return Ok(None);
+            }
+            CommandKind::Accounts => {
+                let provider = match words.as_slice() {
+                    [_] => None,
+                    [_, provider] if spore_protocol::providers::is_known(provider) => {
+                        Some((*provider).to_owned())
+                    }
+                    _ => return Err(format!("Usage: {}", spec.usage)),
+                };
+                if provider.is_none() {
+                    self.settings = Some(crate::settings::Window::default());
+                    self.settings_section = Some(0);
+                    return Ok(Some(Action {
+                        command: Command::GetSettings,
+                        pending: Pending::Settings,
+                    }));
+                }
+                self.account_provider = provider.clone();
+                (Command::ListAccounts { provider }, Pending::Accounts)
+            }
+            CommandKind::Branch => {
+                if state.pages.detached {
+                    state.note("Detached pages cannot be branched; open a prompt page first.");
+                    return Ok(None);
+                }
+                let Some(session) = session_id(state) else {
+                    state.note("Session is not ready; no branch was created.");
+                    return Ok(None);
+                };
+                let Some(page) = current_page(state) else {
+                    state.note("No confirmed page is selected; no branch was created.");
+                    return Ok(None);
+                };
+                let name = trimmed.strip_prefix(spec.name).unwrap_or_default().trim();
+                if !name.is_empty() && !valid_branch_label(name) {
+                    return Err(
+                        "Branch name must be 1-80 printable characters without / or \\.".into(),
+                    );
+                }
+                (
+                    Command::BranchSession {
+                        session,
+                        page,
+                        name: (!name.is_empty()).then(|| name.to_owned()),
+                    },
+                    Pending::Branch,
+                )
+            }
+            CommandKind::Rewind => {
+                let Some(session) = session_id(state) else {
+                    state.note("Session is not ready; no rewind was started.");
+                    return Ok(None);
+                };
+                let page = trimmed.strip_prefix(spec.name).unwrap_or_default().trim();
+                if page.is_empty() {
+                    (Command::SessionTree { session }, Pending::RewindPicker)
+                } else {
+                    let page = page
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|page| *page > 0)
+                        .ok_or_else(|| format!("Usage: {}", spec.usage))?;
+                    (Command::RewindSession { session, page }, Pending::Rewind)
+                }
+            }
+            CommandKind::Tree => {
+                if words.len() != 1 {
+                    return Err(format!("Usage: {}", spec.usage));
+                }
+                let Some(session) = session_id(state) else {
+                    state.note("Session is not ready; no tree was loaded.");
+                    return Ok(None);
+                };
+                (Command::SessionTree { session }, Pending::Tree)
+            }
+        };
+        let action = Action { command, pending };
+        let needs_confirmation = matches!(spec.kind, CommandKind::Branch | CommandKind::Rewind)
+            && (state.busy || !state.queued.is_empty() || !self.attachments.is_empty());
+        if needs_confirmation {
+            let mut prompt = String::new();
+            if state.busy {
+                prompt.push_str(
+                    "A turn is active. The server will refuse to branch until it finishes. ",
+                );
+            }
+            if !state.queued.is_empty() {
+                prompt.push_str(&format!(
+                    "{} queued follow-up(s) will move to the new branch. ",
+                    state.queued.len()
+                ));
+            }
+            if !self.attachments.is_empty() {
+                prompt.push_str(&format!(
+                    "{} pending attachment(s) will be kept. ",
+                    self.attachments.len()
+                ));
+            }
+            prompt.push_str("Continue?");
+            self.confirmation = Some(Confirmation { prompt, action });
+            return Ok(None);
+        }
+        Ok(Some(action))
+    }
+    /// Ignore stale replies after a menu has been dismissed.
+    pub fn receive(&mut self, message: &Value, state: &mut ClientState) {
+        if self.quota_pending.is_some() && message["id"].as_str() == self.quota_pending.as_deref() {
+            self.quota_pending = None;
+            // Failed or malformed background replies leave the cache untouched.
+            if message.get("error").is_none()
+                && let Ok(accounts) = serde_json::from_value::<Vec<UsageAccount>>(
+                    message["result"]["accounts"].clone(),
+                )
+            {
+                state.remember_quota(&accounts);
+            }
+            return;
+        }
+        if message["id"].as_str() != self.pending.as_ref().map(|p| p.0.as_str()) {
+            return;
+        }
+        let Some((_, pending)) = self.pending.take() else {
+            return;
+        };
+        self.mode = Mode::Chat;
+        if matches!(pending, Pending::Model | Pending::AccountSelect)
+            && message["result"]["deferred"] == true
+        {
+            state.command_note(
+                "Selection queued for the next interaction. The current turn is unchanged.",
+            );
+            self.return_picker = None;
+            if matches!(pending, Pending::AccountSelect) && self.account_provider.is_some() {
+                self.mode =
+                    Mode::Picker(self.account_picker(&state.accounts, self.account_focus.as_ref()));
+            }
+            return;
+        }
+        if let Pending::Favorite {
+            prompt_id,
+            favorite,
+        } = pending
+        {
+            state.pages.favorite_pending = false;
+            let expected = self.favorite_session.take();
+            if let Some(error) = message.get("error") {
+                state.note(error["message"].as_str().unwrap_or("Favorite save failed"));
+                return;
+            }
+            let value = &message["result"];
+            if expected.as_deref() != value["session_id"].as_str()
+                || value["session_id"] != state.snapshot["session"]
+            {
+                return;
+            }
+            match serde_json::from_value::<spore_protocol::Page>(value["page"].clone()) {
+                Ok(page) if page.prompt_id == prompt_id && page.favorite == favorite => {
+                    if state.pages.prompt_id == Some(prompt_id) {
+                        state.pages.favorite = favorite;
+                    }
+                    if state.snapshot["page"]["prompt_id"] == prompt_id {
+                        state.snapshot["page"]["favorite"] = serde_json::json!(favorite);
+                    }
+                    state.command_note(if favorite {
+                        "Favorite saved."
+                    } else {
+                        "Favorite removed."
+                    });
+                }
+                _ => state.command_note("Invalid favorite confirmation; saved state is unknown."),
+            }
+            return;
+        }
+        if let Pending::Page {
+            latest, submission, ..
+        } = pending
+        {
+            let session = self.page_session.take();
+            if submission != state.submissions {
+                // The page was requested before a later submission. That turn
+                // owns the transcript now and its live entries are newer than
+                // this page, so applying it would freeze the view until yet
+                // another page load.
+                state.pages.top_pending = false;
+                return;
+            }
+            if message.get("error").is_some() {
+                state.pages.top_pending = false;
+                state.note(
+                    message["error"]["message"]
+                        .as_str()
+                        .unwrap_or("History request failed"),
+                );
+            } else {
+                if let Err(error) = state.pages.load_from(&message["result"], latest, session) {
+                    state.note(error);
+                    return;
+                }
+                // Shell output from the live transcript joins the page it was
+                // run on once that page is read back.
+                state.attach_live_execs();
+                if let Some(notice) = message["result"]["notice"].as_str() {
+                    state.note(notice);
+                }
+            }
+            return;
+        }
+        if matches!(pending, Pending::Settings) {
+            if message.get("error").is_none()
+                && serde_json::from_value::<spore_protocol::settings::Snapshot>(
+                    message["result"].clone(),
+                )
+                .is_ok()
+            {
+                state.preferences.read(&message["result"]);
+            }
+            if let Some(window) = &mut self.settings {
+                let applied = window.saving;
+                window.saving = false;
+                if let Some(error) = message.get("error") {
+                    let reason = error["message"]
+                        .as_str()
+                        .unwrap_or("Settings request failed");
+                    // The server rejects a save whose revision moved. Refresh the
+                    // snapshot and save again instead of asking for a restart.
+                    if applied
+                        && !self.settings_retried
+                        && reason.contains("reload before applying")
+                    {
+                        self.settings_retried = true;
+                        self.settings_retry = SettingsRetry::Reload;
+                        window.message =
+                            "Settings changed on the server. Reloading and saving again.".into();
+                    } else {
+                        window.message = reason.into();
+                    }
+                } else {
+                    match serde_json::from_value(message["result"].clone()) {
+                        Ok(snapshot) => {
+                            let drafts = if applied {
+                                None
+                            } else {
+                                Some(std::mem::take(&mut window.drafts))
+                            };
+                            window.load(snapshot);
+                            if let Some(drafts) = drafts {
+                                window.drafts = drafts;
+                            }
+                            if let Some(tab) = self.settings_tab.take() {
+                                window.open_group(tab);
+                            }
+                            if let Some(section) = self.settings_section.take() {
+                                window.open_auth(section);
+                            }
+                            if let Some(section) = self.settings_section_name.take() {
+                                window.select_section(section);
+                            }
+                            if applied {
+                                self.settings_retried = false;
+                                window.message="Saved. Startup defaults apply when the server restarts; interface changes apply now.".into();
+                            }
+                        }
+                        Err(_) => window.message = "Invalid settings snapshot".into(),
+                    }
+                }
+            }
+            return;
+        }
+        if matches!(pending, Pending::AuthUsage) {
+            if let Some(window) = self.settings.as_mut() {
+                // A failed response must not restart the automatic request on
+                // every event-loop iteration. Success clears this in set_usage.
+                // The user can retry with r, or invalidate changed accounts.
+                window.usage_requested = true;
+                if let Some(error) = message.get("error") {
+                    window.message = sanitize(
+                        error["message"]
+                            .as_str()
+                            .unwrap_or("Could not load account quotas"),
+                    );
+                } else if let Some(accounts) = message["result"].get("accounts") {
+                    match serde_json::from_value::<Vec<spore_protocol::UsageAccount>>(
+                        accounts.clone(),
+                    ) {
+                        Ok(accounts) => {
+                            // Keep the active windows so the status line can show
+                            // them next to the route that spends them.
+                            state.remember_quota(&accounts);
+                            window.set_usage(accounts);
+                            window.message.clear();
+                        }
+                        Err(_) => window.message = "Account quota response is invalid".into(),
+                    }
+                } else {
+                    window.message = "Account quota response is invalid".into();
+                }
+            }
+            return;
+        }
+        if matches!(pending, Pending::Usage) {
+            if let Some(error) = message.get("error") {
+                state.note(error["message"].as_str().unwrap_or("Usage request failed"));
+                return;
+            }
+            let accounts = match serde_json::from_value::<Vec<UsageAccount>>(
+                message["result"]["accounts"].clone(),
+            ) {
+                Ok(accounts) => accounts,
+                Err(_) => {
+                    state.note("Invalid usage response.");
+                    return;
+                }
+            };
+            state.remember_quota(&accounts);
+            self.mode = Mode::Picker(Picker {
+                title: "Usage".into(),
+                items: Vec::new(),
+                selected: 0,
+                kind: PickerKind::Usage,
+                filter: String::new(),
+                searching: false,
+                rail: Rail::default(),
+                focus: RailFocus::Models,
+                usage: Some(UsagePanel::from_accounts(&accounts)),
+            });
+            return;
+        }
+        if matches!(pending, Pending::Compact) {
+            if let Some(error) = message.get("error") {
+                state.note(
+                    error["message"]
+                        .as_str()
+                        .unwrap_or("Compaction request failed"),
+                );
+                return;
+            }
+            let result = &message["result"];
+            if result["accepted"] == true {
+                state.command_note("Compaction started.");
+            } else if result["compacted"] == true {
+                state.command_note(format!(
+                    "Context compacted through page {}.",
+                    result["through"].as_u64().unwrap_or(0)
+                ));
+            } else {
+                state.command_note("Nothing to compact: no older interaction.");
+            }
+            return;
+        }
+        if matches!(
+            pending,
+            Pending::Accounts | Pending::AccountSelect | Pending::AccountLogout
+        ) {
+            let parsed = message["result"]["accounts"].as_array().and_then(|_| {
+                serde_json::from_value::<Vec<AccountSummary>>(message["result"]["accounts"].clone())
+                    .ok()
+            });
+            let accounts = match pending {
+                Pending::AccountLogout | Pending::AccountSelect => (!state.accounts.is_empty())
+                    .then(|| state.accounts.clone())
+                    .or(parsed),
+                _ => {
+                    parsed.or_else(|| (!state.accounts.is_empty()).then(|| state.accounts.clone()))
+                }
+            }
+            .unwrap_or_default();
+            if let Some(error) = message.get("error") {
+                state.note(
+                    error["message"]
+                        .as_str()
+                        .unwrap_or("Account request failed"),
+                );
+                if accounts.is_empty() && self.account_provider.is_none() {
+                    self.mode = Mode::Chat;
+                } else {
+                    self.mode =
+                        Mode::Picker(self.account_picker(&accounts, self.account_focus.as_ref()));
+                }
+                return;
+            }
+            if matches!(pending, Pending::AccountSelect) {
+                let provider = message["result"]["selected"]["provider"]
+                    .as_str()
+                    .unwrap_or_default();
+                let account_id = message["result"]["selected"]["account_id"].as_str();
+                let label = accounts
+                    .iter()
+                    .find(|account| {
+                        account.provider == provider
+                            && account_id.is_some_and(|id| account.account_id == id)
+                    })
+                    .map(account_label);
+                state.command_note(match label {
+                    Some(label) => format!("Active account switched: {provider} · {label}"),
+                    None => format!("Active account switched: {provider}"),
+                });
+                self.account_focus = None;
+                self.mode = if self.account_provider.is_some() {
+                    Mode::Picker(self.account_picker(&accounts, None))
+                } else {
+                    Mode::Chat
+                };
+                return;
+            }
+            if matches!(pending, Pending::AccountLogout)
+                && let Some((provider, account_id)) = self.account_focus.as_ref()
+            {
+                let label = accounts
+                    .iter()
+                    .find(|account| {
+                        account.provider == *provider && account.account_id == *account_id
+                    })
+                    .map(account_label);
+                state.command_note(match label {
+                    Some(label) => format!("Logged out: {provider} · {label}"),
+                    None => format!("Logged out: {provider}"),
+                });
+            }
+            if accounts.is_empty() && self.account_provider.is_none() {
+                self.mode = Mode::Chat;
+                state.note("No accounts available.");
+                return;
+            }
+            self.mode = Mode::Picker(self.account_picker(&accounts, self.account_focus.as_ref()));
+            return;
+        }
+        if matches!(pending, Pending::Delegate) {
+            if let Some(error) = message.get("error") {
+                state.note(
+                    error["message"]
+                        .as_str()
+                        .unwrap_or("Delegation change failed"),
+                );
+                return;
+            }
+            let enabled = message["result"]["enabled"].as_bool().unwrap_or(false);
+            state.snapshot["delegation"]["enabled"] = serde_json::json!(enabled);
+            state.command_note(if enabled {
+                "Sub-agents: ON"
+            } else {
+                "Sub-agents: OFF"
+            });
+            return;
+        }
+        if matches!(pending, Pending::Steer) {
+            if let Some(error) = message.get("error") {
+                state.note(
+                    error["message"]
+                        .as_str()
+                        .unwrap_or("Steering request failed"),
+                );
+                return;
+            }
+            let applied = message["result"]["applied"].as_bool().unwrap_or(false);
+            let queued = message["result"]["queued"].as_bool().unwrap_or(false);
+            state.command_note(if applied {
+                "Steering applied."
+            } else if queued {
+                "Steering queued for the current turn."
+            } else {
+                "Steering request accepted."
+            });
+            return;
+        }
+        if matches!(pending, Pending::ApprovalPolicy) {
+            if let Some(error) = message.get("error") {
+                state.note(
+                    error["message"]
+                        .as_str()
+                        .unwrap_or("Approval policy change failed"),
+                );
+                return;
+            }
+            let policy = message["result"]["approval_policy"]
+                .as_str()
+                .unwrap_or("lax");
+            state.snapshot["approval_policy"] = serde_json::json!(policy);
+            state.command_note(format!("Approval policy: {policy}."));
+            return;
+        }
+        if matches!(pending, Pending::Thinking) {
+            if let Some(error) = message.get("error") {
+                state.note(
+                    error["message"]
+                        .as_str()
+                        .unwrap_or("Thinking level change failed"),
+                );
+            } else {
+                state.snapshot["reasoning_effort"] = message["result"]["reasoning_effort"].clone();
+                let level = state.snapshot["reasoning_effort"]
+                    .as_str()
+                    .unwrap_or("default");
+                state.command_note(format!("Thinking level: {level}."));
+            }
+            return;
+        }
+        if matches!(pending, Pending::Mode) {
+            if let Some(error) = message.get("error") {
+                state.note(
+                    error["message"]
+                        .as_str()
+                        .unwrap_or("Tool mode change failed"),
+                );
+                return;
+            }
+            let mode = message["result"]["mode"]
+                .as_str()
+                .unwrap_or("ask")
+                .to_ascii_uppercase();
+            state.snapshot["mode"] = serde_json::json!(mode.to_ascii_lowercase());
+            state.command_note(format!("Tool mode: {mode}."));
+            return;
+        }
+        if matches!(pending, Pending::Tree | Pending::RewindPicker) {
+            if let Some(error) = message.get("error") {
+                state.note(
+                    error["message"]
+                        .as_str()
+                        .unwrap_or("Session tree request failed"),
+                );
+                return;
+            }
+            let view = tree_picker(
+                &message["result"],
+                if matches!(pending, Pending::RewindPicker) {
+                    TreeRows::Pages
+                } else {
+                    TreeRows::Both
+                },
+            );
+            if view.items.is_empty() {
+                state.note("No session pages are available.");
+                return;
+            }
+            self.mode = Mode::Picker(view);
+            return;
+        }
+        if matches!(pending, Pending::Jobs | Pending::Agents) {
+            if let Some(error) = message.get("error") {
+                state.note(
+                    error["message"]
+                        .as_str()
+                        .unwrap_or("Operations request failed"),
+                );
+                return;
+            }
+            let kind = if matches!(pending, Pending::Jobs) {
+                OpsKind::Jobs
+            } else {
+                OpsKind::Agents
+            };
+            let Some(rows) = parse_ops_rows(&message["result"], kind) else {
+                state.note(format!("Invalid {} response.", kind.title().to_lowercase()));
+                return;
+            };
+            let session = session_id(state);
+            self.rebuild_ops(kind, rows, session);
+            return;
+        }
+        if matches!(pending, Pending::JobOutput) {
+            if let Some(error) = message.get("error") {
+                state.note(
+                    error["message"]
+                        .as_str()
+                        .unwrap_or("Job output request failed"),
+                );
+                return;
+            }
+            let value = &message["result"];
+            // A refresh of the open view keeps its jobs panel and scroll.
+            let refreshed = self.agent_view.take().filter(|view| view.job);
+            let (panel, row) = match refreshed {
+                Some(view) => (
+                    view.back,
+                    Some((view.summary, view.scroll, view.follow, view.bottom)),
+                ),
+                None => (self.ops_panel.take(), None),
+            };
+            let selected = match (&row, &panel) {
+                (Some((summary, ..)), _) => Some(JobEntry {
+                    session_id: summary.session_id.clone(),
+                    id: summary.id.clone(),
+                    status: JobStatus::Running,
+                    command: summary.task.clone(),
+                    started_at: summary.started_at,
+                    finished_at: summary.finished_at,
+                }),
+                (None, Some(panel)) => panel.selected_row().and_then(|row| match row {
+                    OpsRow::Job(job) => Some(job.clone()),
+                    OpsRow::Agent(_) => None,
+                }),
+                (None, None) => None,
+            };
+            let Some(mut job) = selected else {
+                self.ops_panel = panel;
+                return;
+            };
+            // The server's summary is newer than the list row.
+            if let Ok(fresh) = serde_json::from_value::<JobStatus>(value["job"]["status"].clone()) {
+                job.status = fresh;
+            }
+            if let Some(finished) = value["job"]["finished_at"].as_u64() {
+                job.finished_at = finished;
+            }
+            let (scroll, follow, bottom) = row
+                .map(|(_, scroll, follow, bottom)| (scroll, follow, bottom))
+                .unwrap_or((0, true, std::cell::Cell::new(0)));
+            let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+            let running = job.status == JobStatus::Running;
+            let (stdout, stderr) = (
+                text(&value["output"]["stdout"]),
+                text(&value["output"]["stderr"]),
+            );
+            let mut output = stdout;
+            if running && output.is_empty() {
+                output = "Running. No output yet.".into();
+            } else if output.is_empty() && stderr.is_empty() && value["error"].is_null() {
+                output = "(no output)".into();
+            }
+            let error = [stderr, text(&value["error"])]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            self.ops_hits.borrow_mut().clear();
+            self.agent_view = Some(AgentView {
+                summary: AgentSummary {
+                    session_id: job.session_id,
+                    id: job.id,
+                    task: job.command,
+                    status: format!("{:?}", job.status).to_lowercase(),
+                    started_at: job.started_at,
+                    finished_at: job.finished_at,
+                    output,
+                    output_truncated: value["output"]["truncated"].as_bool() == Some(true),
+                    error: (!error.is_empty()).then_some(error),
+                },
+                transcript: Vec::new(),
+                scroll,
+                job: true,
+                back: panel,
+                follow: running && follow,
+                bottom,
+            });
+            self.job_refresh_at =
+                running.then(|| Instant::now() + std::time::Duration::from_secs(1));
+            return;
+        }
+        if matches!(pending, Pending::AgentDetail) {
+            if let Some(error) = message.get("error") {
+                state.note(
+                    error["message"]
+                        .as_str()
+                        .unwrap_or("Agent detail request failed"),
+                );
+                return;
+            }
+            let value = &message["result"];
+            let Ok(summary) = serde_json::from_value::<AgentSummary>(value["agent"].clone()) else {
+                state.note("Invalid agent detail response.");
+                return;
+            };
+            let transcript =
+                serde_json::from_value::<Vec<AgentMessage>>(value["transcript"].clone())
+                    .unwrap_or_default();
+            self.close_ops();
+            self.agent_view = Some(AgentView {
+                summary,
+                transcript,
+                scroll: 0,
+                job: false,
+                back: None,
+                follow: false,
+                bottom: std::cell::Cell::new(0),
+            });
+            return;
+        }
+        if message.get("error").is_some() {
+            if self.btw_pending && matches!(pending, Pending::Turn) {
+                // No side page was written, so its origin must not attach to a
+                // later answer.
+                self.btw_pending = false;
+                state.pages.clear_pending_detached();
+            }
+            if matches!(pending, Pending::Login | Pending::Challenge) {
+                self.restore_account_picker();
+            }
+            if matches!(pending, Pending::Login) {
+                self.login_attempt = None;
+            }
+            if matches!(pending, Pending::State | Pending::Turn)
+                && state.busy
+                && state.active_turn.is_none()
+            {
+                // Only a failed turn the client alone owns ends the busy state.
+                // A rejected side request must not mark a running main turn done.
+                state.busy = false;
+                state.status = "Ready".into();
+            }
+            self.return_picker = None;
+            return;
+        }
+        let value = &message["result"];
+        let detached = value["detached"].as_bool() == Some(true);
+        if detached && let Some(session) = value["session"].as_str().filter(|s| !s.is_empty()) {
+            // The side answer lands in the session its own agent writes, so the
+            // reader can page into it without the primary session ever owning it.
+            self.btw_pending = false;
+            state.pages.detach(session);
+            state.save_detached_pages();
+        } else if self.btw_pending && matches!(pending, Pending::Turn) {
+            // The turn completed without a detached page, so the origin captured
+            // for it is stale.
+            self.btw_pending = false;
+            state.pages.clear_pending_detached();
+        }
+        if detached
+            && value["session"]
+                .as_str()
+                .is_some_and(|session| !session.is_empty())
+            && let Some(turn_id) = value["turn_id"].as_str().filter(|t| !t.is_empty())
+        {
+            // A detached continuation is rejected at the composer until this
+            // turn finishes, even while its page stays on screen.
+            state.detached_turn = Some(turn_id.to_owned());
+        }
+        if let Some(turn_id) = value["turn_id"].as_str()
+            && !turn_id.is_empty()
+            && state.active_turn.is_none()
+        {
+            // A detached side turn never takes over the turn the composer
+            // reports; only an idle client adopts the accepted turn id.
+            state.active_turn = Some(turn_id.to_owned());
+        } else if detached
+            && let Some(turn_id) = value["turn_id"].as_str().filter(|t| !t.is_empty())
+        {
+            // A primary turn is already streaming. Keep the side turn out of this
+            // view; the side answer is read from its own page instead.
+            state.side_turn = Some(turn_id.to_owned());
+        }
+        let show_result = matches!(pending, Pending::Login | Pending::Model);
+        match pending {
+            Pending::State
+            | Pending::Exec
+            | Pending::Turn
+            | Pending::Settings
+            | Pending::Page { .. }
+            | Pending::Favorite { .. }
+            | Pending::Accounts
+            | Pending::AccountSelect
+            | Pending::AccountLogout
+            | Pending::Usage
+            | Pending::AuthUsage
+            | Pending::QuotaRefresh
+            | Pending::Compact
+            | Pending::Delegate
+            | Pending::Steer
+            | Pending::Mode
+            | Pending::Thinking
+            | Pending::ApprovalPolicy
+            | Pending::Tree
+            | Pending::RewindPicker
+            | Pending::Jobs
+            | Pending::Agents
+            | Pending::JobOutput
+            | Pending::AgentDetail => {}
+            Pending::Storage => {
+                let count = |key: &str| value[key].as_u64().unwrap_or(0);
+                let (sessions, scratch, tools) = (
+                    count("sessions_deleted"),
+                    count("shell_entries_deleted"),
+                    count("tools_pruned"),
+                );
+                if sessions == 0 && scratch == 0 && tools == 0 {
+                    state.command_note("Storage clean: nothing to remove.");
+                } else {
+                    let mut line = format!(
+                        "Storage clean: {} freed · {sessions} session(s) · {scratch} scratch dir(s) · {tools} archived output(s)",
+                        crate::proxy_panel::human_bytes(count("bytes_freed")),
+                    );
+                    let live = count("live_skipped");
+                    if live > 0 {
+                        line.push_str(&format!(" · kept {live} live"));
+                    }
+                    if count("errors") > 0 {
+                        line.push_str(&format!(" · {} failed", count("errors")));
+                    }
+                    state.command_note(line);
+                }
+            }
+            Pending::ApiProxy => {
+                state.proxy_status = Some(value.clone());
+                state.proxy_scroll = 0;
+                let enabled = value["enabled"].as_bool().unwrap_or(false);
+                let port = value["port"].as_u64().unwrap_or(0);
+                state.command_note(if enabled {
+                    format!("API proxy running on 127.0.0.1:{port}. Esc closes status.")
+                } else {
+                    "API proxy stopped. Esc closes status.".into()
+                });
+            }
+            Pending::Goal { set } => {
+                if value.get("cleared").and_then(Value::as_bool) == Some(true) {
+                    state.goal = None;
+                    state.command_note("Goal cleared.");
+                } else if value.is_null() {
+                    state.goal = None;
+                    state.command_note("No goal is recorded.");
+                } else if let Some(status) = value["status"].as_str() {
+                    let objective = value["objective"].as_str().unwrap_or("");
+                    let turns = value["turns"].as_u64().unwrap_or(0);
+                    let tokens = value["tokens"].as_u64().unwrap_or(0);
+                    let max_tokens = value["budget"]["max_tokens"].as_u64().unwrap_or(0);
+                    state.goal = Some(value.clone());
+                    state.command_note(format!(
+                        "Goal {status} · {turns} turns · {tokens}/{max_tokens} tokens · {objective}"
+                    ));
+                    if set && status == "active" {
+                        self.deferred_prompt = Some(format!(
+                            "{objective}\n\n<goal-controller>\nContinue working autonomously until the objective is complete or a real blocker prevents progress. Do not ask for confirmation between steps and do not end the turn after one item. When the objective is complete, end your final response with exactly `GOAL_COMPLETE: <durable output>`. If a real blocker prevents progress, end with exactly `GOAL_BLOCKED: <short reason>`.\n</goal-controller>"
+                        ));
+                    }
+                } else {
+                    state.command_note("Invalid goal response.");
+                }
+            }
+            Pending::Branch | Pending::Rewind => {
+                self.history_requested = false;
+                let branch = &value["branch"];
+                let label = branch["label"]
+                    .as_str()
+                    .filter(|label| !label.is_empty())
+                    .map(|label| format!(" · {label}"))
+                    .unwrap_or_default();
+                state.command_note(format!(
+                    "{}: {} · page {}{label}",
+                    if matches!(pending, Pending::Rewind) {
+                        "Rewound"
+                    } else {
+                        "Branched"
+                    },
+                    value["session"].as_str().unwrap_or(""),
+                    branch["page"].as_u64().unwrap_or(0),
+                ));
+            }
+            Pending::NewSession | Pending::Resume => {
+                self.history_requested = false;
+                state.notes.clear();
+                let label = if matches!(pending, Pending::NewSession) {
+                    "New session"
+                } else {
+                    "Resumed session"
+                };
+                state.command_note(format!(
+                    "{label}: {}",
+                    value["session"].as_str().unwrap_or("")
+                ));
+            }
+            Pending::Model => {
+                let provider = value["provider"].as_str();
+                let model = value["model"].as_str();
+                let route = route_label(provider, model);
+                // The reply is the applied route as a full snapshot, and
+                // `ClientState::handle` applies it right after this. Writing
+                // `provider` and `model` here by hand left `route_role` behind,
+                // so the footer could name a route that was not serving.
+                if value.get("deferred").is_some() {
+                    state.command_note(format!("Model selection queued: {route}"));
+                } else {
+                    state.command_note(format!("Primary model: {route}"));
+                }
+            }
+            Pending::Login => {
+                self.login_attempt = None;
+                self.restore_account_picker();
+                state.command_note(
+                    value["message"]
+                        .as_str()
+                        .unwrap_or("Signed in. Use /model to select a route."),
+                );
+            }
+            Pending::Challenge => {
+                let Some(provider) = value["provider"]
+                    .as_str()
+                    .filter(|provider| spore_protocol::providers::is_known(provider))
+                else {
+                    state.note("Invalid login provider.");
+                    return;
+                };
+                let mut user_code = None;
+                let mut expires_in = None;
+                let url = match value["method"].as_str() {
+                    Some("api_key") => None,
+                    Some("device") => {
+                        let Some(url) = ["url", "verification_url"]
+                            .into_iter()
+                            .filter_map(|field| value[field].as_str())
+                            .find(|url| {
+                                url.len() <= 4096
+                                    && !url.chars().any(char::is_control)
+                                    && (url.starts_with("https://") || url.starts_with("http://"))
+                            })
+                        else {
+                            state.note("Invalid device login URL.");
+                            return;
+                        };
+                        let Some(code) = value["user_code"].as_str().filter(|code| {
+                            !code.is_empty()
+                                && code.len() <= 256
+                                && !code.chars().any(char::is_control)
+                        }) else {
+                            state.note("Invalid device login code.");
+                            return;
+                        };
+                        let Some(expires) =
+                            value["expires_in"].as_u64().filter(|seconds| *seconds > 0)
+                        else {
+                            state.note("Invalid device login expiry.");
+                            return;
+                        };
+                        user_code = Some(code.into());
+                        expires_in = Some(expires);
+                        Some(url.into())
+                    }
+                    Some("oauth") => match value["url"].as_str().filter(|url| {
+                        url.len() <= 4096
+                            && !url.chars().any(char::is_control)
+                            && (url.starts_with("https://auth.openai.com/oauth/authorize?")
+                                || url.starts_with("https://claude.ai/oauth/authorize?"))
+                    }) {
+                        Some(url) => Some(url.into()),
+                        None => {
+                            state.note("Invalid login URL.");
+                            return;
+                        }
+                    },
+                    _ => {
+                        state.note("Invalid login method.");
+                        return;
+                    }
+                };
+                self.login_attempt = message["id"]
+                    .as_str()
+                    .filter(|_| url.is_some() || user_code.is_some())
+                    .map(str::to_owned);
+                if let Some(notice) = value["notice"].as_str() {
+                    state.note(notice);
+                }
+                self.mode = Mode::Login {
+                    provider: provider.into(),
+                    url,
+                    automatic: value["automatic"].as_bool().unwrap_or(false),
+                    user_code,
+                    expires_in,
+                };
+            }
+            Pending::Sessions | Pending::Models => {
+                let sessions = matches!(pending, Pending::Sessions);
+                let Some(values) = value[if sessions { "sessions" } else { "models" }].as_array()
+                else {
+                    state.note("Invalid menu response.");
+                    return;
+                };
+                let mut items: Vec<_> = values
+                    .iter()
+                    .take(if sessions { 128 } else { 2048 })
+                    .filter_map(|item| {
+                        let id = item["id"].as_str()?;
+                        let (label, command, model) = if sessions {
+                            let workspace = safe_text(item["workspace"].as_str().unwrap_or(""), 80);
+                            let path = safe_text(item["path"].as_str().unwrap_or(""), 80);
+                            let location = workspace
+                                .or(path)
+                                .or_else(|| safe_text(id, 80))
+                                .unwrap_or_default();
+                            let preview = safe_text(item["preview"].as_str().unwrap_or(""), 80);
+                            let label = safe_text(item["label"].as_str().unwrap_or(""), 80);
+                            let description = preview
+                                .or(label)
+                                .or_else(|| safe_text(id, 80))
+                                .unwrap_or_default();
+                            let messages = item["messages"].as_u64().unwrap_or(0);
+                            let current = if item["current"] == true {
+                                " · current"
+                            } else {
+                                ""
+                            };
+                            (
+                                format!(
+                                    "{location} · {} · {description} · {messages} msgs{current}",
+                                    safe_text(id, 80).unwrap_or_default()
+                                ),
+                                Command::Resume { session: id.into() },
+                                None,
+                            )
+                        } else {
+                            let provider = item["provider"].as_str()?;
+                            let mut label = item["label"].as_str().unwrap_or(id).to_owned();
+                            if state.snapshot["fallback"].as_str()
+                                == Some(format!("{provider}/{id}").as_str())
+                            {
+                                label.push_str(
+                                    if crate::theme::Theme::current(state.preferences.colors).ascii
+                                    {
+                                        " · [F] fallback"
+                                    } else {
+                                        " · ⚡ fallback"
+                                    },
+                                );
+                            }
+                            (
+                                label,
+                                Command::SelectModel {
+                                    provider: provider.into(),
+                                    model: id.into(),
+                                },
+                                Some(ModelMeta::parse(item, provider, id)),
+                            )
+                        };
+                        Some(Choice {
+                            label: sanitize(&label),
+                            model,
+                            action: ChoiceAction::Send(
+                                command,
+                                if sessions {
+                                    Pending::Resume
+                                } else {
+                                    Pending::Model
+                                },
+                            ),
+                        })
+                    })
+                    .collect();
+                if items.is_empty() {
+                    state.note("No entries available.");
+                    return;
+                }
+                let focus = if sessions {
+                    None
+                } else {
+                    self.model_focus.take()
+                };
+                let matches_pair = |choice: &Choice, provider: &Value, id: &Value| {
+                    choice.model.as_ref().is_some_and(|model| {
+                        provider.as_str() == Some(model.provider.as_str())
+                            && id.as_str() == Some(model.model_id.as_str())
+                    })
+                };
+                let mut selected = if sessions {
+                    values
+                        .iter()
+                        .take(items.len())
+                        .position(|v| v["current"] != true)
+                        .unwrap_or(0)
+                } else {
+                    items
+                        .iter()
+                        .position(|choice| {
+                            matches_pair(choice, &value["added"]["provider"], &value["added"]["id"])
+                        })
+                        .or_else(|| {
+                            items.iter().position(|choice| {
+                                focus.as_ref().is_some_and(|(provider, id)| {
+                                    choice.model.as_ref().is_some_and(|model| {
+                                        &model.provider == provider && &model.model_id == id
+                                    })
+                                })
+                            })
+                        })
+                        .or_else(|| {
+                            items.iter().position(|choice| {
+                                choice.model.as_ref().is_some_and(|model| model.current)
+                            })
+                        })
+                        .unwrap_or(0)
+                };
+                // The proxy route can follow whatever the session runs, which
+                // no model row represents.
+                let following = !sessions
+                    && self.default_model_key.as_deref() == Some("api_proxy.provider_model");
+                if following {
+                    selected += 1;
+                    items.insert(
+                        0,
+                        Choice {
+                            label: "current (follow the session model)".into(),
+                            model: None,
+                            action: ChoiceAction::DefaultModel(
+                                "api_proxy.provider_model".into(),
+                                Value::String("current".into()),
+                            ),
+                        },
+                    );
+                }
+                self.return_picker = None;
+                self.mode = Mode::Picker(Picker {
+                    title: if sessions {
+                        "Resume session"
+                    } else {
+                        "Select model · API routes use API billing"
+                    }
+                    .into(),
+                    items,
+                    selected,
+                    kind: if sessions {
+                        PickerKind::Sessions
+                    } else {
+                        PickerKind::Models
+                    },
+                    filter: String::new(),
+                    searching: false,
+                    rail: Rail::default(),
+                    focus: RailFocus::Models,
+                    usage: None,
+                });
+            }
+        }
+        if show_result
+            && let Some(window) = &mut self.settings
+            && let Some(note) = &state.command_note
+        {
+            window.message = note.clone();
+        }
+    }
+    /// Public instructions only; never include entered codes or API keys.
+    pub fn instructions(&self) -> Vec<String> {
+        if let Some(confirmation) = &self.confirmation {
+            return vec![
+                confirmation.prompt.clone(),
+                "Enter/y confirms · Esc/n keeps the current session".into(),
+            ];
+        }
+        match &self.mode {
+            Mode::Chat => vec![],
+            Mode::Waiting(message) => vec![message.clone()],
+            Mode::ModelInput { provider } => vec![format!("Add model · Provider: {provider} · enter Model ID below"),"Enter saves this pair. Select the saved model to use it. Esc goes back.".into()],
+            Mode::Picker(p) => std::iter::once(p.title.clone())
+                .chain(p.items.iter().map(|c| c.label.clone()))
+                .collect(),
+            Mode::Login {
+                provider,
+                url: Some(url),
+                user_code: Some(code),
+                expires_in,
+                ..
+            } => vec![
+                format!("Log in to {provider} subscription · approve in your browser"),
+                format!("Open: {url}"),
+                format!("Code: {code}"),
+                expires_in
+                    .map(|seconds| format!("Waiting for browser approval · code expires in {seconds}s"))
+                    .unwrap_or_else(|| "Waiting for browser approval".into()),
+                "This login finishes automatically. Input is hidden. Esc cancels.".into(),
+            ],
+            Mode::Login {
+                provider,
+                url: Some(url),
+                automatic,
+                ..
+            } => vec![
+                format!("Log in to {provider} · Ctrl+O open · Ctrl+X copy URL · Esc cancel"),
+                url.clone(),
+                if *automatic { "Waiting for browser approval. You can also paste the redirect URL below. Input is hidden." } else { "Paste the full redirect URL or code#state below. Input is hidden." }.into(),
+            ],
+            Mode::Login {
+                provider,
+                url: None,
+                ..
+            } => vec![
+                format!("Enter your {provider} API key below. Input is hidden. Esc cancels."),
+                "This route uses API billing, not subscription access.".into(),
+            ],
+        }
+    }
+}
+
+#[cfg(test)]
+mod quota_refresh_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn refreshes_every_minute_and_retries_failures_on_the_same_schedule() {
+        let mut ui = Interaction::default();
+        let mut state = ClientState {
+            ready: true,
+            snapshot: json!({"provider": "claude"}),
+            ..ClientState::default()
+        };
+        let start = Instant::now();
+        assert!(ui.quota_refresh_at_time(&state, start).is_some());
+        assert!(
+            ui.quota_refresh_at_time(&state, start + Duration::from_secs(59))
+                .is_none()
+        );
+        assert!(
+            ui.quota_refresh_at_time(&state, start + Duration::from_secs(60))
+                .is_some()
+        );
+        ui.track("quota".into(), Pending::QuotaRefresh);
+        // An in-flight refresh prevents another request, even when due.
+        assert!(
+            ui.quota_refresh_at_time(&state, start + Duration::from_secs(120))
+                .is_none()
+        );
+        ui.receive(
+            &json!({"id": "quota", "error": {"message": "unavailable"}}),
+            &mut state,
+        );
+        assert!(
+            ui.quota_refresh_at_time(&state, start + Duration::from_secs(119))
+                .is_none()
+        );
+        assert!(
+            ui.quota_refresh_at_time(&state, start + Duration::from_secs(120))
+                .is_some()
+        );
+    }
+}

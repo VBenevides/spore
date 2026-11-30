@@ -1,0 +1,1769 @@
+mod help;
+
+use crossterm::event::{
+    Event as InputEvent, EventStream, KeyCode, KeyEventKind, KeyModifiers, MouseButton,
+    MouseEventKind,
+};
+use futures_util::StreamExt;
+use ratatui::layout::Rect;
+use spore_protocol::{Command, VERSION};
+use spore_tui::{
+    CancelGuard, ClientState, Editor, QuitAction, QuitGuard,
+    commands::{Action, Interaction, LoginAction, LoginShortcut, Mode, PickerKind, tab_completion},
+    completion::Completion,
+    components::picker_mouse_index,
+    connection::{Connection, ServerMessage},
+    persistable_composer,
+    persistence::Persistence,
+    sanitize,
+};
+use std::{
+    io::{self, IsTerminal, Write},
+    path::PathBuf,
+    time::Duration,
+};
+use tokio::{io::AsyncReadExt, sync::mpsc};
+
+const AUTO_RESUME: &str = "--auto-resume";
+const AUTO_RESUME_FLAGS: [&str; 3] = [AUTO_RESUME, "--no-auto-resume", "--resume"];
+
+fn is_auth_command(argument: &str) -> bool {
+    matches!(argument, "login" | "logout" | "key")
+}
+
+fn version_requested(args: &[String]) -> bool {
+    args.iter()
+        .any(|argument| argument == "-V" || argument == "--version")
+}
+
+/// Interactive launches opt into per-workspace auto-resume. An explicit
+/// session choice, an opt-out, plain output, or an authentication command
+/// keeps the caller's launch policy unchanged.
+fn apply_auto_resume(mut forwarded: Vec<String>, plain: bool) -> Vec<String> {
+    let explicit = forwarded
+        .iter()
+        .any(|argument| AUTO_RESUME_FLAGS.contains(&argument.as_str()));
+    let auth = forwarded
+        .first()
+        .is_some_and(|argument| is_auth_command(argument));
+    if !plain && !auth && !explicit {
+        forwarded.push(AUTO_RESUME.into());
+    }
+    forwarded
+}
+
+#[tokio::main]
+async fn main() {
+    if let Err(error) = run().await {
+        eprintln!("spore-tui: {error}");
+        std::process::exit(1);
+    }
+}
+async fn run() -> io::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if version_requested(&args) {
+        println!("spore {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        print!("{}", help::TEXT);
+        return Ok(());
+    }
+    let mut server = std::env::current_exe()?.with_file_name("spore-server");
+    let mut forwarded = vec![];
+    let mut ssh = None;
+    let mut remote_server = None;
+    let mut local_server_explicit = false;
+    let mut plain = !std::io::stdin().is_terminal();
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--ssh" => {
+                index += 1;
+                ssh = Some(
+                    args.get(index)
+                        .ok_or_else(|| io::Error::other("--ssh needs a host"))?
+                        .clone(),
+                );
+            }
+            "--remote-server" => {
+                index += 1;
+                remote_server =
+                    Some(PathBuf::from(args.get(index).ok_or_else(|| {
+                        io::Error::other("--remote-server needs an absolute path")
+                    })?));
+            }
+            "--server" => {
+                local_server_explicit = true;
+                index += 1;
+                server = PathBuf::from(
+                    args.get(index)
+                        .ok_or_else(|| io::Error::other("--server needs a path"))?,
+                );
+            }
+            "--plain" => plain = true,
+            _ => forwarded.push(args[index].clone()),
+        }
+        index += 1;
+    }
+    if forwarded
+        .first()
+        .is_some_and(|argument| is_auth_command(argument))
+    {
+        return Err(io::Error::other(
+            "run authentication commands with spore-server, outside the conversation",
+        ));
+    }
+    forwarded = apply_auto_resume(forwarded, plain);
+    let (mut connection, mut events) = match (ssh, remote_server) {
+        (Some(host), Some(program)) if !local_server_explicit => {
+            Connection::spawn_ssh(&host, &program, &forwarded)?
+        }
+        (None, None) => Connection::spawn(&server, &forwarded)?,
+        _ => {
+            return Err(io::Error::other(
+                "use --ssh and --remote-server together, without --server",
+            ));
+        }
+    };
+    let workspace = forwarded
+        .windows(2)
+        .rfind(|pair| pair[0] == "--workspace")
+        .map(|pair| PathBuf::from(&pair[1]))
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let outcome = if plain {
+        batch(&mut connection, &mut events).await
+    } else {
+        interactive(&mut connection, &mut events, &workspace).await
+    };
+    let shutdown = connection.close().await;
+    match (outcome, shutdown) {
+        (Err(error), Err(shutdown)) => Err(io::Error::other(format!("{error}; {shutdown}"))),
+        (Err(error), _) => Err(error),
+        (Ok(()), shutdown) => shutdown,
+    }
+}
+enum BatchStep {
+    Continue,
+    Finish(io::Result<()>),
+}
+
+/// Read the plain-mode prompt from stdin and reject empty or oversized input.
+async fn read_batch_prompt() -> io::Result<String> {
+    let mut bytes = vec![];
+    tokio::io::stdin()
+        .take(262145)
+        .read_to_end(&mut bytes)
+        .await?;
+    if bytes.len() > 262144 {
+        return Err(io::Error::other("prompt exceeds size limit"));
+    }
+    let prompt = String::from_utf8(bytes).map_err(|_| io::Error::other("prompt is not UTF-8"))?;
+    if prompt.trim().is_empty() {
+        return Err(io::Error::other("plain mode needs a prompt on stdin"));
+    }
+    Ok(prompt)
+}
+
+/// Map the final turn status to the process result.
+fn turn_result(status: &str) -> io::Result<()> {
+    if status == "completed" {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("turn {status}")))
+    }
+}
+
+/// Handle one server frame in plain mode. The first frame that carries the
+/// final answer ends the batch; a ready client submits the prompt once.
+async fn apply_batch_frame(
+    connection: &mut Connection,
+    state: &mut ClientState,
+    submitted: &mut bool,
+    prompt: &str,
+    value: serde_json::Value,
+) -> io::Result<BatchStep> {
+    if value.get("error").is_some() {
+        return Err(io::Error::other(sanitize(
+            value["error"]["message"]
+                .as_str()
+                .unwrap_or("protocol error"),
+        )));
+    }
+    if let Some((text, status)) = state.handle(value).map_err(io::Error::other)? {
+        println!("{}", sanitize(&text));
+        return Ok(BatchStep::Finish(turn_result(&status)));
+    }
+    if state.ready && !*submitted {
+        connection
+            .send(Command::Prompt {
+                text: prompt.to_owned(),
+                attachments: Vec::new(),
+            })
+            .await?;
+        state.submitted(prompt);
+        *submitted = true;
+    }
+    Ok(BatchStep::Continue)
+}
+
+async fn batch(
+    connection: &mut Connection,
+    events: &mut mpsc::Receiver<ServerMessage>,
+) -> io::Result<()> {
+    let prompt = read_batch_prompt().await?;
+    connection
+        .send(Command::Initialize { version: VERSION })
+        .await?;
+    let mut state = ClientState::default();
+    let mut submitted = false;
+    while let Some(message) = events.recv().await {
+        match message {
+            ServerMessage::Frame(value) => {
+                if let BatchStep::Finish(result) =
+                    apply_batch_frame(connection, &mut state, &mut submitted, &prompt, value)
+                        .await?
+                {
+                    return result;
+                }
+            }
+            ServerMessage::Diagnostic(text) => eprintln!("{}", sanitize(text.trim())),
+            ServerMessage::Closed(message) => return Err(io::Error::other(message)),
+        }
+    }
+    Err(io::Error::other(
+        "server disconnected before the final result",
+    ))
+}
+/// `spore — <last folder name>`; falls back to plain `spore` at a root.
+fn window_title(workspace: &std::path::Path) -> String {
+    let path = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf());
+    match path.file_name().and_then(|name| name.to_str()) {
+        Some(name) => {
+            let name: String = name.chars().filter(|c| !c.is_control()).collect();
+            format!("spore \u{2014} {name}")
+        }
+        None => "spore".into(),
+    }
+}
+struct Restore;
+impl Drop for Restore {
+    fn drop(&mut self) {
+        // Pop the title saved at startup (xterm title stack; ignored elsewhere).
+        let _ = crossterm::execute!(std::io::stdout(), crossterm::style::Print("\x1b[23;0t"));
+        let _ = crossterm::execute!(
+            std::io::stdout(),
+            crossterm::event::PopKeyboardEnhancementFlags,
+            crossterm::event::DisableBracketedPaste,
+            crossterm::event::DisableMouseCapture
+        );
+        ratatui::restore();
+    }
+}
+async fn dispatch(
+    action: Action,
+    state: &mut ClientState,
+    interaction: &mut Interaction,
+    connection: &mut Connection,
+) -> io::Result<()> {
+    // Snapshot the local echo before the command moves into the connection.
+    let submitted = match &action.command {
+        Command::Prompt { text, attachments } => Some((text.clone(), attachments.clone(), false)),
+        Command::Btw { text, session } => {
+            if session.is_some() {
+                // A continuation keeps the detached page and its context on
+                // screen; the answer is followed when its own page is saved.
+                if state.busy {
+                    state.command_note("Continuing detached context...");
+                } else {
+                    state.continuing_detached();
+                }
+                None
+            } else {
+                Some((text.clone(), Vec::new(), true))
+            }
+        }
+        _ => None,
+    };
+    let id = connection.send(action.command).await?;
+    // A side question asked during a turn keeps the live transcript, because the
+    // active turn is still streaming into it. The server never stores a side
+    // question, so nothing enters context either way.
+    if let Some((text, attachments, detached)) = submitted
+        && !(detached && state.busy)
+    {
+        state.submitted_with(&text, &attachments);
+        if detached {
+            state.mark_detached();
+        }
+    }
+    interaction.track(id, action.pending);
+    Ok(())
+}
+fn tab_complete_or_insert(editor: &mut Editor) {
+    let text = editor.text();
+    if text.starts_with('/')
+        && let Some(completed) = tab_completion(&text)
+    {
+        editor.clear();
+        for character in completed.chars() {
+            editor.insert(character);
+        }
+    } else {
+        editor.insert('\t');
+    }
+}
+
+async fn submit(
+    text: &str,
+    state: &mut ClientState,
+    interaction: &mut Interaction,
+    connection: &mut Connection,
+) -> io::Result<bool> {
+    if !state.ready {
+        state.note("Wait for server initialization. Input was retained.");
+        return Ok(false);
+    }
+    match interaction.submit(text, state) {
+        Ok(Some(action)) => dispatch(action, state, interaction, connection).await?,
+        Ok(None) => {}
+        Err(error) => {
+            state.note(error);
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+/// Send an automatic queued main follow-up. It stays on the main session even
+/// when the reader happens to be viewing a detached page.
+async fn submit_queued(
+    text: &str,
+    state: &mut ClientState,
+    interaction: &mut Interaction,
+    connection: &mut Connection,
+) -> io::Result<bool> {
+    if !state.ready {
+        state.note("Wait for server initialization. Input was retained.");
+        return Ok(false);
+    }
+    match interaction.submit_queued(text, state) {
+        Ok(Some(action)) => dispatch(action, state, interaction, connection).await?,
+        Ok(None) => {}
+        Err(error) => {
+            state.note(error);
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+/// One-shot Alt+Enter submission: steer the active turn, otherwise act
+/// exactly like [`submit`]. The persistent send mode is left untouched.
+async fn submit_steer(
+    text: &str,
+    state: &mut ClientState,
+    interaction: &mut Interaction,
+    connection: &mut Connection,
+) -> io::Result<bool> {
+    if !state.ready {
+        state.note("Wait for server initialization. Input was retained.");
+        return Ok(false);
+    }
+    match interaction.submit_steer(text, state) {
+        Ok(Some(action)) => dispatch(action, state, interaction, connection).await?,
+        Ok(None) => {}
+        Err(error) => {
+            state.note(error);
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+async fn open_browser(url: &str) -> io::Result<()> {
+    spore_tui::clipboard::validate_authorization_url(url)?;
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let mut child = spore_tui::clipboard::desktop_command(program)
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .map_err(|_| io::Error::other("browser launcher timed out"))??;
+    if !status.success() {
+        return Err(io::Error::other(
+            "browser launcher failed; open the displayed URL manually",
+        ));
+    }
+    Ok(())
+}
+/// Run a click or keyboard login action without submitting hidden login input.
+async fn apply_login_action(
+    action: LoginAction,
+    interaction: &Interaction,
+    state: &mut ClientState,
+) -> io::Result<()> {
+    let Some(value) = interaction.login_action_value(action).map(str::to_owned) else {
+        return Ok(());
+    };
+    match action {
+        LoginAction::Open => {
+            if let Err(error) = open_browser(&value).await {
+                state.note(error.to_string());
+            }
+        }
+        LoginAction::CopyCode => {
+            let message = if matches!(
+                interaction.mode,
+                Mode::Login {
+                    user_code: Some(_),
+                    ..
+                }
+            ) {
+                "Device code copied."
+            } else {
+                "Authorization URL copied."
+            };
+            match spore_tui::clipboard::copy_text(&value).await {
+                Ok(None) => state.note(message),
+                Ok(Some(sequence)) => {
+                    let mut output = std::io::stdout().lock();
+                    output.write_all(sequence.as_bytes())?;
+                    output.flush()?;
+                    state.note(
+                        "Clipboard request sent. Your terminal must allow OSC 52 clipboard writes.",
+                    );
+                }
+                Err(error) => state.note(error.to_string()),
+            }
+        }
+    }
+    Ok(())
+}
+/// Flush the composer once more on every normal exit path. Masked login input
+/// and non-chat editors are never written, even when they still hold text.
+fn save_before_exit(
+    persistence: &mut Persistence,
+    editor: &Editor,
+    interaction: &Interaction,
+    last_saved: &mut String,
+) {
+    let text = editor.text();
+    if text == *last_saved {
+        return;
+    }
+    if persistable_composer(interaction) {
+        let _ = persistence.save_draft(&text);
+    }
+    *last_saved = text;
+}
+/// Session image destination derived from the client snapshot. The session id
+/// is owned so callers can borrow it alongside the directory path.
+fn session_image_target(state: &ClientState) -> (Option<PathBuf>, String) {
+    (
+        state.session_images_dir(),
+        state.snapshot["session"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+    )
+}
+/// Insert clipboard text at the composer cursor, attaching it as an image first
+/// when the text names one the workspace allows. Bracketed paste and the Ctrl+V
+/// fallback share this so both behave the same. Returns whether the paste was
+/// handled as an attachment or an attachment error.
+fn paste_clipboard_text(
+    state: &mut ClientState,
+    interaction: &mut Interaction,
+    editor: &mut Editor,
+    text: &str,
+) -> bool {
+    if matches!(interaction.mode, Mode::Chat)
+        && !interaction.masked()
+        && let Some(workspace) = state.snapshot["workspace"].as_str()
+    {
+        let (session_images, session) = session_image_target(state);
+        let target = session_images
+            .as_deref()
+            .map(|directory| (directory, session.as_str()));
+        let before = interaction.pending_attachments().len();
+        match interaction.attach_pasted_path(text, std::path::Path::new(workspace), target) {
+            Ok(Some(label)) => {
+                let count = interaction.pending_attachments().len();
+                if count > before {
+                    editor.insert_attachment_marker(count);
+                }
+                state.command_note(format!("Image attached: {label}"));
+                return true;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                state.note(error);
+                return true;
+            }
+        }
+    }
+    for character in text.chars() {
+        if !character.is_control() || matches!(character, '\n' | '\t') {
+            editor.insert(character);
+        }
+    }
+    false
+}
+async fn interactive(
+    connection: &mut Connection,
+    messages: &mut mpsc::Receiver<ServerMessage>,
+    workspace: &std::path::Path,
+) -> io::Result<()> {
+    let _restore = Restore;
+    let mut persistence = Persistence::load();
+    let mut terminal = ratatui::try_init()?;
+    crossterm::execute!(std::io::stdout(), crossterm::event::EnableBracketedPaste)?;
+    let _ = crossterm::execute!(
+        std::io::stdout(),
+        crossterm::style::Print("\x1b[22;0t"),
+        crossterm::terminal::SetTitle(window_title(workspace))
+    );
+    // Ctrl+Backspace reaches us as a bare 0x08 (indistinguishable from Backspace)
+    // unless the terminal reports keys with modifiers. Ask supporting terminals
+    // (kitty, ghostty, wezterm, foot, kitty-aware tmux) to disambiguate; others
+    // ignore the sequence.
+    let _ = crossterm::execute!(
+        std::io::stdout(),
+        crossterm::event::PushKeyboardEnhancementFlags(
+            crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+        )
+    );
+    let mut keys = EventStream::new();
+    let mut redraw = spore_tui::redraw::Redraw::default();
+    let mut drawn_size = None;
+    let mut graphics = spore_tui::graphics::Graphics::new(spore_tui::graphics::detected());
+    let mut attachment_graphics =
+        spore_tui::attachment_graphics::AttachmentGraphics::new(graphics.enabled());
+    let mut state = ClientState::default();
+    state.status = "Connecting".into();
+    let mut editor = Editor::default();
+    editor.load_history(persistence.history().to_vec());
+    if let Some(draft) = persistence.set_workspace(workspace) {
+        editor.restore_draft(&draft);
+    }
+    let mut last_saved_draft = editor.text();
+    let mut draft_save_at = None;
+    let mut completion = Completion::default();
+    let mut interaction = Interaction::default();
+    let mut quit = QuitGuard::default();
+    let mut cancel = CancelGuard::default();
+    let quit_clock = std::time::Instant::now();
+    let mut mouse_captured = false;
+    let mut selection_start: Option<(u16, u16)> = None;
+    let mut selection_end: Option<(u16, u16)> = None;
+    // Snapshot of the rendered buffer captured while a selection is active.
+    // After `Terminal::draw` the terminal's current buffer is the back buffer,
+    // so copying from it on mouse-up would yield empty or stale text.
+    let mut selection_buffer: Option<ratatui::buffer::Buffer> = None;
+    connection
+        .send(Command::Initialize { version: VERSION })
+        .await?;
+    loop {
+        // Chat needs wheel scrolling and tool-header clicks. Capture reports
+        // motion events too, but those are filtered below so inline graphics
+        // never flicker from pointer movement alone.
+        let want_mouse = interaction.captures_mouse() || interaction.is_chat();
+        if want_mouse != mouse_captured {
+            if want_mouse {
+                crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture)?;
+            } else {
+                crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture)?;
+            }
+            mouse_captured = want_mouse;
+        }
+        if let Some(action) = interaction.history_request(&state) {
+            dispatch(action, &mut state, &mut interaction, connection).await?;
+        }
+        if let Some(action) = interaction.detached_request(&mut state) {
+            dispatch(action, &mut state, &mut interaction, connection).await?;
+        }
+        if let Some(action) = interaction.job_refresh() {
+            dispatch(action, &mut state, &mut interaction, connection).await?;
+        }
+        if let Some(action) = interaction.refresh_settings() {
+            dispatch(action, &mut state, &mut interaction, connection).await?;
+        }
+        if let Some(action) = interaction.settings_retry_request() {
+            dispatch(action, &mut state, &mut interaction, connection).await?;
+        }
+        if let Some(action) = interaction.quota_refresh(&state) {
+            dispatch(action, &mut state, &mut interaction, connection).await?;
+        }
+        if state.ready
+            && !state.busy
+            && interaction.can_send_queued()
+            && let Some(text) = state.queued.pop_front()
+        {
+            submit_queued(&text, &mut state, &mut interaction, connection).await?;
+        }
+        let now = std::time::Instant::now();
+        let pending_window_revealed = interaction.reveal_pending_window(now);
+        if state.expire_notices(now) || pending_window_revealed {
+            redraw.changed();
+        }
+        let active =
+            state.busy && interaction.settings.is_none() && matches!(interaction.mode, Mode::Chat);
+        if redraw.ready(now, active) {
+            // Overlays paint above the text layer; hide the native image only
+            // when leaving chat. Chat repaints keep the same placement, which
+            // avoids a delete/re-place flash on every keystroke.
+            if !interaction.is_chat() {
+                graphics.hide(&mut io::stdout())?;
+            }
+            if !interaction.is_chat() || state.question.is_some() {
+                attachment_graphics.clear(&mut io::stdout())?;
+            }
+            let mut overlays = spore_tui::ui::Overlays::default();
+            let completion_allowed = matches!(interaction.mode, Mode::Chat)
+                && interaction.settings.is_none()
+                && state.question.is_none()
+                && !matches!(interaction.mode, Mode::Picker(_))
+                && !matches!(interaction.mode, Mode::Login { .. });
+            let workspace = state.snapshot["workspace"]
+                .as_str()
+                .map(std::path::Path::new);
+            completion.refresh_with_workspace(
+                &editor,
+                completion_allowed,
+                &state.skills,
+                workspace,
+            );
+            // A resize can land after the frame area was sampled. Repaint from
+            // scratch whenever the size differs so old wrapping and stray cells
+            // cannot survive next to the new layout.
+            let size = terminal.size()?;
+            if spore_tui::redraw::resized(&mut drawn_size, (size.width, size.height)) {
+                graphics.invalidate(&mut io::stdout())?;
+                attachment_graphics.invalidate(&mut io::stdout())?;
+                terminal.clear()?;
+            }
+            let mut graphics_result = Ok(());
+            terminal.draw(|frame| {
+                overlays = spore_tui::ui::draw_with_completion_native(
+                    frame,
+                    &state,
+                    &editor,
+                    0,
+                    &interaction,
+                    &completion,
+                    graphics.enabled(),
+                );
+                // tmux receives virtual images through passthrough, but their
+                // placeholder text must be part of the normal Ratatui diff.
+                graphics_result = graphics
+                    .prepare_frame(&mut io::stdout(), frame.buffer_mut(), overlays.greeting)
+                    .and_then(|()| {
+                        attachment_graphics.prepare_frame(
+                            &mut io::stdout(),
+                            frame.buffer_mut(),
+                            &overlays.attachments,
+                        )
+                    });
+                if state.selection.is_some() {
+                    selection_buffer = Some(frame.buffer_mut().clone());
+                }
+            })?;
+            graphics_result?;
+            // Commit the offset using the geometry just rendered. The viewport
+            // applies its growth compensation while painting this same frame.
+            state.hold_transcript_position();
+            graphics.show(&mut io::stdout(), overlays.greeting)?;
+            attachment_graphics.show(&mut io::stdout(), &overlays.attachments)?;
+            redraw.drawn(std::time::Instant::now());
+            // Resizing again during the draw leaves the frame one size behind.
+            if terminal.size()? != size {
+                redraw.changed();
+            }
+        }
+        // Coalesce draft writes so disk syncs do not run on every keystroke.
+        // Save after drawing, and never persist secret or modal input.
+        let current_draft = editor.text();
+        if persistable_composer(&interaction) && current_draft != last_saved_draft {
+            let now = std::time::Instant::now();
+            let due = *draft_save_at.get_or_insert(now + std::time::Duration::from_millis(200));
+            if now >= due {
+                let _ = persistence.save_draft(&current_draft);
+                last_saved_draft = current_draft;
+                draft_save_at = None;
+            }
+        } else {
+            draft_save_at = None;
+        }
+        let deadline = [
+            draft_save_at,
+            redraw.deadline(std::time::Instant::now(), active),
+            state.notice_deadline(),
+            interaction.pending_window_deadline(),
+            interaction.job_refresh_deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        tokio::select! {
+            _=async {match deadline {Some(time)=>tokio::time::sleep_until(tokio::time::Instant::from_std(time)).await,None=>std::future::pending().await}}=>{}
+            incoming=messages.recv()=>match incoming{
+                Some(ServerMessage::Frame(value))=>{
+                    redraw.changed();
+                    let was_login=interaction.masked();
+                    if interaction.consume_login_notification(&value,&mut state) {
+                        if was_login && !interaction.masked(){editor.clear();}
+                        continue;
+                    }
+                    let accounts_state=value["method"]=="event" && value["params"]["event"]=="accounts_state";
+                    interaction.receive(&value,&mut state);
+                    let observed = interaction.ops_panel.is_some().then(|| value.clone());
+                    let finished=state.handle(value).map_err(io::Error::other)?.is_some();
+                    if state.reinitialize && !state.ready {
+                        // The replacement server is listening on the same pipes;
+                        // initializing again rebuilds the transcript from it.
+                        state.reinitialize = false;
+                        let _ = connection
+                            .send(Command::Initialize { version: VERSION })
+                            .await?;
+                    }
+                    if let Some(value) = observed {
+                        interaction.observe_event(&value, &state);
+                    }
+                    if accounts_state {
+                        let accounts=state.accounts.clone();
+                        interaction.accounts_changed(&accounts,&mut state);
+                    }
+                    if finished && interaction.is_chat() && let Some(text)=state.queued.pop_front(){submit_queued(&text,&mut state,&mut interaction,connection).await?;}
+                    if interaction.is_chat()
+                        && state.ready
+                        && !state.busy
+                        && let Some(text)=interaction.take_deferred_prompt()
+                    {
+                        submit(&text,&mut state,&mut interaction,connection).await?;
+                    }
+                }
+                Some(ServerMessage::Diagnostic(text))=>{state.note(text.trim());redraw.changed();},
+                Some(ServerMessage::Closed(text))=>{
+                    save_before_exit(&mut persistence,&editor,&interaction,&mut last_saved_draft);
+                    state.disconnected();return Err(io::Error::other(text));
+                },
+                None=>{
+                    save_before_exit(&mut persistence,&editor,&interaction,&mut last_saved_draft);
+                    state.disconnected();return Err(io::Error::other("server disconnected"));
+                },
+            },
+            key=keys.next()=>{
+                let Some(key)=key else{
+                    save_before_exit(&mut persistence,&editor,&interaction,&mut last_saved_draft);
+                    return Ok(());
+                };
+                let event = key?;
+                if matches!(event, InputEvent::Mouse(_)) && !mouse_captured { continue; }
+                if !matches!(event, InputEvent::Mouse(_)) { redraw.changed(); }
+                if matches!(event, InputEvent::Resize(..)) {
+                    graphics.invalidate(&mut io::stdout())?;
+                    attachment_graphics.invalidate(&mut io::stdout())?;
+                }
+                if let InputEvent::Key(key) = &event {
+                    if key.kind==KeyEventKind::Release{continue;}
+                    let control=key.modifiers.contains(KeyModifiers::CONTROL);
+                    let alt=key.modifiers.contains(KeyModifiers::ALT);
+                    let shift=key.modifiers.contains(KeyModifiers::SHIFT);
+                    let ctrl_c=control && key.code==KeyCode::Char('c');
+                    if key.code != KeyCode::Esc {
+                        cancel.reset();
+                        state.cancel_prompt = false;
+                    }
+                    let quit_eligible=ctrl_c
+                        && !state.busy
+                        && editor.text().is_empty()
+                        && interaction.is_chat()
+                        && state.approval.is_none()
+                        && state.question.is_none()
+                        && !interaction.confirming()
+                        && !state.show_agents
+                        && !state.show_tasks
+                        && state.proxy_status.is_none();
+                    // Every other key, busy turn, populated composer, or modal
+                    // breaks the triple-Ctrl+C sequence.
+                    if !quit_eligible { quit.reset(); }
+                    if state.selection.is_some() {
+                        let points = state.selection;
+                        let copy_shortcut =
+                            control && matches!(key.code, KeyCode::Char('c' | 'C'));
+                        let yank_shortcut = !control
+                            && !alt
+                            && matches!(key.code, KeyCode::Char('y' | 'Y'));
+                        if copy_shortcut || yank_shortcut {
+                            if let Some((start, end)) = points {
+                                copy_region(&mut state, selection_buffer.as_ref(), start, end)
+                                    .await;
+                            }
+                            state.selection = None;
+                            selection_buffer = None;
+                            redraw.changed();
+                            continue;
+                        }
+                        if key.code == KeyCode::Esc {
+                            state.selection = None;
+                            selection_buffer = None;
+                            redraw.changed();
+                            continue;
+                        }
+                        // Any other key dismisses the highlight and then falls
+                        // through to the composer, so typing works immediately
+                        // after selecting transcript text.
+                        state.selection = None;
+                        selection_buffer = None;
+                        redraw.changed();
+                    }
+                    if key.code == KeyCode::Char('d') && control && editor.text().is_empty()
+                        && interaction.ops_panel.is_none()
+                        && interaction.agent_view.is_none()
+                    {
+                        save_before_exit(&mut persistence,&editor,&interaction,&mut last_saved_draft);
+                        return Ok(());
+                    }
+                    if let Some(approval) = &state.approval {
+                        let decision = if key.code == KeyCode::Esc {
+                            Some((false, false))
+                        } else if control && matches!(key.code, KeyCode::Char('a' | 'A')) {
+                            Some((true, true))
+                        } else if control && matches!(key.code, KeyCode::Char('y' | 'Y')) {
+                            Some((
+                                true,
+                                matches!(key.code, KeyCode::Char('Y')) || shift,
+                            ))
+                        } else if control && matches!(key.code, KeyCode::Char('n' | 'c')) {
+                            Some((false, false))
+                        } else {
+                            None
+                        };
+                        if let Some((allow, remember)) = decision {
+                            connection.send(Command::ApproveTool { session: approval.session.clone(), id: approval.id.clone(), digest: approval.digest.clone(), allow, remember }).await?;
+                            state.approval = None;
+                        }
+                        continue;
+                    }
+                    if let Some(question) = &mut state.question {
+                        if control && !shift && !alt && key.code==KeyCode::Char('v') && question.is_editing() {
+                            if let Ok(Some(text)) = spore_tui::clipboard::read_text().await {
+                                question.paste(&text);
+                                redraw.changed();
+                            }
+                            continue;
+                        }
+                        if let Some(answer) = question.key(*key) { connection.send(answer).await?; }
+                        continue;
+                    }
+                    if interaction.agent_view.is_some() {
+                        match key.code {
+                            KeyCode::Esc => interaction.close_agent_view(),
+                            KeyCode::Char('b') if control => interaction.close_agent_view(),
+                            KeyCode::Up => interaction.ops_scroll(-1),
+                            KeyCode::Down => interaction.ops_scroll(1),
+                            KeyCode::PageUp => interaction.ops_scroll(-10),
+                            KeyCode::PageDown => interaction.ops_scroll(10),
+                            KeyCode::Home => interaction.ops_scroll(-i32::from(u16::MAX) as isize),
+                            KeyCode::End => interaction.ops_scroll(i32::from(u16::MAX) as isize),
+                            _ => {}
+                        }
+                        continue;
+                    }
+                    if interaction.ops_panel.is_some() {
+                        match key.code {
+                            KeyCode::Esc => interaction.close_ops(),
+                            KeyCode::Tab | KeyCode::Right => interaction.ops_switch_tab(true),
+                            KeyCode::Left | KeyCode::BackTab => interaction.ops_switch_tab(false),
+                            KeyCode::Up => interaction.ops_move(-1),
+                            KeyCode::Down => interaction.ops_move(1),
+                            KeyCode::Home => interaction.ops_home(),
+                            KeyCode::End => interaction.ops_end(),
+                            KeyCode::PageUp => interaction.ops_move(-10),
+                            KeyCode::PageDown => interaction.ops_move(10),
+                            KeyCode::Enter => {
+                                if let Some(action) = interaction.open_selected_agent() {
+                                    dispatch(action, &mut state, &mut interaction, connection).await?;
+                                }
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
+                    if control && key.code == KeyCode::Char('t') && interaction.is_chat() {
+                        if state.tasks.is_some() { state.show_tasks = !state.show_tasks; }
+                        else { state.note("No task board is available for this launch"); }
+                        continue;
+                    }
+                    if control && key.code == KeyCode::Char('g') && interaction.is_chat() {
+                        if submit("/tree", &mut state, &mut interaction, connection).await? {
+                            editor.clear();
+                        }
+                        continue;
+                    }
+                    if interaction.confirming() {
+                        match key.code {
+                            KeyCode::Enter | KeyCode::Char('y') if !control => {
+                                if let Some(action) = interaction.confirm(true) {
+                                    dispatch(action, &mut state, &mut interaction, connection).await?;
+                                }
+                            }
+                            KeyCode::Esc | KeyCode::Char('n')
+                                if interaction.confirm(false).is_none() =>
+                            {
+                                state.note("Branch cancelled; the current session is unchanged.");
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
+                    if state.proxy_status.is_some() {
+                        match key.code {
+                            KeyCode::Esc => state.proxy_status = None,
+                            KeyCode::Up => state.proxy_scroll = state.proxy_scroll.saturating_sub(1),
+                            KeyCode::Down => state.proxy_scroll = state.proxy_scroll.saturating_add(1),
+                            KeyCode::PageUp => state.proxy_scroll = state.proxy_scroll.saturating_sub(10),
+                            KeyCode::PageDown => state.proxy_scroll = state.proxy_scroll.saturating_add(10),
+                            KeyCode::Home => state.proxy_scroll = 0,
+                            KeyCode::End => state.proxy_scroll = u16::MAX,
+                            KeyCode::Char('c') if !control && !alt => {
+                                if let Some(status) = state.proxy_status.clone() {
+                                    let text = spore_tui::proxy_panel::test_text(&status);
+                                    copy_transcript_text(&mut state, &text).await;
+                                }
+                            }
+                            _ => {}
+                        }
+                        redraw.changed();
+                        continue;
+                    }
+                    if state.show_agents {
+                        match key.code {
+                            KeyCode::Esc => state.show_agents = false,
+                            KeyCode::Up => state.agent_scroll = state.agent_scroll.saturating_sub(1),
+                            KeyCode::Down => state.agent_scroll = state.agent_scroll.saturating_add(1),
+                            KeyCode::PageUp => state.agent_scroll = state.agent_scroll.saturating_sub(10),
+                            KeyCode::PageDown => state.agent_scroll = state.agent_scroll.saturating_add(10),
+                            _ => {}
+                        }
+                        continue;
+                    }
+                    if state.show_tasks {
+                        match key.code {
+                            KeyCode::Esc => state.show_tasks = false,
+                            KeyCode::Up => state.task_scroll = state.task_scroll.saturating_sub(1),
+                            KeyCode::Down => state.task_scroll = state.task_scroll.saturating_add(1),
+                            _ => {}
+                        }
+                        continue;
+                    }
+                    if control && !alt && key.code==KeyCode::Char('s') && matches!(interaction.mode,Mode::Chat) && interaction.settings.is_none() {
+                        if !spore_tui::navigation::favorite_toggle(*key) {continue;}
+                        match interaction.favorite_action(&mut state) {
+                            Ok(action)=>dispatch(action,&mut state,&mut interaction,connection).await?,
+                            Err(message)=>state.note(message),
+                        }
+                        continue;
+                    }
+                    if control && shift && matches!(key.code, KeyCode::Char('o' | 'O')) && interaction.is_chat() {
+                        if !state.toggle_last_block() { state.note("No tool block is available to toggle."); }
+                        continue;
+                    }
+                    if control && !shift && !alt && key.code==KeyCode::Char('o') && interaction.is_chat(){
+                        // A focused block toggles alone; moving the pointer away
+                        // from every header restores the global expand/collapse.
+                        if state.toggle_focused_block().is_none(){state.toggle_all_blocks();}
+                        redraw.changed();
+                        continue;
+                    }
+                    if control && !shift && !alt && key.code==KeyCode::Char('v') && (interaction.menu_accepts_paste() || interaction.accepts_composer_paste()) {
+                        // A menu with its own field takes text only. An image has no
+                        // place in a search box or a model field.
+                        if interaction.menu_accepts_paste() && !interaction.accepts_composer_paste() {
+                            match spore_tui::clipboard::read_text().await {
+                                Ok(Some(text)) if !text.is_empty() => {
+                                    let filled = interaction.paste_into_menu(&text)
+                                        || paste_clipboard_text(&mut state, &mut interaction, &mut editor, &text);
+                                    if filled {
+                                        redraw.changed();
+                                    }
+                                }
+                                Ok(_) => state.note("Nothing in the clipboard."),
+                                Err(error) => state.note(error.to_string()),
+                            }
+                            continue;
+                        }
+                        match spore_tui::clipboard::read_image().await {
+                            Ok(spore_tui::clipboard::ClipboardImage::Image(bytes)) => {
+                                if let Some(workspace)=state.snapshot["workspace"].as_str() {
+                                    let (session_images, session) = session_image_target(&state);
+                                    let target = session_images.as_deref().map(|directory| (directory, session.as_str()));
+                                    let before = interaction.pending_attachments().len();
+                                    match interaction.attach_image_bytes(&bytes, std::path::Path::new(workspace), target) {
+                                        Ok(Some(label)) => {
+                                            let count = interaction.pending_attachments().len();
+                                            if count > before {
+                                                editor.insert_attachment_marker(count);
+                                            }
+                                            state.command_note(format!("Image attached: {label}"));
+                                            redraw.changed();
+                                        }
+                                        Ok(None) => {}
+                                        Err(error) => state.note(error),
+                                    }
+                                }
+                            }
+                            Ok(spore_tui::clipboard::ClipboardImage::TooLarge) => state.note(
+                                "Clipboard image is too large to read (over 32 MiB). Copy a smaller image.",
+                            ),
+                            Ok(spore_tui::clipboard::ClipboardImage::Unsupported(mime)) => state.note(format!(
+                                "Clipboard image ({mime}) could not be read; use PNG, JPEG, or WebP."
+                            )),
+                            // No bitmap on the clipboard: fall back to text so Ctrl+V
+                            // pastes text without reaching for Ctrl+Shift+V.
+                            Ok(spore_tui::clipboard::ClipboardImage::None) => match spore_tui::clipboard::read_text().await {
+                                Ok(Some(text)) if !text.is_empty() => {
+                                    paste_clipboard_text(&mut state, &mut interaction, &mut editor, &text);
+                                    redraw.changed();
+                                }
+                                Ok(_) => state.note("Nothing in the clipboard."),
+                                Err(error) => state.note(error.to_string()),
+                            },
+                            Err(error) => state.note(error.to_string()),
+                        }
+                        continue;
+                    }
+                    if control && !alt && !shift {
+                        match key.code {
+                            KeyCode::Home=>{
+                                // A long page is read from its tail chunk, so
+                                // jumping to the first line must load the head
+                                // chunk before the renderer can reach the prompt.
+                                let head=state.page_selected().then_some(state.pages.offset>0).filter(|long|*long).and(state.pages.index);
+                                if let Some(index)=head {
+                                    let submission=state.submissions;
+                                    let session=state.pages.session.clone();
+                                    state.pages.top_pending=true;
+                                    interaction.page_session=session.clone();
+                                    dispatch(Action{command:Command::ReadInteraction{index:Some(index),direction:0,offset:0,tail:false,session:session.clone()},pending:spore_tui::commands::Pending::Page{latest:state.pages.follow_latest,submission,detached:session.is_some()}},&mut state,&mut interaction,connection).await?;
+                                } else {
+                                    state.scroll_page_top();
+                                }
+                                continue;
+                            }
+                            KeyCode::End=>{state.scroll_page_bottom();continue;}
+                            _=>{}
+                        }
+                    }
+                    if interaction.is_chat() {
+                        if let Some(command)=spore_tui::navigation::command(*key,&state) {
+                            let latest=matches!(command,Command::ReadInteraction{index:None,direction:0,..});
+                            let session=if let Command::ReadInteraction{session,..}=&command{session.clone()}else{None};
+                            interaction.page_session=session.clone();
+                            let submission=state.submissions;
+                            dispatch(Action{command,pending:spore_tui::commands::Pending::Page{latest,submission,detached:session.is_some()}},&mut state,&mut interaction,connection).await?;continue;
+                        }
+                        let offset=if control && key.code==KeyCode::Char('n'){state.pages.next_offset}else if control && key.code==KeyCode::Char('p') && state.pages.offset>0{Some(state.pages.offset.saturating_sub(24_000))}else{None};
+                        if let Some(offset)=offset {
+                            let submission=state.submissions;
+                            let session=state.pages.session.clone();
+                            interaction.page_session=session.clone();
+                            dispatch(Action{command:Command::ReadInteraction{index:state.pages.index,direction:0,offset,tail:false,session:session.clone()},pending:spore_tui::commands::Pending::Page{latest:state.pages.follow_latest,submission,detached:session.is_some()}},&mut state,&mut interaction,connection).await?;continue;
+                        }
+                    }
+                    if matches!(interaction.mode,Mode::Chat) && let Some(window)=&mut interaction.settings {
+                        match window.key(*key) {
+                            spore_tui::settings::Effect::Close=>{interaction.settings=None;},
+                            spore_tui::settings::Effect::Apply(update)=>{dispatch(Action{command:Command::ApplySettings(update),pending:spore_tui::commands::Pending::Settings},&mut state,&mut interaction,connection).await?;},
+                            effect @ (spore_tui::settings::Effect::Models|spore_tui::settings::Effect::Login|spore_tui::settings::Effect::Accounts(_))=>{
+                                let command=match effect {spore_tui::settings::Effect::Models=>"/model".to_owned(),spore_tui::settings::Effect::Accounts(provider)=>format!("/accounts {provider}"),_=>"/login".to_owned()};
+                                match interaction.submit(&command,&mut state){Ok(Some(action))=>dispatch(action,&mut state,&mut interaction,connection).await?,Ok(None)=>{},Err(error)=>state.note(error)}
+                            },
+                            spore_tui::settings::Effect::Usage=>{dispatch(Action{command:Command::Usage,pending:spore_tui::commands::Pending::AuthUsage},&mut state,&mut interaction,connection).await?;},
+                            spore_tui::settings::Effect::None=>{},
+                        }
+                        continue;
+                    }
+                    if (key.code == KeyCode::Esc || (key.code == KeyCode::Char('c') && control)) && !interaction.is_chat() {
+                        if interaction.back(){editor.clear();continue;}
+                        connection.send(Command::LoginCancel).await?;
+                        interaction.cancel();editor.clear();continue;
+                    }
+                    if matches!(interaction.mode, Mode::Picker(_)) {
+                        match key.code {
+                            KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab
+                                if matches!(&interaction.mode, Mode::Picker(p) if p.kind == PickerKind::Models && !p.searching) =>
+                            {
+                                interaction.toggle_focus();
+                            }
+                            KeyCode::Up => interaction.move_selection(-1),
+                            KeyCode::Down => interaction.move_selection(1),
+                            KeyCode::PageUp => interaction.move_selection(-6),
+                            KeyCode::PageDown => interaction.move_selection(6),
+                            KeyCode::Home => interaction.move_selection(-isize::MAX),
+                            KeyCode::End => interaction.move_selection(isize::MAX),
+                            KeyCode::Enter => {
+                                if matches!(&interaction.mode, Mode::Picker(p) if p.rail_focused()) {
+                                    interaction.focus_models();
+                                } else if let Some(action)=interaction.choose(){
+                                    dispatch(action,&mut state,&mut interaction,connection).await?;
+                                }
+                                editor.clear();
+                            },
+                            KeyCode::Char('a') if !control && interaction.can_add_model()=>interaction.add_model_form(),
+                            KeyCode::Char('a') if !control && interaction.can_add_account()=>{
+                                if let Some(action)=interaction.add_account(){dispatch(action,&mut state,&mut interaction,connection).await?;}
+                            },
+                            KeyCode::Char('f'|'F') if control && !alt && matches!(&interaction.mode,Mode::Picker(p) if p.kind==PickerKind::Models)=> {
+                                if let Some(action)=interaction.set_fallback_selected(shift){dispatch(action,&mut state,&mut interaction,connection).await?;}
+                            },
+                            KeyCode::Char('x'|'X') if matches!(&interaction.mode,Mode::Picker(p) if p.kind==PickerKind::Accounts)=> {
+                                if let Some(action)=interaction.logout_selected(){dispatch(action,&mut state,&mut interaction,connection).await?;}
+                            },
+                            KeyCode::Char(' ') if matches!(&interaction.mode,Mode::Picker(p) if p.kind==PickerKind::Usage)=> {
+                                interaction.toggle_usage_detail();
+                            },
+                            KeyCode::Char(c) if !control=>interaction.picker_text(c),
+                            KeyCode::Backspace=>interaction.picker_backspace(),
+                            _ => {},
+                        }
+                        continue;
+                    }
+                    if matches!(interaction.mode, Mode::Waiting(_)) { continue; }
+                    if let Some(shortcut)=interaction.login_shortcut(key.code,key.modifiers) {
+                        let action=match shortcut {
+                            LoginShortcut::Open=>LoginAction::Open,
+                            LoginShortcut::Copy=>LoginAction::CopyCode,
+                        };
+                        apply_login_action(action,&interaction,&mut state).await?;
+                        continue;
+                    }
+                    let multiline_arrows=editor.multiline() && !completion.is_open() && matches!(key.code,KeyCode::Up|KeyCode::Down);
+                    if !multiline_arrows && completion.handle_key(*key, &mut editor) {
+                        redraw.input_changed();
+                        continue;
+                    }
+                    redraw.input_changed();
+                    match key.code{
+                        KeyCode::Char('c') if control=>{
+                            if state.busy{connection.send(Command::Cancel).await?;state.queued.clear();state.request_cancellation();quit.reset();cancel.reset();}
+                            else if !editor.text().is_empty(){editor.clear();quit.reset();}
+                            else {
+                                match quit.press(quit_clock.elapsed().as_millis() as u64) {
+                                    QuitAction::Quit=>{
+                                        save_before_exit(&mut persistence,&editor,&interaction,&mut last_saved_draft);
+                                        return Ok(());
+                                    },
+                                    action=>{if let Some(note)=action.note(){state.note(note);}}
+                                }
+                            }
+                        },
+                        KeyCode::Esc => {
+                            if state.busy {
+                                let now = quit_clock.elapsed().as_millis() as u64;
+                                if cancel.press(now, state.active_turn.as_deref()) {
+                                    state.cancel_prompt = false;
+                                    connection.send(Command::Cancel).await?;
+                                    state.queued.clear();
+                                    state.request_cancellation();
+                                } else {
+                                    state.cancel_prompt = true;
+                                }
+                            } else {
+                                state.cancel_prompt = false;
+                                cancel.reset();
+                                editor.clear();
+                            }
+                        },
+                        KeyCode::Char('j') if control=>editor.insert('\n'),
+                        // Shift+Enter (with or without Alt) always inserts a line.
+                        KeyCode::Enter if shift=>editor.insert('\n'),
+                        KeyCode::Enter => {
+                            let text = editor.text();
+                            let remember = !interaction.masked() && !matches!(interaction.mode,Mode::ModelInput{..});
+                            // Alt+Enter steers only while a turn is active; when
+                            // idle it is exactly plain Enter. Plain Enter holds the
+                            // text in the queue until the turn finishes.
+                            let steer = alt && state.busy;
+                            let accepted = if steer {
+                                submit_steer(&text, &mut state, &mut interaction, connection).await?
+                            } else {
+                                submit(&text, &mut state, &mut interaction, connection).await?
+                            };
+                            if accepted {
+                                if remember {
+                                    editor.remember();
+                                    persistence.remember(&text);
+                                }
+                                editor.clear();
+                                if interaction.take_clear_composer() {
+                                    editor.clear();
+                                }
+                                if let Some(text) = interaction.take_composer_replacement() {
+                                    editor.clear();
+                                    for character in text.chars() {
+                                        editor.insert(character);
+                                    }
+                                }
+                                if let Some(text) = interaction.take_composer_insert() {
+                                    for character in text.chars() {
+                                        editor.insert(character);
+                                    }
+                                }
+                                // Submission consumed the draft; persist the empty
+                                // state together with the newly remembered history.
+                                let _ = persistence.clear_draft();
+                                last_saved_draft.clear();
+                                state.pages.scroll = 0;
+                                state.transcript_scroll = 0;
+                            }
+                        },
+                        KeyCode::Char('d') if control=>editor.delete(),
+                        KeyCode::Backspace if alt||control=>editor.kill_word_left(),
+                        KeyCode::Backspace=>editor.backspace(),
+                        KeyCode::Delete if control=>editor.kill_word_right(),
+                        KeyCode::Delete=>editor.delete(),
+                        KeyCode::Char('a') if control=>editor.home(),
+                        KeyCode::Char('e') if control=>editor.end(),
+                        KeyCode::Char('b') if control=>editor.left(),
+                        KeyCode::Char('f') if control=>editor.right(),
+                        KeyCode::Char('b') if alt=>editor.word_left(),
+                        KeyCode::Char('f') if alt=>editor.word_right(),
+                        KeyCode::Char('w') if control=>editor.kill_word_left(),
+                        KeyCode::Char('d') if alt=>editor.kill_word_right(),
+                        KeyCode::Char('u') if control=>editor.kill_to_line_start(),
+                        KeyCode::Char('k') if control=>editor.kill_to_line_end(),
+                        KeyCode::Char('y') if control=>editor.yank(),
+                        KeyCode::Char('z') if control && shift=>{editor.redo();},
+                        KeyCode::Char('Z') if control=>{editor.redo();},
+                        KeyCode::Char('z') if control=>{editor.undo();},
+                        KeyCode::Home if control && alt=>editor.buffer_start(),
+                        KeyCode::End if control && alt=>editor.buffer_end(),
+                        KeyCode::Home if alt=>editor.buffer_start(),
+                        KeyCode::Home=>editor.home(),
+                        KeyCode::End=>editor.end(),
+                        KeyCode::Left if control=>editor.word_left(),
+                        KeyCode::Right if control=>editor.word_right(),
+                        KeyCode::Left=>editor.left(),
+                        KeyCode::Right=>editor.right(),
+                        KeyCode::Up if alt && interaction.is_chat()=>{
+                            if !interaction.pending_attachments().is_empty() {
+                                state.note("Remove pending attachments before recalling a queued message.");
+                            } else {
+                                match state.recall_queued() {
+                                    None => state.note("No queued messages to recall."),
+                                    Some(text) => {
+                                        let current = editor.text();
+                                        if !current.trim().is_empty() {
+                                            state.queued.push_back(current);
+                                        }
+                                        editor.clear();
+                                        for character in text.chars() {
+                                            editor.insert(character);
+                                        }
+                                        state.command_note("Recalled queued message for editing. Send it when ready.");
+                                        redraw.changed();
+                                    }
+                                }
+                            }
+                        },
+                        KeyCode::Up if interaction.is_chat() => {
+                            let before = editor.text();
+                            editor.up();
+                            // A recalled entry can hold a path, mention, or slash
+                            // token that reopens the popup. Close it so the next
+                            // Up keeps walking history instead of moving a menu.
+                            if editor.text() != before {
+                                completion.dismiss(&editor);
+                            }
+                        },
+                        KeyCode::Down if interaction.is_chat() => {
+                            let before = editor.text();
+                            editor.down();
+                            if editor.text() != before {
+                                completion.dismiss(&editor);
+                            }
+                        },
+                        KeyCode::PageUp if interaction.is_chat()=>state.scroll_up(10),
+                        KeyCode::PageDown if interaction.is_chat()=>state.scroll_down(10),
+                        KeyCode::PageUp=>state.pages.scroll=state.pages.scroll.saturating_add(10),
+                        KeyCode::PageDown=>state.pages.scroll=state.pages.scroll.saturating_sub(10),
+                        KeyCode::BackTab | KeyCode::Tab if interaction.is_chat()
+                            && (key.code == KeyCode::BackTab || key.modifiers.contains(KeyModifiers::SHIFT)) => {
+                            match interaction.submit("/thinking", &mut state) {
+                                Ok(Some(action)) => {
+                                    dispatch(action, &mut state, &mut interaction, connection).await?;
+                                }
+                                Ok(None) => {}
+                                Err(error) => state.note(error),
+                            }
+                        }
+                        KeyCode::Tab if interaction.is_chat()=>tab_complete_or_insert(&mut editor),
+                        KeyCode::Char(c) if !control=>{editor.insert(c);state.transcript_scroll=0},
+                        _=>{}
+                    }
+                    // Deleting an [Image N] marker detaches that image so the next
+                    // prompt no longer carries it.
+                    if interaction.is_chat()
+                        && !interaction.masked()
+                        && interaction.sync_attachments(&editor.text())
+                    {
+                        redraw.changed();
+                    }
+                } else if let InputEvent::Mouse(mouse) = event {
+                    if state.proxy_status.is_some() {
+                        match mouse.kind {
+                            MouseEventKind::Down(MouseButton::Left) => {
+                                selection_start = Some((mouse.column, mouse.row));
+                                selection_end = selection_start;
+                                selection_buffer = None;
+                                state.selection = selection_start.map(|point| (point, point));
+                                redraw.changed();
+                            }
+                            MouseEventKind::Drag(MouseButton::Left) => {
+                                if let Some(start) = selection_start {
+                                    selection_end = Some((mouse.column, mouse.row));
+                                    state.selection = Some((start, (mouse.column, mouse.row)));
+                                    redraw.changed();
+                                }
+                            }
+                            MouseEventKind::Up(MouseButton::Left) => {
+                                if let (Some(start), Some(end)) =
+                                    (selection_start.take(), selection_end.take())
+                                {
+                                    if start == end {
+                                        state.selection = None;
+                                    } else {
+                                        state.selection = Some((start, end));
+                                        copy_region(
+                                            &mut state,
+                                            selection_buffer.as_ref(),
+                                            start,
+                                            end,
+                                        )
+                                        .await;
+                                    }
+                                    redraw.changed();
+                                }
+                            }
+                            MouseEventKind::ScrollUp => {
+                                state.proxy_scroll = state.proxy_scroll.saturating_sub(3);
+                                redraw.changed();
+                            }
+                            MouseEventKind::ScrollDown => {
+                                state.proxy_scroll = state.proxy_scroll.saturating_add(3);
+                                redraw.changed();
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
+                    if state.question.is_some() {
+                        if let Some(area) = state.question_area.get()
+                            && mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                            && let Some(question) = &mut state.question
+                            && question.click(mouse.column, mouse.row, area)
+                        {
+                            redraw.changed();
+                        }
+                        continue;
+                    }
+                    if let Some(window) = &mut interaction.settings {
+                        let mut repaint = false;
+                        let effect = match mouse.kind {
+                            MouseEventKind::Down(MouseButton::Left) => {
+                                repaint = true;
+                                window.click(mouse.column, mouse.row)
+                            }
+                            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+                                repaint = window.mouse(mouse);
+                                spore_tui::settings::Effect::None
+                            }
+                            // Motion never repaints: a redraw re-places the
+                            // inline images and makes the logo flicker.
+                            _ => spore_tui::settings::Effect::None,
+                        };
+                        repaint |= !matches!(effect, spore_tui::settings::Effect::None);
+                        match effect {
+                            spore_tui::settings::Effect::Close => { interaction.settings = None; }
+                            spore_tui::settings::Effect::Apply(update) => {
+                                dispatch(
+                                    Action {
+                                        command: Command::ApplySettings(update),
+                                        pending: spore_tui::commands::Pending::Settings,
+                                    },
+                                    &mut state,
+                                    &mut interaction,
+                                    connection,
+                                )
+                                .await?;
+                            }
+                            effect @ (spore_tui::settings::Effect::Models | spore_tui::settings::Effect::Login | spore_tui::settings::Effect::Accounts(_)) => {
+                                let command = match effect { spore_tui::settings::Effect::Models => "/model".to_owned(), spore_tui::settings::Effect::Accounts(provider) => format!("/accounts {provider}"), _ => "/login".to_owned() };
+                                match interaction.submit(&command, &mut state) {
+                                    Ok(Some(action)) => dispatch(action, &mut state, &mut interaction, connection).await?,
+                                    Ok(None) => {}
+                                    Err(error) => state.note(error),
+                                }
+                            }
+                            spore_tui::settings::Effect::Usage => dispatch(Action { command: Command::Usage, pending: spore_tui::commands::Pending::AuthUsage }, &mut state, &mut interaction, connection).await?,
+                            spore_tui::settings::Effect::None => {}
+                        }
+                        if repaint { redraw.changed(); }
+                        continue;
+                    }
+                    if interaction.ops_panel.is_some() || interaction.agent_view.is_some() {
+                        let repaint = match mouse.kind {
+                            MouseEventKind::Down(MouseButton::Left) => {
+                                if let Some(action) =
+                                    interaction.ops_click(mouse.column, mouse.row)
+                                {
+                                    dispatch(action, &mut state, &mut interaction, connection)
+                                        .await?;
+                                }
+                                true
+                            }
+                            MouseEventKind::ScrollDown => {
+                                interaction.ops_scroll(3);
+                                true
+                            }
+                            MouseEventKind::ScrollUp => {
+                                interaction.ops_scroll(-3);
+                                true
+                            }
+                            // Motion must not repaint, for the same reason.
+                            _ => false,
+                        };
+                        if repaint { redraw.changed(); }
+                    } else if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                        && let Some(action) = interaction.login_action_at(mouse.column, mouse.row)
+                    {
+                        apply_login_action(action, &interaction, &mut state).await?;
+                        redraw.changed();
+                    } else if let Mode::Picker(picker) = &mut interaction.mode
+                        && let Ok((width, height)) = crossterm::terminal::size()
+                    {
+                        let area = Rect::new(0, 0, width, height);
+                        match mouse.kind {
+                            MouseEventKind::Down(MouseButton::Left) => {
+                                if let Some(index) = picker_mouse_index(
+                                    area,
+                                    picker.selected,
+                                    picker.visible().len(),
+                                    mouse.row,
+                                ) {
+                                    picker.selected = index;
+                                    redraw.changed();
+                                }
+                            }
+                            MouseEventKind::ScrollDown => {
+                                picker.selected = picker
+                                    .selected
+                                    .saturating_add(3)
+                                    .min(picker.visible().len().saturating_sub(1));
+                                redraw.changed();
+                            }
+                            MouseEventKind::ScrollUp => {
+                                picker.selected = picker.selected.saturating_sub(3);
+                                redraw.changed();
+                            }
+                            _ => {}
+                        }
+                    } else if interaction.is_chat()
+                        && state.question.is_none()
+                        && state.approval.is_none()
+                        && !state.show_tasks
+                        && !state.show_agents
+                    {
+                        // The scroll hint is a button: a click on it is the same
+                        // as Ctrl+End, and never starts a text selection.
+                        if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                            && state.scroll_hint_at(mouse.column, mouse.row)
+                        {
+                            state.scroll_page_bottom();
+                            redraw.changed();
+                            continue;
+                        }
+                        match mouse.kind {
+                            MouseEventKind::Down(MouseButton::Left) => {
+                                selection_start = Some((mouse.column, mouse.row));
+                                selection_end = selection_start;
+                                selection_buffer = None;
+                                state.selection = selection_start.map(|point| (point, point));
+                                redraw.changed();
+                            }
+                            MouseEventKind::Drag(MouseButton::Left) => {
+                                if let Some(start) = selection_start {
+                                    selection_end = Some((mouse.column, mouse.row));
+                                    state.selection = Some((start, (mouse.column, mouse.row)));
+                                    redraw.changed();
+                                }
+                            }
+                            MouseEventKind::Up(MouseButton::Left) => {
+                                if let (Some(start), Some(end)) =
+                                    (selection_start.take(), selection_end.take())
+                                {
+                                    if start == end {
+                                        state.selection = None;
+                                        if let Some(target) = state.link_target_at(mouse.column, mouse.row) {
+                                            copy_transcript_text(&mut state, &target).await;
+                                            redraw.changed();
+                                        } else if state
+                                            .toggle_block_at(mouse.column, mouse.row)
+                                            .is_some()
+                                        {
+                                            redraw.changed();
+                                        }
+                                    } else {
+                                        // Keep the post-release highlight and
+                                        // copy the rendered transcript captured
+                                        // during the drag.
+                                        state.selection = Some((start, end));
+                                        copy_region(
+                                            &mut state,
+                                            selection_buffer.as_ref(),
+                                            start,
+                                            end,
+                                        )
+                                        .await;
+                                        redraw.changed();
+                                    }
+                                }
+                            }
+                            MouseEventKind::ScrollUp => {
+                                state.wheel_up();
+                                redraw.changed();
+                            }
+                            MouseEventKind::ScrollDown => {
+                                state.wheel_down();
+                                redraw.changed();
+                            }
+                            MouseEventKind::Moved => {
+                                // Focus follows the header under the pointer and
+                                // stays there when the pointer moves into the
+                                // block body. Motion never schedules a repaint or
+                                // flickers inline graphics.
+                                state.focus_block_at(mouse.column, mouse.row);
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if let InputEvent::Paste(text) = event {
+                    if let Some(question) = &mut state.question { question.paste(&text); continue; }
+                    if state.show_tasks { continue; }
+                    if interaction.ops_panel.is_some() || interaction.agent_view.is_some() { continue; }
+                    // Menu inputs own the text first: pickers search, settings fill
+                    // the active field or its search box.
+                    if interaction.paste_into_menu(&text) { redraw.changed(); continue; }
+                    if matches!(interaction.mode,Mode::Picker(_)|Mode::Waiting(_)){continue;}
+                    if interaction.accepts_composer_paste() && paste_clipboard_text(&mut state, &mut interaction, &mut editor, &text) {
+                        redraw.input_changed();
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Copy a transcript region from a rendered buffer. Returns whether the
+/// clipboard path succeeded so callers can leave the selection in place on
+/// failure.
+async fn copy_region(
+    state: &mut ClientState,
+    buffer: Option<&ratatui::buffer::Buffer>,
+    start: (u16, u16),
+    end: (u16, u16),
+) -> bool {
+    let Some(buffer) = buffer else {
+        state.note("Nothing to copy.");
+        return false;
+    };
+    let text = selection_text(buffer, start, end);
+    if text.is_empty() {
+        state.note("Nothing to copy.");
+        return false;
+    }
+    copy_transcript_text(state, &text).await
+}
+
+async fn copy_transcript_text(state: &mut ClientState, text: &str) -> bool {
+    match spore_tui::clipboard::copy_selection(text).await {
+        Ok(sequence) => {
+            if let Some(sequence) = sequence {
+                let mut output = std::io::stdout().lock();
+                if let Err(error) = output.write_all(sequence.as_bytes()) {
+                    state.note(error.to_string());
+                    return false;
+                }
+                if let Err(error) = output.flush() {
+                    state.note(error.to_string());
+                    return false;
+                }
+            }
+            state.command_note("Copied to clipboard.");
+            true
+        }
+        Err(error) => {
+            state.note(error.to_string());
+            false
+        }
+    }
+}
+
+fn selection_text(buffer: &ratatui::buffer::Buffer, start: (u16, u16), end: (u16, u16)) -> String {
+    let (start, end) = if (start.1, start.0) <= (end.1, end.0) {
+        (start, end)
+    } else {
+        (end, start)
+    };
+    let width = buffer.area.width;
+    let mut out = String::new();
+    for y in start.1..=end.1 {
+        let first = if y == start.1 { start.0 } else { 0 };
+        let last = if y == end.1 {
+            end.0
+        } else {
+            width.saturating_sub(1)
+        };
+        let mut line = String::new();
+        for x in first..=last.min(width.saturating_sub(1)) {
+            let symbol = buffer[(x, y)].symbol();
+            if !symbol.is_empty() {
+                line.push_str(symbol);
+            }
+        }
+        let line = line
+            .trim_end()
+            .trim_start_matches("▎ ")
+            .trim_start_matches("| ")
+            .trim_start_matches("█ ")
+            .trim_start_matches('│')
+            .trim_end_matches('│')
+            .trim();
+        if !line.is_empty() || !out.is_empty() {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(line);
+        }
+        if out.len() > 256 * 1024 {
+            break;
+        }
+    }
+    out.trim_end().to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_inserts_a_literal_tab_outside_command_completion() {
+        let mut editor = Editor::default();
+        tab_complete_or_insert(&mut editor);
+        tab_complete_or_insert(&mut editor);
+        for character in "code".chars() {
+            editor.insert(character);
+        }
+        assert_eq!(editor.text(), "\t\tcode");
+    }
+
+    #[test]
+    fn title_uses_only_the_last_folder_name() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("btide");
+        std::fs::create_dir(&dir).unwrap();
+        assert_eq!(window_title(&dir), "spore \u{2014} btide");
+        assert_eq!(window_title(std::path::Path::new("/")), "spore");
+    }
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn version_flags_are_recognized() {
+        assert!(version_requested(&args(&["--version"])));
+        assert!(version_requested(&args(&["-V"])));
+        assert!(!version_requested(&args(&["--help"])));
+        assert!(!version_requested(&args(&[])));
+    }
+
+    #[test]
+    fn interactive_launches_inject_auto_resume_once() {
+        assert_eq!(
+            apply_auto_resume(args(&["--act", "--workspace", "."]), false),
+            args(&["--act", "--workspace", ".", "--auto-resume"])
+        );
+        assert_eq!(
+            apply_auto_resume(args(&["--auto-resume"]), false),
+            args(&["--auto-resume"]),
+            "an explicit opt-in must not be duplicated"
+        );
+    }
+
+    #[test]
+    fn explicit_resume_and_opt_out_keep_the_callers_policy() {
+        assert_eq!(
+            apply_auto_resume(args(&["--resume", "saved-session"]), false),
+            args(&["--resume", "saved-session"])
+        );
+        assert_eq!(
+            apply_auto_resume(args(&["--no-auto-resume"]), false),
+            args(&["--no-auto-resume"])
+        );
+        assert_eq!(
+            apply_auto_resume(
+                args(&["--workspace", ".", "--resume", "saved-session"]),
+                false
+            ),
+            args(&["--workspace", ".", "--resume", "saved-session"])
+        );
+    }
+
+    #[test]
+    fn plain_and_auth_commands_do_not_auto_resume() {
+        assert_eq!(
+            apply_auto_resume(args(&["--plain", "--act"]), true),
+            args(&["--plain", "--act"])
+        );
+        for command in ["login", "logout", "key"] {
+            assert_eq!(
+                apply_auto_resume(args(&[command, "codex"]), false),
+                args(&[command, "codex"]),
+                "{command} must keep running outside the conversation"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+    use ratatui::{buffer::Buffer, layout::Rect, style::Style};
+
+    #[test]
+    fn selection_extracts_rows_and_strips_message_gutters() {
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 20, 4));
+        buffer.set_string(0, 0, "▎ hello world", Style::default());
+        buffer.set_string(0, 1, "▎ second", Style::default());
+        buffer.set_string(0, 2, "█ wrapped", Style::default());
+        buffer.set_string(0, 3, "footer", Style::default());
+        assert_eq!(selection_text(&buffer, (0, 0), (19, 0)), "hello world");
+        assert_eq!(selection_text(&buffer, (0, 1), (10, 1)), "second");
+        assert_eq!(selection_text(&buffer, (0, 2), (19, 2)), "wrapped");
+        assert_eq!(
+            selection_text(&buffer, (0, 0), (19, 2)),
+            "hello world\nsecond\nwrapped"
+        );
+    }
+}

@@ -1,0 +1,31 @@
+# Deferred tool schemas
+
+Optional built-in tool schemas are deferred by default. The provider initially receives schemas only for the minimal tools `read`, `write`, `edit`, `bash`, and `jobs`, plus `discover_tools` when that tool is enabled. Set `defer_optional_tools: false` to advertise every enabled tool schema eagerly instead.
+
+`deferred_tools` adds up to 32 explicit names to the catalog. The default is empty. Deferred tools can come from selected optional modules. Disabled or unknown tools cannot enter the catalog. Minimal tools, `discover_tools`, and `ask_user_question` are never deferred. When `delegation_enabled` is true, `delegate` is deferred automatically like any other enabled optional tool.
+
+With the default `defer_optional_tools: true`, every enabled built-in optional tool is deferred too: `search`, `ast_search`, `lsp`, `debugger`, `browser`, `code_worker`, `delegate`, `checks`, `todo`, `runtime_contract`, `mcp`, `web_search`, `url_context`, and `resources`. `ask_user_question` stays eager when enabled so the agent can ask structured questions immediately. Explicit `deferred_tools` entries stay first, and each tool appears once. Only `defer_optional_tools: false` restores eager schemas; explicit `deferred_tools` entries remain deferred even then.
+
+`discover_tools` is added automatically to the effective host policy whenever any deferred tool exists, so forgetting the entry cannot silently strand deferred schemas. An explicit `tools` entry is harmless and deduplicated. Keep each deferred tool in that policy list if execution should be permitted. Neither discovery nor schema loading grants execution permission.
+
+Individual remote MCP tools (`mcp__SERVER__TOOL`) are discovered at runtime from the `mcp` catalog and cannot be listed in `deferred_tools`; defer the single `mcp` tool instead. MCP per-call policy names (`mcp__...`) are never added to the deferred catalog automatically.
+
+The provider initially receives no schema for deferred tools. It can call:
+
+```json
+{"query":"metadata words"}
+```
+
+on `discover_tools` to search names and descriptions, or:
+
+```json
+{"load":"exact_tool_name"}
+```
+
+to load one exact schema. Search returns at most 20 bounded metadata entries. Loading returns at most 16,000 bytes. Both operations accept exactly one field and check cancellation.
+
+The next provider request advertises loaded schemas. A direct call before loading fails observably. Normal tool policy, execution backend, and cancellation still apply after loading.
+
+Catalogs snapshot schemas at startup. Changed schemas invalidate execution and require a rebuilt session catalog. Conflicting names, duplicate selections, oversized schemas, and unknown selections fail closed. Session switching resets loaded visibility. Restart also starts with no loaded schemas. Model selection alone does not grant new visibility or authority.
+
+This is bounded local discovery, not remote code loading. The normal provider inventory and RPC protocol remain unchanged. Tool metadata is descriptive data, not a host-policy grant.
