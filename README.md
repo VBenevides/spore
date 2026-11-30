@@ -247,7 +247,7 @@ limitations.
 
 ### Tools and deferred schemas
 
-The factory configuration enables `read`, `write`, `edit`, `bash`, `jobs`, and `search`. The settings UI labels the eight-tool set `read`, `write`, `edit`, `bash`, `jobs`, `discover_tools`, `web_search`, and `ask_user_question` as **Default**, and the five-tool set `read`, `write`, `edit`, `bash`, `jobs` as **Minimal**. Any other set is **Custom**. Long-running work should use `jobs start` and one generous `jobs wait` instead of sleep polling.
+The factory configuration enables the eight-tool **Default** set: `read`, `write`, `edit`, `bash`, `jobs`, `discover_tools`, `web_search`, and `ask_user_question`. The settings UI labels that set **Default**, and the five-tool set `read`, `write`, `edit`, `bash`, `jobs` as **Minimal**. Any other set is **Custom**. Long-running work should use `jobs start` and one generous `jobs wait` instead of sleep polling.
 
 Optional schemas are deferred by default. Only the minimal tools and `discover_tools` are advertised initially, even when `search` or another optional tool is enabled; discovery loads the remaining schemas for the session. Turning `defer_optional_tools` off advertises every enabled schema eagerly once the server restarts. Neither choice grants execution permission.
 

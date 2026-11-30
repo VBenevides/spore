@@ -210,11 +210,12 @@ async fn default_config_hides_optional_schemas_and_advertises_discovery() {
         ]
         .map(String::from)
         .to_vec(),
+        delegation_enabled: true,
         ..Default::default()
     };
     assert_eq!(
         config.effective_deferred_tools(),
-        ["search", "delegate", "web_search"]
+        ["search", "delegate", "web_search", "ask_user_question"]
     );
     let tools: Vec<Arc<dyn Tool>> = config
         .tools
@@ -229,17 +230,10 @@ async fn default_config_hides_optional_schemas_and_advertises_discovery() {
             .find(|tool| tool.definition().name == name)
             .unwrap_or_else(|| panic!("missing {name}"))
     };
-    for name in [
-        "read",
-        "write",
-        "edit",
-        "bash",
-        "discover_tools",
-        "ask_user_question",
-    ] {
+    for name in ["read", "write", "edit", "bash", "discover_tools"] {
         assert!(by_name(name).exposed(), "{name} should start advertised");
     }
-    for name in ["search", "delegate", "web_search"] {
+    for name in ["search", "delegate", "web_search", "ask_user_question"] {
         assert!(!by_name(name).exposed(), "{name} should start hidden");
     }
     by_name("discover_tools")
@@ -255,7 +249,7 @@ async fn default_config_hides_optional_schemas_and_advertises_discovery() {
 }
 
 #[tokio::test]
-async fn enabled_ask_user_question_stays_eager_while_other_optional_tools_are_deferred() {
+async fn enabled_optional_control_tool_is_deferred_with_the_other_optional_tools() {
     let config = Config {
         backend: "none".into(),
         delegation_enabled: false,
@@ -271,7 +265,7 @@ async fn enabled_ask_user_question_stays_eager_while_other_optional_tools_are_de
         "{deferred:?}"
     );
     assert!(
-        !deferred.iter().any(|name| name == "ask_user_question"),
+        deferred.iter().any(|name| name == "ask_user_question"),
         "{deferred:?}"
     );
     let effective = config.effective_tools();

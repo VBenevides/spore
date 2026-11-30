@@ -271,16 +271,9 @@ pub enum ToolProfile {
     Minimal,
     Custom,
 }
-pub const DEFAULT_TOOLS: [&str; 8] = [
-    "read",
-    "write",
-    "edit",
-    "bash",
-    "jobs",
-    "discover_tools",
-    "web_search",
-    "ask_user_question",
-];
+/// The tools that a fresh installation enables, shared with the harness
+/// default and the server `--tools-profile default` value.
+pub use spore_protocol::settings::DEFAULT_TOOLS;
 pub const MINIMAL_TOOLS: [&str; 5] = ["read", "write", "edit", "bash", "jobs"];
 
 fn same_tool_set(given: &[&str], expected: &[&str]) -> bool {
