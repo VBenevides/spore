@@ -279,6 +279,127 @@ async fn account_rpc_lists_selects_logs_out_and_fails_closed() {
     server.await.unwrap().unwrap();
 }
 
+#[tokio::test]
+async fn account_priority_can_change_during_a_turn() {
+    reorder_during_turn(false).await;
+}
+
+#[tokio::test]
+async fn read_only_host_rejects_account_priority_changes_during_a_turn() {
+    reorder_during_turn(true).await;
+}
+
+async fn reorder_during_turn(read_only: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let script = root.path().join("script.json");
+    let steps = vec![spore_models::scripted::Step {
+        reply: spore_models::Reply::default(),
+        delay_ms: 30_000,
+        ..Default::default()
+    }];
+    std::fs::write(&script, serde_json::to_vec(&steps).unwrap()).unwrap();
+    let mut config = Config {
+        workspace: root.path().join("work"),
+        state_dir: root.path().join("state"),
+        backend: "none".into(),
+        delegation_enabled: false,
+        script: Some(script),
+        ..Default::default()
+    };
+    std::fs::create_dir_all(&config.workspace).unwrap();
+    let provider = Kind::OpenAi.credential_id();
+    let store = credential_store(&config.state_dir);
+    let first = store
+        .add_account(provider, Credential::api_key("fixture-first"), None)
+        .unwrap();
+    let second = store
+        .add_account(provider, Credential::api_key("fixture-second"), None)
+        .unwrap();
+    if read_only {
+        config.force_read_only_host("test host inspection");
+    }
+    let app = Application::open(config, std::env::current_exe().unwrap(), None)
+        .await
+        .unwrap();
+    let (client, server) = tokio::io::duplex(65536);
+    let (read, write) = tokio::io::split(server);
+    let server = tokio::spawn(spore_server::serve(
+        app,
+        read,
+        write,
+        CancellationToken::new(),
+    ));
+    let (read, mut write) = tokio::io::split(client);
+    let mut lines = BufReader::new(read).lines();
+    exchange(
+        &mut lines,
+        &mut write,
+        "init",
+        "initialize",
+        json!({"version":1}),
+    )
+    .await;
+    let (accepted, _) = exchange(
+        &mut lines,
+        &mut write,
+        "prompt",
+        "prompt",
+        json!({"text":"hold the turn"}),
+    )
+    .await;
+    assert_eq!(accepted["result"]["accepted"], true, "{accepted}");
+    let (moved, events) = exchange(
+        &mut lines,
+        &mut write,
+        "move",
+        "move_account",
+        json!({"provider":provider,"account_id":second.id,"delta":-1}),
+    )
+    .await;
+    if read_only {
+        assert_eq!(moved["error"]["code"], -32000, "{moved}");
+        assert!(
+            moved["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("read-only")
+        );
+        assert_eq!(account_events(&events), 0);
+        assert_eq!(store.accounts(provider).unwrap()[0].id, first.id);
+    } else {
+        assert!(moved["error"].is_null(), "{moved}");
+        assert_eq!(moved["result"]["accounts"][0]["account_id"], second.id);
+        assert_eq!(store.accounts(provider).unwrap()[0].id, second.id);
+        let roster = &only_account_event(&events)["params"]["data"]["accounts"];
+        assert_eq!(roster[0]["account_id"], second.id);
+    }
+    let (rejected, events) = exchange(
+        &mut lines,
+        &mut write,
+        "missing",
+        "move_account",
+        json!({"provider":provider,"account_id":"missing","delta":-1}),
+    )
+    .await;
+    assert_eq!(rejected["error"]["code"], -32000, "{rejected}");
+    assert_eq!(account_events(&events), 0);
+    // Invalid deltas fail in protocol decoding, before an ID is reserved.
+    let invalid = json!({"jsonrpc":"2.0","id":"delta","method":"move_account",
+        "params":{"provider":provider,"account_id":first.id,"delta":2}});
+    write
+        .write_all(format!("{invalid}\n").as_bytes())
+        .await
+        .unwrap();
+    let rejected = next(&mut lines).await;
+    assert_eq!(rejected["error"]["code"], -32600, "{rejected}");
+    assert!(rejected["id"].is_null(), "{rejected}");
+    let (state, _) = exchange(&mut lines, &mut write, "state", "state", Value::Null).await;
+    assert!(state["result"]["active_turn"].as_str().is_some(), "{state}");
+    let (cancelled, _) = exchange(&mut lines, &mut write, "cancel", "cancel", Value::Null).await;
+    assert_eq!(cancelled["result"]["requested"], true);
+    server.abort();
+}
+
 async fn exchange(
     lines: &mut tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
     write: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>,

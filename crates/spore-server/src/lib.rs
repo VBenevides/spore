@@ -2093,21 +2093,40 @@ where
                                 Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?,
                             }
                         }
-                        Command::ListSessions|Command::SelectAccount{..}|Command::LogoutAccount{..}|Command::MoveAccount{..}|Command::AddModel{..}|Command::SelectModel{..}|Command::SetThinking{..}|Command::Login{..}|Command::LoginComplete{..}=>{
-                            let credential_write=matches!(&request.command,Command::SelectAccount{..}|Command::LogoutAccount{..}|Command::MoveAccount{..}|Command::AddModel{..}|Command::SelectModel{..}|Command::SetThinking{..}|Command::Login{..}|Command::LoginComplete{..});
+                        Command::MoveAccount{provider,account_id,delta}=>{
+                            if host_is_read_only(state.application(),&snapshot) {
+                                send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"read-only host inspection does not allow credential or model writes")).await?;continue;
+                            }
+                            let outcome=(|| -> Result<_,AppError> {
+                                spore_harness::state::credential_store(&state_dir).move_account(&provider,&account_id,delta)?;
+                                Application::list_accounts_at(&state_dir,Some(&provider))
+                            })();
+                            if outcome.is_ok() {
+                                if let Some(app)=state.application(){snapshot=app.snapshot();}
+                                if let Ok(accounts)=Application::list_accounts_at(&state_dir,None) {
+                                    snapshot["accounts"]=serde_json::to_value(&accounts).unwrap_or_default();
+                                    sequence+=1;
+                                    send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::AccountsState{accounts}})).await?;
+                                }
+                                sequence+=1;
+                                send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::State{snapshot:snapshot.clone().into()}})).await?;
+                            }
+                            send(&out_tx,match outcome{Ok(accounts)=>result(&request.id,json!({"accounts":accounts,"moved":{"provider":provider,"account_id":account_id,"delta":delta}})),Err(error)=>spore_protocol::error(Some(&request.id),-32000,&error.to_string())}).await?;
+                        }
+                        Command::ListSessions|Command::SelectAccount{..}|Command::LogoutAccount{..}|Command::AddModel{..}|Command::SelectModel{..}|Command::SetThinking{..}|Command::Login{..}|Command::LoginComplete{..}=>{
+                            let credential_write=matches!(&request.command,Command::SelectAccount{..}|Command::LogoutAccount{..}|Command::AddModel{..}|Command::SelectModel{..}|Command::SetThinking{..}|Command::Login{..}|Command::LoginComplete{..});
                             if credential_write && host_is_read_only(state.application(),&snapshot) {
                                 send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"read-only host inspection does not allow credential or model writes")).await?;continue;
                             }
                             let Some(app)=&mut state.application else {
                                 send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"wait for the active turn before using this command")).await?;continue;
                             };
-                            let route_command=matches!(&request.command,Command::SelectModel{..}|Command::SetThinking{..}|Command::SelectAccount{..}|Command::LogoutAccount{..}|Command::MoveAccount{..});
-                            let accounts_command=matches!(&request.command,Command::ListAccounts{..}|Command::SelectAccount{..}|Command::LogoutAccount{..}|Command::MoveAccount{..});
+                            let route_command=matches!(&request.command,Command::SelectModel{..}|Command::SetThinking{..}|Command::SelectAccount{..}|Command::LogoutAccount{..});
+                            let accounts_command=matches!(&request.command,Command::ListAccounts{..}|Command::SelectAccount{..}|Command::LogoutAccount{..});
                             let outcome=match request.command {
                                 Command::ListSessions=>app.list_sessions().map(|sessions|json!({"sessions":sessions})),
                                 Command::SelectAccount{provider,account_id}=>apply_selection(app,&settings_store,&Command::SelectAccount{provider:provider.clone(),account_id:account_id.clone()}).and_then(|()|app.list_accounts(Some(&provider))).map(|accounts|json!({"accounts":accounts,"selected":{"provider":provider,"account_id":account_id}})),
                                 Command::LogoutAccount{provider,account_id}=>app.remove_account(&provider,&account_id).and_then(|()|app.list_accounts(Some(&provider))).map(|accounts|json!({"accounts":accounts,"removed":{"provider":provider,"account_id":account_id}})),
-                                Command::MoveAccount{provider,account_id,delta}=>app.move_account(&provider,&account_id,delta).and_then(|()|app.list_accounts(Some(&provider))).map(|accounts|json!({"accounts":accounts,"moved":{"provider":provider,"account_id":account_id,"delta":delta}})),
                                 Command::AddModel{provider,model}=>app.add_model(&provider,&model).map(|models|json!({"models":models,"added":{"provider":provider,"id":model}})),
                                 Command::SelectModel{provider,model}=>apply_selection(app,&settings_store,&Command::SelectModel{provider,model}).map(|()|app.snapshot()),
                                 Command::SetThinking{effort}=>app.set_thinking(effort.clone()).and_then(|()|{
