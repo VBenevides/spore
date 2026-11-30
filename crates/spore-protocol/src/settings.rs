@@ -737,7 +737,8 @@ pub fn default_value(key: &str) -> Value {
         "interface.tool_details" | "auto_resume" | "adhd" | "compact_background" => {
             Value::Bool(false)
         }
-        "sandbox_network" | "delegation_enabled" => Value::Bool(true),
+        "sandbox_network" => Value::Bool(true),
+        "delegation_enabled" => Value::Bool(false),
         "sandbox_read_only_home" => Value::Bool(false),
         "provider_rotation" => Value::Bool(true),
         "auto_continue_on_quota" => Value::Bool(true),

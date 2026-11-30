@@ -532,7 +532,7 @@ impl Default for Config {
                 "jobs".into(),
                 "search".into(),
             ],
-            delegation_enabled: true,
+            delegation_enabled: false,
             max_agents: 2,
             modules: vec![],
             project_trust: vec![],

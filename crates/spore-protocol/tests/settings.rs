@@ -140,11 +140,11 @@ fn interface_theme_preset_and_segments_are_closed_and_bounded() {
 }
 
 #[test]
-fn fresh_startup_defaults_are_act_delegated_and_adhd_off() {
+fn fresh_startup_defaults_are_act_undelegated_and_adhd_off() {
     use spore_protocol::settings::default_value;
 
     assert_eq!(default_value("mode"), json!("act"));
-    assert_eq!(default_value("delegation_enabled"), json!(true));
+    assert_eq!(default_value("delegation_enabled"), json!(false));
     assert_eq!(default_value("adhd"), json!(false));
 }
 

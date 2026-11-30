@@ -13,7 +13,7 @@ A fresh state has no provider and no model. Connect credentials with `/login`, t
 
 API keys and OAuth completion input stay hidden. The server stores credentials. The TUI does not add authentication input to prompts, input history, or session files. Launch environment keys still take precedence over stored API keys.
 
-Bubblewrap is the default. Use `--backend none` only when host execution is intended; because delegation is on by default and requires an isolated backend, pair it with `--no-delegate`. The footer marks this mode as UNSANDBOXED. ACT is the default, so `--act` remains accepted but is redundant on a fresh configuration. Use `--ask` to block mutation and shell execution; approval policy only adds confirmation for enabled calls and never re-enables a tool.
+Bubblewrap is the default. Use `--backend none` only when host execution is intended; delegation is off by default and requires an isolated backend, so `--backend none` cannot be combined with an enabled delegation. The footer marks this mode as UNSANDBOXED. ACT is the default, so `--act` remains accepted but is redundant on a fresh configuration. Use `--ask` to block mutation and shell execution; approval policy only adds confirmation for enabled calls and never re-enables a tool.
 
 Use `--server PATH` if the server is not beside the TUI executable. Other supported launch options pass through to the server.
 

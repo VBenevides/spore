@@ -125,7 +125,7 @@ Bubblewrap is the default backend. It runs each operation in fresh Linux namespa
 
 Known secret paths are masked when the environment is created. This is startup masking, not continuous filename filtering: newly created secret files and copies under other names can remain readable. Keep secrets outside all mounted roots.
 
-`--backend none` explicitly selects unsandboxed host-user execution. It offers no OS isolation and must be paired with `--no-delegate` because delegation is on by default and requires an isolated backend. Docker and Podman are optional container backends that require an explicit local image; Spore never pulls an image. Docker is tested on this host. Podman is implemented but unverified because Podman is not installed here. A backend failure never silently falls back to a weaker one.
+`--backend none` explicitly selects unsandboxed host-user execution. It offers no OS isolation, so pair it with `--no-delegate` only when delegation was turned on; delegation is off by default and requires an isolated backend. Docker and Podman are optional container backends that require an explicit local image; Spore never pulls an image. Docker is tested on this host. Podman is implemented but unverified because Podman is not installed here. A backend failure never silently falls back to a weaker one.
 
 ### Sessions and context
 
@@ -186,7 +186,7 @@ spore --no-auto-resume \
 - `--no-auto-resume` starts a new session instead of resuming the newest one.
 - `--provider opencode-go --model deepseek-v4.1-flash` pins the primary route.
 - `--tools-profile minimal` forces exactly `read`, `write`, `edit`, `bash`, and `jobs`; use `default` for the settings-UI eight-tool set.
-- `--no-delegate` is required because `--backend none` has no isolation and delegation is on by default.
+- `--no-delegate` turns delegation off; delegation is off by default, and an explicit `--backend none` cannot be combined with it.
 - `--act` selects ACT mode.
 - `--no-adhd` disables ADHD-friendly output rules.
 

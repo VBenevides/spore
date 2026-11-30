@@ -119,7 +119,7 @@ fn unknown_settings_are_rejected_and_isolation_is_the_default() {
     let config: Config = serde_json::from_str("{}").unwrap();
     assert_eq!(config.backend, "bubblewrap");
     assert_eq!(config.mode, spore_policy::Mode::Act);
-    assert!(config.delegation_enabled);
+    assert!(!config.delegation_enabled);
     assert!(!config.adhd);
     assert_eq!(config.provider_retries, 2);
     assert!(config.modules.is_empty());
@@ -209,7 +209,7 @@ fn deferred_tools_authorize_discovery_without_an_explicit_policy_entry() {
 fn optional_tool_schemas_are_deferred_by_default_unless_opted_out() {
     let default: Config = serde_json::from_str("{}").unwrap();
     assert!(default.defer_optional_tools);
-    assert_eq!(default.effective_deferred_tools(), ["search", "delegate"]);
+    assert_eq!(default.effective_deferred_tools(), ["search"]);
     assert!(
         default
             .effective_tools()
