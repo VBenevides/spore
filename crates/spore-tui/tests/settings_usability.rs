@@ -283,7 +283,10 @@ fn execution_tab_groups_bubblewrap_controls_and_keeps_typed_editors() {
         ),
     ]);
     window.group = 4;
-    assert_eq!(window.sections(), vec!["Bubblewrap", "Execution"]);
+    assert_eq!(
+        window.sections(),
+        vec!["Bubblewrap", "Tool execution limits"]
+    );
     window.section = window
         .sections()
         .iter()

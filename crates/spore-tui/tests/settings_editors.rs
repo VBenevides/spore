@@ -254,48 +254,122 @@ fn numbers_accept_only_digits_and_respect_the_entry_length_limit() {
 }
 
 #[test]
-fn quota_editors_show_four_named_fields_and_save_the_same_keys() {
+fn execution_limits_have_separate_rows_and_preserve_the_quota_object() {
     let quota = json!({
         "max_processes": 4,
         "memory_bytes": 134_217_728,
         "cpu_millis": 2_000,
         "tmp_bytes": 1_048_576,
     });
-    let mut window = window(vec![setting("quota", "quota", quota, json!({}), 96)]);
-    let text = render_at(&window, 200, 32);
-    for field in ["max_processes", "memory_bytes", "cpu_millis", "tmp_bytes"] {
-        assert!(text.contains(&format!("{field}: ")), "{field} is named");
+    let mut window = window(vec![
+        setting("quota", "quota", quota, json!({}), 96),
+        setting("backend", "enum", json!("bubblewrap"), json!("none"), 32),
+    ]);
+    window.section = window
+        .sections()
+        .iter()
+        .position(|name| *name == "Tool execution limits")
+        .unwrap();
+    assert_eq!(window.entries().len(), 4);
+    for entry in window.entries() {
+        assert!(entry.key.starts_with("quota."));
+        assert!(entry.description.contains("bubblewrap backend"));
+        assert!(entry.description.contains("not a model or provider quota"));
     }
-    assert!(
-        !text.contains('{') && !text.contains('}'),
-        "no braces: {text}"
-    );
-    let narrow = render(&window);
-    assert!(!narrow.contains('{') && !narrow.contains('}'), "{narrow}");
+    let text = render(&window);
+    for label in [
+        "Tool execution limits",
+        "Max concurrent processes",
+        "Memory limit (bytes)",
+        "CPU limit (millicores)",
+        "Temporary storage limit (bytes)",
+    ] {
+        assert!(text.contains(label), "{label}: {text}");
+    }
+    assert!(!text.contains('{') && !text.contains('}'), "{text}");
 
+    window.selected = 3;
     window.key(key(KeyCode::Enter));
-    assert_eq!(
-        window.editing.as_ref().unwrap().1.text(),
-        "4, 134217728, 2000, 1048576"
-    );
-    for _ in 0..7 {
-        window.key(key(KeyCode::Backspace));
-    }
-    for c in "2048".chars() {
+    assert_eq!(window.editing.as_ref().unwrap().1.text(), "1048576");
+    window.key(modified(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    for c in "2097152".chars() {
         window.key(key(KeyCode::Char(c)));
     }
     let Effect::Apply(update) = window.key(key(KeyCode::Enter)) else {
         panic!("quota changes commit on Enter")
     };
+    assert_eq!(update.revision, 2);
+    assert_eq!(update.changes.len(), 1);
     assert_eq!(
         update.changes["quota"],
         json!({
             "max_processes": 4,
             "memory_bytes": 134_217_728,
             "cpu_millis": 2_000,
-            "tmp_bytes": 2048,
+            "tmp_bytes": 2_097_152,
         })
     );
+    assert!(update.validate().is_ok());
+}
+
+#[test]
+fn execution_limits_support_unset_values_and_preserve_saved_limits() {
+    let mut quota = setting("quota", "quota", json!({}), json!({}), 96);
+    quota.saved = Some(json!({"max_processes": 4, "cpu_millis": 2000}));
+    let mut window = window(vec![quota]);
+    assert!(render(&window).contains("none"));
+    window.key(key(KeyCode::Enter));
+    window.key(modified(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    let Effect::Apply(update) = window.key(key(KeyCode::Enter)) else {
+        panic!("clearing a limit saves it")
+    };
+    assert_eq!(update.changes["quota"], json!({"cpu_millis": 2000}));
+    window.load(Snapshot {
+        revision: 3,
+        entries: vec![setting(
+            "quota",
+            "quota",
+            update.changes["quota"].clone(),
+            json!({}),
+            96,
+        )],
+    });
+
+    window.selected = 1;
+    window.key(key(KeyCode::Enter));
+    assert_eq!(window.editing.as_ref().unwrap().1.text(), "");
+    for c in "16777216".chars() {
+        window.key(key(KeyCode::Char(c)));
+    }
+    let Effect::Apply(update) = window.key(key(KeyCode::Enter)) else {
+        panic!("an unset limit can be configured")
+    };
+    assert_eq!(
+        update.changes["quota"],
+        json!({"memory_bytes": 16777216, "cpu_millis": 2000})
+    );
+}
+
+#[test]
+fn execution_limits_keep_restrictions_and_reject_zero() {
+    let mut quota = setting("quota", "quota", json!({}), json!({}), 96);
+    quota.restriction = Some("Backend cannot enforce these limits".into());
+    let mut restricted = window(vec![quota]);
+    assert!(
+        restricted
+            .entries()
+            .iter()
+            .all(|entry| entry.restriction.is_some())
+    );
+    restricted.key(key(KeyCode::Enter));
+    assert!(restricted.editing.is_none());
+
+    let mut window = window(vec![setting("quota", "quota", json!({}), json!({}), 96)]);
+    window.key(key(KeyCode::Enter));
+    window.key(key(KeyCode::Char('0')));
+    assert!(matches!(window.key(key(KeyCode::Enter)), Effect::None));
+    assert!(window.editing.is_some());
+    assert!(window.drafts.is_empty());
 }
 
 #[test]

@@ -10,9 +10,7 @@ use ratatui::{
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
 use serde_json::Value;
-use spore_protocol::settings::{
-    GROUPS, MINIMAL_TOOL_CHOICES, QUOTA_FIELDS, Setting, Snapshot, Update,
-};
+use spore_protocol::settings::{GROUPS, MINIMAL_TOOL_CHOICES, Setting, Snapshot, Update};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -213,7 +211,8 @@ fn section(key: &str) -> &'static str {
         | "sandbox_network"
         | "sandbox_read_only_home"
         | "read_only_roots" => "Bubblewrap",
-        "quota" => "Execution",
+        "quota" => "Tool execution limits",
+        k if k.starts_with("quota.") => "Tool execution limits",
         _ => "Other",
     }
 }
@@ -232,43 +231,6 @@ fn tab_of(entry: &Setting) -> usize {
 }
 fn display_value(value: &Value) -> String {
     spore_protocol::settings::display_value(value)
-}
-
-/// Parses the four comma-separated quota numbers back into the settings object.
-/// A wrong count or a non-number stays a string, so protocol validation rejects
-/// the change with the standard invalid-value message.
-fn quota_value(text: &str) -> Value {
-    let numbers = text.split(',').map(str::trim).collect::<Vec<_>>();
-    if numbers.len() != QUOTA_FIELDS.len() {
-        return Value::String(text.into());
-    }
-    let mut fields = serde_json::Map::new();
-    for (field, number) in QUOTA_FIELDS.iter().zip(numbers) {
-        match number.parse::<u64>() {
-            Ok(number) => {
-                fields.insert((*field).into(), Value::from(number));
-            }
-            Err(_) => return Value::String(text.into()),
-        }
-    }
-    Value::Object(fields)
-}
-
-/// Four named quota fields, so the row never shows raw JSON and an unset limit
-/// reads as `none`.
-fn quota_summary(value: &Value) -> String {
-    QUOTA_FIELDS
-        .iter()
-        .map(|field| {
-            let text = value
-                .get(*field)
-                .and_then(Value::as_u64)
-                .map(|number| number.to_string())
-                .unwrap_or_else(|| "none".into());
-            format!("{field}: {text}")
-        })
-        .collect::<Vec<_>>()
-        .join(" · ")
 }
 
 /// Tools preset exposed as a derived label. Only the exact sets below are
@@ -863,6 +825,9 @@ impl Window {
             .unwrap_or(256)
     }
     fn field_visible(&self, entry: &Setting) -> bool {
+        if entry.key == "quota" {
+            return false;
+        }
         let has_slots = self.snapshot.as_ref().is_some_and(|snapshot| {
             snapshot.entries.iter().any(|entry| {
                 spore_protocol::settings::DEFAULT_MODEL_KEYS.contains(&entry.key.as_str())
@@ -1622,14 +1587,16 @@ impl Window {
                                 .map(|s| Value::String(s.into()))
                                 .collect(),
                         ),
-                        "quota" => quota_value(&editor.text()),
-                        "number" => match editor.text().trim().parse::<u64>() {
+                        "quota-number" if editor.text().trim().is_empty() => Value::Null,
+                        "number" | "quota-number" => match editor.text().trim().parse::<u64>() {
                             Ok(number) => Value::from(number),
                             Err(_) => Value::String(editor.text()),
                         },
                         _ => Value::String(editor.text()),
                     };
-                    let changes = BTreeMap::from([(name.clone(), value.clone())]);
+                    let name = name.clone();
+                    let mut changes = BTreeMap::from([(name.clone(), value.clone())]);
+                    self.merge_quota_changes(&mut changes);
                     if (Update {
                         revision: 0,
                         changes,
@@ -1637,7 +1604,7 @@ impl Window {
                     .validate()
                     .is_ok()
                     {
-                        self.drafts.insert(name.clone(), value);
+                        self.drafts.insert(name, value);
                         self.editing = None;
                         self.path_suggestions.clear();
                         self.path_suggestion = 0;
@@ -1648,8 +1615,12 @@ impl Window {
                     }
                 }
                 _ => {
-                    if editor_key(editor, key, edit_kind == "number", edit_limit)
-                        && name == "read_only_roots"
+                    if editor_key(
+                        editor,
+                        key,
+                        matches!(edit_kind.as_str(), "number" | "quota-number"),
+                        edit_limit,
+                    ) && name == "read_only_roots"
                     {
                         refresh_paths = true;
                     }
@@ -1788,17 +1759,6 @@ impl Window {
                                 .filter_map(Value::as_str)
                                 .collect::<Vec<_>>()
                                 .join(","),
-                            ("quota", Value::Object(fields)) => QUOTA_FIELDS
-                                .iter()
-                                .map(|field| {
-                                    fields
-                                        .get(*field)
-                                        .and_then(Value::as_u64)
-                                        .map(|number| number.to_string())
-                                        .unwrap_or_default()
-                                })
-                                .collect::<Vec<_>>()
-                                .join(", "),
                             (_, Value::String(text)) => text.clone(),
                             (_, Value::Number(number)) => number.to_string(),
                             _ => String::new(),
@@ -2251,8 +2211,8 @@ fn draw_fields(frame: &mut Frame, window: &Window, theme: Theme, area: Rect, ent
         let value = window.effective_value(entry);
         let mut right = if entry.key == "tools" {
             tools_summary(&value)
-        } else if entry.key == "quota" {
-            quota_summary(&value)
+        } else if entry.key.starts_with("quota.") && value.is_null() {
+            "none".into()
         } else {
             display_value(&value)
         };
@@ -2566,5 +2526,11 @@ fn draw_choice_menu(
 }
 
 fn label(key: &str) -> String {
-    spore_protocol::settings::title(key)
+    match key {
+        "quota.max_processes" => "Max concurrent processes".into(),
+        "quota.memory_bytes" => "Memory limit (bytes)".into(),
+        "quota.cpu_millis" => "CPU limit (millicores)".into(),
+        "quota.tmp_bytes" => "Temporary storage limit (bytes)".into(),
+        _ => spore_protocol::settings::title(key),
+    }
 }
