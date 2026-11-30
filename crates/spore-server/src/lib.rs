@@ -1510,7 +1510,7 @@ where
                     if state.authenticating.is_some() && !matches!(request.command,Command::Cancel|Command::LoginCancel|Command::State|Command::Shutdown|Command::GoalStatus|Command::GoalSet{..}|Command::GoalClear|Command::SetApprovalPolicy{..}) {
                         send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"login is in progress; cancel or wait")).await?;continue;
                     }
-                    if state.compacting.is_some() && !matches!(request.command,Command::Cancel|Command::State|Command::Shutdown|Command::GoalStatus|Command::GoalSet{..}|Command::GoalClear|Command::SetApprovalPolicy{..}|Command::ApplySettings{..}) {
+                    if state.compacting.is_some() && !matches!(request.command,Command::Cancel|Command::LoginCancel|Command::State|Command::Shutdown|Command::GoalStatus|Command::GoalSet{..}|Command::GoalClear|Command::SetApprovalPolicy{..}|Command::ApplySettings{..}) {
                         if matches!(request.command,Command::Prompt{..}|Command::Request{..}) {
                             if deferred_turn.is_none() {
                                 deferred_turn=Some(DeferredTurn{id:request.id,command:request.command});
@@ -1597,7 +1597,14 @@ where
                             let events=tx.clone();let task=tokio::spawn(guarded(app,Some(events),move|app|Box::pin(async move{app.prompt(&text,tx,task_cancel).await})));
                             state.set_running(Running{task,cancel,turn,prompt});
                         }
-                        Command::Cancel|Command::LoginCancel=>{
+                        Command::LoginCancel=>{
+                            let requested=state.authenticating.is_some()||state.login_id.is_some();
+                            if let Some(current)=&state.authenticating{current.cancel.cancel();}
+                            if let Some(app)=state.application_mut(){app.cancel_login().await;}
+                            state.login_id=None;
+                            send(&out_tx,result(&request.id,json!({"requested":requested}))).await?;
+                        }
+                        Command::Cancel=>{
                             if let Some(deferred)=deferred_turn.take() {
                                 send(&out_tx,spore_protocol::error(Some(&deferred.id),-32000,"compaction was cancelled before the queued turn started")).await?;
                             }
