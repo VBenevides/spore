@@ -201,12 +201,6 @@ async fn commands_that_need_the_idle_application_refuse_during_a_turn() {
         ("c-compact", "compact", Value::Null),
         ("c-new-session", "new_session", Value::Null),
         ("c-request", "request", json!({"text":"document request"})),
-        ("c-set-mode", "set_mode", json!({"mode":"ask"})),
-        (
-            "c-set-delegation",
-            "set_delegation",
-            json!({"enabled":false}),
-        ),
         ("c-list-sessions", "list_sessions", Value::Null),
     ];
     for (id, method, params) in cases {

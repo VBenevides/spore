@@ -4057,6 +4057,16 @@ impl Interaction {
             }
             return;
         }
+        if matches!(
+            pending,
+            Pending::Mode | Pending::Delegate | Pending::ApprovalPolicy | Pending::State
+        ) && message["result"]["deferred"] == true
+        {
+            // The server saved the value. The running turn keeps its own
+            // settings, so the footer must not claim the change yet.
+            state.command_note("Saved. The change applies when the current turn ends.");
+            return;
+        }
         if let Pending::Favorite {
             prompt_id,
             favorite,

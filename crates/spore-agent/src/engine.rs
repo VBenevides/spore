@@ -534,6 +534,10 @@ impl Agent {
     pub fn set_policy(&self, policy: ToolPolicy) {
         *self.policy.write().expect("policy") = policy;
     }
+    /// Shared policy cell. A host can restrict a running turn through it.
+    pub fn policy_handle(&self) -> Arc<RwLock<ToolPolicy>> {
+        self.policy.clone()
+    }
     /// Host-side inventory of registered implementations, independent of policy grants.
     pub fn registered_tools(&self) -> Vec<String> {
         let mut names: Vec<_> = self.tools.read().expect("tools").keys().cloned().collect();

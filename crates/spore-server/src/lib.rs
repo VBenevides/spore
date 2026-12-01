@@ -209,6 +209,66 @@ fn apply_pending_selections(
     Ok(())
 }
 
+/// A runtime setting that changed while a turn owned the application. The
+/// value is already saved. The application takes it when the turn ends.
+enum Toggle {
+    Adhd(bool),
+    Mode(spore_policy::Mode),
+    ApprovalPolicy(spore_policy::approval_policy::Mode),
+    Delegation(bool),
+    Fallback(Option<spore_harness::roles::RoleRoute>),
+}
+
+/// Save one setting while a turn owns the application. The store needs only
+/// the saved configuration, so the turn is not involved.
+fn save_during_turn(
+    store: &spore_harness::settings_store::Store,
+    config: &Config,
+    key: &str,
+    value: Value,
+) -> Result<(), String> {
+    let revision = store
+        .snapshot(config)
+        .map_err(|error| error.to_string())?
+        .revision;
+    let update = spore_protocol::settings::Update {
+        revision,
+        changes: std::collections::BTreeMap::from([(key.to_owned(), value)]),
+    };
+    store
+        .apply(&update)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+/// Give the idle application every setting that changed during the turn, in
+/// the order the user sent them. Returns one message for each change that failed.
+async fn apply_toggles(app: &mut Application, toggles: &mut Vec<Toggle>) -> Vec<String> {
+    let mut failures = Vec::new();
+    for toggle in toggles.drain(..) {
+        let outcome = match toggle {
+            Toggle::Adhd(enabled) => {
+                app.set_adhd(enabled);
+                Ok(())
+            }
+            Toggle::Mode(mode) => app.set_mode_checked(mode),
+            Toggle::ApprovalPolicy(mode) => app
+                .set_approval_policy(mode)
+                .map_err(|error| error.to_string()),
+            Toggle::Delegation(enabled) => app
+                .set_delegation(enabled)
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string()),
+            Toggle::Fallback(route) => app.set_fallback(route).map_err(|error| error.to_string()),
+        };
+        if let Err(reason) = outcome {
+            failures.push(reason);
+        }
+    }
+    failures
+}
+
 /// Merge a saved settings update into the one the next interaction applies.
 /// Later values win, and restart keys accumulate so one replacement process
 /// picks all of them up.
@@ -342,6 +402,11 @@ struct LoopState {
     /// Writer for the session journal that stays usable while a turn owns the
     /// application. Refreshed whenever the application returns.
     journal: Option<spore_harness::sessions::JournalHandle>,
+    /// Shared handles that let the server tighten the running turn. The approval
+    /// guard and the tool policy live behind `Arc`, so a turn that owns the
+    /// application still sees a change.
+    guard: Option<std::sync::Arc<spore_policy::guard::Guard>>,
+    policy: Option<std::sync::Arc<std::sync::RwLock<spore_policy::ToolPolicy>>>,
 }
 
 impl LoopState {
@@ -352,6 +417,8 @@ impl LoopState {
             side: None,
             side_running: None,
             journal: Some(application.journal_handle()),
+            guard: application.guard_handle(),
+            policy: Some(application.policy_handle()),
             application: Some(application),
             running: None,
             turn_account: None,
@@ -431,6 +498,8 @@ impl LoopState {
         // before anything reads it.
         application.sync_journal();
         self.journal = Some(application.journal_handle());
+        self.guard = application.guard_handle();
+        self.policy = Some(application.policy_handle());
         self.application = Some(application);
     }
     fn running(&self) -> Option<&Running> {
@@ -1178,6 +1247,9 @@ where
     // interaction. A running turn keeps the configuration it started with.
     let mut pending_settings: Option<spore_protocol::settings::Update> = None;
     let mut pending_restart: Option<Vec<String>> = None;
+    // Runtime toggles sent during a turn. Each one is saved at once and reaches
+    // the application when the turn ends.
+    let mut pending_toggles: Vec<Toggle> = Vec::new();
     let mut deferred_turn: Option<DeferredTurn> = None;
     // A side question never waits for the main turn: it runs on the detached
     // side application, whose events arrive on their own channel.
@@ -1199,6 +1271,16 @@ where
     let outcome: io::Result<()> = async {
         loop{
             api_proxy.refresh(state.application().map(|app| &app.config).unwrap_or(&state.side_config));
+            if !pending_toggles.is_empty() && let Some(app)=state.application_mut() {
+                let failures=apply_toggles(app,&mut pending_toggles).await;
+                snapshot=app.snapshot();
+                sequence+=1;
+                send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::State{snapshot:snapshot.clone().into()}})).await?;
+                for reason in failures {
+                    sequence+=1;
+                    send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::Notice{message:format!("A setting saved during the turn could not apply: {reason}")}})).await?;
+                }
+            }
             // A saved settings change that needs a fresh process waits until no
             // turn owns the application. The client keeps its streams across
             // the replacement, so this never interrupts a running interaction.
@@ -2004,6 +2086,17 @@ where
                             continue;
                         }
                         Command::SetAdhd{enabled}=>{
+                            if state.application().is_none() {
+                                match save_during_turn(&settings_store,&state.side_config,"adhd",json!(enabled)) {
+                                    Ok(())=>{
+                                        pending_toggles.push(Toggle::Adhd(enabled));
+                                        let mut reply=snapshot.clone();reply["deferred"]=json!(true);
+                                        send(&out_tx,result(&request.id,reply)).await?;
+                                    }
+                                    Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error)).await?,
+                                }
+                                continue;
+                            }
                             let Some(app)=state.application_mut() else {
                                 send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"wait for the active turn before using this command")).await?;continue;
                             };
@@ -2016,6 +2109,32 @@ where
                             continue;
                         }
                         Command::SetMode{mode}=>{
+                            if state.application().is_none() {
+                                let requested=match mode.as_str(){ "ask"=>spore_policy::Mode::Ask, "act"=>spore_policy::Mode::Act, _=>{send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"invalid tool mode")).await?;continue;} };
+                                let label=if requested==spore_policy::Mode::Act { "act" } else { "ask" };
+                                let read_only=host_is_read_only(None,&snapshot);
+                                if read_only && requested==spore_policy::Mode::Act {
+                                    send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"read-only host inspection does not permit ACT mode")).await?;continue;
+                                }
+                                if !read_only && let Err(error)=save_during_turn(&settings_store,&state.side_config,"mode",json!(label)) {
+                                    send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error)).await?;continue;
+                                }
+                                // ASK limits the next tool call of the running turn at once.
+                                // ACT waits for the turn to end, so a turn never gains power.
+                                let mut at_once=false;
+                                if requested==spore_policy::Mode::Ask && let Some(policy)=&state.policy && let Ok(mut live)=policy.write() {
+                                    *live=live.clone().with_mode(requested);
+                                    at_once=true;
+                                }
+                                pending_toggles.push(Toggle::Mode(requested));
+                                if at_once {
+                                    snapshot["mode"]=json!(label);
+                                    sequence+=1;
+                                    send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::State{snapshot:snapshot.clone().into()}})).await?;
+                                }
+                                send(&out_tx,result(&request.id,json!({"mode":label,"deferred":!at_once}))).await?;
+                                continue;
+                            }
                             let Some(app)=state.application_mut() else {
                                 send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"wait for the active turn before using this command")).await?;continue;
                             };
@@ -2045,6 +2164,28 @@ where
                                 continue;
                             }
                             let mode=match mode.as_deref().and_then(spore_policy::approval_policy::Mode::parse){Some(mode)=>mode,None=>{send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"invalid approval policy mode")).await?;continue;}};
+                            if state.application().is_none() {
+                                use spore_policy::approval_policy::Mode as Policy;
+                                let current=snapshot["approval_policy"].as_str().and_then(Policy::parse).unwrap_or_default();
+                                if let Err(error)=spore_harness::approval_policy::save(&state_dir,mode) {
+                                    send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?;continue;
+                                }
+                                // A stricter policy reaches the running guard at once. A looser
+                                // one waits for the turn to end. A turn that started with
+                                // approvals off has no approval gate, so it also waits.
+                                let rank=|value:Policy|match value{Policy::Off=>0,Policy::Lax=>1,Policy::Strict=>2};
+                                let guard=state.guard.clone();
+                                let at_once=guard.is_some() && !host_is_read_only(None,&snapshot) && current!=Policy::Off && rank(mode)>rank(current);
+                                if at_once && let Some(guard)=&guard { guard.set_approval_policy(mode); }
+                                pending_toggles.push(Toggle::ApprovalPolicy(mode));
+                                if at_once {
+                                    snapshot["approval_policy"]=json!(mode.as_str());
+                                    sequence+=1;
+                                    send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::State{snapshot:snapshot.clone().into()}})).await?;
+                                }
+                                send(&out_tx,result(&request.id,json!({"approval_policy":mode.as_str(),"deferred":!at_once}))).await?;
+                                continue;
+                            }
                             let Some(app)=state.application_mut() else {
                                 send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"wait for the active turn before using this command")).await?;continue;
                             };
@@ -2056,6 +2197,32 @@ where
                             continue;
                         }
                         Command::SetDelegation{enabled}=>{
+                            if state.application().is_none() {
+                                let current=pending_toggles.iter().rev().find_map(|toggle|match toggle{Toggle::Delegation(value)=>Some(*value),_=>None}).unwrap_or_else(||snapshot["delegation"]["enabled"].as_bool().unwrap_or(false));
+                                let target=enabled.unwrap_or(!current);
+                                if host_is_read_only(None,&snapshot) {
+                                    if target {
+                                        send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"read-only host inspection does not permit delegation")).await?;
+                                    } else {
+                                        send(&out_tx,result(&request.id,json!({"enabled":false}))).await?;
+                                    }
+                                    continue;
+                                }
+                                if target && state.side_config.backend=="none" {
+                                    send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"delegation requires an isolated execution backend")).await?;continue;
+                                }
+                                if target && (state.side_config.max_agents==0 || state.side_config.max_agents>8) {
+                                    send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"max_agents must be 1 through 8 for delegation")).await?;continue;
+                                }
+                                match save_during_turn(&settings_store,&state.side_config,"delegation_enabled",json!(target)) {
+                                    Ok(())=>{
+                                        pending_toggles.push(Toggle::Delegation(target));
+                                        send(&out_tx,result(&request.id,json!({"enabled":target,"deferred":true}))).await?;
+                                    }
+                                    Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error)).await?,
+                                }
+                                continue;
+                            }
                             let Some(app)=state.application_mut() else {
                                 send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"wait for the active turn before using this command")).await?;continue;
                             };
@@ -2081,6 +2248,22 @@ where
                             continue;
                         }
                         Command::SetFallback{route}=>{
+                            if state.application().is_none() {
+                                let parsed=match route.as_deref(){
+                                    Some(route)=>match spore_harness::roles::RoleRoute::parse(route){Ok(route)=>Some(route),Err(error)=>{send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error)).await?;continue;}},
+                                    None=>None,
+                                };
+                                let (key,value)=Application::fallback_setting(&state.side_config,parsed.as_ref());
+                                match save_during_turn(&settings_store,&state.side_config,&key,value) {
+                                    Ok(())=>{
+                                        pending_toggles.push(Toggle::Fallback(parsed));
+                                        let mut reply=snapshot.clone();reply["deferred"]=json!(true);
+                                        send(&out_tx,result(&request.id,reply)).await?;
+                                    }
+                                    Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error)).await?,
+                                }
+                                continue;
+                            }
                             let Some(app)=state.application_mut() else {
                                 send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"wait for the active turn before using this command")).await?;continue;
                             };

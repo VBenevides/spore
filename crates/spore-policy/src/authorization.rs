@@ -27,6 +27,11 @@ impl ToolPolicy {
     pub fn mode(&self) -> Mode {
         self.mode
     }
+    /// The same policy with another ASK/ACT mode.
+    pub fn with_mode(mut self, mode: Mode) -> Self {
+        self.mode = mode;
+        self
+    }
     pub fn enabled(&self, name: &str) -> bool {
         self.enabled.contains(name)
     }

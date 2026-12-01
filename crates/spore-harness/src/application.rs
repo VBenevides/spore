@@ -1104,6 +1104,45 @@ impl Application {
     pub fn sync_journal(&mut self) {
         self.session.sync_external();
     }
+    /// The approval guard. It stays usable while a turn owns the application.
+    pub fn guard_handle(&self) -> Option<Arc<Guard>> {
+        self.guard.clone()
+    }
+    /// The live tool policy of the agent. A host can tighten it during a turn.
+    pub fn policy_handle(&self) -> Arc<std::sync::RwLock<spore_policy::ToolPolicy>> {
+        self.agent.policy_handle()
+    }
+    /// The setting that stores a fallback route, and its new value. The key
+    /// matches what `set_fallback` saves, so a deferred change persists the same
+    /// way an immediate one does.
+    pub fn fallback_setting(
+        config: &Config,
+        route: Option<&crate::roles::RoleRoute>,
+    ) -> (String, Value) {
+        match config.default_models.as_ref() {
+            Some(defaults) => {
+                let secondary = route.map(|route| {
+                    let thinking = defaults
+                        .secondary
+                        .as_ref()
+                        .filter(|prior| {
+                            prior.provider == route.provider && prior.model == route.model
+                        })
+                        .and_then(|prior| prior.thinking);
+                    crate::default_models::DefaultModel {
+                        provider: route.provider,
+                        model: route.model.clone(),
+                        thinking,
+                    }
+                });
+                ("default_models.secondary".into(), json!(secondary))
+            }
+            None => (
+                "fallback".into(),
+                route.map_or(Value::Null, |route| json!(route.label())),
+            ),
+        }
+    }
     pub fn set_favorite(
         &mut self,
         update: spore_protocol::FavoriteUpdate,

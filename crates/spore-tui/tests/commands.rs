@@ -12,6 +12,43 @@ use spore_tui::{
 use std::collections::HashSet;
 
 #[test]
+fn a_setting_saved_during_a_turn_does_not_change_the_displayed_value() {
+    for (input, reply) in [
+        ("/mode ask", json!({"mode":"ask","deferred":true})),
+        ("/delegate off", json!({"enabled":false,"deferred":true})),
+        (
+            "/approval-policy strict",
+            json!({"approval_policy":"strict","deferred":true}),
+        ),
+        ("/adhd on", json!({"adhd":true,"deferred":true})),
+    ] {
+        let mut ui = Interaction::default();
+        let mut state = ClientState::default();
+        state.snapshot = json!({
+            "mode": "act",
+            "delegation": {"enabled": true},
+            "approval_policy": "lax",
+            "adhd": false,
+        });
+        let action = ui.submit(input, &mut state).unwrap().unwrap();
+        ui.track(format!("{input}-saved"), action.pending);
+        ui.receive(
+            &json!({"id":format!("{input}-saved"),"result":reply}),
+            &mut state,
+        );
+        assert_eq!(
+            state.command_note.as_deref(),
+            Some("Saved. The change applies when the current turn ends."),
+            "{input}"
+        );
+        assert_eq!(state.snapshot["mode"], "act", "{input}");
+        assert_eq!(state.snapshot["delegation"]["enabled"], true, "{input}");
+        assert_eq!(state.snapshot["approval_policy"], "lax", "{input}");
+        assert_eq!(state.snapshot["adhd"], false, "{input}");
+    }
+}
+
+#[test]
 fn prompts_preserve_leading_spaces_and_tabs() {
     for text in ["  indented", "\tindented", " \tindented"] {
         let mut ui = Interaction::default();
