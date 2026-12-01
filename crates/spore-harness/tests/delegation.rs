@@ -281,6 +281,27 @@ async fn admission_cancellation_and_session_changes_are_bounded() {
 }
 
 #[tokio::test]
+async fn children_follow_the_parent_session_mode_when_it_changes() {
+    let f = fixture(1, Mode::Act);
+    f.pool.set_mode(Mode::Ask);
+    f.pool.spawn("write forbidden.txt").await.unwrap();
+    let events = terminal(&f.pool).await;
+    assert_eq!(events[0].status, "failed");
+    assert!(
+        events[0]
+            .error
+            .as_ref()
+            .unwrap()
+            .contains("ASK mode does not permit")
+    );
+    f.pool.set_mode(Mode::Act);
+    f.pool.spawn("write allowed.txt").await.unwrap();
+    let events = terminal(&f.pool).await;
+    assert_ne!(events[0].status, "failed", "{:?}", events[0].error);
+    f.pool.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn failures_conflicts_and_inherited_ask_policy_are_observable() {
     let f = fixture(1, Mode::Ask);
     f.pool.spawn("write forbidden.txt").await.unwrap();

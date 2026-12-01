@@ -82,6 +82,7 @@ struct State {
     closed: bool,
     session: String,
     provider: Arc<dyn Provider>,
+    mode: spore_policy::Mode,
     entries: BTreeMap<String, Entry>,
     events: VecDeque<Event>,
 }
@@ -151,11 +152,13 @@ impl Pool {
             )),
             _ => None,
         };
+        let mode = config.mode;
         Ok(Self(Arc::new(Inner {
             config,
             backend,
             guard,
             state: Mutex::new(State {
+                mode,
                 closed: false,
                 session: session.into(),
                 provider,
@@ -182,6 +185,10 @@ impl Pool {
             ));
         }
         Ok(())
+    }
+    /// Children use the mode of the session that starts them.
+    pub fn set_mode(&self, mode: spore_policy::Mode) {
+        self.0.state.lock().expect("delegation state").mode = mode;
     }
     pub fn set_provider(&self, provider: Arc<dyn Provider>) {
         self.0.state.lock().expect("delegation state").provider = provider;
@@ -352,6 +359,7 @@ impl Pool {
             }
             let mut config = self.0.config.clone();
             config.delegation_enabled = false;
+            config.mode = self.0.state.lock().expect("delegation state").mode;
             let system = crate::prompt::child_system(&config).map_err(failed)?;
             let tools: Vec<_> = spore_tools::builtins()
                 .into_iter()

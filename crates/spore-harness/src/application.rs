@@ -1288,6 +1288,9 @@ impl Application {
         self.config.mode = mode;
         self.default_mode = mode;
         self.agent.set_policy(self.tool_policy());
+        if let Some(pool) = &self.delegation {
+            pool.set_mode(mode);
+        }
         // The mode belongs to the session. A failed write only loses the restore.
         let label = if mode == spore_policy::Mode::Act {
             "act"
@@ -1415,6 +1418,9 @@ impl Application {
         self.config = config;
         // Each session keeps its own ASK/ACT mode.
         self.agent.set_policy(self.tool_policy());
+        if let Some(pool) = &self.delegation {
+            pool.set_mode(self.config.mode);
+        }
         self.fallback_used = fallback_used;
         self.fallback_routes = fallback_routes;
         Ok(())
