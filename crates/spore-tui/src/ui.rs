@@ -342,6 +342,7 @@ fn render(
     // chat layer itself, including the page header, always renders.
     let overlay_active = !interaction.is_chat()
         || state.question.is_some()
+        || state.approval.is_some()
         || state.show_tasks
         || state.show_agents
         || state.proxy_status.is_some();
@@ -362,10 +363,6 @@ fn render(
             .saturating_add(question.question.options.len() as u16)
             .saturating_add(u16::from(question.question.allow_custom));
         rows.clamp(4, 13)
-    } else if state.approval.is_some() {
-        // The approval prompt owns the composer: one title row and one row of
-        // choices.
-        2
     } else {
         input_rows.clamp(1, 8) as u16
     };
@@ -617,39 +614,24 @@ fn render(
             width,
             height: composer.height,
         };
-        if let Some(approval) = &state.approval {
-            state.approval_area.set(Some(area));
-            frame.render_widget(
-                Paragraph::new(crate::components::approval_prompt(
-                    approval,
-                    state.approval_cursor,
-                    area.width as usize,
-                    theme,
-                )),
-                area,
-            );
-        } else {
-            let prefix = sanitize(&editor.before_cursor());
-            let inner_width = area.width.max(1) as usize;
-            let (cursor_row, cursor_column) =
-                crate::components::caret_position(&prefix, inner_width);
-            let scroll = cursor_row
-                .saturating_sub(area.height.saturating_sub(1) as usize)
-                .min(u16::MAX as usize) as u16;
-            frame.render_widget(
-                Paragraph::new(crate::components::wrap_lines(&input, inner_width).join("\n"))
-                    .scroll((scroll, 0)),
-                area,
-            );
-            if area.width > 0 && area.height > 0 {
-                frame.set_cursor_position((
-                    area.x.saturating_add(cursor_column as u16),
-                    area.y
-                        + (cursor_row.saturating_sub(scroll as usize))
-                            .min(area.height.saturating_sub(1) as usize)
-                            as u16,
-                ));
-            }
+        let prefix = sanitize(&editor.before_cursor());
+        let inner_width = area.width.max(1) as usize;
+        let (cursor_row, cursor_column) = crate::components::caret_position(&prefix, inner_width);
+        let scroll = cursor_row
+            .saturating_sub(area.height.saturating_sub(1) as usize)
+            .min(u16::MAX as usize) as u16;
+        frame.render_widget(
+            Paragraph::new(crate::components::wrap_lines(&input, inner_width).join("\n"))
+                .scroll((scroll, 0)),
+            area,
+        );
+        if area.width > 0 && area.height > 0 && state.approval.is_none() {
+            frame.set_cursor_position((
+                area.x.saturating_add(cursor_column as u16),
+                area.y
+                    + (cursor_row.saturating_sub(scroll as usize))
+                        .min(area.height.saturating_sub(1) as usize) as u16,
+            ));
         }
     }
     let footer_rows =
@@ -705,6 +687,10 @@ fn render(
     if let Some(question) = &state.question {
         state.question_area.set(Some(composer_area));
         crate::question::draw(frame, question, theme, composer_area);
+    }
+    if let Some(approval) = &state.approval {
+        let rect = crate::components::draw_approval(frame, approval, state.approval_cursor, theme);
+        state.approval_area.set(Some(rect));
     }
     if let Some(c) = completion
         && c.is_open()

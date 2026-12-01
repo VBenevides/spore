@@ -1,78 +1,105 @@
+use ratatui::{Terminal, backend::TestBackend, layout::Rect};
 use spore_protocol::ApprovalRequest;
-use spore_tui::components::approval_prompt;
+use spore_tui::components::{approval_choice_at, approval_choice_rect, draw_approval};
 use spore_tui::theme::Theme;
 use spore_tui::{APPROVAL_CHOICES, approval_decision};
 
-fn request() -> ApprovalRequest {
+fn request(arguments: serde_json::Value) -> ApprovalRequest {
     serde_json::from_value(serde_json::json!({
         "session": "S1",
         "id": "call-1",
         "digest": "abc",
         "name": "bash",
-        "arguments": {"command": "cargo test"},
+        "arguments": arguments,
     }))
     .unwrap()
 }
 
-fn text(cursor: usize) -> String {
-    approval_prompt(&request(), cursor, 120, Theme::current(true))
-        .iter()
-        .map(std::string::ToString::to_string)
+fn render(cursor: usize, request: &ApprovalRequest, width: u16, height: u16) -> (String, Rect) {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    let mut rect = Rect::default();
+    terminal
+        .draw(|frame| rect = draw_approval(frame, request, cursor, Theme::current(true)))
+        .unwrap();
+    let buffer = terminal.backend().buffer().clone();
+    let rows = (0..height)
+        .map(|y| {
+            (0..width)
+                .map(|x| buffer[(x, y)].symbol().to_string())
+                .collect::<String>()
+        })
         .collect::<Vec<_>>()
-        .join("\n")
+        .join("\n");
+    (rows, rect)
 }
 
 #[test]
-fn the_prompt_names_the_tool_and_shows_three_choices() {
-    let rendered = text(0);
-    assert!(rendered.contains("Approve bash?"), "{rendered}");
-    assert!(rendered.contains("cargo test"), "{rendered}");
+fn the_modal_names_the_tool_arguments_and_every_choice() {
+    let (rows, _) = render(
+        0,
+        &request(serde_json::json!({"command": "cargo test"})),
+        100,
+        30,
+    );
+    for expected in ["Approval required", "bash", "Arguments", "cargo test"] {
+        assert!(rows.contains(expected), "{expected}: {rows}");
+    }
     for choice in APPROVAL_CHOICES {
-        assert!(rendered.contains(choice), "{rendered}");
+        assert!(rows.contains(choice), "{choice}: {rows}");
     }
 }
 
 #[test]
 fn the_highlight_moves_with_the_cursor() {
     for (cursor, expected) in APPROVAL_CHOICES.iter().enumerate() {
-        let rendered = text(cursor);
-        assert!(
-            rendered.contains(&format!("▶ [{expected}]")),
-            "cursor {cursor}: {rendered}"
-        );
-        assert_eq!(
-            rendered.matches('▶').count(),
+        let (rows, _) = render(cursor, &request(serde_json::json!({})), 100, 30);
+        assert_eq!(rows.matches('▸').count(), 1, "one highlight: {rows}");
+        let marked = rows.lines().find(|row| row.contains('▸')).unwrap();
+        assert!(marked.contains(expected), "cursor {cursor}: {rows}");
+    }
+}
+
+#[test]
+fn long_arguments_wrap_and_clip_inside_the_modal() {
+    let long = "x".repeat(2000);
+    let (rows, rect) = render(0, &request(serde_json::json!({"command": long})), 80, 30);
+    assert!(rows.contains('…'), "{rows}");
+    assert!(rect.bottom() <= 30 && rect.right() <= 80);
+    for choice in APPROVAL_CHOICES {
+        assert!(rows.contains(choice), "choices stay visible: {rows}");
+    }
+}
+
+#[test]
+fn a_small_terminal_does_not_panic() {
+    for (width, height) in [(1, 1), (10, 4), (20, 8), (40, 10)] {
+        render(
             1,
-            "one highlight: {rendered}"
+            &request(serde_json::json!({"command": "ls -la"})),
+            width,
+            height,
         );
     }
 }
 
 #[test]
-fn a_click_column_selects_the_choice_under_the_pointer() {
-    use spore_tui::components::approval_choice_at;
-
-    // Widths follow the rendered row: "▶ [Allow once]  [Allow and remember]  [Deny]".
+fn a_click_selects_the_choice_row_under_the_pointer() {
+    let (_, rect) = render(0, &request(serde_json::json!({"command": "ls"})), 100, 30);
+    for index in 0..APPROVAL_CHOICES.len() {
+        let row = approval_choice_rect(rect, index).unwrap();
+        assert_eq!(approval_choice_at(rect, row.x, row.y), Some(index));
+        assert_eq!(
+            approval_choice_at(rect, row.right() - 1, row.y),
+            Some(index)
+        );
+    }
+    let first = approval_choice_rect(rect, 0).unwrap();
+    assert_eq!(approval_choice_at(rect, first.x, first.y - 1), None);
     assert_eq!(
-        approval_choice_at(0, 0),
-        Some(0),
-        "the marker column belongs to the first choice"
+        approval_choice_at(rect, rect.x.saturating_sub(1), first.y),
+        None
     );
-    assert_eq!(approval_choice_at(6, 0), Some(0));
-    let second = 2 + "Allow once".len() + 2 + 2;
-    assert_eq!(approval_choice_at(second as u16, 0), Some(1));
-    let third = second + "Allow and remember".len() + 2 + 2;
-    assert_eq!(approval_choice_at(third as u16, 0), Some(2));
-    assert_eq!(
-        approval_choice_at(200, 0),
-        None,
-        "the gap and the edge select nothing"
-    );
-    assert_eq!(
-        approval_choice_at(second as u16, 1),
-        Some(1),
-        "the marker shifts the widths"
-    );
+    assert_eq!(approval_choice_at(rect, rect.right(), first.y), None);
 }
 
 #[test]

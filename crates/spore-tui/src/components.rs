@@ -325,62 +325,108 @@ pub fn notification(text: &str, theme: Theme) -> Paragraph<'static> {
     ]))
     .wrap(Wrap { trim: false })
 }
-/// The selectable tool approval prompt. The first row names the tool and its
-/// arguments, the second row holds the three choices with the highlighted one
-/// marked, so Enter always has a visible target.
-pub fn approval_prompt(
+/// Most argument rows the approval modal shows before it clips.
+const APPROVAL_ARGUMENT_ROWS: usize = 6;
+
+/// Centered rectangle of the approval modal. The height follows the wrapped
+/// arguments, and the choice rows always sit at the bottom.
+pub fn approval_modal_rect(screen: Rect, request: &spore_protocol::ApprovalRequest) -> Rect {
+    let width = theme::modal_width(screen.width).min(90).min(screen.width);
+    let inner = usize::from(width.saturating_sub(4).max(1));
+    let argument_rows = wrap_lines(&sanitize(&request.arguments.to_string()), inner)
+        .len()
+        .clamp(1, APPROVAL_ARGUMENT_ROWS);
+    // Borders, tool row, label row, arguments, gap, three choices, hint.
+    let rows = u16::try_from(argument_rows).unwrap_or(1).saturating_add(9);
+    let height = rows.min(screen.height);
+    Rect::new(
+        screen.x + (screen.width - width) / 2,
+        screen.y + (screen.height - height) / 2,
+        width,
+        height,
+    )
+}
+
+/// Draws the approval modal and returns its rectangle for click hit-testing.
+pub fn draw_approval(
+    frame: &mut Frame,
     request: &spore_protocol::ApprovalRequest,
     cursor: usize,
-    width: usize,
     theme: Theme,
-) -> Vec<Line<'static>> {
-    let title = format!(
-        "Approve {}? {}",
-        sanitize(&request.name),
-        sanitize(&request.arguments.to_string())
-    );
-    let mut spans = Vec::new();
-    for (index, label) in crate::APPROVAL_CHOICES.iter().enumerate() {
-        if index > 0 {
-            spans.push(Span::raw("  "));
-        }
-        let text = if index == cursor {
-            format!("▶ [{label}]")
-        } else {
-            format!("[{label}]")
-        };
-        if index == cursor {
-            spans.push(Span::styled(text, theme.selected()));
-        } else {
-            spans.push(Span::styled(text, theme.style(Token::Muted)));
-        }
+) -> Rect {
+    let rect = approval_modal_rect(frame.area(), request);
+    let inner = panel(frame, rect, "Approval required", theme, Token::Cyan);
+    if inner.width == 0 || inner.height == 0 {
+        return rect;
     }
-    vec![
-        Line::styled(
-            ellipsize(&title, width, theme.ascii),
-            theme.style(Token::Text),
+    let width = usize::from(inner.width);
+    let text = theme.style(Token::Text);
+    let muted = theme.style(Token::Muted);
+    let mut lines = vec![Line::from(vec![
+        Span::styled("Tool  ", muted),
+        Span::styled(
+            ellipsize(&request.name, width.saturating_sub(6), theme.ascii),
+            text,
         ),
-        Line::from(spans),
-    ]
-}
-/// Maps a click column inside the approval prompt to a choice. The column is
-/// relative to the prompt area and the widths match `approval_prompt`, so a
-/// click answers the choice under the pointer.
-pub fn approval_choice_at(column: u16, cursor: usize) -> Option<usize> {
-    let mut start = 0u16;
-    for (index, label) in crate::APPROVAL_CHOICES.iter().enumerate() {
-        if index > 0 {
-            start = start.saturating_add(2);
+    ])];
+    lines.push(Line::styled("Arguments", muted));
+    let mut rows = wrap_lines(&sanitize(&request.arguments.to_string()), width);
+    if rows.len() > APPROVAL_ARGUMENT_ROWS {
+        rows.truncate(APPROVAL_ARGUMENT_ROWS);
+        if let Some(last) = rows.last_mut() {
+            *last = ellipsize(&format!("{last}{}", " ".repeat(width)), width, theme.ascii);
         }
-        let marker = if index == cursor { 2 } else { 0 };
-        let width = u16::try_from(label.chars().count()).unwrap_or(u16::MAX);
-        let end = start.saturating_add(width).saturating_add(2 + marker);
-        if column >= start && column < end {
-            return Some(index);
-        }
-        start = end;
     }
-    None
+    lines.extend(rows.into_iter().map(|row| Line::styled(row, text)));
+    frame.render_widget(Paragraph::new(lines), inner);
+    for (index, label) in crate::APPROVAL_CHOICES.iter().enumerate() {
+        let Some(row) = approval_choice_rect(rect, index) else {
+            continue;
+        };
+        let chosen = index == cursor;
+        let marker = if chosen { theme.marker() } else { " " };
+        let line = Line::styled(
+            ellipsize(&format!("{marker} {label}"), width, theme.ascii),
+            if chosen { theme.selected() } else { text },
+        );
+        frame.render_widget(Paragraph::new(line), row);
+    }
+    let hint = Rect::new(inner.x, inner.bottom().saturating_sub(1), inner.width, 1);
+    frame.render_widget(
+        Paragraph::new(ellipsize(
+            "Up/Down choose | Enter confirm | Esc deny",
+            width,
+            theme.ascii,
+        ))
+        .style(muted),
+        hint,
+    );
+    rect
+}
+
+/// One-row rectangle of a choice inside the approval modal `rect`. The three
+/// choices sit directly above the hint row at the bottom of the modal.
+pub fn approval_choice_rect(rect: Rect, index: usize) -> Option<Rect> {
+    let count = crate::APPROVAL_CHOICES.len();
+    if index >= count || rect.width < 3 || rect.height < 6 {
+        return None;
+    }
+    let inner_bottom = rect.bottom().saturating_sub(1);
+    let y = inner_bottom.checked_sub(u16::try_from(count + 1 - index).ok()?)?;
+    Some(Rect::new(
+        rect.x.saturating_add(1),
+        y,
+        rect.width.saturating_sub(2),
+        1,
+    ))
+}
+
+/// Maps a click to the choice row under the pointer inside the modal `rect`.
+pub fn approval_choice_at(rect: Rect, column: u16, row: u16) -> Option<usize> {
+    (0..crate::APPROVAL_CHOICES.len()).find(|index| {
+        approval_choice_rect(rect, *index)
+            .is_some_and(|choice| column >= choice.x && column < choice.right() && row == choice.y)
+    })
 }
 /// Clip display text to a cell budget with an ellipsis. The returned string is
 /// never wider than `width`, including ASCII mode and one-cell panes.

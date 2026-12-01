@@ -1416,15 +1416,14 @@ async fn interactive(
                         continue;
                     }
                     if let Some(approval) = state.approval.clone() {
-                        // A click on the choice row answers the choice under the
+                        // A click on a choice row answers the choice under the
                         // pointer, the same decision Enter would send.
                         if mouse.kind == MouseEventKind::Down(MouseButton::Left)
                             && let Some(area) = state.approval_area.get()
-                            && mouse.row == area.y.saturating_add(1)
-                            && mouse.column >= area.x
                             && let Some(index) = spore_tui::components::approval_choice_at(
-                                mouse.column - area.x,
-                                state.approval_cursor,
+                                area,
+                                mouse.column,
+                                mouse.row,
                             )
                         {
                             let (allow, remember) = spore_tui::approval_decision(index);
