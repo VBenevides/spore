@@ -708,6 +708,46 @@ impl HttpProvider {
         }
         format!("spore-{hash:016x}")
     }
+    /// Add the credential and the headers that each route needs.
+    fn authorize(
+        &self,
+        outgoing: reqwest::RequestBuilder,
+        request: &Request,
+    ) -> Result<reqwest::RequestBuilder, ModelError> {
+        Ok(match self.kind {
+            Kind::OpenAi | Kind::OpenCode => outgoing.bearer_auth(self.token.expose()),
+            Kind::OpenCodeGo => {
+                let mut outgoing = outgoing
+                    .bearer_auth(self.token.expose())
+                    .header("x-opencode-client", "spore")
+                    .header("x-opencode-session", self.session_id(request));
+                if let Some(org_id) = self.org_id.as_deref().filter(|id| safe_header_value(id)) {
+                    outgoing = outgoing.header("x-org-id", org_id);
+                }
+                outgoing
+            }
+            Kind::Codex => {
+                let id = self.account_id.as_ref().ok_or_else(|| {
+                    ModelError::Invalid("Codex subscription needs an account id".into())
+                })?;
+                let mut outgoing = outgoing.bearer_auth(self.token.expose());
+                for (name, value) in self.codex_headers(id, request) {
+                    outgoing = outgoing.header(name, value);
+                }
+                outgoing
+            }
+            Kind::Anthropic => outgoing
+                .header("x-api-key", self.token.expose())
+                .header("anthropic-version", "2023-06-01"),
+            Kind::Claude => outgoing
+                .bearer_auth(self.token.expose())
+                .header("anthropic-version", "2023-06-01")
+                .header("anthropic-beta", "claude-code-20250219,oauth-2025-04-20")
+                .header("user-agent", "claude-cli/2.1.322 (external, cli)")
+                .header("x-app", "cli")
+                .header("anthropic-dangerous-direct-browser-access", "true"),
+        })
+    }
     fn tool_name(&self, name: &str) -> String {
         if self.kind == Kind::Claude {
             match name {
@@ -740,48 +780,12 @@ impl Provider for HttpProvider {
     ) -> Result<Reply, ModelError> {
         request.check_budget(&self.model)?;
         let payload = self.payload(&request)?;
-        let mut outgoing = self
+        let outgoing = self
             .client
             .post(self.endpoint.clone())
             .header("accept", "text/event-stream")
             .json(&payload);
-        match self.kind {
-            Kind::OpenAi | Kind::OpenCode | Kind::OpenCodeGo => {
-                outgoing = outgoing.bearer_auth(self.token.expose());
-                if self.kind == Kind::OpenCodeGo {
-                    outgoing = outgoing
-                        .header("x-opencode-client", "spore")
-                        .header("x-opencode-session", self.session_id(&request));
-                    if let Some(org_id) = self.org_id.as_deref().filter(|id| safe_header_value(id))
-                    {
-                        outgoing = outgoing.header("x-org-id", org_id);
-                    }
-                }
-            }
-            Kind::Codex => {
-                let id = self.account_id.as_ref().ok_or_else(|| {
-                    ModelError::Invalid("Codex subscription needs an account id".into())
-                })?;
-                outgoing = outgoing.bearer_auth(self.token.expose());
-                for (name, value) in self.codex_headers(id, &request) {
-                    outgoing = outgoing.header(name, value);
-                }
-            }
-            Kind::Anthropic => {
-                outgoing = outgoing
-                    .header("x-api-key", self.token.expose())
-                    .header("anthropic-version", "2023-06-01")
-            }
-            Kind::Claude => {
-                outgoing = outgoing
-                    .bearer_auth(self.token.expose())
-                    .header("anthropic-version", "2023-06-01")
-                    .header("anthropic-beta", "claude-code-20250219,oauth-2025-04-20")
-                    .header("user-agent", "claude-cli/2.1.322 (external, cli)")
-                    .header("x-app", "cli")
-                    .header("anthropic-dangerous-direct-browser-access", "true")
-            }
-        }
+        let outgoing = self.authorize(outgoing, &request)?;
         let outgoing = outgoing.build().map_err(|source| ModelError::Transport {
             message: "request construction failed",
             source,
