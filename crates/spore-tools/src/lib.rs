@@ -864,6 +864,115 @@ fn take_reduce_output(map: &mut serde_json::Map<String, Value>) -> Result<bool, 
     }
 }
 
+fn optional_text<'a>(
+    map: &'a serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<&'a str>, ExecutionError> {
+    match map.get(key) {
+        Some(Value::String(text)) => Ok(Some(text.as_str())),
+        Some(_) => Err(ExecutionError::Denied(format!(
+            "inspect argument \"{key}\" must be a string"
+        ))),
+        None => Ok(None),
+    }
+}
+
+/// Validate the `inspect` arguments and build the host inspection.
+fn parse_inspection(arguments: &Value) -> Result<(&str, Inspection), ExecutionError> {
+    let map = arguments.as_object().ok_or_else(|| {
+        ExecutionError::Denied(
+            "inspect arguments must be an object with an \"operation\" field".into(),
+        )
+    })?;
+    if let Some(field) = map
+        .keys()
+        .find(|key| !["operation", "path", "unit"].contains(&key.as_str()))
+    {
+        return Err(ExecutionError::Denied(format!(
+            "inspect does not accept argument {field:?}; expected only \"operation\", optional \"path\" for list_dir, and optional \"unit\" for systemctl_status"
+        )));
+    }
+    let expected = inspect_operation_list();
+    let name = match map.get("operation") {
+        Some(Value::String(name)) => name.as_str(),
+        Some(_) => {
+            return Err(ExecutionError::Denied(format!(
+                "inspect argument \"operation\" must be a string; expected one of: {expected}"
+            )));
+        }
+        None => {
+            return Err(ExecutionError::Denied(format!(
+                "inspect is missing required argument \"operation\"; expected one of: {expected}"
+            )));
+        }
+    };
+    let path = optional_text(map, "path")?;
+    let unit = optional_text(map, "unit")?;
+    if !INSPECT_OPERATIONS.contains(&name) {
+        return Err(ExecutionError::Denied(format!(
+            "inspect operation {name:?} is not supported; expected one of: {expected}"
+        )));
+    }
+    if name != "list_dir" && path.is_some() {
+        return Err(ExecutionError::Denied(format!(
+            "inspect operation {name:?} does not accept \"path\"; only list_dir accepts \"path\""
+        )));
+    }
+    if name != "systemctl_status" && unit.is_some() {
+        return Err(ExecutionError::Denied(format!(
+            "inspect operation {name:?} does not accept \"unit\"; only systemctl_status accepts \"unit\""
+        )));
+    }
+    let command = match name {
+        "uname" => Inspection::Uname,
+        "whoami" => Inspection::WhoAmI,
+        "id" => Inspection::Id,
+        "os_release" => Inspection::OsRelease,
+        "disk_usage" => Inspection::DiskUsage,
+        "memory" => Inspection::Memory,
+        "uptime" => Inspection::Uptime,
+        "processes" => Inspection::Processes,
+        "list_dir" => {
+            let path = path.ok_or_else(|| {
+                ExecutionError::Denied(format!(
+                    "inspect operation \"list_dir\" requires argument \"path\"; expected an absolute path under one of: {}",
+                    spore_policy::inspection::LIST_DIR_ROOTS.join(", ")
+                ))
+            })?;
+            spore_policy::inspection::validate_list_dir_path(path).map_err(|reason| {
+                ExecutionError::Denied(format!(
+                    "inspect argument \"path\" is not allowed for list_dir: {reason}"
+                ))
+            })?;
+            Inspection::ListDir {
+                path: path.to_owned(),
+            }
+        }
+        "systemctl_status" => {
+            let unit = unit.ok_or_else(|| {
+                ExecutionError::Denied(
+                    "inspect operation \"systemctl_status\" requires argument \"unit\"; expected a unit name such as \"nginx.service\""
+                        .into(),
+                )
+            })?;
+            spore_policy::inspection::validate_systemctl_unit(unit).map_err(|reason| {
+                ExecutionError::Denied(format!(
+                    "inspect argument \"unit\" is not allowed for systemctl_status: {reason}"
+                ))
+            })?;
+            Inspection::SystemctlStatus {
+                unit: unit.to_owned(),
+            }
+        }
+        _ => {
+            return Err(ExecutionError::Denied(format!(
+                "inspect operation {name:?} is not supported; expected one of: {expected}"
+            )));
+        }
+    };
+    Ok((name, command))
+}
+
 struct Builtin(&'static str, Receipts);
 pub fn builtins() -> Vec<Arc<dyn Tool>> {
     let receipts = Arc::new(Mutex::new(ReceiptBook::default()));
@@ -1344,113 +1453,7 @@ impl Tool for Inspect {
         environment: &dyn ExecutionEnvironment,
         cancel: CancellationToken,
     ) -> Result<String, ExecutionError> {
-        let map = arguments.as_object().ok_or_else(|| {
-            ExecutionError::Denied(
-                "inspect arguments must be an object with an \"operation\" field".into(),
-            )
-        })?;
-        if let Some(field) = map
-            .keys()
-            .find(|key| !["operation", "path", "unit"].contains(&key.as_str()))
-        {
-            return Err(ExecutionError::Denied(format!(
-                "inspect does not accept argument {field:?}; expected only \"operation\", optional \"path\" for list_dir, and optional \"unit\" for systemctl_status"
-            )));
-        }
-        let expected = inspect_operation_list();
-        let name = match map.get("operation") {
-            Some(Value::String(name)) => name.as_str(),
-            Some(_) => {
-                return Err(ExecutionError::Denied(format!(
-                    "inspect argument \"operation\" must be a string; expected one of: {expected}"
-                )));
-            }
-            None => {
-                return Err(ExecutionError::Denied(format!(
-                    "inspect is missing required argument \"operation\"; expected one of: {expected}"
-                )));
-            }
-        };
-        let path = match map.get("path") {
-            Some(Value::String(path)) => Some(path.as_str()),
-            Some(_) => {
-                return Err(ExecutionError::Denied(
-                    "inspect argument \"path\" must be a string".into(),
-                ));
-            }
-            None => None,
-        };
-        let unit = match map.get("unit") {
-            Some(Value::String(unit)) => Some(unit.as_str()),
-            Some(_) => {
-                return Err(ExecutionError::Denied(
-                    "inspect argument \"unit\" must be a string".into(),
-                ));
-            }
-            None => None,
-        };
-        if !INSPECT_OPERATIONS.contains(&name) {
-            return Err(ExecutionError::Denied(format!(
-                "inspect operation {name:?} is not supported; expected one of: {expected}"
-            )));
-        }
-        if name != "list_dir" && path.is_some() {
-            return Err(ExecutionError::Denied(format!(
-                "inspect operation {name:?} does not accept \"path\"; only list_dir accepts \"path\""
-            )));
-        }
-        if name != "systemctl_status" && unit.is_some() {
-            return Err(ExecutionError::Denied(format!(
-                "inspect operation {name:?} does not accept \"unit\"; only systemctl_status accepts \"unit\""
-            )));
-        }
-        let command = match name {
-            "uname" => Inspection::Uname,
-            "whoami" => Inspection::WhoAmI,
-            "id" => Inspection::Id,
-            "os_release" => Inspection::OsRelease,
-            "disk_usage" => Inspection::DiskUsage,
-            "memory" => Inspection::Memory,
-            "uptime" => Inspection::Uptime,
-            "processes" => Inspection::Processes,
-            "list_dir" => {
-                let path = path.ok_or_else(|| {
-                    ExecutionError::Denied(format!(
-                        "inspect operation \"list_dir\" requires argument \"path\"; expected an absolute path under one of: {}",
-                        spore_policy::inspection::LIST_DIR_ROOTS.join(", ")
-                    ))
-                })?;
-                spore_policy::inspection::validate_list_dir_path(path).map_err(|reason| {
-                    ExecutionError::Denied(format!(
-                        "inspect argument \"path\" is not allowed for list_dir: {reason}"
-                    ))
-                })?;
-                Inspection::ListDir {
-                    path: path.to_owned(),
-                }
-            }
-            "systemctl_status" => {
-                let unit = unit.ok_or_else(|| {
-                    ExecutionError::Denied(
-                        "inspect operation \"systemctl_status\" requires argument \"unit\"; expected a unit name such as \"nginx.service\""
-                            .into(),
-                    )
-                })?;
-                spore_policy::inspection::validate_systemctl_unit(unit).map_err(|reason| {
-                    ExecutionError::Denied(format!(
-                        "inspect argument \"unit\" is not allowed for systemctl_status: {reason}"
-                    ))
-                })?;
-                Inspection::SystemctlStatus {
-                    unit: unit.to_owned(),
-                }
-            }
-            _ => {
-                return Err(ExecutionError::Denied(format!(
-                    "inspect operation {name:?} is not supported; expected one of: {expected}"
-                )));
-            }
-        };
+        let (name, command) = parse_inspection(&arguments)?;
         let output = environment
             .execute(
                 Operation::Inspect {
