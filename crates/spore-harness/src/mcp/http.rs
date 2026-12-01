@@ -847,6 +847,88 @@ async fn query(
     .await
 }
 
+fn check_capability(action: McpAction, initialized: &Value) -> Result<(), ExecutionError> {
+    let capabilities = &initialized["capabilities"];
+    let capability = match action {
+        McpAction::Tools | McpAction::Call => &capabilities["tools"],
+        McpAction::Resources | McpAction::ReadResource => &capabilities["resources"],
+        McpAction::Prompts | McpAction::GetPrompt => &capabilities["prompts"],
+    };
+    if capability.is_object() {
+        Ok(())
+    } else {
+        Err(failed("MCP HTTP server lacks the requested capability"))
+    }
+}
+
+/// A tool result carries only text content and a boolean error flag.
+fn check_call_result(result: &Value) -> Result<(), ExecutionError> {
+    let content = result["content"]
+        .as_array()
+        .ok_or_else(|| failed("invalid MCP result content"))?;
+    if content
+        .iter()
+        .any(|item| item["type"] != "text" || !item["text"].is_string())
+    {
+        return Err(failed("unsupported MCP content type; no automatic replay"));
+    }
+    if result
+        .get("isError")
+        .is_some_and(|value| !value.is_boolean())
+    {
+        return Err(failed("invalid MCP isError flag"));
+    }
+    Ok(())
+}
+
+/// List the catalog, and for a call also run the tool against its schema.
+async fn tools_action(
+    session: &mut Session,
+    request: &Request<'_>,
+    cancel: &CancellationToken,
+) -> Result<Value, ExecutionError> {
+    let catalog = session.request(2, "tools/list", json!({}), cancel).await?;
+    let tools = validate_catalog(&catalog)?;
+    let Some(tool) = request.tool else {
+        return Ok(catalog);
+    };
+    let schema = tools
+        .iter()
+        .find(|entry| entry["name"] == tool)
+        .ok_or_else(|| failed("unknown MCP tool"))?;
+    if request.expected_schema != Some(schema) {
+        return Err(failed("MCP schema changed; list again before calling"));
+    }
+    let params = json!({"name": tool, "arguments": request.arguments});
+    let result = session.request(3, "tools/call", params, cancel).await?;
+    check_call_result(&result)?;
+    Ok(result)
+}
+
+async fn run_action(
+    session: &mut Session,
+    request: &Request<'_>,
+    cancel: &CancellationToken,
+) -> Result<Value, ExecutionError> {
+    match request.action {
+        McpAction::Tools | McpAction::Call => tools_action(session, request, cancel).await,
+        McpAction::Resources => {
+            session
+                .request(2, "resources/list", json!({}), cancel)
+                .await
+        }
+        McpAction::ReadResource => {
+            let params = json!({"uri": request.uri});
+            session.request(2, "resources/read", params, cancel).await
+        }
+        McpAction::Prompts => session.request(2, "prompts/list", json!({}), cancel).await,
+        McpAction::GetPrompt => {
+            let params = json!({"name": request.prompt, "arguments": request.arguments});
+            session.request(2, "prompts/get", params, cancel).await
+        }
+    }
+}
+
 async fn query_request(
     url: &Url,
     admission: Admission,
@@ -882,90 +964,12 @@ async fn query_request(
             if initialized["protocolVersion"] != PROTOCOL_VERSION {
                 return Err(failed("unsupported MCP HTTP version"));
             }
-            let capability = match action {
-                McpAction::Tools | McpAction::Call => &initialized["capabilities"]["tools"],
-                McpAction::Resources | McpAction::ReadResource => {
-                    &initialized["capabilities"]["resources"]
-                }
-                McpAction::Prompts | McpAction::GetPrompt => {
-                    &initialized["capabilities"]["prompts"]
-                }
-            };
-            if !capability.is_object() {
-                return Err(failed("MCP HTTP server lacks the requested capability"));
-            }
+            check_capability(action, &initialized)?;
             session.initialized = true;
             session
                 .notify("notifications/initialized", json!({}), &cancel)
                 .await?;
-            let result = match action {
-                McpAction::Tools | McpAction::Call => {
-                    let catalog = session.request(2, "tools/list", json!({}), &cancel).await?;
-                    let tools = validate_catalog(&catalog)?;
-                    if let Some(tool) = request.tool {
-                        let schema = tools
-                            .iter()
-                            .find(|entry| entry["name"] == tool)
-                            .ok_or_else(|| failed("unknown MCP tool"))?;
-                        if request.expected_schema != Some(schema) {
-                            return Err(failed("MCP schema changed; list again before calling"));
-                        }
-                        let result = session
-                            .request(
-                                3,
-                                "tools/call",
-                                json!({"name": tool, "arguments": request.arguments}),
-                                &cancel,
-                            )
-                            .await?;
-                        let content = result["content"]
-                            .as_array()
-                            .ok_or_else(|| failed("invalid MCP result content"))?;
-                        if content
-                            .iter()
-                            .any(|item| item["type"] != "text" || !item["text"].is_string())
-                        {
-                            return Err(failed(
-                                "unsupported MCP content type; no automatic replay",
-                            ));
-                        }
-                        if result
-                            .get("isError")
-                            .is_some_and(|value| !value.is_boolean())
-                        {
-                            return Err(failed("invalid MCP isError flag"));
-                        }
-                        result
-                    } else {
-                        catalog
-                    }
-                }
-                McpAction::Resources => {
-                    session
-                        .request(2, "resources/list", json!({}), &cancel)
-                        .await?
-                }
-                McpAction::ReadResource => {
-                    session
-                        .request(2, "resources/read", json!({"uri": request.uri}), &cancel)
-                        .await?
-                }
-                McpAction::Prompts => {
-                    session
-                        .request(2, "prompts/list", json!({}), &cancel)
-                        .await?
-                }
-                McpAction::GetPrompt => {
-                    session
-                        .request(
-                            2,
-                            "prompts/get",
-                            json!({"name": request.prompt, "arguments": request.arguments}),
-                            &cancel,
-                        )
-                        .await?
-                }
-            };
+            let result = run_action(&mut session, &request, &cancel).await?;
             let result = normalize(action, result)?;
             let text = serde_json::to_string(&result).map_err(|error| failed(error.to_string()))?;
             if text.len() > visible_limit(action) {
