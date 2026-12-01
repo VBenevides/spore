@@ -462,7 +462,13 @@ pub fn decode_request(frame: &[u8]) -> Result<Request, ProtocolError> {
             .validate()
             .map_err(|e| ProtocolError::Invalid(e.into()))?;
     }
-    match &request.command {
+    validate_input_command(&request.command)?;
+    validate_listing_command(&request.command)?;
+    validate_route_command(&request.command)?;
+    Ok(request)
+}
+fn validate_input_command(command: &Command) -> Result<(), ProtocolError> {
+    match command {
         Command::Exec { command }
             if command.trim().is_empty() || command.len() > 16_384 || command.contains('\0') =>
         {
@@ -522,6 +528,12 @@ pub fn decode_request(frame: &[u8]) -> Result<Request, ProtocolError> {
         Command::AnswerQuestion(answer) => {
             answer.validate()?;
         }
+        _ => {}
+    }
+    Ok(())
+}
+fn validate_listing_command(command: &Command) -> Result<(), ProtocolError> {
+    match command {
         Command::Jobs { session } if !valid_display_session(session) => {
             return Err(ProtocolError::Invalid(
                 "invalid job session identity".into(),
@@ -583,6 +595,12 @@ pub fn decode_request(frame: &[u8]) -> Result<Request, ProtocolError> {
         {
             return Err(ProtocolError::Invalid("invalid favorite query".into()));
         }
+        _ => {}
+    }
+    Ok(())
+}
+fn validate_route_command(command: &Command) -> Result<(), ProtocolError> {
+    match command {
         Command::SetMode { mode } if !matches!(mode.as_str(), "ask" | "act") => {
             return Err(ProtocolError::Invalid("invalid tool mode".into()));
         }
@@ -625,7 +643,7 @@ pub fn decode_request(frame: &[u8]) -> Result<Request, ProtocolError> {
         }
         _ => {}
     }
-    Ok(request)
+    Ok(())
 }
 fn valid_label(label: &str) -> bool {
     let label = label.trim();

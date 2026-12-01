@@ -361,19 +361,7 @@ impl Update {
                 return Err("this setting has no restorable default");
             }
             let valid = match key.as_str() {
-                k if k.starts_with("skills.") => {
-                    k.strip_prefix("skills.")
-                        .and_then(|key| key.rsplit_once('.'))
-                        .is_some_and(|(name, field)| {
-                            !name.is_empty()
-                                && name.len() <= 64
-                                && name
-                                    .bytes()
-                                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-                                && ["enabled", "agent_visible", "user_visible"].contains(&field)
-                        })
-                        && value.is_boolean()
-                }
+                k if k.starts_with("skills.") => valid_skill_flag(k, value),
                 k if crate::api_proxy::KEYS.contains(&k) => crate::api_proxy::valid_value(k, value),
                 k if DEFAULT_MODEL_KEYS.contains(&k) => valid_default_model(value),
                 "provider" => value.as_str().is_some_and(crate::providers::is_known),
@@ -382,24 +370,8 @@ impl Update {
                         && v.len() <= max_length("model")
                         && !v.chars().any(char::is_control)
                 }),
-                "pinned_model" => value.as_str().is_some_and(|v| {
-                    v.len() <= 512
-                        && !v.chars().any(char::is_control)
-                        && v.split_once('/').is_some_and(|(provider, model)| {
-                            crate::providers::is_known(provider)
-                                && !model.is_empty()
-                                && model.len() <= 256
-                        })
-                }),
-                "fallback" => value.as_str().is_some_and(|v| {
-                    !v.is_empty()
-                        && v.len() <= max_length("fallback")
-                        && v.split_once('/').is_some_and(|(provider, model)| {
-                            !provider.is_empty()
-                                && !model.is_empty()
-                                && !v.chars().any(char::is_control)
-                        })
-                }),
+                "pinned_model" => valid_pinned_model(value),
+                "fallback" => valid_fallback(value),
                 "reasoning_effort" => value.as_str().is_some_and(|level| {
                     ["none", "minimal", "low", "medium", "high", "xhigh", "max"].contains(&level)
                 }),
@@ -415,18 +387,7 @@ impl Update {
                 "defer_optional_tools" => value.is_boolean(),
                 "sandbox_network" => value.is_boolean(),
                 "sandbox_read_only_home" => value.is_boolean(),
-                "read_only_roots" => value.as_array().is_some_and(|roots| {
-                    roots.len() <= 32
-                        && roots.iter().enumerate().all(|(index, root)| {
-                            root.as_str().is_some_and(|path| {
-                                !path.is_empty()
-                                    && path.len() <= 4096
-                                    && std::path::Path::new(path).is_absolute()
-                                    && !path.chars().any(char::is_control)
-                                    && !roots[..index].contains(root)
-                            })
-                        })
-                }),
+                "read_only_roots" => valid_read_only_roots(value),
                 // Trusted config-file and launch-flag configuration only.
                 "shell_environment" | "shell_home" => false,
                 "max_agents" => value.as_u64().is_some_and(|v| (1..=8).contains(&v)),
@@ -444,63 +405,15 @@ impl Update {
                 }
                 "compact_after_tokens" => value.as_u64().is_some_and(|v| v <= 1_000_000),
                 "compact_background" => value.is_boolean(),
-                "tools" => value.as_array().is_some_and(|v| {
-                    v.len() <= 64
-                        && (!v.iter().any(|tool| tool == "checks")
-                            || ["jobs", "bash"]
-                                .iter()
-                                .all(|name| v.iter().any(|tool| tool == name)))
-                        && (!v.iter().any(|tool| tool == "jobs")
-                            || v.iter().any(|tool| tool == "bash"))
-                        && v.iter().enumerate().all(|(i, t)| {
-                            t.as_str()
-                                .is_some_and(|s| TOOL_CHOICES.contains(&s) || mcp_tool(s))
-                                && !v[..i].contains(t)
-                        })
-                }),
-                "modules" => value.as_array().is_some_and(|modules| {
-                    modules.len() <= 32
-                        && modules.iter().enumerate().all(|(index, module)| {
-                            module.as_str().is_some_and(|name| {
-                                !name.is_empty()
-                                    && name.len() <= 64
-                                    && name.bytes().all(|byte| {
-                                        byte.is_ascii_lowercase()
-                                            || byte.is_ascii_digit()
-                                            || b"_-".contains(&byte)
-                                    })
-                                    && !modules[..index].contains(module)
-                            })
-                        })
-                }),
+                "tools" => valid_tools(value),
+                "modules" => valid_modules(value),
                 "interface.theme" => value
                     .as_str()
                     .is_some_and(|theme| THEME_CHOICES.contains(&theme)),
                 "interface.status_preset" => value
                     .as_str()
                     .is_some_and(|preset| STATUS_PRESETS.contains(&preset)),
-                "interface.status_segments" => value.as_array().is_some_and(|segments| {
-                    if segments.len() > STATUS_SEGMENTS.len() {
-                        return false;
-                    }
-                    let mut seen = 0u32;
-                    segments.iter().all(|segment| {
-                        segment
-                            .as_str()
-                            .and_then(canonical_status_segment)
-                            .and_then(|name| {
-                                STATUS_SEGMENTS
-                                    .iter()
-                                    .position(|candidate| *candidate == name)
-                            })
-                            .is_some_and(|index| {
-                                let bit = 1u32 << index;
-                                let fresh = seen & bit == 0;
-                                seen |= bit;
-                                fresh
-                            })
-                    })
-                }),
+                "interface.status_segments" => valid_status_segments(value),
                 k if INTERFACE_KEYS.contains(&k) => value.is_boolean(),
                 _ => false,
             };
@@ -510,6 +423,113 @@ impl Update {
         }
         Ok(())
     }
+}
+
+fn valid_skill_flag(key: &str, value: &Value) -> bool {
+    key.strip_prefix("skills.")
+        .and_then(|key| key.rsplit_once('.'))
+        .is_some_and(|(name, field)| {
+            !name.is_empty()
+                && name.len() <= 64
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+                && ["enabled", "agent_visible", "user_visible"].contains(&field)
+        })
+        && value.is_boolean()
+}
+
+fn valid_pinned_model(value: &Value) -> bool {
+    value.as_str().is_some_and(|v| {
+        v.len() <= 512
+            && !v.chars().any(char::is_control)
+            && v.split_once('/').is_some_and(|(provider, model)| {
+                crate::providers::is_known(provider) && !model.is_empty() && model.len() <= 256
+            })
+    })
+}
+
+fn valid_fallback(value: &Value) -> bool {
+    value.as_str().is_some_and(|v| {
+        !v.is_empty()
+            && v.len() <= max_length("fallback")
+            && v.split_once('/').is_some_and(|(provider, model)| {
+                !provider.is_empty() && !model.is_empty() && !v.chars().any(char::is_control)
+            })
+    })
+}
+
+fn valid_read_only_roots(value: &Value) -> bool {
+    value.as_array().is_some_and(|roots| {
+        roots.len() <= 32
+            && roots.iter().enumerate().all(|(index, root)| {
+                root.as_str().is_some_and(|path| {
+                    !path.is_empty()
+                        && path.len() <= 4096
+                        && std::path::Path::new(path).is_absolute()
+                        && !path.chars().any(char::is_control)
+                        && !roots[..index].contains(root)
+                })
+            })
+    })
+}
+
+fn valid_tools(value: &Value) -> bool {
+    value.as_array().is_some_and(|v| {
+        let has = |name: &str| v.iter().any(|tool| tool == name);
+        v.len() <= 64
+            && (!has("checks") || (has("jobs") && has("bash")))
+            && (!has("jobs") || has("bash"))
+            && v.iter().enumerate().all(|(i, t)| {
+                t.as_str()
+                    .is_some_and(|s| TOOL_CHOICES.contains(&s) || mcp_tool(s))
+                    && !v[..i].contains(t)
+            })
+    })
+}
+
+fn valid_modules(value: &Value) -> bool {
+    value.as_array().is_some_and(|modules| {
+        modules.len() <= 32
+            && modules.iter().enumerate().all(|(index, module)| {
+                module.as_str().is_some_and(|name| {
+                    !name.is_empty()
+                        && name.len() <= 64
+                        && name.bytes().all(|byte| {
+                            byte.is_ascii_lowercase()
+                                || byte.is_ascii_digit()
+                                || b"_-".contains(&byte)
+                        })
+                        && !modules[..index].contains(module)
+                })
+            })
+    })
+}
+
+fn valid_status_segments(value: &Value) -> bool {
+    let Some(segments) = value.as_array() else {
+        return false;
+    };
+    if segments.len() > STATUS_SEGMENTS.len() {
+        return false;
+    }
+    let mut seen = 0u32;
+    segments.iter().all(|segment| {
+        segment
+            .as_str()
+            .and_then(canonical_status_segment)
+            .and_then(|name| {
+                STATUS_SEGMENTS
+                    .iter()
+                    .position(|candidate| *candidate == name)
+            })
+            .is_some_and(|index| {
+                let bit = 1u32 << index;
+                let fresh = seen & bit == 0;
+                seen |= bit;
+                fresh
+            })
+    })
 }
 
 fn valid_default_model(value: &Value) -> bool {
