@@ -458,6 +458,47 @@ impl Guard {
         self.collect_command_info(info, depth, collected)
     }
 
+    /// Analyze a nested shell script. `detached` keeps its findings out of the
+    /// parent result, as xargs scripts only need to pass the hard rules.
+    fn collect_nested(
+        &self,
+        script: &str,
+        depth: usize,
+        collected: &mut Collected,
+        detached: bool,
+    ) -> Result<(), String> {
+        if depth >= MAX_SHELL_DEPTH {
+            collected.note(Risk::High, "shell nesting limit exceeded", None);
+        } else if detached {
+            self.collect(script, depth + 1, &mut Collected::default())?;
+        } else {
+            self.collect(script, depth + 1, collected)?;
+        }
+        Ok(())
+    }
+
+    fn collect_xargs(
+        &self,
+        inner: Vec<String>,
+        depth: usize,
+        collected: &mut Collected,
+    ) -> Result<(), String> {
+        let inner = unwrap_tokens(inner);
+        if let Some(script) = shell_script(&inner) {
+            if depth >= MAX_SHELL_DEPTH {
+                collected.note(Risk::High, "shell nesting limit exceeded", None);
+            } else {
+                self.collect_nested(&script, depth, collected, true)?;
+            }
+        }
+        let inner = inner.join(" ");
+        if !inner.is_empty() {
+            self.collect(&inner, depth + 1, &mut Collected::default())?;
+        }
+        collected.note(Risk::High, "xargs executes an opaque nested command", None);
+        Ok(())
+    }
+
     fn collect_command_info(
         &self,
         info: CommandInfo,
@@ -493,29 +534,11 @@ impl Guard {
         }
 
         if let Some(script) = shell_script(&info.tokens) {
-            if depth >= MAX_SHELL_DEPTH {
-                collected.note(Risk::High, "shell nesting limit exceeded", None);
-            } else {
-                self.collect(&script, depth + 1, collected)?;
-            }
+            self.collect_nested(&script, depth, collected, false)?;
         }
 
         if let Some(inner) = xargs_inner(&info.tokens) {
-            let inner = unwrap_tokens(inner);
-            if let Some(script) = shell_script(&inner) {
-                if depth >= MAX_SHELL_DEPTH {
-                    collected.note(Risk::High, "shell nesting limit exceeded", None);
-                } else {
-                    let mut nested = Collected::default();
-                    self.collect(&script, depth + 1, &mut nested)?;
-                }
-            }
-            let inner = inner.join(" ");
-            if !inner.is_empty() {
-                let mut nested = Collected::default();
-                self.collect(&inner, depth + 1, &mut nested)?;
-            }
-            collected.note(Risk::High, "xargs executes an opaque nested command", None);
+            self.collect_xargs(inner, depth, collected)?;
         }
 
         self.check_command_paths(&info, collected)?;
@@ -609,46 +632,13 @@ impl Guard {
         }
 
         let access = command_access(name, &info.tokens);
-        let file_operand = reads_file_operands(name);
         let shell_context = shell_context_command(name);
-        let expression = pattern_index(name, &info.tokens);
-        let mut candidates = Vec::new();
-        let mut skip_next = false;
-        for (index, token) in info.tokens.iter().enumerate().skip(1) {
-            if skip_next {
-                skip_next = false;
-                continue;
-            }
-            if Some(index) == expression {
-                continue;
-            }
-            if token == "--" || token == "-" {
-                continue;
-            }
-            if token.starts_with('-') {
-                if name == "git" && git_option_takes_value(token) {
-                    skip_next = true;
-                }
-                continue;
-            }
-            if name == "git" && index == 1 {
-                continue;
-            }
-            if path_token(token, file_operand) {
-                candidates.push(token);
-            }
-        }
-
+        let candidates = path_candidates(name, &info.tokens);
         let count = candidates.len();
         for (index, token) in candidates.into_iter().enumerate() {
             let access = match name {
-                "cp" | "install" | "ln" if count > 1 => {
-                    if index + 1 == count {
-                        Access::Write
-                    } else {
-                        Access::Read
-                    }
-                }
+                "cp" | "install" | "ln" if count > 1 && index + 1 == count => Access::Write,
+                "cp" | "install" | "ln" if count > 1 => Access::Read,
                 _ => access,
             };
             self.check_shell_path(token, access, shell_context, collected)?;
@@ -704,55 +694,44 @@ impl Guard {
         self.apply_path_rules(&resolved.path, access, shell_context, collected)
     }
 
-    fn apply_path_rules(
+    fn check_protected(
+        &self,
+        path: &Path,
+        access: Access,
+        collected: &mut Collected,
+    ) -> Result<(), String> {
+        let Some(rule) = self.protected_match(path) else {
+            return Ok(());
+        };
+        let (action, label) = match access {
+            Access::Read => (self.policy.protected_read, "protected read"),
+            Access::Write => (self.policy.protected_write, "protected write"),
+        };
+        match action {
+            GuardAction::Allow => {}
+            GuardAction::Ask => collected.note(
+                Risk::High,
+                format!("{label} path matches rule {rule:?}: {}", path.display()),
+                Some(rule.to_owned()),
+            ),
+            GuardAction::Deny => {
+                return Err(format!(
+                    "{label} path is denied by rule {rule:?}: {}",
+                    path.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply the outside-workspace rules to a path.
+    fn check_outside(
         &self,
         path: &Path,
         access: Access,
         shell_context: bool,
         collected: &mut Collected,
     ) -> Result<(), String> {
-        if is_null_device(&path.to_string_lossy()) {
-            return Ok(());
-        }
-        if let Some(rule) = self.protected_match(path) {
-            let (action, label) = match access {
-                Access::Read => (self.policy.protected_read, "protected read"),
-                Access::Write => (self.policy.protected_write, "protected write"),
-            };
-            match action {
-                GuardAction::Allow => {}
-                GuardAction::Ask => collected.note(
-                    Risk::High,
-                    format!("{label} path matches rule {rule:?}: {}", path.display()),
-                    Some(rule.to_owned()),
-                ),
-                GuardAction::Deny => {
-                    return Err(format!(
-                        "{label} path is denied by rule {rule:?}: {}",
-                        path.display()
-                    ));
-                }
-            }
-        }
-
-        if path.starts_with(&self.policy.workspace) {
-            return Ok(());
-        }
-        if self
-            .policy
-            .read_only_roots
-            .iter()
-            .any(|root| path.starts_with(root))
-        {
-            if access == Access::Write {
-                return Err(format!(
-                    "write to a read-only root is denied: {}",
-                    path.display()
-                ));
-            }
-            return Ok(());
-        }
-
         let (primary, primary_label) = match access {
             Access::Read => (self.policy.outside_read, "outside_read"),
             Access::Write => (self.policy.outside_write, "outside_write"),
@@ -787,6 +766,39 @@ impl Guard {
             }
         }
         Ok(())
+    }
+
+    fn apply_path_rules(
+        &self,
+        path: &Path,
+        access: Access,
+        shell_context: bool,
+        collected: &mut Collected,
+    ) -> Result<(), String> {
+        if is_null_device(&path.to_string_lossy()) {
+            return Ok(());
+        }
+        self.check_protected(path, access, collected)?;
+
+        if path.starts_with(&self.policy.workspace) {
+            return Ok(());
+        }
+        if self
+            .policy
+            .read_only_roots
+            .iter()
+            .any(|root| path.starts_with(root))
+        {
+            if access == Access::Write {
+                return Err(format!(
+                    "write to a read-only root is denied: {}",
+                    path.display()
+                ));
+            }
+            return Ok(());
+        }
+
+        self.check_outside(path, access, shell_context, collected)
     }
 
     fn resolve_path_text(&self, raw: &str) -> Result<ResolvedPath, String> {
@@ -931,6 +943,30 @@ fn ask(risk: Risk, reason: impl Into<String>) -> GuardDecision {
         operations: Vec::new(),
         matched_rule: None,
     })
+}
+
+/// Tokens of a command that may name a path.
+fn path_candidates<'a>(name: &str, tokens: &'a [String]) -> Vec<&'a String> {
+    let file_operand = reads_file_operands(name);
+    let expression = pattern_index(name, tokens);
+    let mut candidates = Vec::new();
+    let mut skip_next = false;
+    for (index, token) in tokens.iter().enumerate().skip(1) {
+        if std::mem::take(&mut skip_next) || Some(index) == expression {
+            continue;
+        }
+        if token == "--" || token == "-" || (name == "git" && index == 1) {
+            continue;
+        }
+        if token.starts_with('-') {
+            skip_next = name == "git" && git_option_takes_value(token);
+            continue;
+        }
+        if path_token(token, file_operand) {
+            candidates.push(token);
+        }
+    }
+    candidates
 }
 
 fn compile_rules(
