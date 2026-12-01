@@ -297,31 +297,51 @@ fn collect_sources(
         }
         *visited += 1;
         let child = relative.join(&name);
-        let Ok(metadata) = fs::symlink_metadata(root.join(&child)) else {
-            continue;
-        };
-        if metadata.file_type().is_symlink() {
-            continue;
-        }
-        if metadata.is_dir() {
-            let name = name.to_string_lossy();
-            if name.starts_with('.') || SKIP_DIRS.contains(&name.as_ref()) {
-                continue;
+        match source_entry(root, &child, &name) {
+            Entry::Skip => {}
+            Entry::Directory => {
+                collect_sources(root, &child, depth + 1, extensions, files, visited);
             }
-            collect_sources(root, &child, depth + 1, extensions, files, visited);
-            continue;
+            Entry::File => {
+                let wanted = child
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| extensions.contains(&extension));
+                if wanted && let Some(path) = child.to_str() {
+                    files.insert(path.to_string());
+                }
+            }
         }
-        if !metadata.is_file() || metadata.len() > INPUT_FILE_LIMIT {
-            continue;
+    }
+}
+
+/// What the source scan does with one directory entry.
+enum Entry {
+    Skip,
+    Directory,
+    File,
+}
+
+/// Classify an entry. Symlinks, hidden or skipped directories, and large or
+/// special files are left out.
+fn source_entry(root: &Path, child: &Path, name: &std::ffi::OsStr) -> Entry {
+    let Ok(metadata) = fs::symlink_metadata(root.join(child)) else {
+        return Entry::Skip;
+    };
+    if metadata.file_type().is_symlink() {
+        return Entry::Skip;
+    }
+    if metadata.is_dir() {
+        let name = name.to_string_lossy();
+        if name.starts_with('.') || SKIP_DIRS.contains(&name.as_ref()) {
+            return Entry::Skip;
         }
-        if child
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| extensions.contains(&extension))
-            && let Some(path) = child.to_str()
-        {
-            files.insert(path.to_string());
-        }
+        return Entry::Directory;
+    }
+    if metadata.is_file() && metadata.len() <= INPUT_FILE_LIMIT {
+        Entry::File
+    } else {
+        Entry::Skip
     }
 }
 

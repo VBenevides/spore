@@ -89,41 +89,42 @@ fn limits(action: McpAction) -> Limits {
     }
 }
 
+/// A listing takes no tool, uri, prompt, arguments, or schema.
+fn reject_listing_fields(request: &Request<'_>, message: &str) -> Result<(), ExecutionError> {
+    if request.tool.is_some()
+        || !request.uri.is_empty()
+        || !request.prompt.is_empty()
+        || request.arguments != &json!({})
+        || request.expected_schema.is_some()
+    {
+        return Err(denied(message));
+    }
+    Ok(())
+}
+
+fn validate_call(request: &Request<'_>) -> Result<(), ExecutionError> {
+    let tool = request
+        .tool
+        .ok_or_else(|| denied("MCP call requires a tool"))?;
+    validate_tool(tool).map_err(|error| denied(error.to_string()))?;
+    if !request.uri.is_empty() || !request.prompt.is_empty() {
+        return Err(denied("MCP call does not accept uri or prompt"));
+    }
+    validate_call_arguments(request.arguments).map_err(|error| denied(error.to_string()))?;
+    if request.expected_schema.is_none() {
+        return Err(denied("MCP call requires the current listed schema"));
+    }
+    Ok(())
+}
+
 fn validate_request(request: &Request<'_>) -> Result<(), ExecutionError> {
     match request.action {
         McpAction::Tools => {
-            if request.tool.is_some()
-                || !request.uri.is_empty()
-                || !request.prompt.is_empty()
-                || request.arguments != &json!({})
-                || request.expected_schema.is_some()
-            {
-                return Err(denied("MCP tools listing does not accept call fields"));
-            }
+            reject_listing_fields(request, "MCP tools listing does not accept call fields")
         }
-        McpAction::Call => {
-            let tool = request
-                .tool
-                .ok_or_else(|| denied("MCP call requires a tool"))?;
-            validate_tool(tool).map_err(|error| denied(error.to_string()))?;
-            if !request.uri.is_empty() || !request.prompt.is_empty() {
-                return Err(denied("MCP call does not accept uri or prompt"));
-            }
-            validate_call_arguments(request.arguments)
-                .map_err(|error| denied(error.to_string()))?;
-            if request.expected_schema.is_none() {
-                return Err(denied("MCP call requires the current listed schema"));
-            }
-        }
+        McpAction::Call => validate_call(request),
         McpAction::Resources | McpAction::Prompts => {
-            if request.tool.is_some()
-                || !request.uri.is_empty()
-                || !request.prompt.is_empty()
-                || request.arguments != &json!({})
-                || request.expected_schema.is_some()
-            {
-                return Err(denied("MCP catalog listing does not accept call fields"));
-            }
+            reject_listing_fields(request, "MCP catalog listing does not accept call fields")
         }
         McpAction::ReadResource => {
             if request.tool.is_some()
@@ -133,7 +134,7 @@ fn validate_request(request: &Request<'_>) -> Result<(), ExecutionError> {
             {
                 return Err(denied("MCP resource read does not accept those fields"));
             }
-            validate_resource_uri(request.uri)?;
+            validate_resource_uri(request.uri)
         }
         McpAction::GetPrompt => {
             if request.tool.is_some()
@@ -143,11 +144,9 @@ fn validate_request(request: &Request<'_>) -> Result<(), ExecutionError> {
                 return Err(denied("MCP prompt get does not accept those fields"));
             }
             validate_prompt(request.prompt).map_err(|error| denied(error.to_string()))?;
-            validate_prompt_arguments(request.arguments)
-                .map_err(|error| denied(error.to_string()))?;
+            validate_prompt_arguments(request.arguments).map_err(|error| denied(error.to_string()))
         }
     }
-    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -221,6 +220,37 @@ fn public_address(address: IpAddr) -> bool {
     }
 }
 
+/// Public HTTPS on port 443, with no private, reserved, or local host.
+fn validate_public_https(url: &Url) -> Result<(), ExecutionError> {
+    if url.scheme() != "https"
+        || url.port_or_known_default() != Some(443)
+        || url.host_str().is_none()
+    {
+        return Err(denied(
+            "MCP HTTP requires public HTTPS on port 443 without credentials",
+        ));
+    }
+    let host = url
+        .host_str()
+        .unwrap_or_default()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.');
+    if let Ok(ip) = host.parse::<IpAddr>()
+        && !public_address(ip)
+    {
+        return Err(denied(
+            "MCP HTTP endpoint targets a private or reserved address",
+        ));
+    }
+    if host.eq_ignore_ascii_case("localhost")
+        || host.to_ascii_lowercase().ends_with(".localhost")
+        || !host.contains('.') && host.parse::<IpAddr>().is_err()
+    {
+        return Err(denied("MCP HTTP endpoint uses a local hostname"));
+    }
+    Ok(())
+}
+
 fn validate(input: &str, admission: Admission) -> Result<Url, ExecutionError> {
     if input.is_empty() || input.len() > 2048 || input.chars().any(char::is_control) {
         return Err(denied("invalid bounded MCP HTTP endpoint URL"));
@@ -235,34 +265,7 @@ fn validate(input: &str, admission: Admission) -> Result<Url, ExecutionError> {
         ));
     }
     match admission {
-        Admission::PublicHttps => {
-            if url.scheme() != "https"
-                || url.port_or_known_default() != Some(443)
-                || url.host_str().is_none()
-            {
-                return Err(denied(
-                    "MCP HTTP requires public HTTPS on port 443 without credentials",
-                ));
-            }
-            let host = url
-                .host_str()
-                .unwrap_or_default()
-                .trim_matches(['[', ']'])
-                .trim_end_matches('.');
-            if let Ok(ip) = host.parse::<IpAddr>()
-                && !public_address(ip)
-            {
-                return Err(denied(
-                    "MCP HTTP endpoint targets a private or reserved address",
-                ));
-            }
-            if host.eq_ignore_ascii_case("localhost")
-                || host.to_ascii_lowercase().ends_with(".localhost")
-                || !host.contains('.') && host.parse::<IpAddr>().is_err()
-            {
-                return Err(denied("MCP HTTP endpoint uses a local hostname"));
-            }
-        }
+        Admission::PublicHttps => validate_public_https(&url)?,
         #[cfg(test)]
         Admission::LoopbackHttp => {
             if url.scheme() != "http" || url.host_str() != Some("127.0.0.1") || url.port().is_none()

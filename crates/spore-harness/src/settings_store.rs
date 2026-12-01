@@ -337,6 +337,16 @@ fn saved_general_values(config: &Config) -> BTreeMap<String, Value> {
     values
 }
 
+/// Whether a launch flag sets this key, so the saved value must not apply.
+fn launch_overrides(key: &str, args: &[String]) -> bool {
+    let flag = format!("--{}", key.replace('_', "-"));
+    let named = args
+        .iter()
+        .any(|arg| arg == &flag || (key == "mode" && ["--act", "--ask"].contains(&arg.as_str())));
+    // An explicit provider must never inherit another route's saved model.
+    named || (key == "model" && args.iter().any(|arg| arg == "--provider"))
+}
+
 /// Explicit launch flags and explicit config files override user defaults.
 pub fn apply_defaults(config: &mut Config, args: &[String]) -> io::Result<()> {
     let explicit_route = args
@@ -374,17 +384,7 @@ pub fn apply_defaults(config: &mut Config, args: &[String]) -> io::Result<()> {
     let mut values = serde_json::to_value(&*config)
         .map_err(|_| invalid("configuration serialization failed"))?;
     for (key, value) in saved.values {
-        if key.starts_with("interface.") {
-            continue;
-        }
-        let flag = format!("--{}", key.replace('_', "-"));
-        if args.iter().any(|arg| {
-            arg == &flag || (key == "mode" && ["--act", "--ask"].contains(&arg.as_str()))
-        }) {
-            continue;
-        }
-        // An explicit provider must never inherit another route's saved model.
-        if key == "model" && args.iter().any(|arg| arg == "--provider") {
+        if key.starts_with("interface.") || launch_overrides(&key, args) {
             continue;
         }
         values[&key] = if key == "provider" && value == "openai" {
