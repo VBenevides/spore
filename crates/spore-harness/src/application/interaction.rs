@@ -53,6 +53,13 @@ pub(super) fn session_config(config: &Config, records: &[Value]) -> Result<Confi
                 };
                 next.default_model_override = next.provider.is_none();
             }
+            Some("mode") if !next.read_only_host => {
+                next.mode = match record["mode"].as_str() {
+                    Some("act") => spore_policy::Mode::Act,
+                    Some("ask") => spore_policy::Mode::Ask,
+                    _ => return Err(AppError::Config("invalid session mode".into())),
+                };
+            }
             Some("thinking") => {
                 next.reasoning_effort = serde_json::from_value(record["effort"].clone())
                     .map_err(|_| AppError::Config("invalid session thinking level".into()))?;

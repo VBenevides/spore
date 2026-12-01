@@ -259,6 +259,8 @@ pub struct Application {
     worker: PathBuf,
     read_only_host: bool,
     read_only_reason: Option<String>,
+    /// Mode a session without its own record starts in. It follows the saved setting.
+    default_mode: spore_policy::Mode,
     pub environment: Arc<dyn ExecutionEnvironment>,
     agent: Agent,
     provider: Arc<dyn Provider>,
@@ -858,6 +860,7 @@ impl Application {
             None => names::create(&config.sessions_dir())?,
         };
         mark("Session open");
+        let default_mode = config.mode;
         let backend: Box<dyn spore_policy::ExecutionBackend> =
             if matches!(config.backend.as_str(), "bubblewrap" | "docker" | "podman") {
                 let mut backend = spore_policy::bubblewrap::BubblewrapBackend::with_scan_limit(
@@ -1039,6 +1042,7 @@ impl Application {
             startup_steps,
             read_only_host: config.read_only_host(),
             read_only_reason: config.read_only_reason().map(str::to_owned),
+            default_mode,
             config,
             worker: worker_path,
             environment,
@@ -1282,7 +1286,17 @@ impl Application {
     /// Apply an ASK/ACT policy change to the running agent.
     pub fn set_mode(&mut self, mode: spore_policy::Mode) {
         self.config.mode = mode;
+        self.default_mode = mode;
         self.agent.set_policy(self.tool_policy());
+        // The mode belongs to the session. A failed write only loses the restore.
+        let label = if mode == spore_policy::Mode::Act {
+            "act"
+        } else {
+            "ask"
+        };
+        if !self.read_only_host {
+            let _ = self.session.append(json!({"type":"mode","mode":label}));
+        }
     }
     pub fn approval_policy(&self) -> spore_policy::approval_policy::Mode {
         self.approval_policy
@@ -1399,6 +1413,8 @@ impl Application {
         self.agent.set_provider(provider, context.clone());
         self.context = context;
         self.config = config;
+        // Each session keeps its own ASK/ACT mode.
+        self.agent.set_policy(self.tool_policy());
         self.fallback_used = fallback_used;
         self.fallback_routes = fallback_routes;
         Ok(())
@@ -2428,7 +2444,9 @@ impl Application {
         }
         let history = session.history()?;
         // Validate the destination route before changing the active session.
-        let mut config = interaction::session_config(&self.config, session.records())?;
+        let mut base = self.config.clone();
+        base.mode = self.default_mode;
+        let mut config = interaction::session_config(&base, session.records())?;
         if id.is_none() && config.script.is_none() {
             let defaults = self.config.effective_default_models();
             if let Some((_, route)) = defaults
