@@ -36,6 +36,7 @@ pub struct UsageRow {
     pub expires_at: Option<u64>,
     pub last_used_at: Option<u64>,
     pub quota: spore_protocol::AccountQuota,
+    pub quota_error: Option<String>,
     pub local: LocalUsage,
 }
 
@@ -51,6 +52,7 @@ impl UsageRow {
             expires_at: account.expires_at,
             last_used_at: account.last_used_at,
             quota: account.quota,
+            quota_error: account.quota_error.clone(),
             local: account.local,
         }
     }
@@ -198,6 +200,8 @@ pub struct ActiveQuota {
     pub provider: String,
     pub account_id: String,
     pub quota: AccountQuota,
+    /// Why this provider returned no windows, when known.
+    pub error: Option<String>,
 }
 
 impl ActiveQuota {
@@ -222,14 +226,18 @@ impl ActiveQuota {
                 .find(|account| account.provider == provider && account.active)?,
         };
         let quota = account.quota;
-        [quota.five_hour, quota.weekly, quota.monthly]
+        let has_windows = [quota.five_hour, quota.weekly, quota.monthly]
             .into_iter()
-            .any(|window| window.is_some())
-            .then_some(Self {
-                provider: provider.to_owned(),
-                account_id: account.account_id.clone(),
-                quota,
-            })
+            .any(|window| window.is_some());
+        if !has_windows && account.quota_error.is_none() {
+            return None;
+        }
+        Some(Self {
+            provider: provider.to_owned(),
+            account_id: account.account_id.clone(),
+            quota,
+            error: account.quota_error.clone(),
+        })
     }
 }
 
@@ -395,6 +403,10 @@ pub fn detail_lines(row: &UsageRow, width: usize, now: u64, ascii: bool) -> Vec<
         "last used {} · {resets}",
         format_last_used(row.last_used_at, now)
     );
+    let resets = match &row.quota_error {
+        Some(reason) => format!("quota unavailable: {reason} · {resets}"),
+        None => resets,
+    };
     [
         resets,
         stats_line("7d", row.local.seven_days),
@@ -412,7 +424,10 @@ fn kind_label(kind: AccountKind) -> &'static str {
     }
 }
 
-fn status_label(status: AccountStatus) -> &'static str {
+fn status_label(status: AccountStatus, quota_unavailable: bool) -> &'static str {
+    if quota_unavailable {
+        return "unavail";
+    }
     match status {
         AccountStatus::Ok => "ok",
         AccountStatus::Quota => "quota",
@@ -566,7 +581,10 @@ pub fn row_line(row: &UsageRow, width: usize, selected: bool, now: u64, ascii: b
         cells.push((format_reset(row.reset_deadline(), now), width));
     }
     if let Some(width) = cols.status {
-        cells.push((status_label(row.status).to_string(), width));
+        cells.push((
+            status_label(row.status, row.quota_error.is_some()).to_string(),
+            width,
+        ));
     }
     if let Some(width) = cols.expires {
         cells.push((format_expiry(row.expires_at, now), width));

@@ -414,6 +414,11 @@ pub struct UsageAccount {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_used_at: Option<u64>,
     pub quota: AccountQuota,
+    /// Short reason why the provider quota could not be fetched. A row with
+    /// no windows and an error is unavailable, not a provider with no windows.
+    /// Never carries a token, body, or full account id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_error: Option<String>,
     pub local: LocalUsage,
 }
 

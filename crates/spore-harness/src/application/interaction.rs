@@ -83,6 +83,17 @@ fn route_kind(provider: &str) -> Option<Kind> {
     }
 }
 
+fn quota_error(error: &spore_models::quota::QuotaError) -> String {
+    use spore_models::quota::QuotaError;
+    match error {
+        QuotaError::Http(429) => "rate limited".into(),
+        QuotaError::Http(status) => format!("HTTP {status}"),
+        QuotaError::Network => "network error".into(),
+        QuotaError::Invalid => "invalid response".into(),
+        QuotaError::Cancelled | QuotaError::Unavailable => "timed out".into(),
+    }
+}
+
 fn protocol_quota(quota: spore_models::quota::AccountQuota) -> AccountQuota {
     let window = |window: spore_models::quota::QuotaWindow| QuotaWindow {
         remaining_percent: window.remaining_percent,
@@ -561,6 +572,7 @@ impl Application {
                 ));
             }
         }
+        let mut errors = std::collections::HashMap::new();
         if !jobs.is_empty() {
             let client = QuotaClient::new();
             let cancel = CancellationToken::new();
@@ -599,17 +611,23 @@ impl Application {
             loop {
                 tokio::select! {
                     joined = set.join_next() => {
-                        let Some(Ok((provider, account, Ok(quota)))) = joined else {
-                            if joined.is_none() {
-                                break;
+                        let Some(joined) = joined else { break };
+                        let Ok((provider, account, quota)) = joined else { continue };
+                        match quota {
+                            Ok(quota) => {
+                                quotas.insert((provider.clone(), account.clone()), protocol_quota(quota));
                             }
-                            continue;
-                        };
-                        quotas.insert((provider, account), protocol_quota(quota));
+                            Err(error) => {
+                                errors.insert((provider, account), quota_error(&error));
+                            }
+                        }
                     }
                     _ = &mut deadline => {
                         cancel.cancel();
                         set.abort_all();
+                        while let Some(Ok((provider, account, _))) = set.join_next().await {
+                            errors.insert((provider, account), "timed out".into());
+                        }
                         break;
                     }
                 }
@@ -673,6 +691,7 @@ impl Application {
                 } else {
                     stored_status
                 };
+                let quota_error = errors.get(&(provider.clone(), summary.id.clone())).cloned();
                 accounts.push(UsageAccount {
                     provider: provider.clone(),
                     active: active.as_deref() == Some(summary.id.as_str()),
@@ -687,6 +706,7 @@ impl Application {
                     expires_at: summary.expires_at,
                     last_used_at: (summary.last_used_at > 0).then_some(summary.last_used_at),
                     quota,
+                    quota_error,
                     local: local_usage,
                 });
             }
@@ -1276,4 +1296,27 @@ pub fn list_sessions_at(config: &Config, session_id: &str) -> Result<Vec<Value>,
     }
     sessions.truncate(128);
     Ok(sessions)
+}
+
+#[cfg(test)]
+mod quota_error_tests {
+    use super::*;
+
+    #[test]
+    fn a_claude_rate_limit_names_the_reason() {
+        // Captured from the live Claude usage endpoint with the token removed:
+        // HTTP 429, {"error":{"type":"rate_limit_error","message":"Rate limited. Please try again later."}}
+        assert_eq!(
+            quota_error(&spore_models::quota::QuotaError::Http(429)),
+            "rate limited"
+        );
+        assert_eq!(
+            quota_error(&spore_models::quota::QuotaError::Network),
+            "network error"
+        );
+        assert_eq!(
+            quota_error(&spore_models::quota::QuotaError::Cancelled),
+            "timed out"
+        );
+    }
 }

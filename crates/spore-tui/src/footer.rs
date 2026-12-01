@@ -593,7 +593,13 @@ fn live_quota_field(state: &ClientState, ascii: bool) -> Option<String> {
     .into_iter()
     .flatten()
     .collect();
-    (!parts.is_empty()).then(|| parts.join(separator))
+    if parts.is_empty() {
+        return live
+            .error
+            .as_ref()
+            .map(|reason| format!("quota unavailable: {reason}"));
+    }
+    Some(parts.join(separator))
 }
 
 /// Low remaining quota is urgent. Red at 5% and below, yellow up to 20%.
