@@ -521,6 +521,26 @@ fn parse_mcp_response(
     )))
 }
 
+/// Count one finished SSE event and keep its JSON message. `[DONE]` and data
+/// that is not JSON are dropped.
+fn finish_event(
+    data: &str,
+    events: &mut usize,
+    messages: &mut Vec<Value>,
+    label: &str,
+) -> Result<(), ExecutionError> {
+    *events += 1;
+    if *events > MAX_EVENTS {
+        return Err(failed(format!("{label} returned too many SSE events")));
+    }
+    if data.trim() != "[DONE]"
+        && let Ok(message) = serde_json::from_str::<Value>(data)
+    {
+        messages.push(message);
+    }
+    Ok(())
+}
+
 fn sse_messages(body: &str, label: &str) -> Result<Vec<Value>, ExecutionError> {
     let mut messages = Vec::new();
     let mut data = String::new();
@@ -534,30 +554,39 @@ fn sse_messages(body: &str, label: &str) -> Result<Vec<Value>, ExecutionError> {
             }
             data.push_str(value);
         } else if line.is_empty() && !data.is_empty() {
-            events += 1;
-            if events > MAX_EVENTS {
-                return Err(failed(format!("{label} returned too many SSE events")));
-            }
-            if data.trim() != "[DONE]"
-                && let Ok(message) = serde_json::from_str::<Value>(&data)
-            {
-                messages.push(message);
-            }
+            finish_event(&data, &mut events, &mut messages, label)?;
             data.clear();
         }
     }
     if !data.is_empty() {
-        events += 1;
-        if events > MAX_EVENTS {
-            return Err(failed(format!("{label} returned too many SSE events")));
-        }
-        if data.trim() != "[DONE]"
-            && let Ok(message) = serde_json::from_str::<Value>(&data)
-        {
-            messages.push(message);
-        }
+        finish_event(&data, &mut events, &mut messages, label)?;
     }
     Ok(messages)
+}
+
+fn check_error_flag(flag: Option<&Value>, label: &str) -> Result<(), ExecutionError> {
+    match flag {
+        None | Some(Value::Bool(false)) => Ok(()),
+        Some(Value::Bool(true)) => Err(failed(format!("{label} reported a search error"))),
+        Some(_) => Err(failed(format!("{label} returned a non-boolean isError"))),
+    }
+}
+
+/// The non-empty text items of a tool result, at most 64 items.
+fn text_chunks(content: Option<&Value>, label: &str) -> Result<Vec<String>, ExecutionError> {
+    let Some(content) = content.and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    if content.len() > 64 {
+        return Err(failed(format!("{label} returned too many content items")));
+    }
+    Ok(content
+        .iter()
+        .filter(|item| item["type"] == "text")
+        .filter_map(|item| item["text"].as_str())
+        .filter(|text| !text.trim().is_empty())
+        .map(str::to_owned)
+        .collect())
 }
 
 fn normalize_result(
@@ -569,29 +598,8 @@ fn normalize_result(
     let object = result
         .as_object()
         .ok_or_else(|| failed(format!("{label} returned an invalid tool result")))?;
-    match object.get("isError") {
-        None | Some(Value::Bool(false)) => {}
-        Some(Value::Bool(true)) => {
-            return Err(failed(format!("{label} reported a search error")));
-        }
-        Some(_) => {
-            return Err(failed(format!("{label} returned a non-boolean isError")));
-        }
-    }
-    let mut chunks = Vec::new();
-    if let Some(content) = object.get("content").and_then(Value::as_array) {
-        if content.len() > 64 {
-            return Err(failed(format!("{label} returned too many content items")));
-        }
-        for item in content {
-            if item["type"] == "text"
-                && let Some(text) = item["text"].as_str()
-                && !text.trim().is_empty()
-            {
-                chunks.push(text.to_owned());
-            }
-        }
-    }
+    check_error_flag(object.get("isError"), label)?;
+    let chunks = text_chunks(object.get("content"), label)?;
     let structured = object
         .get("structuredContent")
         .filter(|value| !value.is_null())
@@ -654,6 +662,40 @@ fn leaks_secret(value: &str, secret: Option<&Secret>) -> bool {
     secret.is_some_and(|secret| !secret.expose().is_empty() && value.contains(secret.expose()))
 }
 
+/// Add one entry for an object that names a source or carries text.
+fn push_object_result(
+    object: &serde_json::Map<String, Value>,
+    hosted: Hosted,
+    secret: Option<&Secret>,
+    results: &mut Vec<Value>,
+) {
+    let carries_result = object.keys().any(|key| {
+        matches!(
+            key.as_str(),
+            "url" | "link" | "source_url" | "source" | "text" | "snippet"
+        )
+    });
+    if !carries_result {
+        return;
+    }
+    let url = ["url", "link", "source_url", "source"]
+        .iter()
+        .find_map(|key| object.get(*key).and_then(Value::as_str));
+    let title = ["title", "name"]
+        .iter()
+        .find_map(|key| object.get(*key).and_then(Value::as_str));
+    let snippet = text_value(object, &["snippet", "text", "excerpt", "description"]);
+    if url.is_none() && snippet.is_none() {
+        return;
+    }
+    let url = url.filter(|url| {
+        (url.starts_with("https://") || url.starts_with("http://"))
+            && url.len() <= MAX_URL
+            && !leaks_secret(url, secret)
+    });
+    results.push(entry(title, url, snippet.as_deref(), hosted, secret));
+}
+
 fn extract_results(
     value: &Value,
     hosted: Hosted,
@@ -682,28 +724,7 @@ fn extract_results(
                     }
                 }
             }
-            if object.keys().any(|key| {
-                matches!(
-                    key.as_str(),
-                    "url" | "link" | "source_url" | "source" | "text" | "snippet"
-                )
-            }) {
-                let url = ["url", "link", "source_url", "source"]
-                    .iter()
-                    .find_map(|key| object.get(*key).and_then(Value::as_str));
-                let title = ["title", "name"]
-                    .iter()
-                    .find_map(|key| object.get(*key).and_then(Value::as_str));
-                let snippet = text_value(object, &["snippet", "text", "excerpt", "description"]);
-                if url.is_some() || snippet.is_some() {
-                    let url = url.filter(|url| {
-                        (url.starts_with("https://") || url.starts_with("http://"))
-                            && url.len() <= MAX_URL
-                            && !leaks_secret(url, secret)
-                    });
-                    results.push(entry(title, url, snippet.as_deref(), hosted, secret));
-                }
-            }
+            push_object_result(object, hosted, secret, results);
         }
         Value::String(text) if !text.trim().is_empty() => {
             results.push(entry(None, None, Some(text), hosted, secret))
