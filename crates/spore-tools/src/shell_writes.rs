@@ -342,7 +342,20 @@ fn operands<'a>(args: &'a [Word], value_options: &[&str]) -> Vec<&'a Word> {
     result
 }
 
-fn sed_files(args: &[Word]) -> (bool, Vec<&Word>) {
+/// What one option word means for an in-place editor.
+struct OptionEffect {
+    in_place: bool,
+    script: bool,
+    /// Words the option consumes, itself included.
+    width: usize,
+}
+
+/// Walk the arguments of an in-place editor. `classify` reads one option word.
+/// The first bare word is the script unless an option already supplied it.
+fn editor_files(
+    args: &[Word],
+    classify: impl Fn(&str) -> OptionEffect,
+) -> (bool, Vec<&Word>) {
     let mut in_place = false;
     let mut script_from_option = false;
     let mut bare_script = false;
@@ -357,21 +370,10 @@ fn sed_files(args: &[Word]) -> (bool, Vec<&Word>) {
             continue;
         }
         if !end_options && text.starts_with('-') && text != "-" {
-            if text == "--in-place" || text.starts_with("--in-place=") {
-                in_place = true;
-                index += 1;
-            } else if text == "-e" || text == "--expression" || text == "-f" || text == "--file" {
-                script_from_option = true;
-                index += 2;
-            } else if text.starts_with("--expression=") || text.starts_with("--file=") {
-                script_from_option = true;
-                index += 1;
-            } else if text == "-i" || (text.starts_with("-i") && !text.starts_with("--")) {
-                in_place = true;
-                index += 1;
-            } else {
-                index += 1;
-            }
+            let effect = classify(text);
+            in_place |= effect.in_place;
+            script_from_option |= effect.script;
+            index += effect.width;
             continue;
         }
         if !script_from_option && !bare_script {
@@ -384,49 +386,50 @@ fn sed_files(args: &[Word]) -> (bool, Vec<&Word>) {
     (in_place, files)
 }
 
-fn perl_files(args: &[Word]) -> (bool, Vec<&Word>) {
-    let mut in_place = false;
-    let mut script_from_option = false;
-    let mut bare_script = false;
-    let mut files = Vec::new();
-    let mut index = 0;
-    let mut end_options = false;
-    while index < args.len() {
-        let text = args[index].text.as_str();
-        if !end_options && text == "--" {
-            end_options = true;
-            index += 1;
-            continue;
+fn sed_option(text: &str) -> OptionEffect {
+    let effect = |in_place, script, width| OptionEffect {
+        in_place,
+        script,
+        width,
+    };
+    match text {
+        "--in-place" => effect(true, false, 1),
+        "-e" | "--expression" | "-f" | "--file" => effect(false, true, 2),
+        _ if text.starts_with("--in-place=") => effect(true, false, 1),
+        _ if text.starts_with("--expression=") || text.starts_with("--file=") => {
+            effect(false, true, 1)
         }
-        if !end_options && text.starts_with('-') && text != "-" {
-            if text == "--in-place" || text.starts_with("--in-place=") {
-                in_place = true;
-                index += 1;
-            } else if text.starts_with("--") {
-                index += 1;
-            } else {
-                if text[1..].contains('i') {
-                    in_place = true;
-                }
-                if matches!(text, "-e" | "-E") {
-                    script_from_option = true;
-                    index += 2;
-                } else if matches!(text, "-I" | "-M" | "-m") {
-                    index += 2;
-                } else {
-                    index += 1;
-                }
-            }
-            continue;
-        }
-        if !script_from_option && !bare_script {
-            bare_script = true;
-        } else {
-            files.push(&args[index]);
-        }
-        index += 1;
+        _ if text.starts_with("-i") && !text.starts_with("--") => effect(true, false, 1),
+        _ => effect(false, false, 1),
     }
-    (in_place, files)
+}
+
+fn perl_option(text: &str) -> OptionEffect {
+    let effect = |in_place, script, width| OptionEffect {
+        in_place,
+        script,
+        width,
+    };
+    if text == "--in-place" || text.starts_with("--in-place=") {
+        return effect(true, false, 1);
+    }
+    if text.starts_with("--") {
+        return effect(false, false, 1);
+    }
+    let in_place = text[1..].contains('i');
+    match text {
+        "-e" | "-E" => effect(in_place, true, 2),
+        "-I" | "-M" | "-m" => effect(in_place, false, 2),
+        _ => effect(in_place, false, 1),
+    }
+}
+
+fn sed_files(args: &[Word]) -> (bool, Vec<&Word>) {
+    editor_files(args, sed_option)
+}
+
+fn perl_files(args: &[Word]) -> (bool, Vec<&Word>) {
+    editor_files(args, perl_option)
 }
 
 fn is_package_install(command: &str, args: &[Word]) -> bool {
