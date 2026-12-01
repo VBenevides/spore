@@ -1436,7 +1436,7 @@ async fn interactive(
                             }
                         }
                         KeyCode::Tab if interaction.is_chat()=>tab_complete_or_insert(&mut editor),
-                        KeyCode::Char(c) if !control=>{editor.insert(c);state.transcript_scroll=0},
+                        KeyCode::Char(c) if !control=>editor.insert(c),
                         _=>{}
                     }
                     // Deleting an [Image N] marker detaches that image so the next
