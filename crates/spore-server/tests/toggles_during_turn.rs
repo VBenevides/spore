@@ -312,3 +312,26 @@ async fn delegation_and_fallback_are_saved_during_a_turn() {
     drop(write);
     task.abort();
 }
+
+#[tokio::test]
+async fn list_sessions_works_during_a_turn_and_goal_resume_does_not() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut write, mut lines, task) = running_server(root.path(), spore_policy::Mode::Act).await;
+    let during = request(&mut write, &mut lines, "list", "list_sessions", Value::Null).await;
+    assert!(during["error"].is_null(), "{during}");
+    let sessions = during["result"]["sessions"].as_array().unwrap();
+    assert!(
+        sessions.iter().any(|session| session["current"] == true),
+        "the live session is listed: {sessions:?}"
+    );
+    let resume = request(&mut write, &mut lines, "resume", "goal_resume", Value::Null).await;
+    assert!(resume["error"].is_object(), "{resume}");
+    assert_eq!(
+        resume["result"]["status"],
+        Value::Null,
+        "no second turn starts: {resume}"
+    );
+    finish_turn(&mut write, &mut lines).await;
+    drop(write);
+    task.abort();
+}

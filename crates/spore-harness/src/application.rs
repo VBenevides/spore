@@ -1,6 +1,6 @@
 mod catalog;
 mod fallback;
-mod interaction;
+pub mod interaction;
 pub(crate) mod names;
 mod providers;
 

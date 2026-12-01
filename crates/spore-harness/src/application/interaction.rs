@@ -937,63 +937,7 @@ impl Application {
     /// Invalid, unreadable, non-private, and symlinked files are skipped so one
     /// bad journal never hides the rest of the current workspace.
     pub fn list_sessions(&self) -> Result<Vec<Value>, AppError> {
-        let workspace = self.config.workspace.display().to_string();
-        let mut sessions = Vec::new();
-        for candidate in session_candidates(&self.config.state_dir) {
-            let Ok(bytes) = read_session_prefix(&candidate.path, SESSION_LIST_PREFIX_BYTES) else {
-                continue;
-            };
-            let Some(header) = session_header(&bytes) else {
-                continue;
-            };
-            if header["entry"]["workspace"] != json!(self.config.workspace) {
-                continue;
-            }
-            let records: Vec<Value> = complete_lines(&bytes)
-                .skip(1)
-                .filter_map(session_record)
-                .collect();
-            let preview = records
-                .iter()
-                .find_map(|record| {
-                    let message = if record["entry"]["type"] == "message" {
-                        &record["entry"]["message"]
-                    } else {
-                        &record["message"]
-                    };
-                    (message["role"] == "user").then(|| {
-                        message["text"]
-                            .as_str()
-                            .unwrap_or("")
-                            .chars()
-                            .take(80)
-                            .collect::<String>()
-                    })
-                })
-                .unwrap_or_default();
-            let messages = records.iter().filter(|record| is_message(record)).count();
-            if messages == 0 {
-                // Nothing to resume: an empty session never appears in the list.
-                continue;
-            }
-            let label = if preview.is_empty() {
-                candidate.id.clone()
-            } else {
-                preview.clone()
-            };
-            sessions.push(json!({
-                "id": candidate.id,
-                "workspace": workspace,
-                "path": candidate.path.display().to_string(),
-                "label": label,
-                "preview": preview,
-                "modified": candidate.modified_seconds(),
-                "messages": messages,
-                "current": candidate.id == self.session_id,
-            }));
-        }
-        sessions.truncate(128);
-        Ok(sessions)
+        list_sessions_at(&self.config, &self.session_id)
     }
     pub async fn begin_login(&mut self, name: &str) -> Result<Value, AppError> {
         let kind = route(name)?;
@@ -1270,4 +1214,66 @@ impl Application {
         };
         Ok(json!({"provider":route_name(pending.kind),"message":message,"account":account.id}))
     }
+}
+
+/// List sessions for one workspace without taking a writer lock or owning the
+/// application. A turn can hold the application while this reads file prefixes.
+pub fn list_sessions_at(config: &Config, session_id: &str) -> Result<Vec<Value>, AppError> {
+    let workspace = config.workspace.display().to_string();
+    let mut sessions = Vec::new();
+    for candidate in session_candidates(&config.state_dir) {
+        let Ok(bytes) = read_session_prefix(&candidate.path, SESSION_LIST_PREFIX_BYTES) else {
+            continue;
+        };
+        let Some(header) = session_header(&bytes) else {
+            continue;
+        };
+        if header["entry"]["workspace"] != json!(config.workspace) {
+            continue;
+        }
+        let records: Vec<Value> = complete_lines(&bytes)
+            .skip(1)
+            .filter_map(session_record)
+            .collect();
+        let preview = records
+            .iter()
+            .find_map(|record| {
+                let message = if record["entry"]["type"] == "message" {
+                    &record["entry"]["message"]
+                } else {
+                    &record["message"]
+                };
+                (message["role"] == "user").then(|| {
+                    message["text"]
+                        .as_str()
+                        .unwrap_or("")
+                        .chars()
+                        .take(80)
+                        .collect::<String>()
+                })
+            })
+            .unwrap_or_default();
+        let messages = records.iter().filter(|record| is_message(record)).count();
+        if messages == 0 {
+            // Nothing to resume: an empty session never appears in the list.
+            continue;
+        }
+        let label = if preview.is_empty() {
+            candidate.id.clone()
+        } else {
+            preview.clone()
+        };
+        sessions.push(json!({
+            "id": candidate.id,
+            "workspace": workspace,
+            "path": candidate.path.display().to_string(),
+            "label": label,
+            "preview": preview,
+            "modified": candidate.modified_seconds(),
+            "messages": messages,
+            "current": candidate.id == session_id,
+        }));
+    }
+    sessions.truncate(128);
+    Ok(sessions)
 }
