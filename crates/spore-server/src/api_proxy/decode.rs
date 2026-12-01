@@ -244,8 +244,8 @@ pub fn count_tokens(value: &Value) -> Result<usize> {
         .estimated_tokens())
 }
 
-pub fn decode(protocol: Protocol, value: &Value) -> Result<Decoded> {
-    let keys: &[&str] = match protocol {
+fn allowed_keys(protocol: Protocol) -> &'static [&'static str] {
+    match protocol {
         Protocol::Chat => &[
             "model",
             "messages",
@@ -275,8 +275,161 @@ pub fn decode(protocol: Protocol, value: &Value) -> Result<Decoded> {
             "tools",
             "tool_choice",
         ],
+    }
+}
+
+fn check_tool_choice(protocol: Protocol, value: &Value) -> Result<()> {
+    let Some(choice) = value.get("tool_choice") else {
+        return Ok(());
     };
-    fields(value, keys)?;
+    let auto = if protocol == Protocol::Messages {
+        fields(choice, &["type"])?;
+        choice["type"] == "auto"
+    } else {
+        choice == "auto"
+    };
+    if auto {
+        Ok(())
+    } else {
+        Err("Only automatic tool choice is supported")
+    }
+}
+
+/// The `include_usage` stream option. It needs a streaming request.
+fn stream_usage(value: &Value, stream: bool) -> Result<bool> {
+    let Some(options) = value.get("stream_options") else {
+        return Ok(false);
+    };
+    fields(options, &["include_usage"])?;
+    let include_usage = options["include_usage"]
+        .as_bool()
+        .ok_or("include_usage must be boolean")?;
+    if !stream {
+        return Err("stream_options requires streaming");
+    }
+    Ok(include_usage)
+}
+
+fn output_limit(protocol: Protocol, value: &Value) -> Result<usize> {
+    let limits: Vec<_> = ["max_tokens", "max_completion_tokens", "max_output_tokens"]
+        .iter()
+        .filter_map(|key| value.get(key))
+        .collect();
+    if limits.len() > 1 {
+        return Err("Use one output token limit");
+    }
+    if protocol == Protocol::Messages && limits.is_empty() {
+        return Err("max_tokens is required");
+    }
+    match limits.first() {
+        None => Ok(4096),
+        Some(v) => {
+            Ok(v.as_u64()
+                .filter(|v| (1..=65536).contains(v))
+                .ok_or("Output token limit must be between 1 and 65536")? as usize)
+        }
+    }
+}
+
+fn decode_messages(protocol: Protocol, value: &Value, system: &mut String) -> Result<Vec<Message>> {
+    let mut messages = vec![];
+    match protocol {
+        Protocol::Responses if value["input"].is_string() => {
+            messages.push(message("user", text(&value["input"])?))
+        }
+        Protocol::Responses => {
+            for item in value["input"]
+                .as_array()
+                .ok_or("input must be text or an array")?
+            {
+                response_item(item, system, &mut messages)?;
+            }
+        }
+        Protocol::Chat | Protocol::Messages => {
+            for item in value["messages"]
+                .as_array()
+                .ok_or("messages must be an array")?
+            {
+                if protocol == Protocol::Chat {
+                    chat_message(item, system, &mut messages)?;
+                } else {
+                    anthropic_message(item, &mut messages)?;
+                }
+            }
+        }
+    }
+    if messages.is_empty() {
+        return Err("At least one message is required");
+    }
+    Ok(messages)
+}
+
+/// The function definition inside one tool entry, checked for this protocol.
+fn tool_definition(protocol: Protocol, tool: &Value) -> Result<&Value> {
+    let definition = match protocol {
+        Protocol::Messages => {
+            fields(tool, &["name", "description", "input_schema"])?;
+            return Ok(tool);
+        }
+        Protocol::Chat => {
+            fields(tool, &["type", "function"])?;
+            if tool["type"] != "function" {
+                return Err("Only function tools are supported");
+            }
+            &tool["function"]
+        }
+        Protocol::Responses => tool,
+    };
+    fields(
+        definition,
+        if protocol == Protocol::Responses {
+            &["type", "name", "description", "parameters", "strict"]
+        } else {
+            &["name", "description", "parameters", "strict"]
+        },
+    )?;
+    if protocol == Protocol::Responses && definition["type"] != "function" {
+        return Err("Only function tools are supported");
+    }
+    if definition.get("strict").is_some_and(|v| v != false) {
+        return Err("Strict tools are not supported");
+    }
+    Ok(definition)
+}
+
+fn decode_tools(protocol: Protocol, value: &Value) -> Result<Vec<ToolDefinition>> {
+    let mut tools = vec![];
+    let Some(definitions) = value.get("tools") else {
+        return Ok(tools);
+    };
+    for tool in definitions.as_array().ok_or("tools must be an array")? {
+        let definition = tool_definition(protocol, tool)?;
+        let parameters = &definition[if protocol == Protocol::Messages {
+            "input_schema"
+        } else {
+            "parameters"
+        }];
+        if !parameters.is_object() {
+            return Err("Tool parameters must be an object");
+        }
+        let name = required(definition, "name")?;
+        if tools.iter().any(|t: &ToolDefinition| t.name == name) {
+            return Err("Tool names must be unique");
+        }
+        tools.push(ToolDefinition {
+            name,
+            description: match definition.get("description") {
+                None => String::new(),
+                Some(v) => text(v)?,
+            },
+            parameters: parameters.clone(),
+        });
+    }
+    Ok(tools)
+}
+
+pub fn decode(protocol: Protocol, value: &Value) -> Result<Decoded> {
+    fields(value, allowed_keys(protocol))?;
     // Client model names are labels only; the resolver owns the provider route.
     if value.get("model").is_some_and(|model| !model.is_string()) {
         return Err("model must be text");
@@ -288,44 +441,9 @@ pub fn decode(protocol: Protocol, value: &Value) -> Result<Decoded> {
     if value.get("store").is_some_and(|v| v != false) {
         return Err("Stored responses are not supported");
     }
-    if let Some(choice) = value.get("tool_choice") {
-        let auto = if protocol == Protocol::Messages {
-            fields(choice, &["type"])?;
-            choice["type"] == "auto"
-        } else {
-            choice == "auto"
-        };
-        if !auto {
-            return Err("Only automatic tool choice is supported");
-        }
-    }
-    let mut include_usage = false;
-    if let Some(options) = value.get("stream_options") {
-        fields(options, &["include_usage"])?;
-        include_usage = options["include_usage"]
-            .as_bool()
-            .ok_or("include_usage must be boolean")?;
-        if !stream {
-            return Err("stream_options requires streaming");
-        }
-    }
-    let limits: Vec<_> = ["max_tokens", "max_completion_tokens", "max_output_tokens"]
-        .iter()
-        .filter_map(|key| value.get(key))
-        .collect();
-    if limits.len() > 1 {
-        return Err("Use one output token limit");
-    }
-    if protocol == Protocol::Messages && limits.is_empty() {
-        return Err("max_tokens is required");
-    }
-    let max_output_tokens = match limits.first() {
-        None => 4096,
-        Some(v) => v
-            .as_u64()
-            .filter(|v| (1..=65536).contains(v))
-            .ok_or("Output token limit must be between 1 and 65536")? as usize,
-    };
+    check_tool_choice(protocol, value)?;
+    let include_usage = stream_usage(value, stream)?;
+    let max_output_tokens = output_limit(protocol, value)?;
     let mut system = match protocol {
         Protocol::Messages => content(&value["system"])?,
         Protocol::Responses => match value.get("instructions") {
@@ -334,90 +452,8 @@ pub fn decode(protocol: Protocol, value: &Value) -> Result<Decoded> {
         },
         Protocol::Chat => String::new(),
     };
-    let mut messages = vec![];
-    match protocol {
-        Protocol::Responses if value["input"].is_string() => {
-            messages.push(message("user", text(&value["input"])?))
-        }
-        Protocol::Responses => {
-            for item in value["input"]
-                .as_array()
-                .ok_or("input must be text or an array")?
-            {
-                response_item(item, &mut system, &mut messages)?;
-            }
-        }
-        Protocol::Chat | Protocol::Messages => {
-            for item in value["messages"]
-                .as_array()
-                .ok_or("messages must be an array")?
-            {
-                if protocol == Protocol::Chat {
-                    chat_message(item, &mut system, &mut messages)?;
-                } else {
-                    anthropic_message(item, &mut messages)?;
-                }
-            }
-        }
-    }
-    if messages.is_empty() {
-        return Err("At least one message is required");
-    }
-    let mut tools = vec![];
-    if let Some(definitions) = value.get("tools") {
-        for tool in definitions.as_array().ok_or("tools must be an array")? {
-            let definition = match protocol {
-                Protocol::Messages => {
-                    fields(tool, &["name", "description", "input_schema"])?;
-                    tool
-                }
-                Protocol::Chat => {
-                    fields(tool, &["type", "function"])?;
-                    if tool["type"] != "function" {
-                        return Err("Only function tools are supported");
-                    }
-                    &tool["function"]
-                }
-                Protocol::Responses => tool,
-            };
-            if protocol != Protocol::Messages {
-                fields(
-                    definition,
-                    if protocol == Protocol::Responses {
-                        &["type", "name", "description", "parameters", "strict"]
-                    } else {
-                        &["name", "description", "parameters", "strict"]
-                    },
-                )?;
-                if protocol == Protocol::Responses && definition["type"] != "function" {
-                    return Err("Only function tools are supported");
-                }
-                if definition.get("strict").is_some_and(|v| v != false) {
-                    return Err("Strict tools are not supported");
-                }
-            }
-            let parameters = &definition[if protocol == Protocol::Messages {
-                "input_schema"
-            } else {
-                "parameters"
-            }];
-            if !parameters.is_object() {
-                return Err("Tool parameters must be an object");
-            }
-            let name = required(definition, "name")?;
-            if tools.iter().any(|t: &ToolDefinition| t.name == name) {
-                return Err("Tool names must be unique");
-            }
-            tools.push(ToolDefinition {
-                name,
-                description: match definition.get("description") {
-                    None => String::new(),
-                    Some(v) => text(v)?,
-                },
-                parameters: parameters.clone(),
-            });
-        }
-    }
+    let messages = decode_messages(protocol, value, &mut system)?;
+    let tools = decode_tools(protocol, value)?;
     Ok(Decoded {
         request: Request {
             system,
