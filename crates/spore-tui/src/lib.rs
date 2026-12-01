@@ -271,10 +271,72 @@ pub struct Editor {
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
     inserting: bool,
+    /// Long pasted texts. The buffer holds a short marker for each one, and
+    /// `expanded_text` puts the full text back.
+    pastes: Vec<(String, String)>,
 }
+/// A paste longer than this many characters shows as a marker.
+const PASTE_MARKER_MIN_CHARS: usize = 1000;
+
+/// The marker text for a pasted text: its word count and its line count.
+fn paste_marker(text: &str) -> String {
+    format!(
+        "[Pasted text - {} words - {} lines]",
+        text.split_whitespace().count(),
+        text.lines().count()
+    )
+}
+
 impl Editor {
     pub fn text(&self) -> String {
         self.buffer.iter().collect()
+    }
+    /// The text with every paste marker replaced by the full pasted text.
+    pub fn expanded_text(&self) -> String {
+        let text = self.text();
+        if self.pastes.is_empty() {
+            return text;
+        }
+        let mut used = vec![false; self.pastes.len()];
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text.as_str();
+        while let Some(start) = rest.find('[') {
+            out.push_str(&rest[..start]);
+            rest = &rest[start..];
+            let found =
+                self.pastes.iter().enumerate().find(|(index, (marker, _))| {
+                    !used[*index] && rest.starts_with(marker.as_str())
+                });
+            match found {
+                Some((index, (marker, full))) => {
+                    used[index] = true;
+                    out.push_str(full);
+                    rest = &rest[marker.len()..];
+                }
+                None => {
+                    out.push('[');
+                    rest = &rest[1..];
+                }
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+    /// Insert pasted text. A long text shows as a marker with its word and
+    /// line counts, so it never reaches the input limit.
+    pub fn insert_paste(&mut self, text: &str) {
+        let characters = text.chars().count();
+        if characters <= PASTE_MARKER_MIN_CHARS && self.buffer.len() + characters <= EDIT_CAPACITY {
+            for character in text.chars() {
+                self.insert(character);
+            }
+            return;
+        }
+        let marker = paste_marker(text);
+        self.pastes.push((marker.clone(), text.to_owned()));
+        for character in marker.chars() {
+            self.insert(character);
+        }
     }
     pub fn before_cursor(&self) -> String {
         self.buffer[..self.cursor].iter().collect()
@@ -525,11 +587,13 @@ impl Editor {
     }
     pub fn clear(&mut self) {
         self.buffer.clear();
+        self.pastes.clear();
         self.cursor = 0;
         self.selected = None;
         self.reset_edit_history();
     }
     fn set(&mut self, text: String) {
+        self.pastes.clear();
         self.buffer = text.chars().collect();
         self.cursor = self.buffer.len();
         self.reset_edit_history();
@@ -549,7 +613,7 @@ impl Editor {
         }
     }
     pub fn remember(&mut self) {
-        let text = self.text();
+        let text = self.expanded_text();
         crate::persistence::remember_history(&mut self.history, &text);
     }
     pub fn previous(&mut self) {
@@ -996,6 +1060,55 @@ mod tests {
         assert_eq!(editor.text(), "");
         assert!(editor.undo());
         assert_eq!(editor.text(), "one");
+    }
+
+    #[test]
+    fn a_long_paste_shows_a_marker_and_expands_on_submit() {
+        let long = "word ".repeat(30_000) + "end\nsecond line";
+        let mut editor = Editor::default();
+        for character in "before ".chars() {
+            editor.insert(character);
+        }
+        editor.insert_paste(&long);
+        for character in " after".chars() {
+            editor.insert(character);
+        }
+        assert_eq!(
+            editor.text(),
+            "before [Pasted text - 30003 words - 2 lines] after"
+        );
+        assert_eq!(editor.expanded_text(), format!("before {long} after"));
+        editor.remember();
+        editor.clear();
+        assert_eq!(editor.expanded_text(), "");
+    }
+
+    #[test]
+    fn two_long_pastes_expand_in_order_and_short_pastes_stay_plain() {
+        let first = "a ".repeat(600);
+        let second = "b\n".repeat(700);
+        let mut editor = Editor::default();
+        editor.insert_paste(&first);
+        editor.insert('|');
+        editor.insert_paste(&second);
+        editor.insert_paste("short [text]");
+        assert_eq!(
+            editor.text(),
+            "[Pasted text - 600 words - 1 lines]|[Pasted text - 700 words - 700 lines]short [text]"
+        );
+        assert_eq!(
+            editor.expanded_text(),
+            format!("{first}|{second}short [text]")
+        );
+    }
+
+    #[test]
+    fn a_paste_beyond_the_buffer_limit_never_truncates() {
+        let huge = "x ".repeat(EDIT_CAPACITY);
+        let mut editor = Editor::default();
+        editor.insert_paste(&huge);
+        assert!(editor.text().starts_with("[Pasted text - "));
+        assert_eq!(editor.expanded_text(), huge);
     }
 
     #[test]

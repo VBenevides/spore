@@ -468,7 +468,7 @@ fn save_before_exit(
     interaction: &Interaction,
     last_saved: &mut String,
 ) {
-    let text = editor.text();
+    let text = editor.expanded_text();
     if text == *last_saved {
         return;
     }
@@ -523,8 +523,14 @@ fn paste_clipboard_text(
             }
         }
     }
-    for character in text.chars() {
-        if !character.is_control() || matches!(character, '\n' | '\t') {
+    let clean: String = text
+        .chars()
+        .filter(|character| !character.is_control() || matches!(character, '\n' | '\t'))
+        .collect();
+    if matches!(interaction.mode, Mode::Chat) && !interaction.masked() {
+        editor.insert_paste(&clean);
+    } else {
+        for character in clean.chars() {
             editor.insert(character);
         }
     }
@@ -568,7 +574,7 @@ async fn interactive(
     if let Some(draft) = persistence.set_workspace(workspace) {
         editor.restore_draft(&draft);
     }
-    let mut last_saved_draft = editor.text();
+    let mut last_saved_draft = editor.expanded_text();
     let mut draft_save_at = None;
     let mut completion = Completion::default();
     let mut interaction = Interaction::default();
@@ -709,7 +715,7 @@ async fn interactive(
         }
         // Coalesce draft writes so disk syncs do not run on every keystroke.
         // Save after drawing, and never persist secret or modal input.
-        let current_draft = editor.text();
+        let current_draft = editor.expanded_text();
         if persistable_composer(&interaction) && current_draft != last_saved_draft {
             let now = std::time::Instant::now();
             let due = *draft_save_at.get_or_insert(now + std::time::Duration::from_millis(200));
@@ -1220,7 +1226,7 @@ async fn interactive(
                         // Shift+Enter (with or without Alt) always inserts a line.
                         KeyCode::Enter if shift=>editor.insert('\n'),
                         KeyCode::Enter => {
-                            let text = editor.text();
+                            let text = editor.expanded_text();
                             let remember = !interaction.masked() && !matches!(interaction.mode,Mode::ModelInput{..});
                             // Alt+Enter steers only while a turn is active; when
                             // idle it is exactly plain Enter. Plain Enter holds the
@@ -1293,7 +1299,7 @@ async fn interactive(
                                 Some(queued) => {
                                     // The draft waits in the queue while the recalled
                                     // message is edited, with its own images.
-                                    let current = editor.text();
+                                    let current = editor.expanded_text();
                                     let pending = interaction.take_attachments();
                                     if !current.trim().is_empty() || !pending.is_empty() {
                                         state.queued.push_back(QueuedPrompt::new(current, pending));
