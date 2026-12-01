@@ -198,65 +198,74 @@ impl Stream {
             .to_string();
         let mut output = self.text(&remaining)?;
         match self.wire {
-            Wire::Chat => {
-                for (index, call) in reply.tool_calls.iter().enumerate() {
-                    output += &self.chunk(json!({"tool_calls":[{"index":index,"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments.to_string()}}]}), Value::Null);
-                }
-                output += &self.chunk(json!({}), json!(reason(reply, false)));
-                if self.include_usage {
-                    output += &self.event("", json!({"id":self.id,"object":"chat.completion.chunk","created":self.created,"model":self.model,"choices":[],"usage":openai_usage(&reply.usage,false)}));
-                }
-                output += "data: [DONE]\n\n";
-            }
-            Wire::Messages => {
-                let mut index = 0;
-                if !self.text.is_empty() {
-                    output += &self.event(
-                        "content_block_stop",
-                        json!({"type":"content_block_stop","index":index}),
-                    );
-                    index += 1;
-                }
-                for call in &reply.tool_calls {
-                    output += &self.event("content_block_start", json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":call.id,"name":call.name,"input":{}}}));
-                    output += &self.event("content_block_delta", json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":call.arguments.to_string()}}));
-                    output += &self.event(
-                        "content_block_stop",
-                        json!({"type":"content_block_stop","index":index}),
-                    );
-                    index += 1;
-                }
-                output += &self.event("message_delta", json!({"type":"message_delta","delta":{"stop_reason":reason(reply,true),"stop_sequence":null},"usage":anthropic_usage(&reply.usage)}));
-                output += &self.event("message_stop", json!({"type":"message_stop"}));
-            }
-            Wire::Responses => {
-                let items = output_items(reply, &self.id);
-                for (index, item) in items.iter().enumerate() {
-                    if item["type"] == "message" {
-                        output += &self.event("response.output_text.done", json!({"type":"response.output_text.done","item_id":item["id"],"output_index":index,"content_index":0,"text":self.text}));
-                        output += &self.event("response.content_part.done", json!({"type":"response.content_part.done","item_id":item["id"],"output_index":index,"content_index":0,"part":item["content"][0]}));
-                    } else {
-                        let mut start = item.clone();
-                        start["status"] = json!("in_progress");
-                        start["arguments"] = json!("");
-                        output += &self.event("response.output_item.added", json!({"type":"response.output_item.added","output_index":index,"item":start}));
-                        output += &self.event("response.function_call_arguments.delta", json!({"type":"response.function_call_arguments.delta","item_id":item["id"],"output_index":index,"delta":item["arguments"]}));
-                        output += &self.event("response.function_call_arguments.done", json!({"type":"response.function_call_arguments.done","item_id":item["id"],"output_index":index,"arguments":item["arguments"]}));
-                    }
-                    output += &self.event("response.output_item.done", json!({"type":"response.output_item.done","output_index":index,"item":item}));
-                }
-                let name = if reply.truncated {
-                    "response.incomplete"
-                } else {
-                    "response.completed"
-                };
-                output += &self.event(
-                    name,
-                    json!({"type":name,"response":crate::render::reply(self.wire,reply,&self.model,&self.id,self.created)}),
-                );
-            }
+            Wire::Chat => self.finish_chat(&mut output, reply),
+            Wire::Messages => self.finish_messages(&mut output, reply),
+            Wire::Responses => self.finish_responses(&mut output, reply),
         }
         Ok(output)
+    }
+    fn finish_chat(&mut self, output: &mut String, reply: &Reply) {
+        for (index, call) in reply.tool_calls.iter().enumerate() {
+            *output += &self.chunk(json!({"tool_calls":[{"index":index,"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments.to_string()}}]}), Value::Null);
+        }
+        *output += &self.chunk(json!({}), json!(reason(reply, false)));
+        if self.include_usage {
+            *output += &self.event("", json!({"id":self.id,"object":"chat.completion.chunk","created":self.created,"model":self.model,"choices":[],"usage":openai_usage(&reply.usage,false)}));
+        }
+        *output += "data: [DONE]\n\n";
+    }
+    fn finish_messages(&mut self, output: &mut String, reply: &Reply) {
+        let mut index = 0;
+        if !self.text.is_empty() {
+            *output += &self.event(
+                "content_block_stop",
+                json!({"type":"content_block_stop","index":index}),
+            );
+            index += 1;
+        }
+        for call in &reply.tool_calls {
+            *output += &self.event("content_block_start", json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":call.id,"name":call.name,"input":{}}}));
+            *output += &self.event("content_block_delta", json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":call.arguments.to_string()}}));
+            *output += &self.event(
+                "content_block_stop",
+                json!({"type":"content_block_stop","index":index}),
+            );
+            index += 1;
+        }
+        *output += &self.event("message_delta", json!({"type":"message_delta","delta":{"stop_reason":reason(reply,true),"stop_sequence":null},"usage":anthropic_usage(&reply.usage)}));
+        *output += &self.event("message_stop", json!({"type":"message_stop"}));
+    }
+    fn finish_responses(&mut self, output: &mut String, reply: &Reply) {
+        let items = output_items(reply, &self.id);
+        for (index, item) in items.iter().enumerate() {
+            if item["type"] == "message" {
+                *output += &self.event("response.output_text.done", json!({"type":"response.output_text.done","item_id":item["id"],"output_index":index,"content_index":0,"text":self.text}));
+                *output += &self.event("response.content_part.done", json!({"type":"response.content_part.done","item_id":item["id"],"output_index":index,"content_index":0,"part":item["content"][0]}));
+            } else {
+                let mut start = item.clone();
+                start["status"] = json!("in_progress");
+                start["arguments"] = json!("");
+                *output += &self.event(
+                    "response.output_item.added",
+                    json!({"type":"response.output_item.added","output_index":index,"item":start}),
+                );
+                *output += &self.event("response.function_call_arguments.delta", json!({"type":"response.function_call_arguments.delta","item_id":item["id"],"output_index":index,"delta":item["arguments"]}));
+                *output += &self.event("response.function_call_arguments.done", json!({"type":"response.function_call_arguments.done","item_id":item["id"],"output_index":index,"arguments":item["arguments"]}));
+            }
+            *output += &self.event(
+                "response.output_item.done",
+                json!({"type":"response.output_item.done","output_index":index,"item":item}),
+            );
+        }
+        let name = if reply.truncated {
+            "response.incomplete"
+        } else {
+            "response.completed"
+        };
+        *output += &self.event(
+            name,
+            json!({"type":name,"response":crate::render::reply(self.wire,reply,&self.model,&self.id,self.created)}),
+        );
     }
     /// Emit one error event for this stream.
     pub fn error(&mut self, message: &'static str) -> String {
