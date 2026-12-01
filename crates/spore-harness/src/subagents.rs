@@ -165,6 +165,17 @@ fn private_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Copy one parent file into the child root. Returns its relative path and digest.
+fn copy_into(parent: &Path, path: &Path, root: &Path) -> io::Result<(String, String)> {
+    let relative = relative(parent, path)?;
+    let target = root.join(&relative);
+    if let Some(directory) = target.parent() {
+        private_directory(directory)?;
+    }
+    clone_or_copy(path, &target)?;
+    Ok((relative, digest(path)?))
+}
+
 impl Subagent {
     /// Copy regular files from the parent into a private directory and record their digests.
     /// Secret-like names, symbolic links, and special files are skipped and counted.
@@ -205,13 +216,8 @@ impl Subagent {
                         "workspace exceeds the subagent copy limits; reduce the workspace",
                     ));
                 }
-                let relative = relative(parent, &path)?;
-                let target = root.join(&relative);
-                if let Some(parent) = target.parent() {
-                    private_directory(parent)?;
-                }
-                clone_or_copy(&path, &target)?;
-                base.insert(relative, digest(&path)?);
+                let relative = copy_into(parent, &path, &root)?;
+                base.insert(relative.0, relative.1);
             }
         }
         Ok(Self {
@@ -231,8 +237,8 @@ impl Subagent {
     pub fn base(&self) -> &BTreeMap<String, String> {
         &self.base
     }
-    /// Changes in the child copy compared with the recorded base.
-    pub fn changed(&self) -> io::Result<Vec<Change>> {
+    /// Digests of every regular file in the child copy. A symbolic link is refused.
+    fn current_digests(&self) -> io::Result<BTreeMap<String, String>> {
         let mut current = BTreeMap::new();
         if !self.root.is_dir() {
             return Err(invalid("subagent workspace was removed"));
@@ -240,50 +246,93 @@ impl Subagent {
         let mut stack = vec![self.root.clone()];
         while let Some(directory) = stack.pop() {
             for entry in fs::read_dir(&directory)? {
-                let entry = entry?;
-                let path = entry.path();
+                let path = entry?.path();
                 let metadata = fs::symlink_metadata(&path)?;
                 if metadata.file_type().is_symlink() {
                     return Err(invalid("subagent workspace contains a symbolic link"));
                 }
                 if metadata.is_dir() {
                     stack.push(path);
-                    continue;
+                } else if metadata.is_file() {
+                    current.insert(relative(&self.root, &path)?, digest(&path)?);
                 }
-                if !metadata.is_file() {
-                    continue;
-                }
-                current.insert(relative(&self.root, &path)?, digest(&path)?);
             }
         }
+        Ok(current)
+    }
+
+    /// Changes in the child copy compared with the recorded base.
+    pub fn changed(&self) -> io::Result<Vec<Change>> {
+        let current = self.current_digests()?;
         let mut changes = Vec::new();
         for (path, hash) in &current {
-            match self.base.get(path) {
-                Some(base) if base == hash => {}
-                Some(_) => changes.push(Change {
-                    path: path.clone(),
-                    kind: ChangeKind::Modified,
-                    digest: Some(hash.clone()),
-                }),
-                None => changes.push(Change {
-                    path: path.clone(),
-                    kind: ChangeKind::Added,
-                    digest: Some(hash.clone()),
-                }),
-            }
+            let kind = match self.base.get(path) {
+                Some(base) if base == hash => continue,
+                Some(_) => ChangeKind::Modified,
+                None => ChangeKind::Added,
+            };
+            changes.push(Change {
+                path: path.clone(),
+                kind,
+                digest: Some(hash.clone()),
+            });
         }
-        for path in self.base.keys() {
-            if !current.contains_key(path) {
-                changes.push(Change {
-                    path: path.clone(),
-                    kind: ChangeKind::Deleted,
-                    digest: None,
-                });
-            }
+        for path in self.base.keys().filter(|path| !current.contains_key(*path)) {
+            changes.push(Change {
+                path: path.clone(),
+                kind: ChangeKind::Deleted,
+                digest: None,
+            });
         }
         changes.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(changes)
     }
+    /// Refuse a change whose parent target moved since the copy.
+    fn check_target(&self, parent: &Path, change: &Change) -> io::Result<()> {
+        let target = parent.join(&change.path);
+        match (fs::symlink_metadata(&target), self.base.get(&change.path)) {
+            (Ok(metadata), _) if metadata.file_type().is_symlink() => {
+                Err(invalid("parent target is a symbolic link"))
+            }
+            (Ok(_), Some(base)) if digest(&target)? != *base => Err(invalid(
+                "parent file changed after the subagent started; review is required",
+            )),
+            (Ok(_), Some(_)) => Ok(()),
+            (Ok(_), None) => Err(invalid(
+                "parent gained a file that the subagent did not start from",
+            )),
+            (Err(error), Some(_)) if error.kind() == io::ErrorKind::NotFound => Err(invalid(
+                "parent file was removed after the subagent started; review is required",
+            )),
+            (Err(error), _) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    /// Write one change into the parent. A copy goes to a neighbour file and is
+    /// renamed, so a failure cannot leave a half file.
+    fn write_change(&self, parent: &Path, change: &Change) -> io::Result<()> {
+        let target = parent.join(&change.path);
+        if let ChangeKind::Deleted = change.kind {
+            if target.exists() {
+                fs::remove_file(&target)?;
+            }
+            return Ok(());
+        }
+        if let Some(directory) = target.parent() {
+            private_directory(directory)?;
+        }
+        let mut input = fs::File::open(self.root.join(&change.path))?;
+        let temporary = target.with_extension(format!("spore-apply-{}", std::process::id()));
+        let mut output = fs::File::create(&temporary)?;
+        if let Err(error) = io::copy(&mut input, &mut output).and_then(|_| output.sync_all()) {
+            let _ = fs::remove_file(&temporary);
+            return Err(error);
+        }
+        drop(output);
+        fs::rename(&temporary, &target)
+    }
+
     /// Apply every change or none. A parent edit after the copy refuses the whole apply.
     pub fn apply(&mut self, parent: &Path) -> io::Result<Vec<Change>> {
         if self.applied {
@@ -300,63 +349,10 @@ impl Subagent {
         }
         // Check every target before writing anything.
         for change in &changes {
-            let target = parent.join(&change.path);
-            let existing = fs::symlink_metadata(&target);
-            match (existing, self.base.get(&change.path)) {
-                (Ok(metadata), _) if metadata.file_type().is_symlink() => {
-                    return Err(invalid("parent target is a symbolic link"));
-                }
-                (Ok(_), Some(base)) => {
-                    if digest(&target)? != *base {
-                        return Err(invalid(
-                            "parent file changed after the subagent started; review is required",
-                        ));
-                    }
-                }
-                (Ok(_), None) => {
-                    return Err(invalid(
-                        "parent gained a file that the subagent did not start from",
-                    ));
-                }
-                (Err(error), Some(_)) if error.kind() == io::ErrorKind::NotFound => {
-                    return Err(invalid(
-                        "parent file was removed after the subagent started; review is required",
-                    ));
-                }
-                (Err(error), _) if error.kind() != io::ErrorKind::NotFound => {
-                    return Err(error);
-                }
-                _ => {}
-            }
+            self.check_target(parent, change)?;
         }
         for change in &changes {
-            let target = parent.join(&change.path);
-            match change.kind {
-                ChangeKind::Deleted => {
-                    if target.exists() {
-                        fs::remove_file(&target)?;
-                    }
-                }
-                _ => {
-                    if let Some(directory) = target.parent() {
-                        private_directory(directory)?;
-                    }
-                    let source = self.root.join(&change.path);
-                    let mut input = fs::File::open(&source)?;
-                    // Write a neighbour, then rename, so a failure cannot leave a half file.
-                    let temporary =
-                        target.with_extension(format!("spore-apply-{}", std::process::id()));
-                    let mut output = fs::File::create(&temporary)?;
-                    if let Err(error) =
-                        io::copy(&mut input, &mut output).and_then(|_| output.sync_all())
-                    {
-                        let _ = fs::remove_file(&temporary);
-                        return Err(error);
-                    }
-                    drop(output);
-                    fs::rename(&temporary, &target)?;
-                }
-            }
+            self.write_change(parent, change)?;
         }
         if let Some(directory) = parent.parent() {
             fs::File::open(directory)?.sync_all()?;
