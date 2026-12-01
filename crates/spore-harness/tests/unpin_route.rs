@@ -77,6 +77,27 @@ async fn unpinning_selects_the_first_default_route_with_quota() {
 }
 
 #[tokio::test]
+async fn unpinning_the_primary_route_keeps_the_model_and_clears_the_pin() {
+    let root = tempfile::tempdir().unwrap();
+    let pinned = RoleRoute {
+        provider: Kind::OpenCodeGo,
+        model: "primary-model".into(),
+    };
+    let config = config(root.path(), pinned);
+    credentials(&config);
+    let mut app = Application::open(config, std::env::current_exe().unwrap(), None)
+        .await
+        .unwrap();
+    assert!(app.config.pinned_model.is_some());
+    app.set_session_pin(None).unwrap();
+    app.refresh_route_after_unpin().unwrap();
+    assert_eq!(app.snapshot()["provider"], "opencode-go");
+    assert_eq!(app.snapshot()["model"], "primary-model");
+    assert!(app.config.pinned_model.is_none());
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn an_explicit_pin_keeps_its_route_when_defaults_change() {
     let root = tempfile::tempdir().unwrap();
     let pinned = RoleRoute {
