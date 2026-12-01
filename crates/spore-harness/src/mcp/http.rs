@@ -482,41 +482,58 @@ impl SseParser {
     fn push(&mut self, bytes: &[u8], events: &mut Vec<Value>) -> Result<(), ExecutionError> {
         for byte in bytes {
             if *byte == b'\n' {
-                if self.line.last() == Some(&b'\r') {
-                    self.line.pop();
-                }
-                if self.line.is_empty() {
-                    self.dispatch(events)?;
-                } else if let Some(field) = self.line.strip_prefix(b"data:") {
-                    let field = field.strip_prefix(b" ").unwrap_or(field);
-                    if self.has_data {
-                        self.data.push(b'\n');
-                    }
-                    if self.data.len() + field.len() > self.frame_limit {
-                        return Err(failed("MCP HTTP stream frame exceeds budget"));
-                    }
-                    self.data.extend_from_slice(field);
-                    self.has_data = true;
-                } else if let Some(field) = self.line.strip_prefix(b"event:") {
-                    let field = field.strip_prefix(b" ").unwrap_or(field);
-                    if field.len() > 256 {
-                        return Err(failed("MCP HTTP stream event exceeds budget"));
-                    }
-                    self.event.clear();
-                    self.event.extend_from_slice(field);
-                } else if !self.line.starts_with(b":")
-                    && !self.line.starts_with(b"id:")
-                    && !self.line.starts_with(b"retry:")
-                {
-                    return Err(failed("unsupported MCP HTTP stream field"));
-                }
-                self.line.clear();
-            } else {
-                self.line.push(*byte);
-                if self.line.len() > self.frame_limit {
-                    return Err(failed("MCP HTTP stream line exceeds budget"));
-                }
+                self.end_line(events)?;
+                continue;
             }
+            self.line.push(*byte);
+            if self.line.len() > self.frame_limit {
+                return Err(failed("MCP HTTP stream line exceeds budget"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Handle one complete line of the event stream.
+    fn end_line(&mut self, events: &mut Vec<Value>) -> Result<(), ExecutionError> {
+        if self.line.last() == Some(&b'\r') {
+            self.line.pop();
+        }
+        if self.line.is_empty() {
+            return self.dispatch(events);
+        }
+        let line = std::mem::take(&mut self.line);
+        let result = self.field(&line);
+        self.line = line;
+        result?;
+        self.line.clear();
+        Ok(())
+    }
+
+    fn field(&mut self, line: &[u8]) -> Result<(), ExecutionError> {
+        let value = |prefix: &[u8]| {
+            line.strip_prefix(prefix)
+                .map(|field| field.strip_prefix(b" ").unwrap_or(field))
+        };
+        if let Some(field) = value(b"data:") {
+            if self.has_data {
+                self.data.push(b'\n');
+            }
+            if self.data.len() + field.len() > self.frame_limit {
+                return Err(failed("MCP HTTP stream frame exceeds budget"));
+            }
+            self.data.extend_from_slice(field);
+            self.has_data = true;
+        } else if let Some(field) = value(b"event:") {
+            if field.len() > 256 {
+                return Err(failed("MCP HTTP stream event exceeds budget"));
+            }
+            self.event.clear();
+            self.event.extend_from_slice(field);
+        } else if !line.starts_with(b":")
+            && !line.starts_with(b"id:")
+            && !line.starts_with(b"retry:")
+        {
+            return Err(failed("unsupported MCP HTTP stream field"));
         }
         Ok(())
     }
@@ -552,6 +569,38 @@ async fn read_stream(
 struct Reply {
     result: Value,
     session: Option<String>,
+}
+
+/// The admitted target of a 307 or 308 redirect. Other redirects would change
+/// the method and are refused.
+fn follow_redirect(
+    response: &reqwest::Response,
+    url: &Url,
+    admission: Admission,
+) -> Result<Url, ExecutionError> {
+    if !matches!(response.status().as_u16(), 307 | 308) {
+        return Err(failed(
+            "MCP HTTP redirect requires an unsupported method change",
+        ));
+    }
+    let location = response
+        .headers()
+        .get(LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| failed("MCP HTTP redirect lacks a valid location"))?;
+    redirect_target(url, location, admission)
+}
+
+async fn read_reply(
+    response: reqwest::Response,
+    request_id: u64,
+    limits: Limits,
+) -> Result<Value, ExecutionError> {
+    match content_type(&response).as_str() {
+        "application/json" => read_json(response, request_id, limits.frame).await,
+        "text/event-stream" => read_stream(response, request_id, limits).await,
+        _ => Err(denied("unsupported MCP HTTP response content type")),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -595,20 +644,10 @@ async fn send(
             .await
             .map_err(|error| failed(format!("MCP HTTP request failed: {}", error.without_url())))?;
         if response.status().is_redirection() {
-            if !matches!(response.status().as_u16(), 307 | 308) {
-                return Err(failed(
-                    "MCP HTTP redirect requires an unsupported method change",
-                ));
-            }
             if redirect == REDIRECT_LIMIT {
                 return Err(failed("MCP HTTP redirect limit exceeded"));
             }
-            let location = response
-                .headers()
-                .get(LOCATION)
-                .and_then(|value| value.to_str().ok())
-                .ok_or_else(|| failed("MCP HTTP redirect lacks a valid location"))?;
-            url = redirect_target(&url, location, admission)?;
+            url = follow_redirect(&response, &url, admission)?;
             // Remember the admitted same-origin target so later requests and
             // best-effort cleanup use the endpoint that actually served the
             // session, without following redirects during DELETE.
@@ -628,11 +667,7 @@ async fn send(
                 session,
             });
         };
-        let result = match content_type(&response).as_str() {
-            "application/json" => read_json(response, request_id, limits.frame).await?,
-            "text/event-stream" => read_stream(response, request_id, limits).await?,
-            _ => return Err(denied("unsupported MCP HTTP response content type")),
-        };
+        let result = read_reply(response, request_id, limits).await?;
         return Ok(Reply { result, session });
     }
     Err(failed("MCP HTTP redirect limit exceeded"))
