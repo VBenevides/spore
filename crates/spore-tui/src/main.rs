@@ -1807,11 +1807,10 @@ async fn copy_transcript_selection(state: &mut ClientState) -> bool {
         return false;
     };
     // The buffer is capped at the largest addressable height.
-    let last_row = last_row.min(buffer.area.height.saturating_sub(1) as usize);
     let text = selection_text(
         &buffer,
         (first_column, first_row.min(u16::MAX as usize) as u16),
-        (last_column, last_row as u16),
+        (last_column, last_row.min(u16::MAX as usize) as u16),
     );
     if text.is_empty() {
         state.note("Nothing to copy.");
@@ -1871,17 +1870,16 @@ fn selection_text(buffer: &ratatui::buffer::Buffer, start: (u16, u16), end: (u16
     } else {
         (end, start)
     };
-    let width = buffer.area.width;
+    let area = buffer.area;
+    if area.is_empty() {
+        return String::new();
+    }
     let mut out = String::new();
-    for y in start.1..=end.1 {
-        let first = if y == start.1 { start.0 } else { 0 };
-        let last = if y == end.1 {
-            end.0
-        } else {
-            width.saturating_sub(1)
-        };
+    for y in start.1.max(area.y)..=end.1.min(area.bottom() - 1) {
+        let first = if y == start.1 { start.0 } else { area.x };
+        let last = if y == end.1 { end.0 } else { area.right() - 1 };
         let mut line = String::new();
-        for x in first..=last.min(width.saturating_sub(1)) {
+        for x in first.max(area.x)..=last.min(area.right() - 1) {
             let symbol = buffer[(x, y)].symbol();
             if !symbol.is_empty() {
                 line.push_str(symbol);
@@ -2020,6 +2018,18 @@ mod selection_tests {
         assert!(!state.transcript_focused);
         assert_eq!(state.transcript_caret, Some((1, 1)));
         assert_eq!(state.transcript_selection, None);
+    }
+
+    #[test]
+    fn selection_clips_stale_endpoints_in_both_directions() {
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 12, 2));
+        buffer.set_string(0, 0, "first line", Style::default());
+        buffer.set_string(0, 1, "last line", Style::default());
+        let start = (6, 0);
+        let outside = (0, u16::MAX);
+        assert_eq!(selection_text(&buffer, start, outside), "line\nlast line");
+        assert_eq!(selection_text(&buffer, outside, start), "line\nlast line");
+        assert!(selection_text(&buffer, (0, 2), outside).is_empty());
     }
 
     #[test]
