@@ -1412,6 +1412,36 @@ impl Agent {
         let duration_ms = u64::try_from(tool_started.elapsed().as_millis()).unwrap_or(u64::MAX);
         (outcome, duration_ms)
     }
+    /// Run speculative and threshold compaction before a request. A failed or
+    /// skipped speculation never fails the turn; only the preparation can.
+    async fn prepare_request(
+        &self,
+        request: Request,
+        turn: &mut Turn<'_>,
+        events: &mpsc::Sender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> Result<Request, AgentError> {
+        let Some(context) = &self.context else {
+            return Ok(request);
+        };
+        let (_, speculative_usage) = context
+            .speculate_with_events(&request, cancel.clone(), events.clone())
+            .await;
+        for usage in speculative_usage {
+            turn.store
+                .append(json!({"type":"usage","source":"speculation","usage":usage}))?;
+            emit(events, AgentEvent::Usage(usage)).await?;
+        }
+        let (prepared, summary_usage) = context
+            .prepare_with_events(request, cancel.clone(), events.clone())
+            .await;
+        for usage in summary_usage {
+            turn.store
+                .append(json!({"type":"usage","source":"compaction","usage":usage}))?;
+            emit(events, AgentEvent::Usage(usage)).await?;
+        }
+        Ok(prepared?)
+    }
     /// Preflight and execute one contiguous group in call order. A group with
     /// more than one call is entirely parallel-safe read-only calls, so its
     /// calls run concurrently. Intents, start announcements, outcomes, history,
@@ -1748,30 +1778,7 @@ impl Agent {
             .append(json!({"type":"message", "message":user}))?;
         turn.history.push(user);
         let current_prompt_id = turn.store.records().len() as u64;
-        emit(
-            events,
-            AgentEvent::PromptSaved {
-                prompt_id: turn.store.records().len() as u64,
-                total: turn
-                    .store
-                    .records()
-                    .iter()
-                    .filter(|r| r["type"] == "message" && r["message"]["role"] == "user")
-                    .count(),
-                archived: (turn
-                    .store
-                    .records()
-                    .first()
-                    .is_some_and(|r| r["page_context_version"] == 1)
-                    || turn
-                        .store
-                        .records()
-                        .iter()
-                        .any(|r| r["type"] == "context_checkpoint"))
-                .then_some(false),
-            },
-        )
-        .await?;
+        emit(events, prompt_saved(turn.store.records())).await?;
         let mut seen: HashSet<String> = turn
             .history
             .iter()
@@ -1806,29 +1813,7 @@ impl Agent {
             let info = self.provider.model();
             let request =
                 self.interaction_request(turn.system, turn.history.as_slice(), &tools, &policy);
-            let request = match &self.context {
-                Some(context) => {
-                    // Best effort: a failed or skipped preparation must not fail the turn.
-                    let (_, speculative_usage) = context
-                        .speculate_with_events(&request, cancel.clone(), events.clone())
-                        .await;
-                    for usage in speculative_usage {
-                        turn.store
-                            .append(json!({"type":"usage","source":"speculation","usage":usage}))?;
-                        emit(events, AgentEvent::Usage(usage)).await?;
-                    }
-                    let (prepared, summary_usage) = context
-                        .prepare_with_events(request, cancel.clone(), events.clone())
-                        .await;
-                    for usage in summary_usage {
-                        turn.store
-                            .append(json!({"type":"usage","source":"compaction","usage":usage}))?;
-                        emit(events, AgentEvent::Usage(usage)).await?;
-                    }
-                    prepared?
-                }
-                None => request,
-            };
+            let request = self.prepare_request(request, turn, events, cancel).await?;
             request.check_budget(&info)?;
             self.commit_context(&request, turn, events, cancel).await?;
             let mut view = match &self.context {
@@ -1909,27 +1894,55 @@ impl Agent {
                     &mut early,
                 )
                 .await?;
-                let new_messages = &turn.history[tool_messages..];
-                for call in &calls[start..end] {
-                    let succeeded = new_messages.iter().any(|message| {
-                        message.tool_call_id.as_deref() == Some(call.id.as_str())
-                            && !message.is_error
-                    });
-                    if !succeeded {
-                        continue;
-                    }
-                    if matches!(call.name.as_str(), "edit" | "write") {
-                        // A check before this mutation no longer verifies the
-                        // current tree, and a baseline check cannot arm the
-                        // reminder before any requested change exists.
-                        has_mutation = true;
-                        successful_check = None;
-                    } else if has_mutation && is_test_check(call) {
-                        successful_check = Some(model_requests);
-                    }
-                }
+                track_mutations(
+                    &calls[start..end],
+                    &turn.history[tool_messages..],
+                    model_requests,
+                    &mut has_mutation,
+                    &mut successful_check,
+                );
                 start = end;
             }
+        }
+    }
+}
+
+fn prompt_saved(records: &[Value]) -> AgentEvent {
+    let paged = records
+        .first()
+        .is_some_and(|r| r["page_context_version"] == 1)
+        || records.iter().any(|r| r["type"] == "context_checkpoint");
+    AgentEvent::PromptSaved {
+        prompt_id: records.len() as u64,
+        total: records
+            .iter()
+            .filter(|r| r["type"] == "message" && r["message"]["role"] == "user")
+            .count(),
+        archived: paged.then_some(false),
+    }
+}
+
+/// Track the last passing check after a group of calls. A mutation voids an
+/// earlier check, and a baseline check cannot arm the reminder before a change.
+fn track_mutations(
+    calls: &[ToolCall],
+    new_messages: &[Message],
+    model_requests: usize,
+    has_mutation: &mut bool,
+    successful_check: &mut Option<usize>,
+) {
+    for call in calls {
+        let succeeded = new_messages.iter().any(|message| {
+            message.tool_call_id.as_deref() == Some(call.id.as_str()) && !message.is_error
+        });
+        if !succeeded {
+            continue;
+        }
+        if matches!(call.name.as_str(), "edit" | "write") {
+            *has_mutation = true;
+            *successful_check = None;
+        } else if *has_mutation && is_test_check(call) {
+            *successful_check = Some(model_requests);
         }
     }
 }
