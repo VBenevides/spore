@@ -797,11 +797,51 @@ fn render(
             }
         }
     }
+    if state.transcript_focused
+        && let Some(body) = state.transcript_area.get()
+    {
+        let buffer = frame.buffer_mut();
+        if let Some((x, y)) = state
+            .transcript_caret
+            .and_then(|cell| state.transcript_screen(cell))
+            && x < body.right()
+            && let Some(cell) = buffer.cell_mut((x, y))
+        {
+            cell.set_style(theme.selection());
+        }
+        highlight_focus_edge(buffer, body, theme.accent());
+    } else if let Some(composer) = composer_rect {
+        highlight_focus_edge(frame.buffer_mut(), composer, theme.accent());
+    }
     // Convert RGB colors only after the selection overlay so ANSI/256-color
     // terminals receive the final selected foreground and background too.
     theme.finish(frame.buffer_mut());
     Overlays {
         greeting: image,
         attachments,
+    }
+}
+
+fn highlight_focus_edge(
+    buffer: &mut ratatui::buffer::Buffer,
+    area: Rect,
+    style: ratatui::style::Style,
+) {
+    if area.is_empty() {
+        return;
+    }
+    for x in area.x..area.right() {
+        for y in [area.y, area.bottom() - 1] {
+            if let Some(cell) = buffer.cell_mut((x, y)) {
+                cell.set_style(style);
+            }
+        }
+    }
+    for y in area.y..area.bottom() {
+        for x in [area.x, area.right() - 1] {
+            if let Some(cell) = buffer.cell_mut((x, y)) {
+                cell.set_style(style);
+            }
+        }
     }
 }

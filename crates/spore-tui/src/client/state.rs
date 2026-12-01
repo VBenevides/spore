@@ -115,6 +115,8 @@ pub struct ClientState {
     /// cells cover other text as soon as the output scrolls, so the transcript
     /// selection lives in the content and is converted on every frame.
     pub transcript_selection: Option<((u16, usize), (u16, usize))>,
+    pub transcript_caret: Option<(u16, usize)>,
+    pub transcript_focused: bool,
     pub notes: VecDeque<String>,
     /// Latest slash-command result. Replaced by the next result, never queued
     /// and never appended to the conversation.
@@ -319,6 +321,31 @@ impl ClientState {
         self.selection = None;
         self.transcript_selection = None;
     }
+    pub fn move_transcript_caret(&mut self, dx: i16, dy: isize) {
+        let Some(area) = self.transcript_area.get().filter(|area| !area.is_empty()) else {
+            return;
+        };
+        let top = self.transcript_view.get();
+        let last = top + usize::from(area.height) - 1;
+        let (x, y) = self.transcript_caret.unwrap_or((0, top));
+        let x = x.saturating_add_signed(dx).min(area.width - 1);
+        let y = y.clamp(top, last).saturating_add_signed(dy);
+        let y = if y < top && self.scrolled_back() < self.max_scroll() {
+            self.scroll_up(1);
+            y
+        } else if y > last && self.scrolled_back() > 0 {
+            self.scroll_down(1);
+            y
+        } else {
+            y.clamp(top, last)
+        };
+        let point = (x, y);
+        self.transcript_caret = Some(point);
+        if let Some((_, end)) = &mut self.transcript_selection {
+            *end = point;
+        }
+    }
+
     /// Convert a screen cell inside the transcript body to a content cell.
     pub fn transcript_cell(&self, column: u16, row: u16) -> Option<(u16, usize)> {
         let area = self.transcript_area.get()?;

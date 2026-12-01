@@ -860,6 +860,15 @@ async fn interactive(
                     // Every other key, busy turn, populated composer, or modal
                     // breaks the triple-Ctrl+C sequence.
                     if !quit_eligible { quit.reset(); }
+                    if interaction.is_chat() && interaction.settings.is_none()
+                        && state.question.is_none() && state.approval.is_none()
+                        && !interaction.confirming() && !state.show_agents && !state.show_tasks
+                        && state.proxy_status.is_none()
+                        && handle_transcript_key(*key, &mut state).await
+                    {
+                        redraw.changed();
+                        continue;
+                    }
                     if state.transcript_selection.is_some() {
                         let copy_shortcut =
                             control && matches!(key.code, KeyCode::Char('c' | 'C'));
@@ -1647,6 +1656,9 @@ async fn interactive(
                                 let cell =
                                     state.transcript_cell(mouse.column, mouse.row);
                                 transcript_anchor = cell;
+                                if let Some(point) = cell {
+                                    state.transcript_caret = Some(point);
+                                }
                                 state.transcript_selection = cell.map(|point| (point, point));
                                 redraw.changed();
                             }
@@ -1721,6 +1733,63 @@ async fn interactive(
             }
         }
     }
+}
+
+async fn handle_transcript_key(key: KeyEvent, state: &mut ClientState) -> bool {
+    if key.modifiers == KeyModifiers::ALT {
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                state.transcript_focused = true;
+                state.move_transcript_caret(0, 0);
+                return true;
+            }
+            KeyCode::Down | KeyCode::Char('j') if state.transcript_focused => {
+                state.transcript_focused = false;
+                state.transcript_selection = None;
+                return true;
+            }
+            _ => {}
+        }
+    }
+    if !state.transcript_focused {
+        return false;
+    }
+    if key.modifiers == KeyModifiers::SHIFT && matches!(key.code, KeyCode::Char(_)) {
+        state.transcript_focused = false;
+        state.transcript_selection = None;
+        return false;
+    }
+    if !key.modifiers.is_empty() {
+        return false;
+    }
+    match key.code {
+        KeyCode::Left | KeyCode::Char('h') => state.move_transcript_caret(-1, 0),
+        KeyCode::Right | KeyCode::Char('l') => state.move_transcript_caret(1, 0),
+        KeyCode::Up | KeyCode::Char('k') => state.move_transcript_caret(0, -1),
+        KeyCode::Down | KeyCode::Char('j') => state.move_transcript_caret(0, 1),
+        KeyCode::Char('v') => {
+            if state.transcript_selection.take().is_none() {
+                state.transcript_selection = state.transcript_caret.map(|point| (point, point));
+            }
+        }
+        KeyCode::Char('y') if state.transcript_selection.is_some() => {
+            if copy_transcript_selection(state).await {
+                state.transcript_selection = None;
+            }
+        }
+        KeyCode::Esc => {
+            if state.transcript_selection.take().is_none() {
+                state.transcript_focused = false;
+            }
+        }
+        KeyCode::Char(_) => {
+            state.transcript_focused = false;
+            state.transcript_selection = None;
+            return false;
+        }
+        _ => return false,
+    }
+    true
 }
 
 /// Copy the transcript selection. The buffer holds every content row, so a
@@ -1927,6 +1996,31 @@ mod tests {
 mod selection_tests {
     use super::*;
     use ratatui::{buffer::Buffer, layout::Rect, style::Style};
+
+    #[tokio::test]
+    async fn transcript_keys_extend_selection_and_return_typing_to_composer() {
+        let mut state = ClientState::default();
+        state.transcript_area.set(Some(Rect::new(0, 0, 20, 4)));
+        assert!(
+            handle_transcript_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT), &mut state).await
+        );
+        for key in [KeyCode::Char('v'), KeyCode::Right, KeyCode::Char('j')] {
+            assert!(
+                handle_transcript_key(KeyEvent::new(key, KeyModifiers::NONE), &mut state).await
+            );
+        }
+        assert_eq!(state.transcript_selection, Some(((0, 0), (1, 1))));
+        assert!(
+            !handle_transcript_key(
+                KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+                &mut state
+            )
+            .await
+        );
+        assert!(!state.transcript_focused);
+        assert_eq!(state.transcript_caret, Some((1, 1)));
+        assert_eq!(state.transcript_selection, None);
+    }
 
     #[test]
     fn selection_extracts_rows_and_strips_message_gutters() {
