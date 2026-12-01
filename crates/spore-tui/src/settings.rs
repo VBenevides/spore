@@ -134,11 +134,44 @@ fn kind_of(entry: &Setting) -> &str {
     }
 }
 fn choices_of(entry: &Setting) -> Vec<Value> {
-    if entry.choices.is_empty() && entry.key.starts_with("interface.") {
+    if entry.key == "compact_after_tokens" {
+        let mut values: Vec<Value> = [0, 64_000, 128_000, 256_000, 512_000]
+            .into_iter()
+            .map(Value::from)
+            .collect();
+        values.push(Value::String("Custom".into()));
+        values
+    } else if entry.choices.is_empty() && entry.key.starts_with("interface.") {
         spore_protocol::settings::choices(&entry.key)
     } else {
         entry.choices.clone()
     }
+}
+
+fn setting_value_label(key: &str, value: &Value) -> String {
+    if key == "compact_after_tokens"
+        && let Some(tokens) = value.as_u64()
+    {
+        return if tokens == 0 {
+            "Disabled (0)".into()
+        } else if tokens % 1_000 == 0 {
+            format!("{}k", tokens / 1_000)
+        } else {
+            tokens.to_string()
+        };
+    }
+    display_value(value)
+}
+
+fn parse_compaction_tokens(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let (digits, multiplier) = text
+        .strip_suffix(['k', 'K'])
+        .map_or((text, 1), |digits| (digits, 1_000));
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u64>().ok()?.checked_mul(multiplier)
 }
 
 /// Auth providers list Subscription routes first, then API-key routes.
@@ -382,7 +415,10 @@ impl ChoiceMenu {
             .iter()
             .enumerate()
             .filter(|(_, choice)| {
-                needle.is_empty() || display_value(choice).to_lowercase().contains(&needle)
+                needle.is_empty()
+                    || setting_value_label(&self.key, choice)
+                        .to_lowercase()
+                        .contains(&needle)
             })
             .map(|(index, _)| index)
             .collect()
@@ -1051,7 +1087,10 @@ impl Window {
         if choices.is_empty() {
             return;
         }
-        let current = choices.iter().position(|choice| choice == value);
+        let current = choices
+            .iter()
+            .position(|choice| choice == value)
+            .or_else(|| (entry.key == "compact_after_tokens").then_some(choices.len() - 1));
         self.menu = Some(ChoiceMenu {
             key: entry.key.clone(),
             title: format!("Select {}", label(&entry.key)),
@@ -1515,6 +1554,22 @@ impl Window {
                 KeyCode::End => menu.selected = menu.visible().len().saturating_sub(1),
                 KeyCode::Enter => {
                     if let Some(choice) = menu.selected_choice().cloned() {
+                        if menu.key == "compact_after_tokens" && choice.as_str() == Some("Custom") {
+                            let value = self
+                                .snapshot
+                                .as_ref()
+                                .and_then(|snapshot| {
+                                    snapshot.entries.iter().find(|entry| entry.key == menu.key)
+                                })
+                                .map(|entry| self.effective_value(entry))
+                                .unwrap_or(Value::from(0));
+                            let mut editor = Editor::default();
+                            for c in display_value(&value).chars() {
+                                editor.insert(c);
+                            }
+                            self.editing = Some((menu.key, editor));
+                            return Effect::None;
+                        }
                         self.drafts.insert(menu.key.clone(), choice);
                         return self.apply();
                     }
@@ -1587,6 +1642,11 @@ impl Window {
                                 .map(|s| Value::String(s.into()))
                                 .collect(),
                         ),
+                        "number" if name == "compact_after_tokens" => {
+                            parse_compaction_tokens(&editor.text())
+                                .map(Value::from)
+                                .unwrap_or_else(|| Value::String(editor.text()))
+                        }
                         "quota-number" if editor.text().trim().is_empty() => Value::Null,
                         "number" | "quota-number" => match editor.text().trim().parse::<u64>() {
                             Ok(number) => Value::from(number),
@@ -1618,7 +1678,8 @@ impl Window {
                     if editor_key(
                         editor,
                         key,
-                        matches!(edit_kind.as_str(), "number" | "quota-number"),
+                        matches!(edit_kind.as_str(), "number" | "quota-number")
+                            && name != "compact_after_tokens",
                         edit_limit,
                     ) && name == "read_only_roots"
                     {
@@ -2214,7 +2275,7 @@ fn draw_fields(frame: &mut Frame, window: &Window, theme: Theme, area: Rect, ent
         } else if entry.key.starts_with("quota.") && value.is_null() {
             "none".into()
         } else {
-            display_value(&value)
+            setting_value_label(&entry.key, &value)
         };
         if window.changed(entry) {
             right.push_str(" [unsaved]");
@@ -2502,7 +2563,7 @@ fn draw_choice_menu(
             } else {
                 " "
             },
-            display_value(choice)
+            setting_value_label(&menu.key, choice)
         );
         lines.push(Line::styled(
             truncate(&text, usize::from(inner.width)),

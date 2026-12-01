@@ -85,6 +85,96 @@ fn open_paths_editor(window: &mut Window) {
     );
 }
 
+fn compaction_window(value: u64) -> Window {
+    let mut entry = setting("compact_after_tokens", "number", json!(value), json!(0), 7);
+    entry.group = GROUPS[5].into();
+    let mut window = window(vec![entry]);
+    window.group = 5;
+    window
+}
+
+#[test]
+fn compaction_presets_store_numeric_tokens_and_keep_disabled() {
+    for tokens in [0, 64_000, 128_000, 256_000, 512_000] {
+        let mut window = compaction_window(96_000);
+        window.key(key(KeyCode::Enter));
+        let menu = window.menu.as_mut().expect("context size presets");
+        assert_eq!(menu.current, Some(menu.choices.len() - 1));
+        menu.selected = menu
+            .choices
+            .iter()
+            .position(|value| value == &json!(tokens))
+            .unwrap();
+        let text = render(&window);
+        for label in ["64k", "128k", "256k", "512k", "Custom"] {
+            assert!(text.contains(label), "missing {label}: {text}");
+        }
+        let Effect::Apply(update) = window.key(key(KeyCode::Enter)) else {
+            panic!("a preset must apply");
+        };
+        assert_eq!(update.changes["compact_after_tokens"], json!(tokens));
+    }
+}
+
+#[test]
+fn compaction_custom_accepts_k_and_validates_bounds() {
+    for (text, expected) in [
+        ("96k", 96_000),
+        ("128K", 128_000),
+        ("1000k", 1_000_000),
+        ("96001", 96_001),
+    ] {
+        let mut window = compaction_window(128_000);
+        window.key(key(KeyCode::Enter));
+        window.key(key(KeyCode::End));
+        assert!(matches!(window.key(key(KeyCode::Enter)), Effect::None));
+        assert!(window.menu.is_none());
+        assert_eq!(window.editing.as_ref().unwrap().1.text(), "128000");
+        window.key(modified(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        for c in text.chars() {
+            window.key(key(KeyCode::Char(c)));
+        }
+        let Effect::Apply(update) = window.key(key(KeyCode::Enter)) else {
+            panic!("custom value {text} must apply");
+        };
+        assert_eq!(update.changes["compact_after_tokens"], json!(expected));
+    }
+    for text in ["1001k", "-1k", "1kk", "1.5k", "", "999999999999999999k"] {
+        let mut window = compaction_window(0);
+        window.key(key(KeyCode::Enter));
+        window.key(key(KeyCode::End));
+        window.key(key(KeyCode::Enter));
+        window.key(modified(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        for c in text.chars() {
+            window.key(key(KeyCode::Char(c)));
+        }
+        assert!(matches!(window.key(key(KeyCode::Enter)), Effect::None));
+        assert!(
+            window.editing.is_some(),
+            "invalid value {text} closed the editor"
+        );
+        assert!(window.drafts.is_empty());
+    }
+}
+
+#[test]
+fn compaction_preset_filter_and_custom_cancel_preserve_the_value() {
+    let mut window = compaction_window(128_000);
+    window.key(key(KeyCode::Enter));
+    for c in "256k".chars() {
+        window.key(key(KeyCode::Char(c)));
+    }
+    let menu = window.menu.as_ref().unwrap();
+    assert_eq!(menu.selected_choice(), Some(&json!(256_000)));
+    window.key(key(KeyCode::Esc));
+    window.key(key(KeyCode::Enter));
+    window.key(key(KeyCode::End));
+    window.key(key(KeyCode::Enter));
+    window.key(key(KeyCode::Esc));
+    assert!(window.editing.is_none());
+    assert!(window.drafts.is_empty());
+}
+
 #[test]
 fn mouse_clicks_and_wheel_change_the_selection() {
     use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
