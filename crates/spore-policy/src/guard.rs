@@ -479,7 +479,7 @@ impl Guard {
         }
 
         collected.operate(format!("run {}", info.unwrapped));
-        if opaque_interpreter(&info.tokens) {
+        if opaque_interpreter(&info.tokens) && !self.literal_inline_script(&info, collected)? {
             collected.note(
                 Risk::Medium,
                 "command executes an opaque interpreter or script",
@@ -516,6 +516,30 @@ impl Guard {
         self.check_command_paths(&info, collected)?;
         collected.commands.push(info);
         Ok(())
+    }
+
+    /// Accept `python -c <script>` when the script passes the literal-path
+    /// check and every path it names passes the normal write rules. Returns
+    /// whether the script counts as analyzed. Other interpreters and forms
+    /// stay opaque.
+    fn literal_inline_script(
+        &self,
+        info: &CommandInfo,
+        collected: &mut Collected,
+    ) -> Result<bool, String> {
+        let [first, flag, script] = info.tokens.as_slice() else {
+            return Ok(false);
+        };
+        if !matches!(command_basename(first), "python" | "python3") || flag != "-c" {
+            return Ok(false);
+        }
+        let Some(paths) = crate::inline_script::literal_paths(script) else {
+            return Ok(false);
+        };
+        for path in paths {
+            self.check_shell_path(&path, Access::Write, false, collected)?;
+        }
+        Ok(true)
     }
 
     fn collect_redirect(
@@ -1893,6 +1917,48 @@ mod tests {
                 .guard
                 .check_file_tool("write", &json!({"path": ".env"})),
         );
+    }
+
+    #[test]
+    fn literal_inline_scripts_follow_the_file_rules() {
+        let fixture = approval_fixture();
+        let work = fixture._directory.path();
+        std::fs::create_dir_all(work.join(".agent-work")).unwrap();
+        for mode in [ApprovalPolicyMode::Lax, ApprovalPolicyMode::Strict] {
+            fixture.guard.set_approval_policy(mode);
+            for command in [
+                "python3 -c \"open('.agent-work/plan.md','w').write('x')\"",
+                "python3 -c \"from pathlib import Path\nPath('README.md').write_text('x')\"",
+                "python -c \"print(1 + 2)\"",
+                "python3 -c \"import json\nprint(json.dumps({'a': 1}))\"",
+            ] {
+                assert_allow(&fixture.guard.check_command(command));
+            }
+            for command in [
+                // The path rules still apply to literal targets.
+                "python3 -c \"open('.env','w').write('x')\"",
+                "python3 -c \"open('../outside.txt','w').write('x')\"",
+                "python3 -c \"open('/etc/passwd','w').write('x')\"",
+                "python3 -c \"open('~/.ssh/config','w').write('x')\"",
+                // Anything the check cannot prove stays opaque.
+                "python3 -c \"import os; os.system('id')\"",
+                "python3 -c \"import subprocess\"",
+                "python3 -c \"open(name).read()\"",
+                "python3 -c \"open('a' + b)\"",
+                "python3 -c \"exec('1')\"",
+                "python3 -c \"__import__('os')\"",
+                "python3 script.py",
+                "python3 -m http.server",
+                "python3 -c \"print(1)\" extra",
+                "node -e \"require('fs').writeFileSync('a','b')\"",
+                "bash -c \"python3 -c 'import os'\"",
+                "perl -e 'print 1'",
+            ] {
+                assert_ask(&fixture.guard.check_command(command));
+            }
+        }
+        fixture.guard.set_approval_policy(ApprovalPolicyMode::Off);
+        assert_allow(&fixture.guard.check_command("python3 -c \"import os\""));
     }
 
     #[test]

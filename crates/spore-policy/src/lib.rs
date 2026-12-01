@@ -14,6 +14,7 @@ mod direct;
 mod environment;
 pub mod fake;
 pub mod guard;
+mod inline_script;
 pub mod inspection;
 mod lsp;
 mod mcp;
