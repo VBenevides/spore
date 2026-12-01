@@ -268,6 +268,25 @@ fn clean_shell_output(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// A stream passed 8 MiB. A job keeps what it showed so far; a command fails.
+fn over_limit(
+    job: bool,
+    shell: Option<HeadTailCapture>,
+    visible: &[u8],
+    chunk_start: usize,
+) -> Result<(String, bool), ExecutionError> {
+    if !job {
+        return Err(ExecutionError::Failed(
+            "command output exceeds 8 MiB per stream".into(),
+        ));
+    }
+    let visible = match shell {
+        Some(shell) => shell.finish(chunk_start).0,
+        None => String::from_utf8_lossy(visible).into_owned(),
+    };
+    Ok((visible, true))
+}
+
 async fn capture<R: AsyncRead + Unpin>(
     mut reader: R,
     path: &Path,
@@ -291,16 +310,7 @@ async fn capture<R: AsyncRead + Unpin>(
         total += count;
         if total > 8 * 1024 * 1024 {
             stop.cancel();
-            if job {
-                let visible = match shell {
-                    Some(shell) => shell.finish(chunk_start).0,
-                    None => String::from_utf8_lossy(&visible).into_owned(),
-                };
-                return Ok((visible, true));
-            }
-            return Err(ExecutionError::Failed(
-                "command output exceeds 8 MiB per stream".into(),
-            ));
+            return over_limit(job, shell, &visible, chunk_start);
         }
         log.write_all(&buffer[..count]).await?;
         if follow {

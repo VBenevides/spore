@@ -86,6 +86,42 @@ impl Runtime {
     fn command(&self) -> Command {
         Command::from(engine_command(self.engine))
     }
+    /// Resolve the local image id and keep it for the whole session. A pull or
+    /// an identity change is refused.
+    async fn pin_image(
+        &self,
+        cancel: CancellationToken,
+        lifetime: CancellationToken,
+    ) -> Result<String, ExecutionError> {
+        let lock_error = || ExecutionError::Denied("container image lock failed".into());
+        let selected = self
+            .pinned
+            .lock()
+            .map_err(|_| lock_error())?
+            .clone()
+            .unwrap_or_else(|| self.image.clone());
+        let mut inspect = self.command();
+        inspect.args(["image", "inspect", "--format", "{{.Id}}", &selected]);
+        let inspected = crate::process::supervise(inspect, 5000, cancel, lifetime, 4096).await?;
+        let image = inspected.stdout.trim();
+        let valid = image.strip_prefix("sha256:").is_some_and(|hash| {
+            hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+        });
+        if inspected.exit_code != 0 || !valid {
+            return Err(ExecutionError::Denied(
+                "container image is unavailable locally; no pull or backend fallback was attempted"
+                    .into(),
+            ));
+        }
+        let mut pinned = self.pinned.lock().map_err(|_| lock_error())?;
+        if pinned.as_ref().is_some_and(|expected| expected != image) {
+            return Err(ExecutionError::Denied(
+                "container image identity changed".into(),
+            ));
+        }
+        *pinned = Some(image.into());
+        Ok(image.to_owned())
+    }
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn execute(
         &self,
@@ -100,40 +136,7 @@ impl Runtime {
         cancel: CancellationToken,
         lifetime: CancellationToken,
     ) -> Result<ExecutionOutput, ExecutionError> {
-        let selected = self
-            .pinned
-            .lock()
-            .map_err(|_| ExecutionError::Denied("container image lock failed".into()))?
-            .clone()
-            .unwrap_or_else(|| self.image.clone());
-        let mut inspect = self.command();
-        inspect.args(["image", "inspect", "--format", "{{.Id}}", &selected]);
-        let inspected =
-            crate::process::supervise(inspect, 5000, cancel.clone(), lifetime.clone(), 4096)
-                .await?;
-        let image = inspected.stdout.trim();
-        if inspected.exit_code != 0
-            || !image.strip_prefix("sha256:").is_some_and(|hash| {
-                hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-            })
-        {
-            return Err(ExecutionError::Denied(
-                "container image is unavailable locally; no pull or backend fallback was attempted"
-                    .into(),
-            ));
-        }
-        {
-            let mut pinned = self
-                .pinned
-                .lock()
-                .map_err(|_| ExecutionError::Denied("container image lock failed".into()))?;
-            if pinned.as_ref().is_some_and(|expected| expected != image) {
-                return Err(ExecutionError::Denied(
-                    "container image identity changed".into(),
-                ));
-            }
-            *pinned = Some(image.into());
-        }
+        let image = self.pin_image(cancel.clone(), lifetime.clone()).await?;
         let name = format!(
             "spore-{}-{:x}-{}",
             std::process::id(),
