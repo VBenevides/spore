@@ -7,10 +7,7 @@ fn save_waits_for_confirmation_and_rejects_repeats_and_stale_replies() {
     state.accept_snapshot(json!({"session":"one","messages":[],"page_count":1,"page":{"index":0,"prompt_id":2,"archived":false,"favorite":false}}));
     let mut ui = Interaction::default();
     let action = ui.favorite_action(&mut state).unwrap();
-    assert_eq!(
-        state.command_note.as_deref(),
-        Some("Saving favorite... Waiting for durable confirmation.")
-    );
+    assert_eq!(state.command_note.as_deref(), Some("Saving favorite..."));
     assert!(state.entries.is_empty());
     ui.track("save".into(), action.pending);
     assert!(!state.pages.favorite);

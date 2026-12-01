@@ -2431,7 +2431,7 @@ impl Interaction {
         let favorite = !state.pages.favorite;
         state.pages.favorite_pending = true;
         self.favorite_session = Some(session.clone());
-        state.command_note("Saving favorite... Waiting for durable confirmation.");
+        state.command_note("Saving favorite...");
         Ok(Action {
             command: Command::SetFavorite(spore_protocol::FavoriteUpdate {
                 session,
