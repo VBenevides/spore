@@ -72,30 +72,11 @@ pub fn handler_with_family(
         Box::pin(async move {
             let created = created_at();
             if method == hyper::Method::GET {
-                if path != "/v1/models" {
-                    return error(StatusCode::NOT_FOUND, "API endpoint is disabled or unknown");
-                }
-                return match resolver() {
-                    Ok(provider) => {
-                        json_response(StatusCode::OK, model_list(&provider.model().id, created))
-                    }
-                    Err(message) => error(StatusCode::SERVICE_UNAVAILABLE, message),
-                };
+                return list_models(&path, &resolver, created);
             }
             let [openai, anthropic] = config.compatibility.serves(family());
             if path == "/v1/messages/count_tokens" && anthropic {
-                let decoded = match decode::count_tokens(&value) {
-                    Ok(estimate) => estimate,
-                    Err(message) => return error(StatusCode::BAD_REQUEST, message),
-                };
-                return json_response(
-                    StatusCode::OK,
-                    json!({
-                        "input_tokens": decoded,
-                        "estimate": true,
-                        "note": "Estimated from content size. The provider reports exact usage on a real request."
-                    }),
-                );
+                return count_tokens(&value);
             }
             let protocol = match path.as_str() {
                 "/v1/chat/completions" if openai => Protocol::Chat,
@@ -111,89 +92,170 @@ pub fn handler_with_family(
                 Ok(provider) => provider,
                 Err(message) => return error(StatusCode::SERVICE_UNAVAILABLE, message),
             };
-            let model = provider.model().id;
-            let id = format!(
-                "spore_{created}_{}",
-                REQUEST_ID.fetch_add(1, Ordering::Relaxed)
-            );
-            let cancel = CancellationToken::new();
-            let guard = cancel.clone().drop_guard();
-            let (events, mut incoming) = mpsc::channel(32);
-            if !decoded.stream {
-                let future = provider.stream(decoded.request, events, cancel);
-                tokio::pin!(future);
-                let mut open = true;
-                let result = loop {
-                    tokio::select! {
-                        value = &mut future => break value,
-                        event = incoming.recv(), if open => { open = event.is_some(); }
-                    }
-                };
-                return match result {
-                    Ok(reply) if bounded(&reply) => json_response(
-                        StatusCode::OK,
-                        render::reply(protocol.wire(), &reply, &model, &id, created),
-                    ),
-                    Ok(_) => error(
-                        StatusCode::BAD_GATEWAY,
-                        "Provider output exceeds the size limit",
-                    ),
-                    Err(cause) => {
-                        let (status, message) = provider_error(&cause);
-                        error(status, message)
-                    }
-                };
+            let call = Call {
+                protocol,
+                model: provider.model().id,
+                id: format!(
+                    "spore_{created}_{}",
+                    REQUEST_ID.fetch_add(1, Ordering::Relaxed)
+                ),
+                created,
+            };
+            if decoded.stream {
+                stream_response(provider, decoded, call)
+            } else {
+                complete_once(provider, decoded.request, call).await
             }
-            let (outgoing, receiver) = mpsc::channel::<String>(8);
-            let body = stream::unfold((receiver, guard), |(mut receiver, guard)| async move {
-                receiver.recv().await.map(|text| {
-                    (
-                        Ok::<_, io::Error>(Frame::data(Bytes::from(text))),
-                        (receiver, guard),
-                    )
-                })
-            });
-            tokio::spawn(async move {
-                let mut encoding =
-                    render::Stream::new(protocol.wire(), id, model, created, decoded.include_usage);
-                if outgoing.send(encoding.start()).await.is_err() {
-                    return;
-                }
-                let future = provider.stream(decoded.request, events, cancel.clone());
-                tokio::pin!(future);
-                let mut open = true;
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => return,
-                        event = incoming.recv(), if open => match event {
-                            Some(ModelEvent::TextDelta(delta)) => match encoding.text(&delta) {
-                                Ok(text) => if outgoing.send(text).await.is_err() { return; },
-                                Err(message) => { let _ = outgoing.send(encoding.error(message)).await; return; }
-                            },
-                            Some(_) => {},
-                            None => open = false,
-                        },
-                        result = &mut future => {
-                            let text = match result {
-                                Ok(reply) if bounded(&reply) => match encoding.finish(&reply) { Ok(text) => text, Err(message) => encoding.error(message) },
-                                Ok(_) => encoding.error("Provider output exceeds the size limit"),
-                                Err(cause) => encoding.error(provider_error(&cause).1),
-                            };
-                            let _ = outgoing.send(text).await;
-                            return;
-                        }
-                    }
-                }
-            });
-            Response::builder()
-                .status(StatusCode::OK)
-                .header("content-type", "text/event-stream")
-                .header("cache-control", "no-store")
-                .body(BodyExt::boxed(StreamBody::new(body)))
-                .expect("static streaming response")
         })
     })
+}
+
+/// Identity of one proxied request.
+struct Call {
+    protocol: Protocol,
+    model: String,
+    id: String,
+    created: u64,
+}
+
+fn list_models(path: &str, resolver: &Resolver, created: u64) -> HttpResponse {
+    if path != "/v1/models" {
+        return error(StatusCode::NOT_FOUND, "API endpoint is disabled or unknown");
+    }
+    match resolver() {
+        Ok(provider) => json_response(StatusCode::OK, model_list(&provider.model().id, created)),
+        Err(message) => error(StatusCode::SERVICE_UNAVAILABLE, message),
+    }
+}
+
+fn count_tokens(value: &Value) -> HttpResponse {
+    match decode::count_tokens(value) {
+        Ok(estimate) => json_response(
+            StatusCode::OK,
+            json!({
+                "input_tokens": estimate,
+                "estimate": true,
+                "note": "Estimated from content size. The provider reports exact usage on a real request."
+            }),
+        ),
+        Err(message) => error(StatusCode::BAD_REQUEST, message),
+    }
+}
+
+/// Run one request to the end and return the whole reply.
+async fn complete_once(
+    provider: Arc<dyn Provider>,
+    request: spore_models::Request,
+    call: Call,
+) -> HttpResponse {
+    let cancel = CancellationToken::new();
+    let _guard = cancel.clone().drop_guard();
+    let (events, mut incoming) = mpsc::channel(32);
+    let future = provider.stream(request, events, cancel);
+    tokio::pin!(future);
+    let mut open = true;
+    let result = loop {
+        tokio::select! {
+            value = &mut future => break value,
+            event = incoming.recv(), if open => { open = event.is_some(); }
+        }
+    };
+    match result {
+        Ok(reply) if bounded(&reply) => json_response(
+            StatusCode::OK,
+            render::reply(
+                call.protocol.wire(),
+                &reply,
+                &call.model,
+                &call.id,
+                call.created,
+            ),
+        ),
+        Ok(_) => error(
+            StatusCode::BAD_GATEWAY,
+            "Provider output exceeds the size limit",
+        ),
+        Err(cause) => {
+            let (status, message) = provider_error(&cause);
+            error(status, message)
+        }
+    }
+}
+
+/// Stream the reply as server-sent events. Dropping the body cancels the call.
+fn stream_response(
+    provider: Arc<dyn Provider>,
+    decoded: decode::Decoded,
+    call: Call,
+) -> HttpResponse {
+    let cancel = CancellationToken::new();
+    let guard = cancel.clone().drop_guard();
+    let (events, incoming) = mpsc::channel(32);
+    let (outgoing, receiver) = mpsc::channel::<String>(8);
+    let body = stream::unfold((receiver, guard), |(mut receiver, guard)| async move {
+        receiver.recv().await.map(|text| {
+            (
+                Ok::<_, io::Error>(Frame::data(Bytes::from(text))),
+                (receiver, guard),
+            )
+        })
+    });
+    tokio::spawn(pump_stream(
+        provider, decoded, call, events, incoming, outgoing, cancel,
+    ));
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "text/event-stream")
+        .header("cache-control", "no-store")
+        .body(BodyExt::boxed(StreamBody::new(body)))
+        .expect("static streaming response")
+}
+
+async fn pump_stream(
+    provider: Arc<dyn Provider>,
+    decoded: decode::Decoded,
+    call: Call,
+    events: mpsc::Sender<ModelEvent>,
+    mut incoming: mpsc::Receiver<ModelEvent>,
+    outgoing: mpsc::Sender<String>,
+    cancel: CancellationToken,
+) {
+    let mut encoding = render::Stream::new(
+        call.protocol.wire(),
+        call.id,
+        call.model,
+        call.created,
+        decoded.include_usage,
+    );
+    if outgoing.send(encoding.start()).await.is_err() {
+        return;
+    }
+    let future = provider.stream(decoded.request, events, cancel.clone());
+    tokio::pin!(future);
+    let mut open = true;
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            event = incoming.recv(), if open => match event {
+                Some(ModelEvent::TextDelta(delta)) => match encoding.text(&delta) {
+                    Ok(text) => if outgoing.send(text).await.is_err() { return; },
+                    Err(message) => { let _ = outgoing.send(encoding.error(message)).await; return; }
+                },
+                Some(_) => {},
+                None => open = false,
+            },
+            result = &mut future => {
+                let text = match result {
+                    Ok(reply) if bounded(&reply) => match encoding.finish(&reply) { Ok(text) => text, Err(message) => encoding.error(message) },
+                    Ok(_) => encoding.error("Provider output exceeds the size limit"),
+                    Err(cause) => encoding.error(provider_error(&cause).1),
+                };
+                let _ = outgoing.send(text).await;
+                return;
+            }
+        }
+    }
 }
 
 /// Re-exported for tests and alternate local hosts.
