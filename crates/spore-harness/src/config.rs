@@ -770,6 +770,16 @@ impl Config {
         crate::instructions::validate(&self.instruction_files)?;
         crate::resources::validate(&self.resources)?;
         crate::roles::validate_config(self)?;
+        self.validate_shell()?;
+        self.validate_routes()?;
+        self.validate_limits()?;
+        self.validate_checks()?;
+        self.validate_delegation()?;
+        self.validate_backend()?;
+        self.validate_tools()?;
+        self.validate_identity()
+    }
+    fn validate_shell(&self) -> Result<(), String> {
         if self.shell_environment.len() > MAX_SHELL_ENVIRONMENT_ENTRIES {
             return Err(format!(
                 "shell environment must have at most {MAX_SHELL_ENVIRONMENT_ENTRIES} entries"
@@ -806,6 +816,9 @@ impl Config {
                 Err(error) => return Err(format!("cannot inspect shell home: {error}")),
             }
         }
+        Ok(())
+    }
+    fn validate_routes(&self) -> Result<(), String> {
         if self.permission_mode.is_some() {
             // Construction validates glob patterns, rule counts, and caps.
             spore_policy::guard::Guard::new(self.guard_policy())?;
@@ -847,6 +860,9 @@ impl Config {
                 .with_reasoning(Some(effort))
                 .map_err(|error| error.to_string())?;
         }
+        Ok(())
+    }
+    fn validate_limits(&self) -> Result<(), String> {
         if self.deferred_tools.len() > 32
             || self
                 .deferred_tools
@@ -880,6 +896,9 @@ impl Config {
         if self.provider_retries > 2 {
             return Err("provider retries must be between 0 and 2".into());
         }
+        Ok(())
+    }
+    fn validate_checks(&self) -> Result<(), String> {
         if self.background_checks.len() > 8
             || (!self.background_checks.is_empty()
                 && !["checks", "jobs", "bash"]
@@ -945,6 +964,9 @@ impl Config {
                 return Err("invalid post-edit diagnostic mapping".into());
             }
         }
+        Ok(())
+    }
+    fn validate_delegation(&self) -> Result<(), String> {
         if self.max_agents == 0 || self.max_agents > crate::delegation::MAX_AGENTS {
             return Err("max_agents must be 1 through 8".into());
         }
@@ -964,6 +986,9 @@ impl Config {
                 return Err("duplicate project trust approval".into());
             }
         }
+        Ok(())
+    }
+    fn validate_backend(&self) -> Result<(), String> {
         if matches!(self.backend.as_str(), "docker" | "podman") {
             spore_policy::container::Runtime::new(
                 &self.backend,
@@ -997,6 +1022,22 @@ impl Config {
         if !(1..=spore_policy::bubblewrap::MAX_SCAN_LIMIT).contains(&self.sandbox_scan_limit) {
             return Err("sandbox scan limit must be between 1 and 1000000".into());
         }
+        Ok(())
+    }
+    fn validate_identity(&self) -> Result<(), String> {
+        if self
+            .model
+            .as_ref()
+            .is_some_and(|id| id.is_empty() || id.len() > 256)
+        {
+            return Err("invalid model identifier".into());
+        }
+        if self.modules.len() > 32 || self.read_only_roots.len() > 32 {
+            return Err("too many modules or read-only roots".into());
+        }
+        Ok(())
+    }
+    fn validate_tools(&self) -> Result<(), String> {
         let allowed = [
             "read",
             "inspect",
@@ -1048,16 +1089,6 @@ impl Config {
             && !self.tools.iter().any(|tool| tool == "bash")
         {
             return Err("managed jobs require enabled bash".into());
-        }
-        if self
-            .model
-            .as_ref()
-            .is_some_and(|id| id.is_empty() || id.len() > 256)
-        {
-            return Err("invalid model identifier".into());
-        }
-        if self.modules.len() > 32 || self.read_only_roots.len() > 32 {
-            return Err("too many modules or read-only roots".into());
         }
         Ok(())
     }
