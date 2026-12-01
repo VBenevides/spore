@@ -633,6 +633,10 @@ impl Config {
             ..spore_policy::guard::GuardPolicy::default()
         };
         self.permissions.apply_to(&mut policy);
+        if self.backend == "none" && !self.read_only_host {
+            policy.outside_read = spore_policy::guard::GuardAction::Allow;
+            policy.protected_read = spore_policy::guard::GuardAction::Allow;
+        }
         if self.read_only_host {
             let mut patterns = vec![
                 self.state_dir.to_string_lossy().into_owned(),
@@ -1090,10 +1094,10 @@ impl Config {
         for name in missing.iter().rev() {
             resolved.push(name);
         }
-        // A forced host-inspection session may keep its state directory inside
-        // the workspace. The forced guard denies all tool access to the state
-        // directory, so credentials are not exposed through the mount.
-        if !self.read_only_host
+        // Unsandboxed sessions accept host file access. Isolated sessions must
+        // not mount their credentials. Host inspection protects them in its guard.
+        if self.backend != "none"
+            && !self.read_only_host
             && std::iter::once(&self.workspace)
                 .chain(self.read_only_roots.iter())
                 .any(|root| resolved.starts_with(root))

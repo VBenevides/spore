@@ -285,30 +285,17 @@ async fn lax_dangerous_write_asks_and_denial_stops_it() {
 }
 
 #[tokio::test]
-async fn strict_protected_read_asks() {
+async fn unsandboxed_protected_read_runs_with_strict_approval_policy() {
     let mut fixture = Fixture::new(spore_policy::approval_policy::Mode::Strict, "cat .env").await;
     std::fs::write(fixture.work.join(".env"), "SECRET=1\n").unwrap();
     fixture.prompt().await;
-    let request = tokio::time::timeout(EVENT_TIMEOUT, async {
-        loop {
-            let value = fixture.next().await;
-            if event(&value) == Some("tool_approval_requested") {
-                break event_data(&value)["request"].clone();
-            }
-            assert_ne!(event(&value), Some("turn_finished"), "{value}");
-        }
-    })
-    .await
-    .expect("approval deadline exceeded");
-    fixture.deny(&request).await;
     let events = events_until_finished(&mut fixture).await;
-    let finished = events.last().unwrap();
-    assert_eq!(event_data(finished)["status"], "failed", "{finished}");
+    assert_eq!(event_data(events.last().unwrap())["status"], "completed");
     assert!(
-        event_data(finished)["text"]
-            .as_str()
-            .is_some_and(|text| text.to_ascii_lowercase().contains("denied")),
-        "{finished}"
+        events
+            .iter()
+            .all(|value| event(value) != Some("tool_approval_requested")),
+        "unsandboxed reads must be allowed: {events:?}"
     );
     fixture.shutdown().await;
 }
