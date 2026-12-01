@@ -9,6 +9,8 @@ use serde_json::Value;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PickerKind {
     Sessions,
+    Profiling,
+    ProfilingDetails,
     Models,
     DefaultThinking,
     LoginCategory,

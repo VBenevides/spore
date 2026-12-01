@@ -253,6 +253,7 @@ pub struct Application {
     pub config: Config,
     /// Pin the project file list for this application, independent of cache expiry.
     project_snapshot: String,
+    pub startup_steps: Vec<(&'static str, u64)>,
     /// Program used for backend workers; kept so a detached application can be
     /// opened with the same worker as this one.
     worker: PathBuf,
@@ -720,6 +721,13 @@ impl Application {
         worker: PathBuf,
         resume: Option<&str>,
     ) -> Result<Self, AppError> {
+        let mut started = std::time::Instant::now();
+        let mut startup_steps = Vec::new();
+        let mut mark = |name| {
+            let now = std::time::Instant::now();
+            startup_steps.push((name, now.duration_since(started).as_millis() as u64));
+            started = now;
+        };
         let worker_path = worker.clone();
         config.validate().map_err(AppError::Config)?;
         config.prepare_state()?;
@@ -747,6 +755,7 @@ impl Application {
             });
         }
         let _ = crate::attachments::prune_session_images(&config.sessions_dir());
+        mark("State and guard preparation");
         let defaults = config.effective_default_models();
         if config.default_models.is_none() {
             config.launch_default_models = Some(defaults.clone());
@@ -795,6 +804,7 @@ impl Application {
                 config.reasoning_effort = None;
             }
         }
+        mark("Model route selection");
         // The session is reserved before the backend starts so the execution
         // profile can name the scratch directory that the session owns.
         let mut auto_resumed = false;
@@ -820,6 +830,7 @@ impl Application {
             }
             None => names::create(&config.sessions_dir())?,
         };
+        mark("Session open");
         let backend: Box<dyn spore_policy::ExecutionBackend> =
             if matches!(config.backend.as_str(), "bubblewrap" | "docker" | "podman") {
                 let mut backend = spore_policy::bubblewrap::BubblewrapBackend::with_scan_limit(
@@ -841,6 +852,7 @@ impl Application {
         let backend: Arc<dyn spore_policy::ExecutionBackend> = Arc::from(backend);
         let profile = execution_profile(&config, Some(&id));
         let environment = backend.create(profile.clone()).await?;
+        mark("Execution environment");
         if session.records().is_empty() {
             session.append(
                 json!({"type":"session","workspace":config.workspace,"page_context_version":1}),
@@ -857,7 +869,9 @@ impl Application {
                 "session belongs to another workspace".into(),
             ));
         }
+        mark("Provider setup");
         let history = session.history()?;
+        mark("History load");
         let jobs = if config.tools.iter().any(|name| name == "jobs") {
             Some(crate::jobs::Manager::open(
                 config.state_dir.clone(),
@@ -978,14 +992,18 @@ impl Application {
         if approval_policy != spore_policy::approval_policy::Mode::Off {
             agent = agent.with_approvals(Arc::new(approvals.clone()));
         }
+        mark("Tools and modules");
         // Discovery failure degrades to no completion metadata; it never blocks
         // startup. Metadata is cached once and ordered for deterministic output.
         let mut skills = crate::resources::Resources::new(config.clone())
             .skills()
             .unwrap_or_default();
         skills.sort_by(|left, right| left.name.cmp(&right.name));
+        let project_snapshot = crate::prompt::project_snapshot(&config.workspace);
+        mark("Workspace context");
         Ok(Self {
-            project_snapshot: crate::prompt::project_snapshot(&config.workspace),
+            project_snapshot,
+            startup_steps,
             read_only_host: config.read_only_host(),
             read_only_reason: config.read_only_reason().map(str::to_owned),
             config,

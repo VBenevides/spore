@@ -248,6 +248,7 @@ async fn main() {
     }
 }
 async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let startup = std::time::Instant::now();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--execution-worker") {
         spore_policy::bubblewrap::worker_main().await?;
@@ -631,6 +632,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     {
         return Err("reconciliation fields require the reconcile command".into());
     }
+    let preparation = std::time::Instant::now();
     if let Err(error) = config.prepare_state() {
         if let Some(reason) =
             read_only_fallback_reason(&error.to_string(), read_only_reason.is_some())
@@ -642,6 +644,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             return Err(error.into());
         }
     }
+    let preparation_ms = preparation.elapsed().as_millis() as u64;
     if let Some(action) = goal_command {
         let goals = spore_harness::goals::Goals::new(config.state_dir.clone());
         let budget = spore_harness::goals::Budget {
@@ -831,7 +834,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     config.validate()?;
     let worker = std::env::current_exe()?;
-    let application =
+    let opening = std::time::Instant::now();
+    let mut fallback_ms = None;
+    let mut application =
         match Application::open(config.clone(), worker.clone(), resume.as_deref()).await {
             Ok(application) => application,
             Err(error) => {
@@ -841,12 +846,25 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     read_only_reason = Some(reason.to_string());
                     config.force_read_only_host(reason.to_string());
                     config.validate()?;
+                    fallback_ms = Some(opening.elapsed().as_millis() as u64);
                     Application::open(config, worker, None).await?
                 } else {
                     return Err(error.into());
                 }
             }
         };
+    let configuration_ms = (opening - startup).as_millis() as u64;
+    let mut steps = vec![
+        (
+            "Server configuration",
+            configuration_ms.saturating_sub(preparation_ms),
+        ),
+        ("Initial state preparation", preparation_ms),
+    ];
+    if let Some(ms) = fallback_ms {
+        steps.push(("Initial backend attempt and fallback", ms));
+    }
+    application.startup_steps.splice(..0, steps);
     if application.read_only_host() {
         eprintln!(
             "READ-ONLY HOST INSPECTION: {}; backend none; tools read+inspect; ACT unavailable",

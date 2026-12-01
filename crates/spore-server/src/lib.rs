@@ -1075,7 +1075,15 @@ where
         .config
         .state_dir
         .clone();
-    let mut snapshot = state.application().expect("application").snapshot();
+    let startup_snapshot = std::time::Instant::now();
+    let app = state.application().expect("application");
+    let mut snapshot = app.snapshot();
+    let mut steps = app.startup_steps.clone();
+    steps.push((
+        "Initial server snapshot",
+        startup_snapshot.elapsed().as_millis() as u64,
+    ));
+    snapshot["startup_steps"] = json!(steps);
     if let Ok(accounts) = state
         .application()
         .expect("application")

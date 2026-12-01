@@ -753,6 +753,21 @@ pub fn draw(frame: &mut Frame, interaction: &Interaction, editor: &Editor, state
         Mode::Picker(p) => {
             if p.kind == PickerKind::Models {
                 draw_model_picker(frame, rows[0], p, theme);
+            } else if p.kind == PickerKind::Profiling && rows[0].width >= 76 {
+                let columns =
+                    Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
+                        .split(rows[0]);
+                frame.render_widget(
+                    Paragraph::new(picker_rows(p, usize::from(columns[0].height), theme)),
+                    columns[0],
+                );
+                if let Some(details) = p
+                    .visible()
+                    .get(p.selected)
+                    .and_then(|index| p.items[*index].startup_details())
+                {
+                    frame.render_widget(Paragraph::new(details.join("\n")), columns[1]);
+                }
             } else {
                 frame.render_widget(
                     Paragraph::new(picker_rows(p, usize::from(rows[0].height), theme)),
@@ -760,8 +775,14 @@ pub fn draw(frame: &mut Frame, interaction: &Interaction, editor: &Editor, state
                 );
             }
             (
-                format!("Search: {}", sanitize(&p.filter)),
-                if p.kind == PickerKind::Accounts {
+                if p.kind == PickerKind::Profiling {
+                    "Last 20 startup attempts".into()
+                } else {
+                    format!("Search: {}", sanitize(&p.filter))
+                },
+                if p.kind == PickerKind::Profiling {
+                    "Up/Down select · Enter show all timings · Esc close"
+                } else if p.kind == PickerKind::Accounts {
                     "Enter switch · Alt+Up/Down reorder · X logout · Esc back"
                 } else if matches!(p.kind, PickerKind::Tree | PickerKind::Rewind) {
                     "Up/Down · Enter switch/resume · Esc close"

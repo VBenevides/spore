@@ -76,6 +76,7 @@ const BUSY_COMMANDS: &[CommandKind] = &[
     CommandKind::Tree,
     CommandKind::SendQueue,
     CommandKind::SendSteer,
+    CommandKind::Profiling,
 ];
 
 fn command_allowed_while_busy(kind: CommandKind) -> bool {
@@ -99,6 +100,7 @@ pub enum CommandKind {
     Clear,
     Fs,
     Help,
+    Profiling,
     Hotkeys,
     Mode,
     ApprovalPolicy,
@@ -121,7 +123,7 @@ pub enum CommandKind {
 
 impl CommandKind {
     /// Every dispatch path must have at most one advertised command.
-    pub const ALL: [Self; 32] = [
+    pub const ALL: [Self; 33] = [
         Self::New,
         Self::Resume,
         Self::Model,
@@ -136,6 +138,7 @@ impl CommandKind {
         Self::Clear,
         Self::Fs,
         Self::Help,
+        Self::Profiling,
         Self::Hotkeys,
         Self::Mode,
         Self::ApprovalPolicy,
@@ -169,7 +172,7 @@ pub struct CommandSpec {
     pub aliases: &'static [&'static str],
 }
 
-pub const COMMAND_SPECS: [CommandSpec; 32] = [
+pub const COMMAND_SPECS: [CommandSpec; 33] = [
     CommandSpec {
         kind: CommandKind::New,
         name: "/new",
@@ -271,6 +274,14 @@ pub const COMMAND_SPECS: [CommandSpec; 32] = [
         name: "/fs",
         usage: "/fs [PATH]",
         description: "Insert a quoted path into the composer, or append it to a prompt",
+        context: CommandContext::Chat,
+        aliases: &[],
+    },
+    CommandSpec {
+        kind: CommandKind::Profiling,
+        name: "/profiling",
+        usage: "/profiling",
+        description: "Show the last 20 startup attempts and their timings",
         context: CommandContext::Chat,
         aliases: &[],
     },
@@ -1309,6 +1320,7 @@ enum SettingsRetry {
 #[derive(Default)]
 pub struct Interaction {
     pub mode: Mode,
+    pub latest_startup: Option<crate::profiling::Profile>,
     pub settings: Option<crate::settings::Window>,
     /// Jobs or agents list, drawn as a centered overlay.
     pub ops_panel: Option<OpsPanel>,
@@ -1661,6 +1673,15 @@ pub struct Choice {
     pub model: Option<ModelMeta>,
     action: ChoiceAction,
 }
+
+impl Choice {
+    pub fn startup_details(&self) -> Option<Vec<String>> {
+        match &self.action {
+            ChoiceAction::StartupProfile(profile) => Some(profile.details()),
+            _ => None,
+        }
+    }
+}
 #[derive(Clone)]
 enum ChoiceAction {
     Send(Command, Pending),
@@ -1668,6 +1689,7 @@ enum ChoiceAction {
     AddModelInput(String),
     LoginCategory(LoginCategory),
     DefaultModel(String, Value),
+    StartupProfile(crate::profiling::Profile),
     Close,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3031,6 +3053,23 @@ impl Interaction {
                 });
                 None
             }
+            ChoiceAction::StartupProfile(profile) => {
+                picker.title = "Startup timings".into();
+                picker.kind = PickerKind::ProfilingDetails;
+                picker.items = profile
+                    .details()
+                    .into_iter()
+                    .map(|label| Choice {
+                        label,
+                        model: None,
+                        action: ChoiceAction::Close,
+                    })
+                    .collect();
+                picker.selected = 0;
+                picker.filter.clear();
+                self.mode = Mode::Picker(picker);
+                None
+            }
             ChoiceAction::Close => {
                 self.mode = Mode::Chat;
                 None
@@ -3168,6 +3207,7 @@ impl Interaction {
                     }
                 }
                 CommandKind::Help
+                | CommandKind::Profiling
                 | CommandKind::Hotkeys
                 | CommandKind::Session
                 | CommandKind::Attach => {
@@ -3706,6 +3746,39 @@ impl Interaction {
                     "Attachment pending: {path} ({} of {MAX_ATTACHMENTS}).",
                     self.attachments.len()
                 ));
+                return Ok(None);
+            }
+            CommandKind::Profiling => {
+                if words.len() != 1 {
+                    return Err(format!("Usage: {}", spec.usage));
+                }
+                let mut profiles = crate::persistence::StateSearch::from_environment()
+                    .resolve()
+                    .map(|directory| crate::profiling::load(&directory))
+                    .unwrap_or_default();
+                if let Some(latest) = &self.latest_startup {
+                    profiles.retain(|profile| profile != latest);
+                    profiles.insert(0, latest.clone());
+                }
+                self.mode = Mode::Picker(Picker {
+                    title: "Startup profiling".into(),
+                    items: profiles
+                        .into_iter()
+                        .take(20)
+                        .map(|profile| Choice {
+                            label: profile.label(),
+                            model: None,
+                            action: ChoiceAction::StartupProfile(profile),
+                        })
+                        .collect(),
+                    selected: 0,
+                    kind: PickerKind::Profiling,
+                    filter: String::new(),
+                    searching: false,
+                    rail: Rail::default(),
+                    focus: RailFocus::Models,
+                    usage: None,
+                });
                 return Ok(None);
             }
             CommandKind::Help => {

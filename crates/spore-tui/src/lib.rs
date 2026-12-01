@@ -18,6 +18,7 @@ pub mod links;
 pub mod navigation;
 pub mod pages;
 pub mod persistence;
+pub mod profiling;
 pub mod proxy_panel;
 pub mod question;
 

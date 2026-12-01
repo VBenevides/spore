@@ -14,7 +14,8 @@ use spore_tui::{
     components::picker_mouse_index,
     connection::{Connection, ServerMessage},
     persistable_composer,
-    persistence::Persistence,
+    persistence::{Persistence, StateSearch},
+    profiling::{self, Outcome, Startup},
     sanitize,
 };
 use std::{
@@ -60,6 +61,7 @@ async fn main() {
     }
 }
 async fn run() -> io::Result<()> {
+    let started = std::time::Instant::now();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if version_requested(&args) {
         println!("spore {}", env!("CARGO_PKG_VERSION"));
@@ -115,6 +117,8 @@ async fn run() -> io::Result<()> {
         ));
     }
     forwarded = apply_auto_resume(forwarded, plain);
+    let mut startup =
+        (!plain).then(|| Startup::new(started, StateSearch::from_environment().resolve()));
     let (mut connection, mut events) = match (ssh, remote_server) {
         (Some(host), Some(program)) if !local_server_explicit => {
             Connection::spawn_ssh(&host, &program, &forwarded)?
@@ -135,7 +139,15 @@ async fn run() -> io::Result<()> {
     let outcome = if plain {
         batch(&mut connection, &mut events).await
     } else {
-        interactive(&mut connection, &mut events, &workspace).await
+        let startup = startup.as_mut().expect("interactive startup profile");
+        startup.launched();
+        let outcome = interactive(&mut connection, &mut events, &workspace, startup).await;
+        startup.save_outcome(if outcome.is_ok() {
+            Outcome::Cancelled
+        } else {
+            Outcome::Failed
+        });
+        outcome
     };
     let shutdown = connection.close().await;
     match (outcome, shutdown) {
@@ -522,6 +534,7 @@ async fn interactive(
     connection: &mut Connection,
     messages: &mut mpsc::Receiver<ServerMessage>,
     workspace: &std::path::Path,
+    startup: &mut Startup,
 ) -> io::Result<()> {
     let _restore = Restore;
     let mut persistence = Persistence::load();
@@ -569,6 +582,7 @@ async fn interactive(
     // After `Terminal::draw` the terminal's current buffer is the back buffer,
     // so copying from it on mouse-up would yield empty or stale text.
     let mut selection_buffer: Option<ratatui::buffer::Buffer> = None;
+    startup.requested();
     connection
         .send(Command::Initialize { version: VERSION })
         .await?;
@@ -611,6 +625,10 @@ async fn interactive(
             submit_queued(&queued, &mut state, &mut interaction, connection).await?;
         }
         let now = std::time::Instant::now();
+        if startup.warn(now) {
+            state.note("Session is taking too long to initialize");
+            redraw.changed();
+        }
         let pending_window_revealed = interaction.reveal_pending_window(now);
         if state.expire_notices(now) || pending_window_revealed {
             redraw.changed();
@@ -709,6 +727,7 @@ async fn interactive(
             state.notice_deadline(),
             interaction.pending_window_deadline(),
             interaction.job_refresh_deadline(),
+            startup.deadline(),
         ]
         .into_iter()
         .flatten()
@@ -727,6 +746,12 @@ async fn interactive(
                     interaction.receive(&value,&mut state);
                     let observed = interaction.ops_panel.is_some().then(|| value.clone());
                     let finished=state.handle(value).map_err(io::Error::other)?.is_some();
+                    if state.ready && let Some(profile) = startup.finish(Outcome::Ready, &state.snapshot) {
+                        interaction.latest_startup = Some(profile.clone());
+                        if let Some(directory) = startup.directory().map(ToOwned::to_owned) {
+                            tokio::task::spawn_blocking(move || { let _ = profiling::save(&directory, &profile); });
+                        }
+                    }
                     if state.reinitialize && !state.ready {
                         // The replacement server is listening on the same pipes;
                         // initializing again rebuilds the transcript from it.
