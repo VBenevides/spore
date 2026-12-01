@@ -72,69 +72,91 @@ pub fn read_only_command(command: &str) -> bool {
         return false;
     }
     let bytes = command.as_bytes();
-    let mut words = Vec::new();
-    let mut word = Vec::new();
-    let mut quote = None;
-    let mut in_word = false;
+    let mut scan = Scan::default();
     let mut index = 0;
     while index < bytes.len() {
         let ch = bytes[index];
-        if let Some(active) = quote {
-            if ch == active {
-                quote = None;
-            } else {
-                // Single quotes are literal. Double quotes can execute expansions.
-                if active == b'"' && matches!(ch, b'$' | b'`' | b'\\') {
-                    return false;
-                }
-                word.push(ch);
-            }
-            index += 1;
-            continue;
+        let step = match scan.quote {
+            Some(active) => scan.in_quote(ch, active),
+            None => scan.outside_quote(ch, bytes.get(index + 1).copied()),
+        };
+        match step {
+            Some(skip) => index += 1 + skip,
+            None => return false,
         }
+    }
+    flush(&mut scan.words, &mut scan.word, &mut scan.in_word);
+    scan.quote.is_none() && read_only_words(&scan.words)
+}
+
+/// Scanner state for `read_only_command`.
+#[derive(Default)]
+struct Scan {
+    words: Vec<String>,
+    word: Vec<u8>,
+    quote: Option<u8>,
+    in_word: bool,
+}
+
+impl Scan {
+    /// Read one byte inside quotes. `None` rejects the command; `Some(n)`
+    /// consumes `n` extra bytes.
+    fn in_quote(&mut self, ch: u8, active: u8) -> Option<usize> {
+        if ch == active {
+            self.quote = None;
+            return Some(0);
+        }
+        // Single quotes are literal. Double quotes can execute expansions.
+        if active == b'"' && matches!(ch, b'$' | b'`' | b'\\') {
+            return None;
+        }
+        self.word.push(ch);
+        Some(0)
+    }
+
+    fn outside_quote(&mut self, ch: u8, next: Option<u8>) -> Option<usize> {
         match ch {
             b'\'' | b'"' => {
-                quote = Some(ch);
-                in_word = true;
+                self.quote = Some(ch);
+                self.in_word = true;
             }
-            b' ' | b'\t' => flush(&mut words, &mut word, &mut in_word),
-            b';' | b'|' | b'&' | b'\n' => {
-                flush(&mut words, &mut word, &mut in_word);
-                if !read_only_words(&words) {
-                    return false;
-                }
-                words.clear();
-                if ch == b'&' {
-                    if index + 1 >= bytes.len() || bytes[index + 1] != b'&' {
-                        return false; // Background execution is not in this subset.
-                    }
-                    index += 1;
-                } else if ch == b'|' && index + 1 < bytes.len() && bytes[index + 1] == b'|' {
-                    index += 1;
-                }
-            }
+            b' ' | b'\t' => flush(&mut self.words, &mut self.word, &mut self.in_word),
+            b';' | b'|' | b'&' | b'\n' => return self.separator(ch, next),
             b'$' | b'`' | b'\\' | b'<' | b'>' | b'(' | b')' | b'{' | b'}' | b'#' | b'!' | b'\r' => {
-                return false;
+                return None;
             }
             _ => {
                 if ch < 32 || ch == 127 {
-                    return false;
+                    return None;
                 }
                 // An unqualified glob can expand to an executable-hook option
                 // such as --pre. Path-prefixed globs cannot produce option words.
                 if matches!(ch, b'*' | b'?' | b'[')
-                    && (!word.contains(&b'/') || word.starts_with(b"-"))
+                    && (!self.word.contains(&b'/') || self.word.starts_with(b"-"))
                 {
-                    return false;
+                    return None;
                 }
-                word.push(ch);
-                in_word = true;
+                self.word.push(ch);
+                self.in_word = true;
             }
         }
-        index += 1;
+        Some(0)
     }
-    flush(&mut words, &mut word, &mut in_word);
-    quote.is_none() && read_only_words(&words)
+
+    /// End a command at `;`, `|`, `&`, or a newline.
+    fn separator(&mut self, ch: u8, next: Option<u8>) -> Option<usize> {
+        flush(&mut self.words, &mut self.word, &mut self.in_word);
+        if !read_only_words(&self.words) {
+            return None;
+        }
+        self.words.clear();
+        match (ch, next) {
+            // Background execution is not in this subset.
+            (b'&', Some(b'&')) | (b'|', Some(b'|')) => Some(1),
+            (b'&', _) => None,
+            _ => Some(0),
+        }
+    }
 }
 
 /// Reviewed local read tools with path-scoped behavior.

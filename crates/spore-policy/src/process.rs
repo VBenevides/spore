@@ -200,6 +200,42 @@ fn push_tail(tail: &mut Vec<u8>, bytes: &[u8], budget: usize) {
     tail.extend_from_slice(bytes);
 }
 
+/// Index after the escape sequence that starts at `start`. `None` means the
+/// input ends inside the introducer. Scanning is capped by `MAX_ESCAPE_BYTES`.
+fn skip_escape(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut index = start + 1;
+    let kind = bytes.get(index).copied()?;
+    match kind {
+        b'[' => {
+            index += 1;
+            while index < bytes.len() && index - start < MAX_ESCAPE_BYTES {
+                let byte = bytes[index];
+                index += 1;
+                if (0x40..=0x7e).contains(&byte) {
+                    break;
+                }
+            }
+        }
+        b']' | b'P' | b'^' | b'_' => {
+            index += 1;
+            while index < bytes.len() && index - start < MAX_ESCAPE_BYTES {
+                if bytes[index] == 0x07 {
+                    index += 1;
+                    break;
+                }
+                if bytes[index] == 0x1b && bytes.get(index + 1) == Some(&b'\\') {
+                    index += 2;
+                    break;
+                }
+                index += 1;
+            }
+        }
+        b'(' | b')' | b'*' | b'+' | b'#' => index = (index + 2).min(bytes.len()),
+        _ => index += 1,
+    }
+    Some(index)
+}
+
 /// Remove terminal coloring and carriage-return redraws from model-visible
 /// shell output. Escape parsing is capped so hostile output cannot make the
 /// scanner spin or scan unboundedly looking for a terminator.
@@ -209,43 +245,10 @@ fn clean_shell_output(bytes: &[u8]) -> String {
     let mut index = 0usize;
     while index < bytes.len() {
         match bytes[index] {
-            0x1b => {
-                let start = index;
-                index += 1;
-                let Some(kind) = bytes.get(index).copied() else {
-                    break;
-                };
-                match kind {
-                    b'[' => {
-                        index += 1;
-                        while index < bytes.len() && index - start < MAX_ESCAPE_BYTES {
-                            let byte = bytes[index];
-                            index += 1;
-                            if (0x40..=0x7e).contains(&byte) {
-                                break;
-                            }
-                        }
-                    }
-                    b']' | b'P' | b'^' | b'_' => {
-                        index += 1;
-                        while index < bytes.len() && index - start < MAX_ESCAPE_BYTES {
-                            if bytes[index] == 0x07 {
-                                index += 1;
-                                break;
-                            }
-                            if bytes[index] == 0x1b && bytes.get(index + 1) == Some(&b'\\') {
-                                index += 2;
-                                break;
-                            }
-                            index += 1;
-                        }
-                    }
-                    b'(' | b')' | b'*' | b'+' | b'#' => {
-                        index = (index + 2).min(bytes.len());
-                    }
-                    _ => index += 1,
-                }
-            }
+            0x1b => match skip_escape(bytes, index) {
+                Some(next) => index = next,
+                None => break,
+            },
             b'\r' => {
                 index += 1;
                 if bytes.get(index) == Some(&b'\n') {
