@@ -728,6 +728,17 @@ fn sandbox_mounts(
         ])
         .arg(&profile.workspace)
         .arg("/workspace");
+    // Shell commands name the workspace by its host path. Bind it there too.
+    if profile.workspace.is_absolute()
+        && !["/workspace", "/output", "/references", "/home/agent"]
+            .iter()
+            .any(|reserved| profile.workspace.starts_with(reserved))
+    {
+        command
+            .arg("--bind")
+            .arg(&profile.workspace)
+            .arg(&profile.workspace);
+    }
     if let Some(home) = home {
         command.arg("--ro-bind").arg(home).arg("/home/agent");
     }
