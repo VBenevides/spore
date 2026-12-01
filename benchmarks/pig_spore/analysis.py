@@ -1045,7 +1045,11 @@ def _trace_metrics(
     cache_read = _number(usage.get("cacheRead"))
     cache_write = _number(usage.get("cacheWrite"))
     prompt_total = None
-    if input_uncached is not None and cache_read is not None and cache_write is not None:
+    if (
+        input_uncached is not None
+        and cache_read is not None
+        and cache_write is not None
+    ):
         prompt_total = input_uncached + cache_read + cache_write
     usable = trace.get("assistant_messages", 0) > 0 and any(
         value is not None for value in usage.values()

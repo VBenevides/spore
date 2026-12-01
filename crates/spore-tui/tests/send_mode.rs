@@ -33,7 +33,11 @@ fn enter_queues_the_message_while_a_turn_runs() {
         .expect("queueing must be accepted");
     assert!(action.is_none(), "queue mode must not send a command");
     assert_eq!(
-        state.queued.iter().map(String::as_str).collect::<Vec<_>>(),
+        state
+            .queued
+            .iter()
+            .map(|queued| queued.text.as_str())
+            .collect::<Vec<_>>(),
         ["run the tests"]
     );
     assert!(
@@ -91,14 +95,18 @@ fn queue_mode_holds_the_message_until_the_turn_finishes() {
     let action = interaction.submit("run the tests", &mut state).unwrap();
     assert!(action.is_none(), "queue mode must not send a command");
     assert_eq!(
-        state.queued.iter().map(String::as_str).collect::<Vec<_>>(),
+        state
+            .queued
+            .iter()
+            .map(|queued| queued.text.as_str())
+            .collect::<Vec<_>>(),
         ["run the tests"]
     );
 
     // The queued text is sent as a new prompt once the turn finishes.
     state.busy = false;
     let action = interaction
-        .submit(&state.queued.pop_front().unwrap(), &mut state)
+        .submit(&state.queued.pop_front().unwrap().text, &mut state)
         .unwrap()
         .expect("an idle submission must send a prompt");
     assert!(matches!(action.command, Command::Prompt { .. }));
@@ -121,7 +129,9 @@ fn queue_mode_sends_immediately_when_idle() {
 fn steer_mode_is_opt_in_and_still_sends_while_busy() {
     let mut state = busy_state();
     let mut interaction = Interaction::default();
-    interaction.submit("/send-steer always", &mut state).unwrap();
+    interaction
+        .submit("/send-steer always", &mut state)
+        .unwrap();
     assert_eq!(interaction.send_mode(), SendMode::Steer);
     let action = interaction
         .submit("steer now", &mut state)
@@ -130,7 +140,9 @@ fn steer_mode_is_opt_in_and_still_sends_while_busy() {
     assert!(matches!(action.command, Command::Steer(_)));
     assert!(state.queued.is_empty());
 
-    interaction.submit("/send-queue always", &mut state).unwrap();
+    interaction
+        .submit("/send-queue always", &mut state)
+        .unwrap();
     assert_eq!(interaction.send_mode(), SendMode::Queue);
     assert!(
         interaction
@@ -145,7 +157,9 @@ fn steer_mode_is_opt_in_and_still_sends_while_busy() {
 fn steering_mode_falls_back_to_a_prompt_when_idle() {
     let mut state = idle_state();
     let mut interaction = Interaction::default();
-    interaction.submit("/send-steer always", &mut state).unwrap();
+    interaction
+        .submit("/send-steer always", &mut state)
+        .unwrap();
     let action = interaction
         .submit("plain prompt", &mut state)
         .unwrap()

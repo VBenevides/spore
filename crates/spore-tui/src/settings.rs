@@ -10,7 +10,7 @@ use ratatui::{
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
 use serde_json::Value;
-use spore_protocol::settings::{GROUPS, Setting, Snapshot, Update};
+use spore_protocol::settings::{GROUPS, MINIMAL_TOOL_CHOICES, Setting, Snapshot, Update};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -21,18 +21,17 @@ mod store;
 use editors::draw_editor;
 
 /// Short display labels for the protocol tabs, in protocol order.
-pub const TAB_LABELS: [&str; 8] = [
+pub const TAB_LABELS: [&str; 7] = [
     "General",
     "Model",
     "Auth",
-    "Tools",
-    "Execution",
+    "Tools & execution",
     "Interface",
     "Compaction",
     "API Proxy",
 ];
 /// Index of the Interface tab, which owns the live context preview.
-pub const TAB_INTERFACE: usize = 5;
+pub const TAB_INTERFACE: usize = 4;
 /// Index of the Authentication tab, which owns provider and usage sections.
 pub const TAB_AUTH: usize = 2;
 /// Index of the Model & provider tab, which owns the model shortcuts.
@@ -135,11 +134,44 @@ fn kind_of(entry: &Setting) -> &str {
     }
 }
 fn choices_of(entry: &Setting) -> Vec<Value> {
-    if entry.choices.is_empty() && entry.key.starts_with("interface.") {
+    if entry.key == "compact_after_tokens" {
+        let mut values: Vec<Value> = [0, 64_000, 128_000, 256_000, 512_000]
+            .into_iter()
+            .map(Value::from)
+            .collect();
+        values.push(Value::String("Custom".into()));
+        values
+    } else if entry.choices.is_empty() && entry.key.starts_with("interface.") {
         spore_protocol::settings::choices(&entry.key)
     } else {
         entry.choices.clone()
     }
+}
+
+fn setting_value_label(key: &str, value: &Value) -> String {
+    if key == "compact_after_tokens"
+        && let Some(tokens) = value.as_u64()
+    {
+        return if tokens == 0 {
+            "Disabled (0)".into()
+        } else if tokens % 1_000 == 0 {
+            format!("{}k", tokens / 1_000)
+        } else {
+            tokens.to_string()
+        };
+    }
+    display_value(value)
+}
+
+fn parse_compaction_tokens(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let (digits, multiplier) = text
+        .strip_suffix(['k', 'K'])
+        .map_or((text, 1), |digits| (digits, 1_000));
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u64>().ok()?.checked_mul(multiplier)
 }
 
 /// Auth providers list Subscription routes first, then API-key routes.
@@ -212,7 +244,8 @@ fn section(key: &str) -> &'static str {
         | "sandbox_network"
         | "sandbox_read_only_home"
         | "read_only_roots" => "Bubblewrap",
-        "quota" => "Execution",
+        "quota" => "Tool execution limits",
+        k if k.starts_with("quota.") => "Tool execution limits",
         _ => "Other",
     }
 }
@@ -230,37 +263,7 @@ fn tab_of(entry: &Setting) -> usize {
         .unwrap_or(3)
 }
 fn display_value(value: &Value) -> String {
-    match value {
-        Value::Null => "none".into(),
-        Value::String(text) => text.clone(),
-        Value::Object(route)
-            if route.get("provider").is_some_and(Value::is_string)
-                && route.get("model").is_some_and(Value::is_string) =>
-        {
-            format!(
-                "{}/{} - {}",
-                route["provider"].as_str().unwrap_or_default(),
-                route["model"].as_str().unwrap_or_default(),
-                route
-                    .get("thinking")
-                    .and_then(Value::as_str)
-                    .unwrap_or("default")
-            )
-        }
-        Value::Array(items) => {
-            if items.is_empty() {
-                "none".into()
-            } else {
-                items
-                    .iter()
-                    .map(display_value)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            }
-        }
-        Value::Bool(_) | Value::Number(_) => value.to_string(),
-        _ => value.to_string(),
-    }
+    spore_protocol::settings::display_value(value)
 }
 
 /// Tools preset exposed as a derived label. Only the exact sets below are
@@ -271,16 +274,12 @@ pub enum ToolProfile {
     Minimal,
     Custom,
 }
-pub const DEFAULT_TOOLS: [&str; 8] = [
-    "read",
-    "write",
-    "edit",
-    "bash",
-    "jobs",
-    "discover_tools",
-    "web_search",
-    "ask_user_question",
-];
+/// The tools that a fresh installation enables, shared with the harness
+/// default and the server `--tools-profile default` value.
+pub use spore_protocol::settings::DEFAULT_TOOLS;
+/// Headings of the two tool-list sections.
+const MINIMAL_TOOL_HEADING: &str = "Minimal";
+const OPTIONAL_TOOL_HEADING: &str = "Optional";
 pub const MINIMAL_TOOLS: [&str; 5] = ["read", "write", "edit", "bash", "jobs"];
 
 fn same_tool_set(given: &[&str], expected: &[&str]) -> bool {
@@ -416,7 +415,10 @@ impl ChoiceMenu {
             .iter()
             .enumerate()
             .filter(|(_, choice)| {
-                needle.is_empty() || display_value(choice).to_lowercase().contains(&needle)
+                needle.is_empty()
+                    || setting_value_label(&self.key, choice)
+                        .to_lowercase()
+                        .contains(&needle)
             })
             .map(|(index, _)| index)
             .collect()
@@ -505,17 +507,83 @@ impl CheckMenu {
         self.checked[index] = value;
         changed
     }
+    /// The tools menu splits its rows into a `Minimal` and an `Optional`
+    /// section. A heading is returned for the first row of each section only.
+    pub fn section_start(&self, index: usize) -> Option<&'static str> {
+        if self.key != "tools" {
+            return None;
+        }
+        let name = self.choices.get(index)?.as_str()?;
+        let first_optional = self.choices.iter().position(|choice| {
+            choice
+                .as_str()
+                .is_some_and(|name| !MINIMAL_TOOL_CHOICES.contains(&name))
+        });
+        if MINIMAL_TOOL_CHOICES.contains(&name) {
+            (index == 0).then_some(MINIMAL_TOOL_HEADING)
+        } else {
+            (Some(index) == first_optional).then_some(OPTIONAL_TOOL_HEADING)
+        }
+    }
+    /// Optional rows stay disabled until `discover_tools` is checked, so the
+    /// menu never offers a schema that cannot be advertised.
+    pub fn row_enabled(&self, index: usize) -> bool {
+        if self.key != "tools" {
+            return true;
+        }
+        let Some(name) = self.choices.get(index).and_then(Value::as_str) else {
+            return true;
+        };
+        MINIMAL_TOOL_CHOICES.contains(&name)
+            || name == "discover_tools"
+            || self.checked_name("discover_tools")
+    }
     /// Toggle one row, applying tool dependencies immediately so removing
     /// `bash` clears `jobs` and `checks` instead of re-adding them on apply.
+    /// A toggle on a disabled optional row enables discovery and that row
+    /// together, so the press never dead-ends.
     pub fn toggle(&mut self, index: usize) {
         let Some(name) = self.choices.get(index).and_then(Value::as_str) else {
             return;
         };
         let name = name.to_owned();
+        if self.key == "tools" && !self.row_enabled(index) {
+            self.set_name("discover_tools", true);
+            self.checked[index] = true;
+            self.note = format!("Added discover_tools and {name}.");
+            self.apply_tool_dependency(&name, true);
+            return;
+        }
         let next = !self.checked[index];
         self.checked[index] = next;
         if self.key == "tools" {
+            if name == "discover_tools" && !next {
+                self.clear_optional_tools();
+            }
             self.apply_tool_dependency(&name, next);
+        }
+    }
+    /// Turn off every optional row. Without discovery their schemas cannot be
+    /// advertised, so the menu keeps the block real instead of saving them.
+    fn clear_optional_tools(&mut self) {
+        let mut cleared = Vec::new();
+        for index in 0..self.choices.len() {
+            let Some(name) = self.choices[index].as_str() else {
+                continue;
+            };
+            if MINIMAL_TOOL_CHOICES.contains(&name) || name == "discover_tools" {
+                continue;
+            }
+            if self.checked[index] {
+                self.checked[index] = false;
+                cleared.push(name.to_owned());
+            }
+        }
+        if !cleared.is_empty() {
+            self.note = format!(
+                "Cleared {} because discover_tools is off.",
+                cleared.join(", ")
+            );
         }
     }
     /// Turn `bash` off together with the tools that need it, or turn those tools
@@ -556,6 +624,9 @@ impl CheckMenu {
     /// the resulting update still passes protocol validation.
     fn apply_values(&mut self) -> Vec<Value> {
         if self.key == "tools" {
+            if !self.checked_name("discover_tools") {
+                self.clear_optional_tools();
+            }
             let mut changed = Vec::new();
             if !self.checked_name("bash") {
                 for dependent in ["jobs", "checks"] {
@@ -790,6 +861,9 @@ impl Window {
             .unwrap_or(256)
     }
     fn field_visible(&self, entry: &Setting) -> bool {
+        if entry.key == "quota" {
+            return false;
+        }
         let has_slots = self.snapshot.as_ref().is_some_and(|snapshot| {
             snapshot.entries.iter().any(|entry| {
                 spore_protocol::settings::DEFAULT_MODEL_KEYS.contains(&entry.key.as_str())
@@ -1013,7 +1087,10 @@ impl Window {
         if choices.is_empty() {
             return;
         }
-        let current = choices.iter().position(|choice| choice == value);
+        let current = choices
+            .iter()
+            .position(|choice| choice == value)
+            .or_else(|| (entry.key == "compact_after_tokens").then_some(choices.len() - 1));
         self.menu = Some(ChoiceMenu {
             key: entry.key.clone(),
             title: format!("Select {}", label(&entry.key)),
@@ -1477,6 +1554,22 @@ impl Window {
                 KeyCode::End => menu.selected = menu.visible().len().saturating_sub(1),
                 KeyCode::Enter => {
                     if let Some(choice) = menu.selected_choice().cloned() {
+                        if menu.key == "compact_after_tokens" && choice.as_str() == Some("Custom") {
+                            let value = self
+                                .snapshot
+                                .as_ref()
+                                .and_then(|snapshot| {
+                                    snapshot.entries.iter().find(|entry| entry.key == menu.key)
+                                })
+                                .map(|entry| self.effective_value(entry))
+                                .unwrap_or(Value::from(0));
+                            let mut editor = Editor::default();
+                            for c in display_value(&value).chars() {
+                                editor.insert(c);
+                            }
+                            self.editing = Some((menu.key, editor));
+                            return Effect::None;
+                        }
                         self.drafts.insert(menu.key.clone(), choice);
                         return self.apply();
                     }
@@ -1549,13 +1642,21 @@ impl Window {
                                 .map(|s| Value::String(s.into()))
                                 .collect(),
                         ),
-                        "number" => match editor.text().trim().parse::<u64>() {
+                        "number" if name == "compact_after_tokens" => {
+                            parse_compaction_tokens(&editor.text())
+                                .map(Value::from)
+                                .unwrap_or_else(|| Value::String(editor.text()))
+                        }
+                        "quota-number" if editor.text().trim().is_empty() => Value::Null,
+                        "number" | "quota-number" => match editor.text().trim().parse::<u64>() {
                             Ok(number) => Value::from(number),
                             Err(_) => Value::String(editor.text()),
                         },
                         _ => Value::String(editor.text()),
                     };
-                    let changes = BTreeMap::from([(name.clone(), value.clone())]);
+                    let name = name.clone();
+                    let mut changes = BTreeMap::from([(name.clone(), value.clone())]);
+                    self.merge_quota_changes(&mut changes);
                     if (Update {
                         revision: 0,
                         changes,
@@ -1563,7 +1664,7 @@ impl Window {
                     .validate()
                     .is_ok()
                     {
-                        self.drafts.insert(name.clone(), value);
+                        self.drafts.insert(name, value);
                         self.editing = None;
                         self.path_suggestions.clear();
                         self.path_suggestion = 0;
@@ -1574,8 +1675,13 @@ impl Window {
                     }
                 }
                 _ => {
-                    if editor_key(editor, key, edit_kind == "number", edit_limit)
-                        && name == "read_only_roots"
+                    if editor_key(
+                        editor,
+                        key,
+                        matches!(edit_kind.as_str(), "number" | "quota-number")
+                            && name != "compact_after_tokens",
+                        edit_limit,
+                    ) && name == "read_only_roots"
                     {
                         refresh_paths = true;
                     }
@@ -2166,8 +2272,10 @@ fn draw_fields(frame: &mut Frame, window: &Window, theme: Theme, area: Rect, ent
         let value = window.effective_value(entry);
         let mut right = if entry.key == "tools" {
             tools_summary(&value)
+        } else if entry.key.starts_with("quota.") && value.is_null() {
+            "none".into()
         } else {
-            display_value(&value)
+            setting_value_label(&entry.key, &value)
         };
         if window.changed(entry) {
             right.push_str(" [unsaved]");
@@ -2278,6 +2386,7 @@ fn choice_row(
     position: usize,
     selected: usize,
     checked: bool,
+    enabled: bool,
     width: u16,
     theme: Theme,
 ) -> Line<'static> {
@@ -2290,8 +2399,10 @@ fn choice_row(
     let rendered = format!("{marker} {check} {text}");
     let style = if position == selected {
         theme.selected()
-    } else {
+    } else if enabled {
         theme.style(Token::Text)
+    } else {
+        theme.style(Token::Muted)
     };
     Line::styled(truncate(&rendered, usize::from(width)), style)
 }
@@ -2306,9 +2417,14 @@ fn draw_check_menu(
     let visible = menu.visible();
     let selected = menu.selected.min(visible.len().saturating_sub(1));
     let profile = (menu.key == "tools").then(|| menu.profile().unwrap_or(ToolProfile::Custom));
-    // Filter, optional profile header, optional note, and hint are fixed rows
-    // inside the border. Grow the panel so presets never clip a choice row.
-    let extras = usize::from(profile.is_some()) + usize::from(!menu.note.is_empty());
+    let headings = visible
+        .iter()
+        .filter(|index| menu.section_start(**index).is_some())
+        .count();
+    // Filter, optional profile header, section headings, optional note, and hint
+    // are fixed rows inside the border. Grow the panel so presets never clip a
+    // choice row.
+    let extras = usize::from(profile.is_some()) + usize::from(!menu.note.is_empty()) + headings;
     let height = (visible.len() as u16)
         .saturating_add(7)
         .saturating_add(extras as u16)
@@ -2346,7 +2462,7 @@ fn draw_check_menu(
     }
     let capacity = usize::from(inner.height.saturating_sub(4 + extras as u16).max(1));
     let start = selected.saturating_sub(capacity - 1);
-    let choice_y = inner.y.saturating_add(1 + u16::from(profile.is_some()));
+    let mut next_y = inner.y.saturating_add(1 + u16::from(profile.is_some()));
     if visible.is_empty() {
         lines.push(Line::styled(
             "No matching choices",
@@ -2354,16 +2470,22 @@ fn draw_check_menu(
         ));
     }
     for (position, index) in visible.iter().enumerate().skip(start).take(capacity) {
+        if let Some(heading) = menu.section_start(*index) {
+            lines.push(Line::styled(heading, theme.style(Token::Muted)));
+            next_y = next_y.saturating_add(1);
+        }
         let choice = &menu.choices[*index];
         lines.push(choice_row(
             &display_value(choice),
             position,
             selected,
             menu.checked[*index],
+            menu.row_enabled(*index),
             inner.width,
             theme,
         ));
-        let row = choice_y.saturating_add((position - start) as u16);
+        let row = next_y;
+        next_y = next_y.saturating_add(1);
         if inner.width > 0 && row < inner.bottom() {
             hits.borrow_mut()
                 .push((position, Rect::new(inner.x, row, inner.width, 1)));
@@ -2441,7 +2563,7 @@ fn draw_choice_menu(
             } else {
                 " "
             },
-            display_value(choice)
+            setting_value_label(&menu.key, choice)
         );
         lines.push(Line::styled(
             truncate(&text, usize::from(inner.width)),
@@ -2465,5 +2587,11 @@ fn draw_choice_menu(
 }
 
 fn label(key: &str) -> String {
-    spore_protocol::settings::title(key)
+    match key {
+        "quota.max_processes" => "Max concurrent processes".into(),
+        "quota.memory_bytes" => "Memory limit (bytes)".into(),
+        "quota.cpu_millis" => "CPU limit (millicores)".into(),
+        "quota.tmp_bytes" => "Temporary storage limit (bytes)".into(),
+        _ => spore_protocol::settings::title(key),
+    }
 }

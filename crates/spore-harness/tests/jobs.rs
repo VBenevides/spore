@@ -558,7 +558,7 @@ fn minimal_profile_enables_jobs_with_bash_and_default_tools_include_jobs() {
     );
     assert_eq!(
         Config::default().tools,
-        ["read", "write", "edit", "bash", "jobs", "search"]
+        spore_protocol::settings::DEFAULT_TOOLS
             .map(str::to_string)
             .to_vec()
     );

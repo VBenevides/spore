@@ -18,6 +18,37 @@ fn tool_choices_are_the_ordered_builtin_list() {
 }
 
 #[test]
+fn tool_choices_start_with_the_minimal_names_then_discovery() {
+    use spore_protocol::settings::{MINIMAL_TOOL_CHOICES, OPTIONAL_TOOL_CHOICES};
+
+    assert_eq!(
+        TOOL_CHOICES[..MINIMAL_TOOL_CHOICES.len()],
+        MINIMAL_TOOL_CHOICES,
+        "the five minimal names come first"
+    );
+    assert_eq!(
+        TOOL_CHOICES[MINIMAL_TOOL_CHOICES.len()..],
+        OPTIONAL_TOOL_CHOICES,
+        "the optional names follow in section order"
+    );
+    assert_eq!(
+        OPTIONAL_TOOL_CHOICES[0], "discover_tools",
+        "discovery comes first in the optional section"
+    );
+    assert_eq!(
+        MINIMAL_TOOL_CHOICES,
+        ["read", "write", "edit", "bash", "jobs"],
+        "the minimal section holds the eager schemas"
+    );
+    let offered: Vec<String> = spore_protocol::settings::choices("tools")
+        .iter()
+        .filter_map(|choice| choice.as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(offered[..5], MINIMAL_TOOL_CHOICES);
+    assert_eq!(offered[5], "discover_tools");
+}
+
+#[test]
 fn settings_updates_are_bounded_typed_and_closed() {
     for changes in [
         json!({"mystery":true}),
@@ -140,12 +171,36 @@ fn interface_theme_preset_and_segments_are_closed_and_bounded() {
 }
 
 #[test]
-fn fresh_startup_defaults_are_act_delegated_and_adhd_off() {
+fn fresh_startup_defaults_are_act_undelegated_and_adhd_off() {
     use spore_protocol::settings::default_value;
 
     assert_eq!(default_value("mode"), json!("act"));
-    assert_eq!(default_value("delegation_enabled"), json!(true));
+    assert_eq!(default_value("delegation_enabled"), json!(false));
     assert_eq!(default_value("adhd"), json!(false));
+}
+
+#[test]
+fn no_default_value_renders_as_json_text() {
+    use spore_protocol::settings::{CONFIG_KEYS, INTERFACE_KEYS, default_value, display_value};
+
+    for key in CONFIG_KEYS.into_iter().chain(INTERFACE_KEYS) {
+        let value = default_value(key);
+        if value.is_null() {
+            continue;
+        }
+        let text = display_value(&value);
+        assert!(
+            !text.contains('{') && !text.contains('}') && !text.contains('"'),
+            "{key} renders raw JSON: {text}"
+        );
+    }
+    let quota = display_value(&default_value("quota"));
+    assert_eq!(quota, "none", "an unset quota reads as none");
+    let pairs = display_value(&serde_json::json!({
+        "enabled": true,
+        "max_chars": 4_096,
+    }));
+    assert_eq!(pairs, "enabled: true · max_chars: 4096");
 }
 
 #[test]
@@ -164,9 +219,10 @@ fn the_general_tab_owns_storage_workspace_and_startup_keys() {
     }
     assert_eq!(
         group("backend"),
-        GROUPS[4],
-        "the sandbox stays in Execution"
+        GROUPS[3],
+        "the sandbox joins the merged tab"
     );
+    assert_eq!(GROUPS[3], "Tools & execution");
 }
 
 #[test]

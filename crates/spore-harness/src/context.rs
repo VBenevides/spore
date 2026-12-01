@@ -494,6 +494,10 @@ impl ContextManager {
         if boundary(&fresh).is_none() {
             self.relieve_active_interaction(&mut fresh, policy.bash_max_chars);
         }
+        self.remember_pruned(request, fresh);
+    }
+    /// Freeze sent replacements until a checkpoint changes message indices.
+    fn remember_pruned(&self, request: &mut Request, fresh: Request) {
         let mut applied = self.applied.lock().expect("applied lock");
         for (index, message) in fresh.messages.into_iter().enumerate() {
             let Some(current) = request.messages.get_mut(index) else {
@@ -716,10 +720,13 @@ impl ContextPass for ContextManager {
     fn model_view(&self, mut request: Request) -> Result<Request, ModelError> {
         if let Some(policy) = &self.prune {
             if self.prune_always {
-                prune_stale_tools(&mut request.messages, policy);
-                if boundary(&request).is_none() {
-                    self.relieve_active_interaction(&mut request, policy.bash_max_chars);
+                self.apply_remembered(&mut request.messages);
+                let mut fresh = request.clone();
+                prune_stale_tools(&mut fresh.messages, policy);
+                if boundary(&fresh).is_none() {
+                    self.relieve_active_interaction(&mut fresh, policy.bash_max_chars);
                 }
+                self.remember_pruned(&mut request, fresh);
             } else {
                 self.prune_under_pressure(&mut request, policy);
             }

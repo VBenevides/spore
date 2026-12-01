@@ -262,6 +262,7 @@ pub struct SubscriptionProvider {
     retries: usize,
     reasoning: Option<crate::ReasoningEffort>,
     rotation: bool,
+    cache_routing: std::sync::Arc<std::sync::OnceLock<String>>,
     #[cfg(test)]
     token_endpoint: Option<String>,
 }
@@ -281,6 +282,7 @@ impl SubscriptionProvider {
             retries: 0,
             reasoning: None,
             rotation: false,
+            cache_routing: Default::default(),
             #[cfg(test)]
             token_endpoint: None,
         })
@@ -483,6 +485,7 @@ impl SubscriptionProvider {
             account_id,
         )?
         .with_org_id(org_id)
+        .with_cache_routing(self.cache_routing.clone())
         .with_retries(self.retries)?
         .with_reasoning(self.reasoning)?
         .stream(request, events, cancel)

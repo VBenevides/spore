@@ -3,11 +3,11 @@ use spore_harness::{config::Config, delegation::instructions, settings_store::St
 use spore_protocol::settings::Update;
 
 #[test]
-fn delegation_is_on_by_default_and_limits_are_validated() {
+fn delegation_is_off_by_default_and_limits_are_validated() {
     let mut config = Config::default();
-    assert!(config.delegation_enabled);
+    assert!(!config.delegation_enabled);
     assert!(
-        config
+        !config
             .effective_tools()
             .iter()
             .any(|name| name == "delegate")
@@ -17,14 +17,13 @@ fn delegation_is_on_by_default_and_limits_are_validated() {
         assert!(config.validate().is_err());
     }
     config.max_agents = 2;
-    config.delegation_enabled = false;
+    config.delegation_enabled = true;
     assert!(
-        !config
+        config
             .effective_tools()
             .iter()
             .any(|name| name == "delegate")
     );
-    config.delegation_enabled = true;
     config.backend = "none".into();
     assert!(config.validate().unwrap_err().contains("isolated"));
     let prompt = instructions(3);
@@ -76,4 +75,43 @@ fn settings_preserve_the_toggle_and_limit_for_the_next_launch() {
     let saved = store.load().unwrap();
     assert!(!saved.values.contains_key("delegation_enabled"));
     assert!(!saved.values.contains_key("max_agents"));
+}
+
+#[test]
+fn default_effective_tools_omit_the_delegate_tool() {
+    let config = Config::default();
+    assert!(
+        !config
+            .effective_tools()
+            .iter()
+            .any(|name| name == "delegate")
+    );
+    assert!(
+        !config
+            .effective_deferred_tools()
+            .iter()
+            .any(|name| name == "delegate")
+    );
+}
+
+#[test]
+fn a_saved_delegation_choice_survives_a_load() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("config.yml");
+    std::fs::write(&path, "backend: bubblewrap\ndelegation_enabled: true\n").unwrap();
+    let saved = Config::load(&path).unwrap();
+    assert!(saved.delegation_enabled, "an explicit true survives");
+    assert!(
+        saved
+            .effective_tools()
+            .iter()
+            .any(|name| name == "delegate")
+    );
+
+    std::fs::write(&path, "backend: bubblewrap\n").unwrap();
+    let absent = Config::load(&path).unwrap();
+    assert!(
+        !absent.delegation_enabled,
+        "a file without the key takes the new default"
+    );
 }

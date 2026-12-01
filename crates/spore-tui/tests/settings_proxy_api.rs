@@ -16,7 +16,7 @@ fn setting(
 ) -> Setting {
     Setting {
         key: key.into(),
-        group: GROUPS[7].into(),
+        group: GROUPS[6].into(),
         value,
         saved,
         source: "test".into(),
@@ -60,7 +60,7 @@ fn window(restriction: Option<&str>) -> Window {
             ),
         ],
     });
-    window.group = 7;
+    window.group = 6;
     window.section = 0;
     window.selected = 0;
     select(&mut window, "api_proxy.port");
@@ -89,7 +89,7 @@ fn render(window: &Window) -> String {
 
 #[test]
 fn proxy_tab_has_a_label_navigation_and_shared_validation() {
-    assert_eq!(TAB_LABELS[7], "API Proxy");
+    assert_eq!(TAB_LABELS[6], "API Proxy");
     let mut window = window(None);
     assert!(render(&window).contains("API Proxy"));
     assert!(render(&window).contains("Provider compatibility"));

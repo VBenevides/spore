@@ -50,6 +50,37 @@ fn restored_detached_page(value: Value) -> Option<pages::DetachedPage> {
         .then_some(entry)
 }
 
+/// One follow-up waiting for the active turn to finish. The resolved attachment
+/// paths travel with the text, so an image attached while the turn was busy
+/// still reaches the model with the message it was typed for.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QueuedPrompt {
+    pub text: String,
+    /// Attachment paths in `[Image N]` order.
+    pub attachments: Vec<String>,
+}
+
+impl QueuedPrompt {
+    pub fn new(text: impl Into<String>, attachments: Vec<String>) -> Self {
+        Self {
+            text: text.into(),
+            attachments,
+        }
+    }
+}
+
+impl From<&str> for QueuedPrompt {
+    fn from(text: &str) -> Self {
+        Self::new(text, Vec::new())
+    }
+}
+
+impl From<String> for QueuedPrompt {
+    fn from(text: String) -> Self {
+        Self::new(text, Vec::new())
+    }
+}
+
 #[derive(Default)]
 pub struct ClientState {
     pub transcript: Transcript,
@@ -88,11 +119,16 @@ pub struct ClientState {
     pub proxy_status: Option<serde_json::Value>,
     /// First visible row of the proxy status overlay.
     pub proxy_scroll: u16,
-    pub queued: VecDeque<String>,
+    pub queued: VecDeque<QueuedPrompt>,
     pub question: Option<crate::question::Form>,
     /// Screen rectangle painted by the question form in the last frame.
     pub question_area: std::cell::Cell<Option<ratatui::layout::Rect>>,
     pub approval: Option<spore_protocol::ApprovalRequest>,
+    /// Highlighted choice of the approval prompt, an index into
+    /// `APPROVAL_CHOICES`. It resets to the first choice for every request.
+    pub approval_cursor: usize,
+    /// Screen rectangle painted by the approval prompt in the last frame.
+    pub approval_area: std::cell::Cell<Option<ratatui::layout::Rect>>,
     pub tasks: Option<spore_protocol::tasks::Board>,
     pub show_tasks: bool,
     pub task_scroll: u16,
@@ -257,8 +293,9 @@ impl ClientState {
         self.pages.text.is_some() && (!self.pages.follow_latest || !self.busy)
     }
     /// Remove and return the most recently queued follow-up so the composer can
-    /// edit it again. Older queued messages keep their order.
-    pub fn recall_queued(&mut self) -> Option<String> {
+    /// edit it again. Older queued messages keep their order. The attachments
+    /// travel with it, so a recalled image is still attached.
+    pub fn recall_queued(&mut self) -> Option<QueuedPrompt> {
         self.queued.pop_back()
     }
     fn active_scroll_mut(&mut self) -> &mut u16 {
@@ -478,6 +515,18 @@ impl ClientState {
         } else {
             self.status.clone()
         }
+    }
+    /// Handle Esc after modal and completion handlers. Never change the draft.
+    /// Return true only when a second press requests cancellation.
+    pub fn composer_escape(&mut self, guard: &mut crate::CancelGuard, now_ms: u64) -> bool {
+        if !self.busy {
+            self.cancel_prompt = false;
+            guard.reset();
+            return false;
+        }
+        let cancel = guard.press(now_ms, self.active_turn.as_deref());
+        self.cancel_prompt = !cancel;
+        cancel
     }
     pub fn request_cancellation(&mut self) {
         self.cancellation_requested = true;
@@ -874,7 +923,8 @@ impl ClientState {
                     } else {
                         &request.name
                     };
-                    self.note(format!("Tool approval pending{context}. Review {name} arguments: {}. Ctrl+Y allows this call once. Ctrl+A or Ctrl+Shift+Y always allows this exact command or path. Ctrl+N, Ctrl+C, or Escape denies. The prompt waits until you answer or cancel.", request.arguments));
+                    self.note(format!("Tool approval pending{context}. Review {name} arguments: {}. Up and Down move the highlight, Enter answers the highlighted choice: Allow once, Allow and remember, or Deny. Ctrl+Y allows this call once. Ctrl+A or Ctrl+Shift+Y always allows this exact command or path. Ctrl+N, Ctrl+C, or Escape denies. The prompt waits until you answer or cancel.", request.arguments));
+                    self.approval_cursor = 0;
                     self.approval = Some(request);
                 }
             }

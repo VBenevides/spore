@@ -116,6 +116,36 @@ fn the_stale_tool_chars_override_still_caps_bash_results() {
 }
 
 #[test]
+fn explicit_pruning_reuses_sent_replacements_when_history_grows() {
+    let manager = ContextManager::new(provider()).with_stale_tool_chars(Some(256));
+    let mut messages = vec![
+        Message::user("old task"),
+        call("bash", "bash"),
+        Message::tool("bash", "b".repeat(4_000), false),
+    ];
+    recent(&mut messages);
+    let first = model_view(&manager, messages.clone());
+    assert!(
+        first[2]
+            .text
+            .contains("[... tool result middle pruned ...]")
+    );
+    for index in 0..6 {
+        let id = format!("large-{index}");
+        messages.push(call(&id, "custom"));
+        messages.push(Message::tool(&id, "x".repeat(40_000), false));
+    }
+    recent(&mut messages);
+    let second = model_view(&manager, messages);
+    assert_eq!(second[2], first[2]);
+    assert!(
+        second
+            .iter()
+            .any(|message| message.text.starts_with("[pruned: old \"custom\" result"))
+    );
+}
+
+#[test]
 fn a_small_request_is_left_alone() {
     let manager = ContextManager::new(provider());
     let body = "x".repeat(30_000);

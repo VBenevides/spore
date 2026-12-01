@@ -52,6 +52,49 @@ fn config(root: &Path) -> Config {
     }
 }
 
+#[tokio::test]
+async fn saved_routes_resolve_an_unselected_model_and_keep_a_valid_active_route() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = config(root.path());
+    config.provider = None;
+    config.model = None;
+    config.default_models = Some(DefaultModels::default());
+    let mut app = Application::open(config.clone(), std::env::current_exe().unwrap(), None)
+        .await
+        .unwrap();
+    assert!(app.config.provider.is_none());
+    let route = DefaultModel {
+        provider: Kind::OpenAi,
+        model: "gpt-4.1".into(),
+        thinking: None,
+    };
+    spore_harness::state::credential_store(&config.state_dir)
+        .add_account("openai-api", Credential::api_key("fixture-key"), None)
+        .unwrap();
+    config.default_models.as_mut().unwrap().primary = Some(route.clone());
+    app.apply_model_route_settings(&config).unwrap();
+    assert_eq!(app.config.provider, Some(Kind::OpenAi));
+    assert_eq!(app.snapshot()["model"], "gpt-4.1");
+    config.default_models.as_mut().unwrap().primary = Some(DefaultModel {
+        model: "gpt-4.1-mini".into(),
+        ..route
+    });
+    app.apply_model_route_settings(&config).unwrap();
+    assert_eq!(app.snapshot()["model"], "gpt-4.1");
+    assert_eq!(
+        app.config
+            .default_models
+            .as_ref()
+            .unwrap()
+            .primary
+            .as_ref()
+            .unwrap()
+            .model,
+        "gpt-4.1-mini"
+    );
+    app.shutdown().await.unwrap();
+}
+
 #[test]
 fn saves_each_slot_with_thinking_and_preserves_untouched_slots() {
     let root = tempfile::tempdir().unwrap();

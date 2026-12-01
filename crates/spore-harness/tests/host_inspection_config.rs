@@ -240,6 +240,11 @@ fn forced_guard_policy_protects_state_and_credentials() {
 
 #[test]
 fn guard_asks_for_state_secrets_and_credentials_but_allows_project_sources() {
+    // Ouro can place TMPDIR under the host's protected .spore tree. This
+    // fixture needs an ordinary project outside that tree, not weaker rules.
+    #[cfg(unix)]
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    #[cfg(not(unix))]
     let root = tempfile::tempdir().unwrap();
     let workspace = root.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();

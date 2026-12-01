@@ -497,6 +497,59 @@ fn codex_requests_carry_a_stable_session_header() {
 }
 
 #[test]
+fn gpt_cache_routing_survives_checkpoints_and_http_reconstruction() {
+    for kind in [Kind::Codex, Kind::OpenAi] {
+        let routing = std::sync::Arc::default();
+        let provider = || {
+            HttpProvider::new(
+                kind,
+                "gpt-6-luna",
+                Secret::new(String::new()),
+                Some("http://127.0.0.1:9"),
+                Some("account-1".into()),
+            )
+            .unwrap()
+            .with_cache_routing(std::sync::Arc::clone(&routing))
+        };
+        let first = Request {
+            system: "fixture".into(),
+            messages: vec![
+                Message::user("original prompt"),
+                Message::assistant_text("answer"),
+            ],
+            tools: vec![],
+            max_output_tokens: 64,
+        };
+        let initial = provider();
+        let body = initial.responses_payload(&first).unwrap();
+        let key = body["prompt_cache_key"].as_str().unwrap();
+        assert!(!key.is_empty());
+        let mut compacted = first.clone();
+        compacted.messages = vec![
+            Message::assistant_text("checkpoint summary"),
+            Message::user("next"),
+        ];
+        assert_ne!(initial.session_id(&first), initial.session_id(&compacted));
+        assert_eq!(
+            initial.responses_payload(&compacted).unwrap()["prompt_cache_key"],
+            key
+        );
+        // OAuth builds a fresh HTTP provider on every request, including refreshes.
+        let rebuilt = provider();
+        assert_eq!(
+            rebuilt.responses_payload(&compacted).unwrap()["prompt_cache_key"],
+            key
+        );
+        if kind == Kind::Codex {
+            assert_eq!(rebuilt.codex_headers("account-1", &compacted)[3].1, key);
+        } else {
+            assert_eq!(initial.chat_payload(&first)["prompt_cache_key"], key);
+            assert_eq!(rebuilt.chat_payload(&compacted)["prompt_cache_key"], key);
+        }
+    }
+}
+
+#[test]
 fn opencode_payload_uses_max_tokens_and_omits_empty_tools() {
     for kind in [Kind::OpenCode, Kind::OpenCodeGo] {
         let provider =

@@ -3,11 +3,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-pub const TOOL_CHOICES: [&str; 21] = [
-    "read",
-    "write",
-    "edit",
-    "bash",
+/// Tools that are always advertised with an eager schema. The tool list shows
+/// them under the `Minimal` heading.
+pub const MINIMAL_TOOL_CHOICES: [&str; 5] = ["read", "write", "edit", "bash", "jobs"];
+/// Tools that need `discover_tools` before their schema is advertised. The tool
+/// list shows them under the `Optional` heading, with `discover_tools` first.
+pub const OPTIONAL_TOOL_CHOICES: [&str; 16] = [
+    "discover_tools",
     "search",
     "ast_search",
     "lsp",
@@ -15,16 +17,52 @@ pub const TOOL_CHOICES: [&str; 21] = [
     "browser",
     "code_worker",
     "delegate",
-    "jobs",
     "checks",
     "ask_user_question",
     "todo",
     "runtime_contract",
-    "discover_tools",
     "mcp",
     "web_search",
     "url_context",
     "resources",
+];
+/// Every offered tool: the minimal names first, then `discover_tools`, then the
+/// other optional names. Validation and `choices("tools")` use this order.
+pub const TOOL_CHOICES: [&str; 21] = [
+    "read",
+    "write",
+    "edit",
+    "bash",
+    "jobs",
+    "discover_tools",
+    "search",
+    "ast_search",
+    "lsp",
+    "debugger",
+    "browser",
+    "code_worker",
+    "delegate",
+    "checks",
+    "ask_user_question",
+    "todo",
+    "runtime_contract",
+    "mcp",
+    "web_search",
+    "url_context",
+    "resources",
+];
+
+/// Tools a fresh installation enables. The settings UI shows the same set as
+/// the Default profile, and the harness uses it for `Config::default()`.
+pub const DEFAULT_TOOLS: [&str; 8] = [
+    "read",
+    "write",
+    "edit",
+    "bash",
+    "jobs",
+    "discover_tools",
+    "web_search",
+    "ask_user_question",
 ];
 
 /// MCP call names follow `mcp__<server>__<tool>` with bounded characters.
@@ -46,12 +84,11 @@ fn mcp_tool(name: &str) -> bool {
     })
 }
 
-pub const GROUPS: [&str; 8] = [
+pub const GROUPS: [&str; 7] = [
     "General",
     "Model & provider",
     "Authentication",
-    "Tools & permissions",
-    "Execution & sandbox",
+    "Tools & execution",
     "Interface",
     "Compaction",
     "API Proxy",
@@ -109,6 +146,9 @@ pub const DEFAULT_ARCHIVED_TOOL_LIMIT_KB: u64 = 32;
 /// Keys owned by the Storage section. Both apply to the next automatic cleanup
 /// and to an explicit `/storage clean`.
 pub const STORAGE_KEYS: [&str; 2] = ["session_retention_days", "archived_tool_limit_kb"];
+
+/// The bounded number fields of the `quota` object, in edit order.
+pub const QUOTA_FIELDS: [&str; 4] = ["max_processes", "memory_bytes", "cpu_millis", "tmp_bytes"];
 
 pub const DEFAULT_MODEL_KEYS: [&str; 7] = [
     "default_models.primary",
@@ -376,6 +416,12 @@ impl Update {
                 // Trusted config-file and launch-flag configuration only.
                 "shell_environment" | "shell_home" => false,
                 "max_agents" => value.as_u64().is_some_and(|v| (1..=8).contains(&v)),
+                "quota" => value.as_object().is_some_and(|quota| {
+                    quota.iter().all(|(field, number)| {
+                        QUOTA_FIELDS.contains(&field.as_str())
+                            && number.as_u64().is_some_and(|number| number > 0)
+                    })
+                }),
                 "session_retention_days" => value.as_u64().is_some_and(|v| v <= 365),
                 "archived_tool_limit_kb" => value.as_u64().is_some_and(|v| v <= 1_024),
                 "compact_reserve_tokens" => value.as_u64().is_some_and(|v| v <= 1_000_000),
@@ -477,6 +523,51 @@ fn valid_default_model(value: &Value) -> bool {
         })
 }
 
+/// Renders one setting value for a single row. Model routes keep their short
+/// `provider/model - thinking` form and every object renders as `Name: value`
+/// pairs, so no row ever shows raw JSON text.
+pub fn display_value(value: &Value) -> String {
+    match value {
+        Value::Null => "none".into(),
+        Value::String(text) => text.clone(),
+        Value::Bool(_) | Value::Number(_) => value.to_string(),
+        Value::Array(items) => {
+            if items.is_empty() {
+                "none".into()
+            } else {
+                items
+                    .iter()
+                    .map(display_value)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        }
+        Value::Object(fields) => {
+            if fields.get("provider").is_some_and(Value::is_string)
+                && fields.get("model").is_some_and(Value::is_string)
+            {
+                return format!(
+                    "{}/{} - {}",
+                    fields["provider"].as_str().unwrap_or_default(),
+                    fields["model"].as_str().unwrap_or_default(),
+                    fields
+                        .get("thinking")
+                        .and_then(Value::as_str)
+                        .unwrap_or("default")
+                );
+            }
+            if fields.is_empty() {
+                return "none".into();
+            }
+            fields
+                .iter()
+                .map(|(name, value)| format!("{name}: {}", display_value(value)))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        }
+    }
+}
+
 pub fn kind(key: &str) -> &'static str {
     match key {
         "api_proxy.port" => "number",
@@ -488,6 +579,7 @@ pub fn kind(key: &str) -> &'static str {
         "model" | "fallback" => "text",
         "tools" => "list",
         "modules" => "list",
+        "quota" => "quota",
         "read_only_roots" => "list",
         "max_agents"
         | "compact_reserve_tokens"
@@ -714,6 +806,7 @@ pub fn max_length(key: &str) -> usize {
         "compact_reserve_tokens" | "compact_after_tokens" => 7,
         "session_retention_days" => 3,
         "archived_tool_limit_kb" => 4,
+        "quota" => 96,
         _ => 128,
     }
 }
@@ -737,7 +830,8 @@ pub fn default_value(key: &str) -> Value {
         "interface.tool_details" | "auto_resume" | "adhd" | "compact_background" => {
             Value::Bool(false)
         }
-        "sandbox_network" | "delegation_enabled" => Value::Bool(true),
+        "sandbox_network" => Value::Bool(true),
+        "delegation_enabled" => Value::Bool(false),
         "sandbox_read_only_home" => Value::Bool(false),
         "provider_rotation" => Value::Bool(true),
         "auto_continue_on_quota" => Value::Bool(true),
@@ -751,6 +845,7 @@ pub fn default_value(key: &str) -> Value {
                 .collect(),
         ),
         "provider_retries" => Value::from(2),
+        "quota" => Value::Object(serde_json::Map::new()),
         "max_agents" => Value::from(2),
         "session_retention_days" => Value::from(DEFAULT_SESSION_RETENTION_DAYS),
         "archived_tool_limit_kb" => Value::from(DEFAULT_ARCHIVED_TOOL_LIMIT_KB),
@@ -804,7 +899,7 @@ pub struct Snapshot {
 
 pub fn group(key: &str) -> &'static str {
     match key {
-        k if k.starts_with("api_proxy.") => GROUPS[7],
+        k if k.starts_with("api_proxy.") => GROUPS[6],
         k if STORAGE_KEYS.contains(&k) => GROUPS[0],
         "workspace" | "state_dir" | "auto_resume" | "profile" => GROUPS[0],
         "pinned_model" => GROUPS[1],
@@ -833,16 +928,16 @@ pub fn group(key: &str) -> &'static str {
         "compact_reserve_tokens"
         | "compact_threshold_percent"
         | "compact_after_tokens"
-        | "compact_background" => GROUPS[6],
+        | "compact_background" => GROUPS[5],
         "adhd"
         | "interface.colors"
         | "interface.theme"
         | "interface.tool_details"
         | "interface.footer_details"
         | "interface.status_preset"
-        | "interface.status_segments" => GROUPS[5],
-        k if k.starts_with("interface.") => GROUPS[5],
-        _ => GROUPS[4],
+        | "interface.status_segments" => GROUPS[4],
+        k if k.starts_with("interface.") => GROUPS[4],
+        _ => GROUPS[3],
     }
 }
 

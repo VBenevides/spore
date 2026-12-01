@@ -122,10 +122,11 @@ fn accounts_state_event_populates_sorted_rows_with_an_active_marker() {
     assert_eq!(
         rows,
         [
-            "✓ claude · Work · OAuth · quota · 80% left · last used never",
             "  claude · Personal · OAuth · ok · last used never",
+            "✓ claude · Work · OAuth · quota · 80% left · last used never",
             "  codex · Main · OAuth · ok · last used never",
-        ]
+        ],
+        "rows keep the provider groups and the server order inside a group"
     );
     assert!(matches!(
         &ui.mode,
@@ -163,7 +164,7 @@ fn enter_selects_the_focused_account_and_closes_the_manager() {
     let mut state = ClientState::default();
     let mut ui = Interaction::default();
     open_accounts(&mut ui, &mut state);
-    ui.move_selection(1);
+    ui.move_selection(-1);
     let action = ui.choose().unwrap();
     assert!(matches!(
         action.command,
@@ -193,7 +194,7 @@ fn x_logs_out_the_selected_account_and_keeps_the_manager_open() {
     let mut state = ClientState::default();
     let mut ui = Interaction::default();
     open_accounts(&mut ui, &mut state);
-    ui.move_selection(1);
+    ui.move_selection(-1);
     let action = ui.logout_selected().unwrap();
     assert!(matches!(
         action.command,
@@ -228,15 +229,53 @@ fn account_refresh_retains_the_selected_identity() {
     let mut state = ClientState::default();
     let mut ui = Interaction::default();
     open_accounts(&mut ui, &mut state);
-    ui.move_selection(1);
+    ui.move_selection(-1);
     let mut refreshed = accounts();
     refreshed[1].status = AccountStatus::Error;
     ui.accounts_changed(&refreshed, &mut state);
     match &ui.mode {
-        Mode::Picker(picker) => assert_eq!(picker.selected, 1, "{:?}", labels(&ui)),
+        Mode::Picker(picker) => assert_eq!(picker.selected, 0, "{:?}", labels(&ui)),
         _ => panic!("expected account picker"),
     }
-    assert!(labels(&ui)[1].contains("Personal · OAuth · error"));
+    assert!(labels(&ui)[0].contains("Personal · OAuth · error"));
+}
+
+#[test]
+fn the_picker_shows_the_stored_order_and_move_keys_act_on_it() {
+    let mut state = ClientState::default();
+    let mut ui = Interaction::default();
+    open_accounts(&mut ui, &mut state);
+    let rows = labels(&ui);
+    assert!(
+        rows[0].contains("Personal") && rows[1].contains("Work"),
+        "rows keep the server order inside a provider: {rows:?}"
+    );
+
+    ui.move_selection(-1);
+    let action = ui.move_account(1).expect("a move action");
+    assert!(matches!(
+        &action.command,
+        Command::MoveAccount { provider, account_id, delta }
+            if provider == "claude" && account_id == "account-claude-personal" && *delta == 1
+    ));
+    assert!(matches!(action.pending, Pending::Accounts));
+    assert!(
+        ui.move_account(0).is_none(),
+        "only up and down are accepted"
+    );
+
+    ui.track("move".into(), action.pending);
+    let mut moved = accounts();
+    moved.swap(1, 2);
+    ui.receive(
+        &json!({"id":"move","result":{"accounts":moved}}),
+        &mut state,
+    );
+    let rows = labels(&ui);
+    assert!(
+        rows[0].contains("Work") && rows[1].contains("Personal"),
+        "the refreshed list shows the saved order: {rows:?}"
+    );
 }
 
 #[test]
@@ -261,7 +300,7 @@ fn account_errors_are_noted_and_keep_an_open_manager() {
     let mut state = ClientState::default();
     let mut ui = Interaction::default();
     open_accounts(&mut ui, &mut state);
-    ui.move_selection(1);
+    ui.move_selection(-1);
     let action = ui.logout_selected().unwrap();
     ui.track("logout-error".into(), action.pending);
     state.accounts = accounts();
@@ -271,10 +310,59 @@ fn account_errors_are_noted_and_keep_an_open_manager() {
     );
     assert!(matches!(
         &ui.mode,
-        Mode::Picker(picker) if picker.kind == PickerKind::Accounts && picker.selected == 1
+        Mode::Picker(picker) if picker.kind == PickerKind::Accounts && picker.selected == 0
     ));
     assert_eq!(
         state.notes.back().map(String::as_str),
         Some("account is in use")
+    );
+}
+
+#[test]
+fn a_finished_login_returns_the_manager_to_every_provider() {
+    let mut state = ClientState::default();
+    let mut ui = Interaction::default();
+    let action = ui.submit("/accounts claude", &mut state).unwrap().unwrap();
+    ui.track("accounts".into(), action.pending);
+    let mut single = accounts();
+    single.retain(|account| account.provider == "claude");
+    ui.receive(
+        &json!({"id":"accounts","result":{"accounts":single}}),
+        &mut state,
+    );
+    assert_eq!(labels(&ui).len(), 3, "two claude rows and the add row");
+
+    let action = ui.add_account().expect("the add row starts a login");
+    assert!(matches!(action.command, Command::Login { .. }));
+    let challenge_pending = action.pending;
+    ui.track("challenge".into(), challenge_pending);
+    state.accounts = single;
+    ui.receive(
+        &json!({"id":"challenge","result":{"provider":"claude","method":"api_key"}}),
+        &mut state,
+    );
+    let action = ui
+        .submit("claude-secret", &mut state)
+        .unwrap()
+        .expect("the key finishes the login");
+    assert!(matches!(action.command, Command::LoginComplete { .. }));
+    ui.track("complete".into(), action.pending);
+    ui.receive(
+        &json!({"id":"complete","result":{"message":"Signed in to Claude."}}),
+        &mut state,
+    );
+    assert!(
+        matches!(&ui.mode, Mode::Picker(picker) if picker.kind == PickerKind::Accounts),
+        "the manager reopens after a login that started from it"
+    );
+
+    state.accounts = accounts();
+    ui.accounts_changed(&accounts(), &mut state);
+    let rows = labels(&ui);
+    assert_eq!(rows.len(), 3, "one row per account: {rows:?}");
+    assert!(rows.iter().any(|row| row.contains("codex")), "{rows:?}");
+    assert!(
+        !rows.iter().any(|row| row.contains("Add account")),
+        "the full manager has no add row: {rows:?}"
     );
 }

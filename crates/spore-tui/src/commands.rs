@@ -1,6 +1,6 @@
 //! Local command menus. No engine or credential-store dependency.
 use crate::{
-    ClientState, sanitize,
+    ClientState, QueuedPrompt, sanitize,
     usage_panel::{UsagePanel, account_label},
 };
 use crossterm::event::{KeyCode, KeyModifiers};
@@ -2148,6 +2148,28 @@ impl Interaction {
             .and_then(|entry| entry.value.as_str())
             .map(str::to_owned)
     }
+    /// True when the snapshot reports at least one account for the route. A
+    /// missing snapshot counts as unknown, which keeps the provider.
+    fn provider_authenticated(&self, provider: &str) -> bool {
+        match self.auth_state(provider) {
+            Some(state) => !state.starts_with("0 account"),
+            None => true,
+        }
+    }
+    /// The provider of the saved primary route, kept in the list as a hint even
+    /// when it has no stored account yet.
+    fn hinted_provider(&self) -> Option<String> {
+        self.settings
+            .as_ref()?
+            .snapshot
+            .as_ref()?
+            .entries
+            .iter()
+            .find(|entry| entry.key == "default_models.primary")
+            .and_then(|entry| entry.value.get("provider"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    }
     /// The Models picker accepts `a` from either pane. Search must stay a
     /// literal filter so typing `a` never opens the add flow.
     pub fn can_add_model(&self) -> bool {
@@ -2184,7 +2206,27 @@ impl Interaction {
         if !self.can_add_model() {
             return;
         }
+        let hinted = self.hinted_provider();
         let items = provider_choices(false, |provider| self.auth_state(provider));
+        // Model selection lists only providers with an account, plus the saved
+        // primary route as a hint. With no authenticated route at all, every row
+        // stays so the menu can still lead to a login.
+        let authenticated = |choice: &Choice| match &choice.action {
+            ChoiceAction::Provider(provider) => self.provider_authenticated(provider),
+            _ => false,
+        };
+        let items = if items.iter().any(&authenticated) {
+            items
+                .iter()
+                .filter(|choice| {
+                    authenticated(choice)
+                        || matches!(&choice.action, ChoiceAction::Provider(provider) if hinted.as_deref() == Some(provider))
+                })
+                .cloned()
+                .collect()
+        } else {
+            items
+        };
         let Mode::Picker(picker) = std::mem::take(&mut self.mode) else {
             return;
         };
@@ -2324,6 +2366,10 @@ impl Interaction {
                 self.login_attempt = None;
                 self.mode = Mode::Chat;
                 state.command_note(params["message"].as_str().unwrap_or("Login finished."));
+                // A login started from the account manager returns to the full
+                // list, so the new row and every provider show at once.
+                self.restore_account_picker();
+                self.account_provider = None;
             }
             Some("failed") => {
                 self.pending = None;
@@ -2793,6 +2839,24 @@ impl Interaction {
         })
     }
 
+    /// Move the account under the cursor up or down its provider priority order.
+    /// The server persists the order and publishes a refreshed accounts list.
+    pub fn move_account(&mut self, delta: i8) -> Option<Action> {
+        if !matches!(delta, -1 | 1) {
+            return None;
+        }
+        let (provider, account_id) = self.selected_account()?;
+        self.account_focus = Some((provider.clone(), account_id.clone()));
+        Some(Action {
+            command: Command::MoveAccount {
+                provider,
+                account_id,
+                delta,
+            },
+            pending: Pending::Accounts,
+        })
+    }
+
     fn choose_explicit_model(&mut self, provider: String, model: String) -> Option<Action> {
         // Explicit routes skip the thinking step used by default slots.
         let key = self.default_model_key.take().expect("model route");
@@ -3177,15 +3241,26 @@ impl Interaction {
     }
     /// Submit an automatic queued main follow-up. It keeps the one-shot queue
     /// override and stays on the main session even when the reader is on a
-    /// detached page. When idle this behaves exactly like [`Self::submit`].
+    /// detached page. The images that were attached when the user queued it are
+    /// attached for this turn. When idle this behaves exactly like
+    /// [`Self::submit`].
     pub fn submit_queued(
         &mut self,
-        text: &str,
+        queued: &QueuedPrompt,
         state: &mut ClientState,
     ) -> Result<Option<Action>, String> {
         self.queue_once = true;
         self.queued_submission = true;
-        let result = self.submit(text, state);
+        // The composer was cleared when the user queued the prompt, so its
+        // pending list is free for the images that wait with the text. An idle
+        // turn takes them, and a still-busy turn moves them into the new item.
+        let pending = std::mem::replace(&mut self.attachments, queued.attachments.clone());
+        let result = self.submit(&queued.text, state);
+        if !matches!(result, Ok(Some(_))) {
+            // Nothing left the host: keep the composer as it was, so the queued
+            // images never attach to a different message.
+            self.attachments = pending;
+        }
         self.queued_submission = false;
         self.queue_once = false;
         result
@@ -3250,16 +3325,23 @@ impl Interaction {
             self.send_mode
         };
         match send_mode {
-            SendMode::Queue => Self::queue_follow_up(text, state),
+            SendMode::Queue => self.queue_follow_up(text, state),
             SendMode::Steer => self.steer(text, state),
         }
     }
 
-    fn queue_follow_up(text: &str, state: &mut ClientState) -> Result<Option<Action>, String> {
+    fn queue_follow_up(
+        &mut self,
+        text: &str,
+        state: &mut ClientState,
+    ) -> Result<Option<Action>, String> {
         if state.queued.len() >= 8 {
             return Err("Follow-up queue is full; input was retained.".into());
         }
-        state.queued.push_back(text.into());
+        // The images leave the composer with the text, so they cannot attach to
+        // a later message while this one waits.
+        let attachments = std::mem::take(&mut self.attachments);
+        state.queued.push_back(QueuedPrompt::new(text, attachments));
         state.command_note("Queued for after the current turn.");
         Ok(None)
     }
@@ -4023,7 +4105,12 @@ impl Interaction {
                             }
                             if applied {
                                 self.settings_retried = false;
-                                window.message="Saved. Startup defaults apply when the server restarts; interface changes apply now.".into();
+                                // The server defers a save made while a turn owns the
+                                // agent; its message says when the values apply.
+                                window.message=message["result"]["message"]
+                                    .as_str()
+                                    .map(sanitize)
+                                    .unwrap_or_else(||"Saved. Startup defaults apply when the server restarts; interface changes apply now.".into());
                             }
                         }
                         Err(_) => window.message = "Invalid settings snapshot".into(),
@@ -4639,6 +4726,9 @@ impl Interaction {
             Pending::Login => {
                 self.login_attempt = None;
                 self.restore_account_picker();
+                // The manager reopens with every provider, so the new row shows
+                // beside the others instead of alone in a provider view.
+                self.account_provider = None;
                 state.command_note(
                     value["message"]
                         .as_str()

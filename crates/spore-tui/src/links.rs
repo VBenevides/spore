@@ -137,37 +137,68 @@ pub(crate) fn wrapped_links(
     let mut result = Vec::new();
     for link in links {
         for (start, _) in text.match_indices(&link.text) {
-            let end = start + link.text.len();
-            let mut row = first_line;
-            let mut column = 0usize;
-            let mut range: Option<RenderedLink> = None;
-            for (index, ch) in text.char_indices() {
-                let cells = ch.width().unwrap_or(0);
-                if column > 0 && column + cells > width {
-                    if let Some(hit) = range.take() {
-                        result.push(hit);
-                    }
-                    row += 1;
-                    column = 0;
-                }
-                if index >= start && index < end && cells > 0 {
-                    let hit = range.get_or_insert_with(|| RenderedLink {
-                        line: row,
-                        column: (column + 2) as u16,
-                        width: 0,
-                        target: link.target.clone(),
-                    });
-                    hit.width = hit.width.saturating_add(cells as u16);
-                }
-                column += cells;
-                if index >= end {
-                    break;
-                }
-            }
-            if let Some(hit) = range {
-                result.push(hit);
-            }
+            wrap_occurrence(&text, link, start, width, first_line, &mut result);
         }
     }
     result
+}
+
+fn wrap_occurrence(
+    text: &str,
+    link: &InlineLink,
+    start: usize,
+    width: usize,
+    first_line: usize,
+    result: &mut Vec<RenderedLink>,
+) {
+    let end = start + link.text.len();
+    let mut row = first_line;
+    let mut column = 0usize;
+    let mut range: Option<RenderedLink> = None;
+    for (index, ch) in text.char_indices() {
+        let cells = ch.width().unwrap_or(0);
+        if column > 0 && column + cells > width {
+            if let Some(hit) = range.take() {
+                result.push(hit);
+            }
+            row += 1;
+            column = 0;
+        }
+        if index >= start && index < end && cells > 0 {
+            let hit = range.get_or_insert_with(|| RenderedLink {
+                line: row,
+                column: (column + 2) as u16,
+                width: 0,
+                target: link.target.clone(),
+            });
+            hit.width = hit.width.saturating_add(cells as u16);
+        }
+        column += cells;
+        if index >= end {
+            break;
+        }
+    }
+    if let Some(hit) = range {
+        result.push(hit);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_wide_link_text_keeps_each_wrapped_cell_range() {
+        let links = [InlineLink {
+            text: "界界".into(),
+            target: "copy-target".into(),
+        }];
+        let hits = wrapped_links(&Line::from("x界界 y界界"), &links, 5, 7);
+        let cells: Vec<_> = hits
+            .iter()
+            .map(|hit| (hit.line, hit.column, hit.width))
+            .collect();
+        assert_eq!(cells, vec![(7, 3, 4), (8, 4, 2), (9, 2, 2)]);
+        assert!(hits.iter().all(|hit| hit.target == "copy-target"));
+    }
 }

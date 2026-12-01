@@ -446,6 +446,13 @@ impl Application {
         for (value, model) in values.iter_mut().zip(models.iter()) {
             value["configured"] = json!(configured.get(model.provider).copied().unwrap_or(false));
         }
+        // The picker lists only routes that can answer: a provider with a stored
+        // account or an environment key. The current route stays, so the footer
+        // and the picker agree. With no configured route at all, every row stays
+        // so the picker never collapses to the current row alone.
+        if configured.values().any(|ready| *ready) {
+            values.retain(|model| model["configured"] == true || model["current"] == true);
+        }
         if let Some(index) = values.iter().position(|model| model["current"] == true) {
             let current = values.remove(index);
             values.insert(0, current);
@@ -690,6 +697,17 @@ impl Application {
     pub fn select_account(&self, provider: &str, account_id: &str) -> Result<(), AppError> {
         let store = crate::state::credential_store(&self.config.state_dir);
         store.select(provider, Some(account_id))?;
+        Ok(())
+    }
+    /// Move one stored account up or down the provider priority order.
+    pub fn move_account(
+        &self,
+        provider: &str,
+        account_id: &str,
+        delta: i8,
+    ) -> Result<(), AppError> {
+        let store = crate::state::credential_store(&self.config.state_dir);
+        store.move_account(provider, account_id, delta)?;
         Ok(())
     }
     /// Remove exactly one account. Unknown identities fail closed.

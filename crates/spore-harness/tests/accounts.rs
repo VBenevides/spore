@@ -129,6 +129,125 @@ async fn accounts_list_select_and_remove_one_without_exposing_secrets() {
 }
 
 #[tokio::test]
+async fn the_stored_order_decides_the_first_account() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = open(root.path()).await;
+    let store = credential_store(&root.path().join("state"));
+    let provider = Kind::OpenAi.credential_id();
+    let first = store
+        .add_account(
+            provider,
+            Credential::ApiKey {
+                key: Secret::new("order-one"),
+            },
+            Some("first".into()),
+        )
+        .unwrap();
+    let second = store
+        .add_account(
+            provider,
+            Credential::ApiKey {
+                key: Secret::new("order-two"),
+            },
+            Some("second".into()),
+        )
+        .unwrap();
+
+    let active = |app: &Application| {
+        app.list_accounts(Some(provider))
+            .unwrap()
+            .into_iter()
+            .find(|account| account.active)
+            .map(|account| account.account_id)
+    };
+    assert_eq!(active(&app).as_deref(), Some(first.id.as_str()));
+
+    app.move_account(provider, &second.id, -1).unwrap();
+    let accounts = app.list_accounts(Some(provider)).unwrap();
+    assert_eq!(accounts[0].account_id, second.id);
+    assert_eq!(active(&app).as_deref(), Some(second.id.as_str()));
+
+    // A move at the boundary changes nothing and an unknown id fails closed.
+    app.move_account(provider, &second.id, -1).unwrap();
+    assert_eq!(
+        app.list_accounts(Some(provider)).unwrap()[0].account_id,
+        second.id
+    );
+    assert!(app.move_account(provider, "account-missing", 1).is_err());
+
+    app.move_account(provider, &second.id, 1).unwrap();
+    let accounts = app.list_accounts(Some(provider)).unwrap();
+    assert_eq!(accounts[0].account_id, first.id);
+    assert_eq!(active(&app).as_deref(), Some(first.id.as_str()));
+
+    let reloaded = credential_store(&root.path().join("state"))
+        .accounts(provider)
+        .unwrap();
+    assert_eq!(reloaded[0].id, first.id, "the order is persisted");
+    assert_eq!(reloaded[1].id, second.id);
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn next_usable_follows_the_stored_order_after_a_quota_mark() {
+    let root = tempfile::tempdir().unwrap();
+    let store = credential_store(&root.path().join("state"));
+    let provider = Kind::OpenAi.credential_id();
+    let first = store
+        .add_account(
+            provider,
+            Credential::ApiKey {
+                key: Secret::new("rotate-one"),
+            },
+            Some("first".into()),
+        )
+        .unwrap();
+    let second = store
+        .add_account(
+            provider,
+            Credential::ApiKey {
+                key: Secret::new("rotate-two"),
+            },
+            Some("second".into()),
+        )
+        .unwrap();
+    let third = store
+        .add_account(
+            provider,
+            Credential::ApiKey {
+                key: Secret::new("rotate-three"),
+            },
+            Some("third".into()),
+        )
+        .unwrap();
+
+    let now = spore_models::auth::now();
+    store
+        .record_remaining(provider, &first.id, 0, now + 3_600, now)
+        .unwrap();
+    assert_eq!(
+        store.next_usable(provider, None, now).unwrap().unwrap().id,
+        second.id,
+        "the first selectable account in insertion order rotates next"
+    );
+
+    store.move_account(provider, &third.id, -1).unwrap();
+    assert_eq!(
+        store.next_usable(provider, None, now).unwrap().unwrap().id,
+        third.id,
+        "rotation follows the stored order, not insertion order"
+    );
+    assert_eq!(
+        store
+            .next_usable(provider, Some(&third.id), now)
+            .unwrap()
+            .unwrap()
+            .id,
+        second.id
+    );
+}
+
+#[tokio::test]
 async fn usage_dashboard_combines_quota_windows_and_local_history_without_secrets() {
     let root = tempfile::tempdir().unwrap();
     let app = open(root.path()).await;

@@ -106,7 +106,7 @@ impl Store {
     pub fn apply(&self, update: &Update) -> io::Result<Saved> {
         let _lock = self.lock()?;
         let mut saved = self.read()?;
-        settings::authorize(update, saved.revision, false, true).map_err(invalid)?;
+        settings::authorize(update, saved.revision, true).map_err(invalid)?;
         let persisted = self.persisted_config()?;
         let mut general = update
             .changes
@@ -171,9 +171,7 @@ impl Store {
             }
             config = serde_json::from_value(values)
                 .map_err(|_| invalid("saved configuration is invalid"))?;
-            config
-                .validate()
-                .map_err(|_| invalid("saved configuration is invalid"))?;
+            config.validate().map_err(|message| invalid(&message))?;
             config.save_yaml(&self.config_path()?)?;
         }
         let mut values = saved.values.clone();

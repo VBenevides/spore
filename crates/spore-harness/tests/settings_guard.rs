@@ -36,14 +36,13 @@ fn privilege_explanations_come_from_server_inventory_without_live_mutation() {
     assert_eq!(serde_json::to_value(&config).unwrap(), before);
 }
 #[test]
-fn updates_require_idle_trusted_client_and_matching_revision() {
+fn updates_require_a_trusted_client_and_matching_revision() {
     let update: Update =
         serde_json::from_value(json!({"revision":2,"changes":{"backend":"none","mode":"act"}}))
             .unwrap();
-    assert!(authorize(&update, 2, false, true).is_ok());
-    assert!(authorize(&update, 2, true, true).is_err());
-    assert!(authorize(&update, 3, false, true).is_err());
-    assert!(authorize(&update, 2, false, false).is_err());
+    assert!(authorize(&update, 2, true).is_ok());
+    assert!(authorize(&update, 3, true).is_err());
+    assert!(authorize(&update, 2, false).is_err());
     for key in [
         "endpoint",
         "state_dir",
@@ -58,6 +57,6 @@ fn updates_require_idle_trusted_client_and_matching_revision() {
     ] {
         let u: Update =
             serde_json::from_value(json!({"revision":2,"changes":{key:"untrusted"}})).unwrap();
-        assert!(authorize(&u, 2, false, true).is_err());
+        assert!(authorize(&u, 2, true).is_err());
     }
 }

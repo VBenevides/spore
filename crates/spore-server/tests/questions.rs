@@ -11,7 +11,7 @@ async fn headless_questions_answer_once_and_disconnect_cancels_waiting_tools() {
     std::fs::create_dir(&work).unwrap();
     let script = root.path().join("script.json");
     std::fs::write(&script, "[]").unwrap();
-    let mut config = Config {
+    let config = Config {
         workspace: work,
         state_dir: root.path().join("state"),
         backend: "none".into(),
@@ -19,7 +19,8 @@ async fn headless_questions_answer_once_and_disconnect_cancels_waiting_tools() {
         script: Some(script),
         ..Default::default()
     };
-    config.tools.push("ask_user_question".into());
+    // The default tool list already enables ask_user_question.
+    assert!(config.tools.iter().any(|name| name == "ask_user_question"));
     let app = Application::open(config, std::env::current_exe().unwrap(), None)
         .await
         .unwrap();

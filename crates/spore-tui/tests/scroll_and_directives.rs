@@ -115,7 +115,11 @@ fn a_trailing_send_queue_queues_the_message_without_changing_the_mode() {
 
     assert!(action.is_none(), "the message must not steer immediately");
     assert_eq!(
-        state.queued.iter().map(String::as_str).collect::<Vec<_>>(),
+        state
+            .queued
+            .iter()
+            .map(|queued| queued.text.as_str())
+            .collect::<Vec<_>>(),
         ["explain the parser"]
     );
     assert_eq!(
@@ -140,7 +144,11 @@ fn an_inline_double_slash_directive_queues_the_whole_line() {
 
     assert!(action.is_none());
     assert_eq!(
-        state.queued.iter().map(String::as_str).collect::<Vec<_>>(),
+        state
+            .queued
+            .iter()
+            .map(|queued| queued.text.as_str())
+            .collect::<Vec<_>>(),
         ["explain the parser"]
     );
 }
@@ -160,7 +168,11 @@ fn a_single_slash_mention_inside_a_sentence_stays_text() {
 
     assert!(action.is_none(), "plain Enter queues while a turn runs");
     assert_eq!(
-        state.queued.iter().map(String::as_str).collect::<Vec<_>>(),
+        state
+            .queued
+            .iter()
+            .map(|queued| queued.text.as_str())
+            .collect::<Vec<_>>(),
         ["the parser drops /send-queue here"],
         "the mention stays in the message text"
     );
@@ -185,7 +197,11 @@ fn an_own_line_single_slash_command_still_needs_the_double_slash_after_text() {
         .expect("the line is ordinary text");
 
     assert_eq!(
-        state.queued.iter().map(String::as_str).collect::<Vec<_>>(),
+        state
+            .queued
+            .iter()
+            .map(|queued| queued.text.as_str())
+            .collect::<Vec<_>>(),
         ["explain the parser\n/send-queue"],
         "the slash line travels with the message"
     );

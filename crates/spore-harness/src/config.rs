@@ -29,26 +29,6 @@ const LEGACY_DEFAULT_TOOLS: &[&str] = &[
 ];
 /// Tool schemas that are always advertised without discovery.
 pub const MINIMAL_PROFILE_TOOLS: [&str; 5] = ["read", "write", "edit", "bash", "jobs"];
-/// Built-in optional tools eligible for deferred schemas. `ask_user_question`
-/// stays eager because it is a control tool the agent may need immediately.
-pub const OPTIONAL_TOOLS: [&str; 16] = [
-    "search",
-    "ast_search",
-    "lsp",
-    "debugger",
-    "browser",
-    "code_worker",
-    "delegate",
-    "jobs",
-    "checks",
-    "ask_user_question",
-    "todo",
-    "runtime_contract",
-    "mcp",
-    "web_search",
-    "url_context",
-    "resources",
-];
 /// Reserve room for the reply and compaction headroom when deciding to compact.
 pub const DEFAULT_COMPACT_RESERVE_TOKENS: usize = 16_384;
 pub const DEFAULT_COMPACT_THRESHOLD_PERCENT: usize = 80;
@@ -524,15 +504,11 @@ impl Default for Config {
             shell_environment: BTreeMap::new(),
             inherit_environment: true,
             shell_home: None,
-            tools: vec![
-                "read".into(),
-                "write".into(),
-                "edit".into(),
-                "bash".into(),
-                "jobs".into(),
-                "search".into(),
-            ],
-            delegation_enabled: true,
+            tools: spore_protocol::settings::DEFAULT_TOOLS
+                .iter()
+                .map(|name| (*name).into())
+                .collect(),
+            delegation_enabled: false,
             max_agents: 2,
             modules: vec![],
             project_trust: vec![],
@@ -1144,16 +1120,16 @@ impl Config {
         }
         Ok(())
     }
-    /// Explicitly deferred schemas plus, by default, every enabled optional
-    /// built-in tool. Minimal tools, discovery, and `ask_user_question` stay
-    /// eager so the enabled control tool is usable immediately.
+    /// Explicitly deferred schemas plus, by default, every enabled tool that is
+    /// not part of the minimal profile. `discover_tools` stays eager because it
+    /// loads the deferred schemas, and MCP call names stay eager because they
+    /// are policy entries rather than advertised schemas.
     pub fn effective_deferred_tools(&self) -> Vec<String> {
         let mut names = Vec::new();
         let mut seen = BTreeSet::new();
         let mut push = |name: &str| {
             if MINIMAL_PROFILE_TOOLS.contains(&name)
                 || name == "discover_tools"
-                || name == "ask_user_question"
                 || name.starts_with("mcp__")
                 || !seen.insert(name.to_string())
             {
@@ -1165,12 +1141,11 @@ impl Config {
             push(name);
         }
         if self.defer_optional_tools {
-            for name in OPTIONAL_TOOLS {
-                if self.tools.iter().any(|tool| tool == name)
-                    || (name == "delegate" && self.delegation_enabled)
-                {
-                    push(name);
-                }
+            for name in &self.tools {
+                push(name);
+            }
+            if self.delegation_enabled {
+                push("delegate");
             }
         }
         names

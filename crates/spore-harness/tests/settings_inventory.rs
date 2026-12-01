@@ -33,12 +33,16 @@ fn inventory_covers_every_config_field_and_six_groups() {
         assert!(spore_protocol::api_proxy::KEYS.contains(&key.as_str()));
         assert!(inventory.entries.iter().any(|entry| entry.key == key));
     }
-    assert_eq!(GROUPS.len(), 8);
+    assert_eq!(GROUPS.len(), 7);
     assert_eq!(GROUPS[0], "General");
+    assert_eq!(
+        GROUPS[3], "Tools & execution",
+        "one tab owns tools and execution"
+    );
     assert!(
         spore_protocol::api_proxy::KEYS
             .iter()
-            .all(|key| group(key) == GROUPS[7])
+            .all(|key| group(key) == GROUPS[6])
     );
     assert_eq!(CONFIG_KEYS.len(), 52);
     for key in [
@@ -47,13 +51,44 @@ fn inventory_covers_every_config_field_and_six_groups() {
         "compact_after_tokens",
         "compact_background",
     ] {
-        assert_eq!(group(key), GROUPS[6], "{key}");
+        assert_eq!(group(key), GROUPS[5], "{key}");
     }
-    assert!(INTERFACE_KEYS.iter().all(|key| group(key) == GROUPS[5]));
+    assert!(INTERFACE_KEYS.iter().all(|key| group(key) == GROUPS[4]));
+    for key in ["tools", "permission_mode", "backend", "sandbox_network"] {
+        assert_eq!(group(key), GROUPS[3], "{key} joins the merged tab");
+    }
     assert!(
         spore_protocol::settings::STORAGE_KEYS
             .iter()
             .all(|key| group(key) == GROUPS[0])
+    );
+}
+
+#[test]
+fn the_merged_tab_owns_every_key_of_both_old_tabs() {
+    for key in [
+        "mode",
+        "permission_mode",
+        "tools",
+        "delegation_enabled",
+        "max_agents",
+        "prewalk",
+        "prewalk_into",
+        "advisor",
+        "modules",
+        "project_trust",
+        "post_edit_diagnostics",
+        "background_checks",
+        "backend",
+        "sandbox_network",
+    ] {
+        assert_eq!(group(key), GROUPS[3], "{key} joins the merged tab");
+    }
+    assert!(
+        !GROUPS
+            .iter()
+            .any(|name| *name == "Tools & permissions" || *name == "Execution & sandbox"),
+        "the two old tab names are gone"
     );
 }
 

@@ -43,7 +43,11 @@ fn modified(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
 }
 
 fn render(window: &Window) -> String {
-    let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
+    render_at(window, 120, 32)
+}
+
+fn render_at(window: &Window, width: u16, height: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal
         .draw(|frame| spore_tui::settings::draw(frame, window, true))
         .unwrap();
@@ -79,6 +83,96 @@ fn open_paths_editor(window: &mut Window) {
             .is_some_and(|(name, _)| name == "read_only_roots"),
         "read_only_roots opens the inline editor"
     );
+}
+
+fn compaction_window(value: u64) -> Window {
+    let mut entry = setting("compact_after_tokens", "number", json!(value), json!(0), 7);
+    entry.group = GROUPS[5].into();
+    let mut window = window(vec![entry]);
+    window.group = 5;
+    window
+}
+
+#[test]
+fn compaction_presets_store_numeric_tokens_and_keep_disabled() {
+    for tokens in [0, 64_000, 128_000, 256_000, 512_000] {
+        let mut window = compaction_window(96_000);
+        window.key(key(KeyCode::Enter));
+        let menu = window.menu.as_mut().expect("context size presets");
+        assert_eq!(menu.current, Some(menu.choices.len() - 1));
+        menu.selected = menu
+            .choices
+            .iter()
+            .position(|value| value == &json!(tokens))
+            .unwrap();
+        let text = render(&window);
+        for label in ["64k", "128k", "256k", "512k", "Custom"] {
+            assert!(text.contains(label), "missing {label}: {text}");
+        }
+        let Effect::Apply(update) = window.key(key(KeyCode::Enter)) else {
+            panic!("a preset must apply");
+        };
+        assert_eq!(update.changes["compact_after_tokens"], json!(tokens));
+    }
+}
+
+#[test]
+fn compaction_custom_accepts_k_and_validates_bounds() {
+    for (text, expected) in [
+        ("96k", 96_000),
+        ("128K", 128_000),
+        ("1000k", 1_000_000),
+        ("96001", 96_001),
+    ] {
+        let mut window = compaction_window(128_000);
+        window.key(key(KeyCode::Enter));
+        window.key(key(KeyCode::End));
+        assert!(matches!(window.key(key(KeyCode::Enter)), Effect::None));
+        assert!(window.menu.is_none());
+        assert_eq!(window.editing.as_ref().unwrap().1.text(), "128000");
+        window.key(modified(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        for c in text.chars() {
+            window.key(key(KeyCode::Char(c)));
+        }
+        let Effect::Apply(update) = window.key(key(KeyCode::Enter)) else {
+            panic!("custom value {text} must apply");
+        };
+        assert_eq!(update.changes["compact_after_tokens"], json!(expected));
+    }
+    for text in ["1001k", "-1k", "1kk", "1.5k", "", "999999999999999999k"] {
+        let mut window = compaction_window(0);
+        window.key(key(KeyCode::Enter));
+        window.key(key(KeyCode::End));
+        window.key(key(KeyCode::Enter));
+        window.key(modified(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        for c in text.chars() {
+            window.key(key(KeyCode::Char(c)));
+        }
+        assert!(matches!(window.key(key(KeyCode::Enter)), Effect::None));
+        assert!(
+            window.editing.is_some(),
+            "invalid value {text} closed the editor"
+        );
+        assert!(window.drafts.is_empty());
+    }
+}
+
+#[test]
+fn compaction_preset_filter_and_custom_cancel_preserve_the_value() {
+    let mut window = compaction_window(128_000);
+    window.key(key(KeyCode::Enter));
+    for c in "256k".chars() {
+        window.key(key(KeyCode::Char(c)));
+    }
+    let menu = window.menu.as_ref().unwrap();
+    assert_eq!(menu.selected_choice(), Some(&json!(256_000)));
+    window.key(key(KeyCode::Esc));
+    window.key(key(KeyCode::Enter));
+    window.key(key(KeyCode::End));
+    window.key(key(KeyCode::Enter));
+    window.key(key(KeyCode::Esc));
+    assert!(window.editing.is_none());
+    assert!(window.drafts.is_empty());
 }
 
 #[test]
@@ -247,6 +341,125 @@ fn numbers_accept_only_digits_and_respect_the_entry_length_limit() {
         panic!("number changes commit on Enter")
     };
     assert_eq!(update.changes["max_agents"], json!(4));
+}
+
+#[test]
+fn execution_limits_have_separate_rows_and_preserve_the_quota_object() {
+    let quota = json!({
+        "max_processes": 4,
+        "memory_bytes": 134_217_728,
+        "cpu_millis": 2_000,
+        "tmp_bytes": 1_048_576,
+    });
+    let mut window = window(vec![
+        setting("quota", "quota", quota, json!({}), 96),
+        setting("backend", "enum", json!("bubblewrap"), json!("none"), 32),
+    ]);
+    window.section = window
+        .sections()
+        .iter()
+        .position(|name| *name == "Tool execution limits")
+        .unwrap();
+    assert_eq!(window.entries().len(), 4);
+    for entry in window.entries() {
+        assert!(entry.key.starts_with("quota."));
+        assert!(entry.description.contains("bubblewrap backend"));
+        assert!(entry.description.contains("not a model or provider quota"));
+    }
+    let text = render(&window);
+    for label in [
+        "Tool execution limits",
+        "Max concurrent processes",
+        "Memory limit (bytes)",
+        "CPU limit (millicores)",
+        "Temporary storage limit (bytes)",
+    ] {
+        assert!(text.contains(label), "{label}: {text}");
+    }
+    assert!(!text.contains('{') && !text.contains('}'), "{text}");
+
+    window.selected = 3;
+    window.key(key(KeyCode::Enter));
+    assert_eq!(window.editing.as_ref().unwrap().1.text(), "1048576");
+    window.key(modified(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    for c in "2097152".chars() {
+        window.key(key(KeyCode::Char(c)));
+    }
+    let Effect::Apply(update) = window.key(key(KeyCode::Enter)) else {
+        panic!("quota changes commit on Enter")
+    };
+    assert_eq!(update.revision, 2);
+    assert_eq!(update.changes.len(), 1);
+    assert_eq!(
+        update.changes["quota"],
+        json!({
+            "max_processes": 4,
+            "memory_bytes": 134_217_728,
+            "cpu_millis": 2_000,
+            "tmp_bytes": 2_097_152,
+        })
+    );
+    assert!(update.validate().is_ok());
+}
+
+#[test]
+fn execution_limits_support_unset_values_and_preserve_saved_limits() {
+    let mut quota = setting("quota", "quota", json!({}), json!({}), 96);
+    quota.saved = Some(json!({"max_processes": 4, "cpu_millis": 2000}));
+    let mut window = window(vec![quota]);
+    assert!(render(&window).contains("none"));
+    window.key(key(KeyCode::Enter));
+    window.key(modified(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    let Effect::Apply(update) = window.key(key(KeyCode::Enter)) else {
+        panic!("clearing a limit saves it")
+    };
+    assert_eq!(update.changes["quota"], json!({"cpu_millis": 2000}));
+    window.load(Snapshot {
+        revision: 3,
+        entries: vec![setting(
+            "quota",
+            "quota",
+            update.changes["quota"].clone(),
+            json!({}),
+            96,
+        )],
+    });
+
+    window.selected = 1;
+    window.key(key(KeyCode::Enter));
+    assert_eq!(window.editing.as_ref().unwrap().1.text(), "");
+    for c in "16777216".chars() {
+        window.key(key(KeyCode::Char(c)));
+    }
+    let Effect::Apply(update) = window.key(key(KeyCode::Enter)) else {
+        panic!("an unset limit can be configured")
+    };
+    assert_eq!(
+        update.changes["quota"],
+        json!({"memory_bytes": 16777216, "cpu_millis": 2000})
+    );
+}
+
+#[test]
+fn execution_limits_keep_restrictions_and_reject_zero() {
+    let mut quota = setting("quota", "quota", json!({}), json!({}), 96);
+    quota.restriction = Some("Backend cannot enforce these limits".into());
+    let mut restricted = window(vec![quota]);
+    assert!(
+        restricted
+            .entries()
+            .iter()
+            .all(|entry| entry.restriction.is_some())
+    );
+    restricted.key(key(KeyCode::Enter));
+    assert!(restricted.editing.is_none());
+
+    let mut window = window(vec![setting("quota", "quota", json!({}), json!({}), 96)]);
+    window.key(key(KeyCode::Enter));
+    window.key(key(KeyCode::Char('0')));
+    assert!(matches!(window.key(key(KeyCode::Enter)), Effect::None));
+    assert!(window.editing.is_some());
+    assert!(window.drafts.is_empty());
 }
 
 #[test]

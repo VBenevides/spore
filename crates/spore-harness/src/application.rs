@@ -1294,6 +1294,58 @@ impl Application {
         Ok(())
     }
 
+    /// Refresh saved routes without replacing a valid session selection.
+    pub fn apply_model_route_settings(&mut self, saved: &Config) -> Result<(), AppError> {
+        if let Some(pool) = &self.delegation {
+            pool.ensure_idle()?;
+        }
+        let mut config = self.config.clone();
+        config.default_models = saved.default_models.clone();
+        config.fallback = saved.fallback.clone();
+        if config.script.is_some() {
+            self.config = config;
+            return Ok(());
+        }
+        let configured = config.provider.is_some_and(|kind| {
+            let environment = std::env::var(kind.api_key_variable()).ok();
+            crate::model_discovery::configured(kind, &config.state_dir, environment.as_deref())
+        });
+        if !configured && config.pinned_model.is_none() {
+            let defaults = saved.effective_default_models();
+            if let Some((_, route)) = defaults
+                .routes()
+                .find(|(_, route)| route_available(route.provider, &config.state_dir))
+                .or_else(|| defaults.routes().next())
+            {
+                if config.provider != Some(route.provider) {
+                    config.endpoint = None;
+                }
+                config.provider = Some(route.provider);
+                config.model = Some(route.model.clone());
+                config.reasoning_effort = route.thinking;
+            }
+        }
+        let (provider, fallback_used, fallback_routes) = provider(&config)?;
+        let context = context_manager(provider.clone(), &config);
+        if config.provider != self.config.provider || config.model != self.config.model {
+            self.session.append(json!({
+                "type": "model", "provider": config.provider, "model": config.model,
+                "thinking": config.reasoning_effort, "pinned": config.pinned_model.is_some(),
+            }))?;
+        }
+        self.model = provider.model();
+        if let Some(pool) = &self.delegation {
+            pool.set_provider(provider.clone());
+        }
+        self.agent.set_provider(provider.clone(), context.clone());
+        self.provider = provider;
+        self.context = context;
+        self.config = config;
+        self.fallback_used = fallback_used;
+        self.fallback_routes = fallback_routes;
+        Ok(())
+    }
+
     fn next_default_route(&self) -> Option<crate::default_models::DefaultModel> {
         if self.config.script.is_some() || self.config.pinned_model.is_some() {
             return None;

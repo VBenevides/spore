@@ -119,7 +119,7 @@ fn unknown_settings_are_rejected_and_isolation_is_the_default() {
     let config: Config = serde_json::from_str("{}").unwrap();
     assert_eq!(config.backend, "bubblewrap");
     assert_eq!(config.mode, spore_policy::Mode::Act);
-    assert!(config.delegation_enabled);
+    assert!(!config.delegation_enabled);
     assert!(!config.adhd);
     assert_eq!(config.provider_retries, 2);
     assert!(config.modules.is_empty());
@@ -209,7 +209,10 @@ fn deferred_tools_authorize_discovery_without_an_explicit_policy_entry() {
 fn optional_tool_schemas_are_deferred_by_default_unless_opted_out() {
     let default: Config = serde_json::from_str("{}").unwrap();
     assert!(default.defer_optional_tools);
-    assert_eq!(default.effective_deferred_tools(), ["search", "delegate"]);
+    assert_eq!(
+        default.effective_deferred_tools(),
+        ["web_search", "ask_user_question"]
+    );
     assert!(
         default
             .effective_tools()
@@ -223,8 +226,8 @@ fn optional_tool_schemas_are_deferred_by_default_unless_opted_out() {
     .unwrap();
     assert_eq!(
         config.effective_deferred_tools(),
-        ["todo", "search", "web_search"],
-        "explicit names stay first and minimal, discovery, ask_user_question, and MCP call names stay eager"
+        ["todo", "search", "web_search", "ask_user_question"],
+        "explicit names stay first, minimal names and discovery stay eager, and MCP call names stay eager"
     );
     assert!(
         config
@@ -256,6 +259,55 @@ fn optional_tool_schemas_are_deferred_by_default_unless_opted_out() {
     .unwrap();
     assert!(eager_without_explicit.effective_deferred_tools().is_empty());
     assert_eq!(eager_without_explicit.effective_tools(), ["read", "search"]);
+}
+
+#[test]
+fn every_enabled_non_minimal_tool_is_deferred_by_the_default_rule() {
+    let config: Config = serde_json::from_str(
+        r#"{"tools":["read","write","edit","bash","jobs","search","ast_search","ask_user_question","inspect"],"delegation_enabled":false}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        config.effective_deferred_tools(),
+        ["search", "ast_search", "ask_user_question", "inspect"],
+        "only the minimal profile stays eager"
+    );
+    assert!(
+        !config
+            .effective_deferred_tools()
+            .iter()
+            .any(|name| name == "discover_tools"),
+        "discovery is never deferred"
+    );
+    assert_eq!(
+        config.effective_tools(),
+        [
+            "read",
+            "write",
+            "edit",
+            "bash",
+            "jobs",
+            "search",
+            "ast_search",
+            "ask_user_question",
+            "inspect",
+            "discover_tools"
+        ],
+        "the deferred set adds discovery and keeps every enabled tool"
+    );
+}
+
+#[test]
+fn the_default_tool_list_matches_the_settings_ui_default() {
+    let default = Config::default();
+    assert_eq!(
+        default.tools,
+        spore_protocol::settings::DEFAULT_TOOLS
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect::<Vec<_>>(),
+        "the harness default and the settings-UI default share one list"
+    );
 }
 
 #[test]

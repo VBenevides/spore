@@ -325,6 +325,63 @@ pub fn notification(text: &str, theme: Theme) -> Paragraph<'static> {
     ]))
     .wrap(Wrap { trim: false })
 }
+/// The selectable tool approval prompt. The first row names the tool and its
+/// arguments, the second row holds the three choices with the highlighted one
+/// marked, so Enter always has a visible target.
+pub fn approval_prompt(
+    request: &spore_protocol::ApprovalRequest,
+    cursor: usize,
+    width: usize,
+    theme: Theme,
+) -> Vec<Line<'static>> {
+    let title = format!(
+        "Approve {}? {}",
+        sanitize(&request.name),
+        sanitize(&request.arguments.to_string())
+    );
+    let mut spans = Vec::new();
+    for (index, label) in crate::APPROVAL_CHOICES.iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::raw("  "));
+        }
+        let text = if index == cursor {
+            format!("▶ [{label}]")
+        } else {
+            format!("[{label}]")
+        };
+        if index == cursor {
+            spans.push(Span::styled(text, theme.selected()));
+        } else {
+            spans.push(Span::styled(text, theme.style(Token::Muted)));
+        }
+    }
+    vec![
+        Line::styled(
+            ellipsize(&title, width, theme.ascii),
+            theme.style(Token::Text),
+        ),
+        Line::from(spans),
+    ]
+}
+/// Maps a click column inside the approval prompt to a choice. The column is
+/// relative to the prompt area and the widths match `approval_prompt`, so a
+/// click answers the choice under the pointer.
+pub fn approval_choice_at(column: u16, cursor: usize) -> Option<usize> {
+    let mut start = 0u16;
+    for (index, label) in crate::APPROVAL_CHOICES.iter().enumerate() {
+        if index > 0 {
+            start = start.saturating_add(2);
+        }
+        let marker = if index == cursor { 2 } else { 0 };
+        let width = u16::try_from(label.chars().count()).unwrap_or(u16::MAX);
+        let end = start.saturating_add(width).saturating_add(2 + marker);
+        if column >= start && column < end {
+            return Some(index);
+        }
+        start = end;
+    }
+    None
+}
 /// Clip display text to a cell budget with an ellipsis. The returned string is
 /// never wider than `width`, including ASCII mode and one-cell panes.
 pub(crate) fn ellipsize(text: &str, width: usize, ascii: bool) -> String {
@@ -383,37 +440,47 @@ fn rail_lines(picker: &Picker, capacity: usize, width: usize, theme: Theme) -> V
         if chosen {
             selected_line = lines.len();
         }
-        let marker = if chosen && picker.focus == RailFocus::Providers {
-            theme.marker()
-        } else {
-            " "
-        };
-        let current = if row.current {
-            current_marker(theme)
-        } else {
-            " "
-        };
-        let text = ellipsize(
-            &format!(
-                "{marker}{current} {} ({}){}",
-                row.label,
-                row.count,
-                if row.active { " [A]" } else { "" }
-            ),
+        lines.push(provider_row_line(
+            row,
+            chosen && picker.focus == RailFocus::Providers,
             width,
-            theme.ascii,
-        );
-        let style = if chosen && picker.focus == RailFocus::Providers {
-            theme.selected()
-        } else if row.current {
-            theme.style(Token::Cyan)
-        } else {
-            theme.style(Token::Text)
-        };
-        lines.push(Line::styled(text, style));
+            theme,
+        ));
     }
     let start = selected_line.saturating_sub(capacity.max(1) - 1);
     lines.into_iter().skip(start).take(capacity).collect()
+}
+
+fn provider_row_line(
+    row: &crate::commands::ProviderRow,
+    focused: bool,
+    width: usize,
+    theme: Theme,
+) -> Line<'static> {
+    let marker = if focused { theme.marker() } else { " " };
+    let current = if row.current {
+        current_marker(theme)
+    } else {
+        " "
+    };
+    let text = ellipsize(
+        &format!(
+            "{marker}{current} {} ({}){}",
+            row.label,
+            row.count,
+            if row.active { " [A]" } else { "" }
+        ),
+        width,
+        theme.ascii,
+    );
+    let style = if focused {
+        theme.selected()
+    } else if row.current {
+        theme.style(Token::Cyan)
+    } else {
+        theme.style(Token::Text)
+    };
+    Line::styled(text, style)
 }
 
 fn model_lines(
@@ -443,43 +510,54 @@ fn model_lines(
         .take(count)
         .map(|(index, item)| {
             let choice = &picker.items[*item];
-            let chosen = index == selected;
-            let marker = if chosen && picker.focus == RailFocus::Models {
-                theme.marker()
-            } else {
-                " "
-            };
-            let current = if choice.model.as_ref().is_some_and(|model| model.current) {
-                current_marker(theme)
-            } else {
-                " "
-            };
-            let label = if searching {
-                match &choice.model {
-                    Some(model) => format!("{} · {}", model.provider, choice.label),
-                    None => choice.label.clone(),
-                }
-            } else {
-                choice.label.clone()
-            };
-            let detail = choice
-                .model
-                .as_ref()
-                .map(|model| model.detail())
-                .unwrap_or_default();
-            let text = if detail.is_empty() {
-                format!("{marker}{current} {label}")
-            } else {
-                format!("{marker}{current} {label} · {detail}")
-            };
-            let style = if chosen && picker.focus == RailFocus::Models {
-                theme.selected()
-            } else {
-                theme.style(Token::Text)
-            };
-            Line::styled(ellipsize(&text, width, theme.ascii), style)
+            model_row_line(
+                choice,
+                index == selected && picker.focus == RailFocus::Models,
+                searching,
+                width,
+                theme,
+            )
         })
         .collect()
+}
+
+fn model_row_line(
+    choice: &crate::commands::Choice,
+    focused: bool,
+    searching: bool,
+    width: usize,
+    theme: Theme,
+) -> Line<'static> {
+    let marker = if focused { theme.marker() } else { " " };
+    let current = if choice.model.as_ref().is_some_and(|model| model.current) {
+        current_marker(theme)
+    } else {
+        " "
+    };
+    let label = if searching {
+        match &choice.model {
+            Some(model) => format!("{} · {}", model.provider, choice.label),
+            None => choice.label.clone(),
+        }
+    } else {
+        choice.label.clone()
+    };
+    let detail = choice
+        .model
+        .as_ref()
+        .map(|model| model.detail())
+        .unwrap_or_default();
+    let text = if detail.is_empty() {
+        format!("{marker}{current} {label}")
+    } else {
+        format!("{marker}{current} {label} · {detail}")
+    };
+    let style = if focused {
+        theme.selected()
+    } else {
+        theme.style(Token::Text)
+    };
+    Line::styled(ellipsize(&text, width, theme.ascii), style)
 }
 
 /// Two-pane model picker: provider rail on the left, models on the right.
@@ -684,7 +762,7 @@ pub fn draw(frame: &mut Frame, interaction: &Interaction, editor: &Editor, state
             (
                 format!("Search: {}", sanitize(&p.filter)),
                 if p.kind == PickerKind::Accounts {
-                    "Enter switch · X logout · Esc back"
+                    "Enter switch · Alt+Up/Down reorder · X logout · Esc back"
                 } else if matches!(p.kind, PickerKind::Tree | PickerKind::Rewind) {
                     "Up/Down · Enter switch/resume · Esc close"
                 } else if p.kind == PickerKind::Models {

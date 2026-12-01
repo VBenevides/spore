@@ -411,7 +411,7 @@ fn account_manager_renders_rows_and_the_footer_hint() {
     let text = render(120, 30, &state, &Editor::default(), &ui);
     assert!(text.contains("✓ claude · Work · OAuth · ok"));
     assert!(text.contains("codex · Main · API key · quota · 25% left"));
-    assert!(text.contains("Enter switch · X logout · Esc back"));
+    assert!(text.contains("Enter switch · Alt+Up/Down reorder · X logout · Esc back"));
 }
 
 #[test]

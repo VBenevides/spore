@@ -64,21 +64,22 @@ where
     }
 }
 
-/// Whether a finished turn earns one automatic continuation: the turn must have
-/// failed on a typed quota rejection, the setting must be on, the account must
-/// have moved from one known account to another, and the previous turn must not
-/// have continued already. An account that disappeared cannot continue.
+/// Whether a finished turn earns another automatic continuation: the turn must
+/// have failed on a typed quota rejection, the setting must be on, the account
+/// must have moved from one known account to a different one, and the chain must
+/// not return to an account it already continued into. An account that
+/// disappeared cannot continue.
 fn auto_continue_account_changed(
     quota: bool,
-    auto_continued: bool,
     enabled: bool,
     previous: Option<&str>,
     current: Option<&str>,
+    continued: &[String],
 ) -> bool {
     quota
         && enabled
-        && !auto_continued
         && matches!((previous, current), (Some(previous), Some(current)) if previous != current)
+        && current.is_some_and(|current| !continued.iter().any(|used| used == current))
 }
 
 pub async fn read_frame<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
@@ -208,6 +209,73 @@ fn apply_pending_selections(
     Ok(())
 }
 
+/// Merge a saved settings update into the one the next interaction applies.
+/// Later values win, and restart keys accumulate so one replacement process
+/// picks all of them up.
+fn defer_saved_settings(
+    pending: &mut Option<spore_protocol::settings::Update>,
+    restart: &mut Option<Vec<String>>,
+    update: &spore_protocol::settings::Update,
+) {
+    let keys = spore_protocol::settings::restart_keys(&update.changes);
+    if !keys.is_empty() {
+        let merged = restart.get_or_insert_with(Vec::new);
+        for key in keys {
+            if !merged.contains(&key) {
+                merged.push(key);
+            }
+        }
+    }
+    match pending {
+        Some(existing) => {
+            existing.revision = update.revision;
+            existing.changes.extend(update.changes.clone());
+        }
+        None => *pending = Some(update.clone()),
+    }
+}
+
+/// Put saved settings into the idle application. The store already holds the
+/// values; this updates the config and policy that the next turn reads, so a
+/// running turn keeps the configuration it started with.
+fn apply_saved_settings(
+    app: &mut Application,
+    changes: &std::collections::BTreeMap<String, Value>,
+    api_proxy: &mut api_proxy::control::Control,
+    settings_store: &spore_harness::settings_store::Store,
+) -> Result<(), String> {
+    if let Some(value) = changes.get("mode") {
+        let mode = if value.as_str() == Some("act") {
+            spore_policy::Mode::Act
+        } else {
+            spore_policy::Mode::Ask
+        };
+        app.set_mode(mode);
+    }
+    app.apply_compaction_settings(changes);
+    app.apply_storage_settings(changes);
+    // A pin lives in the session journal too. Drop the session pin here, or the
+    // resumed session puts the cleared model back.
+    if let Some(value) = changes.get("pinned_model") {
+        let pinned = value
+            .as_str()
+            .and_then(|label| spore_harness::roles::RoleRoute::parse(label).ok());
+        app.set_session_pin(pinned)
+            .map_err(|error| error.to_string())?;
+    }
+    if changes.keys().any(|key| {
+        key.starts_with("default_models.") || matches!(key.as_str(), "provider" | "fallback")
+    }) {
+        let saved = spore_harness::config::Config::load(&spore_harness::state::config_path(
+            &app.config.state_dir,
+        ))
+        .map_err(|error| error.to_string())?;
+        app.apply_model_route_settings(&saved)
+            .map_err(|error| error.to_string())?;
+    }
+    api_proxy.reload(&mut app.config, settings_store)
+}
+
 async fn publish_selection_state(
     app: &Application,
     snapshot: &mut Value,
@@ -253,8 +321,9 @@ struct LoopState {
     /// Account the running turn started on, so a quota failure can tell whether
     /// selection actually moved to another account.
     turn_account: Option<String>,
-    /// One automatic continuation already followed the last user prompt.
-    auto_continued: bool,
+    /// Accounts already continued into for the current user prompt. Each move
+    /// adds one, so the chain stops before it revisits an account.
+    continued_accounts: Vec<String>,
     compacting: Option<Compacting>,
     authenticating: Option<Authenticating>,
     login_id: Option<String>,
@@ -277,7 +346,7 @@ impl LoopState {
             application: Some(application),
             running: None,
             turn_account: None,
-            auto_continued: false,
+            continued_accounts: Vec::new(),
             compacting: None,
             authenticating: None,
             login_id: None,
@@ -1060,6 +1129,10 @@ where
     // Bounded and connection-local. Accepted selections take effect before the
     // next primary interaction, never between tool/model calls of a running turn.
     let mut pending_selections = std::collections::VecDeque::<Command>::new();
+    // A settings save is durable at once and reaches the agent before the next
+    // interaction. A running turn keeps the configuration it started with.
+    let mut pending_settings: Option<spore_protocol::settings::Update> = None;
+    let mut pending_restart: Option<Vec<String>> = None;
     let mut deferred_turn: Option<DeferredTurn> = None;
     // A side question never waits for the main turn: it runs on the detached
     // side application, whose events arrive on their own channel.
@@ -1085,6 +1158,20 @@ where
                 let reply=app.set_favorite(update);
                 snapshot=app.snapshot();history_cache.replace(app.display_records());
                 send(&out_tx,match reply {Ok(value)=>result(&id,value),Err(e)=>spore_protocol::error(Some(&id),-32000,&e.to_string())}).await?;
+            }
+            // A saved settings change that needs a fresh process waits until no
+            // turn owns the application. The client keeps its streams across
+            // the replacement, so this never interrupts a running interaction.
+            if pending_restart.is_some()
+                && state.application().is_some()
+                && let Some(session)=snapshot["session"].as_str().filter(|session|!session.is_empty())
+            {
+                let keys=pending_restart.take().unwrap_or_default();
+                pending_settings=None;
+                sequence+=1;
+                send_flushed(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::Restarting{keys}})).await?;
+                restart=Some(session.to_owned());
+                break;
             }
             // A durable goal that is still active must never leave the server
             // idle. The Finished branch starts the next turn in the normal
@@ -1155,10 +1242,10 @@ where
                     let quota=result.as_ref().err().is_some_and(AppError::is_quota);
                     let switched=auto_continue_account_changed(
                         quota,
-                        state.auto_continued,
                         app.config.auto_continue_on_quota && !app.config.read_only_host,
                         state.turn_account.as_deref(),
                         app.active_account_id().as_deref(),
+                        &state.continued_accounts,
                     );
                     let previous=snapshot.clone();
                     snapshot=app.snapshot();
@@ -1172,9 +1259,11 @@ where
                     if switched {
                         // The failure moved the route to another account, so the
                         // user does not have to retype the interrupted request.
-                        // One continuation per prompt, marked before it starts.
-                        state.auto_continued=true;
-                        state.turn_account=app.active_account_id();
+                        // Every move in the chain continues; the account joins the
+                        // list first, so a return to it stops the chain.
+                        let next_account=app.active_account_id();
+                        if let Some(account)=&next_account{state.continued_accounts.push(account.clone());}
+                        state.turn_account=next_account;
                         let text=match &result{Ok(text)=>text.clone(),Err(_)=>String::new()};
                         // The retried turn counts nothing towards the goal, but a
                         // terminal marker in it still settles the goal, and a
@@ -1304,15 +1393,23 @@ where
                     let current=state.authenticating.take().expect("login task");
                     let (app,outcome)=completed.map_err(io::Error::other)?;
                     snapshot=app.snapshot();
-                    if let Ok(accounts)=app.list_accounts(None){snapshot["accounts"]=json!(accounts);}
+                    let accounts=app.list_accounts(None).unwrap_or_default();
+                    snapshot["accounts"]=json!(accounts);
                     state.set_application(app);
                     state.login_id=None;
+                    let login_ok=outcome.is_ok();
                     if let Some(id)=current.id {
                         let response=match outcome{Ok(value)=>result(&id,value),Err(error)=>spore_protocol::error(Some(&id),-32000,&error.to_string())};
                         send(&out_tx,response).await?;
                     } else if let Some(attempt)=current.attempt {
-                        let (status,message)=match outcome {Ok(value)=>("success",value["message"].as_str().unwrap_or("Signed in.").to_owned()),Err(error)=>("failed",error.to_string())};
+                        let (status,message)=match &outcome {Ok(value)=>("success",value["message"].as_str().unwrap_or("Signed in.").to_owned()),Err(error)=>("failed",error.to_string())};
                         send(&out_tx,login_notification(&attempt,status,&message)).await?;
+                    }
+                    // A finished login publishes every provider, so an open
+                    // account manager shows the new row without a refresh.
+                    if login_ok {
+                        sequence+=1;
+                        send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::AccountsState{accounts}})).await?;
                     }
                 }
                 callback=async{match &mut state.application{Some(app)=>app.wait_login_callback().await,None=>std::future::pending().await}}=>{
@@ -1413,7 +1510,7 @@ where
                     if state.authenticating.is_some() && !matches!(request.command,Command::Cancel|Command::LoginCancel|Command::State|Command::Shutdown|Command::GoalStatus|Command::GoalSet{..}|Command::GoalClear|Command::SetApprovalPolicy{..}) {
                         send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"login is in progress; cancel or wait")).await?;continue;
                     }
-                    if state.compacting.is_some() && !matches!(request.command,Command::Cancel|Command::State|Command::Shutdown|Command::GoalStatus|Command::GoalSet{..}|Command::GoalClear|Command::SetApprovalPolicy{..}) {
+                    if state.compacting.is_some() && !matches!(request.command,Command::Cancel|Command::LoginCancel|Command::State|Command::Shutdown|Command::GoalStatus|Command::GoalSet{..}|Command::GoalClear|Command::SetApprovalPolicy{..}|Command::ApplySettings{..}) {
                         if matches!(request.command,Command::Prompt{..}|Command::Request{..}) {
                             if deferred_turn.is_none() {
                                 deferred_turn=Some(DeferredTurn{id:request.id,command:request.command});
@@ -1459,6 +1556,17 @@ where
                             let Ok(mut app)=state.take_idle() else {
                                 send(&out_tx,spore_protocol::error(Some(&request.id),-32000,LoopState::UNAVAILABLE)).await?;continue;
                             };
+                            if let Some(update)=pending_settings.take() {
+                                if let Err(reason)=apply_saved_settings(&mut app,&update.changes,&mut api_proxy,&settings_store) {
+                                    snapshot=app.snapshot();
+                                    state.set_application(app);
+                                    send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&format!("pending settings failed; interaction not started: {reason}"))).await?;
+                                    continue;
+                                }
+                                snapshot=app.snapshot();
+                                sequence+=1;
+                                send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::State{snapshot:snapshot.clone().into()}})).await?;
+                            }
                             if let Some((id,update))=deferred_favorite.take() {
                                 let reply=app.set_favorite(update);snapshot=app.snapshot();
                                 send(&out_tx,match reply {Ok(value)=>result(&id,value),Err(e)=>spore_protocol::error(Some(&id),-32000,&e.to_string())}).await?;
@@ -1484,12 +1592,19 @@ where
                             announce_route(&mut app,&tx,&mut snapshot,&out_tx,&mut sequence).await?;
                             send(&out_tx,result(&request.id,json!({"accepted":true,"turn_id":turn}))).await?;
                             let prompt=text.clone();
-                            state.auto_continued=false;
+                            state.continued_accounts.clear();
                             state.turn_account=app.active_account_id();
                             let events=tx.clone();let task=tokio::spawn(guarded(app,Some(events),move|app|Box::pin(async move{app.prompt(&text,tx,task_cancel).await})));
                             state.set_running(Running{task,cancel,turn,prompt});
                         }
-                        Command::Cancel|Command::LoginCancel=>{
+                        Command::LoginCancel=>{
+                            let requested=state.authenticating.is_some()||state.login_id.is_some();
+                            if let Some(current)=&state.authenticating{current.cancel.cancel();}
+                            if let Some(app)=state.application_mut(){app.cancel_login().await;}
+                            state.login_id=None;
+                            send(&out_tx,result(&request.id,json!({"requested":requested}))).await?;
+                        }
+                        Command::Cancel=>{
                             if let Some(deferred)=deferred_turn.take() {
                                 send(&out_tx,spore_protocol::error(Some(&deferred.id),-32000,"compaction was cancelled before the queued turn started")).await?;
                             }
@@ -1608,26 +1723,41 @@ where
                         }
                         Command::ApplySettings(update)=>{
                             if api_proxy.enabled() && update.changes.keys().any(|key|spore_protocol::api_proxy::KEYS.contains(&key.as_str())){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"Disable the API proxy before edits")).await?;continue;}
-                            if let Err(reason)=spore_harness::settings::authorize(&update,settings_snapshot.revision,state.application().is_none(),true){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,reason)).await?;continue;}
+                            if let Err(reason)=spore_harness::settings::authorize(&update,settings_snapshot.revision,true){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,reason)).await?;continue;}
                             match settings_store.apply(&update) {
                                 Ok(_)=>{
+                                    // A turn or a compaction owns the application. The
+                                    // save is durable now and reaches the agent before
+                                    // the next prompt, so nothing is blocked and the
+                                    // running turn keeps its configuration.
+                                    if state.application().is_none() {
+                                        defer_saved_settings(&mut pending_settings,&mut pending_restart,&update);
+                                        match settings_store.snapshot(&state.side_config) {
+                                            Ok(mut deferred)=>{
+                                                api_proxy.annotate(&mut deferred);
+                                                // The store already holds the values, so the reply
+                                                // names them. The running turn keeps its own
+                                                // configuration until the next interaction.
+                                                for entry in &mut deferred.entries {
+                                                    if let Some(value)=update.changes.get(&entry.key).filter(|value|!value.is_null()) {
+                                                        entry.value=value.clone();
+                                                        entry.source="saved user default".into();
+                                                    }
+                                                }
+                                                settings_snapshot=deferred;
+                                                let mut reply=serde_json::to_value(&settings_snapshot).expect("settings snapshot");
+                                                reply["deferred"]=json!(true);
+                                                reply["message"]=json!("Settings saved. They apply at the next interaction; the current turn is unchanged.");
+                                                send(&out_tx,result(&request.id,reply)).await?;
+                                            }
+                                            Err(e)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&e.to_string())).await?,
+                                        }
+                                        continue;
+                                    }
                                     let Ok(app)=state.idle_mut() else {
                                         send(&out_tx,spore_protocol::error(Some(&request.id),-32000,LoopState::UNAVAILABLE)).await?;continue;
                                     };
-                                    if let Some(value)=update.changes.get("mode") {
-                                        let mode=if value.as_str()==Some("act") { spore_policy::Mode::Act } else { spore_policy::Mode::Ask };
-                                        app.set_mode(mode);
-                                    }
-                                    app.apply_compaction_settings(&update.changes);
-                                    app.apply_storage_settings(&update.changes);
-                                    // A pin lives in the session journal too. Drop the
-                                    // session pin here, or the resumed session puts the
-                                    // cleared model back.
-                                    if let Some(value)=update.changes.get("pinned_model") {
-                                        let pinned=value.as_str().and_then(|label|spore_harness::roles::RoleRoute::parse(label).ok());
-                                        if let Err(error)=app.set_session_pin(pinned) {send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?;continue;}
-                                    }
-                                     if let Err(reason)=api_proxy.reload(&mut app.config,&settings_store){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&reason)).await?;continue;}
+                                    if let Err(reason)=apply_saved_settings(app,&update.changes,&mut api_proxy,&settings_store){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&reason)).await?;continue;}
                                     match settings_store.snapshot(&app.config) {
                                         Ok(mut state)=>{
                                             api_proxy.annotate(&mut state);
@@ -1962,6 +2092,26 @@ where
                                 }
                                 Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?,
                             }
+                        }
+                        Command::MoveAccount{provider,account_id,delta}=>{
+                            if host_is_read_only(state.application(),&snapshot) {
+                                send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"read-only host inspection does not allow credential or model writes")).await?;continue;
+                            }
+                            let outcome=(|| -> Result<_,AppError> {
+                                spore_harness::state::credential_store(&state_dir).move_account(&provider,&account_id,delta)?;
+                                Application::list_accounts_at(&state_dir,Some(&provider))
+                            })();
+                            if outcome.is_ok() {
+                                if let Some(app)=state.application(){snapshot=app.snapshot();}
+                                if let Ok(accounts)=Application::list_accounts_at(&state_dir,None) {
+                                    snapshot["accounts"]=serde_json::to_value(&accounts).unwrap_or_default();
+                                    sequence+=1;
+                                    send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::AccountsState{accounts}})).await?;
+                                }
+                                sequence+=1;
+                                send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::State{snapshot:snapshot.clone().into()}})).await?;
+                            }
+                            send(&out_tx,match outcome{Ok(accounts)=>result(&request.id,json!({"accounts":accounts,"moved":{"provider":provider,"account_id":account_id,"delta":delta}})),Err(error)=>spore_protocol::error(Some(&request.id),-32000,&error.to_string())}).await?;
                         }
                         Command::ListSessions|Command::SelectAccount{..}|Command::LogoutAccount{..}|Command::AddModel{..}|Command::SelectModel{..}|Command::SetThinking{..}|Command::Login{..}|Command::LoginComplete{..}=>{
                             let credential_write=matches!(&request.command,Command::SelectAccount{..}|Command::LogoutAccount{..}|Command::AddModel{..}|Command::SelectModel{..}|Command::SetThinking{..}|Command::Login{..}|Command::LoginComplete{..});
@@ -2548,53 +2698,108 @@ mod usage_mapping_tests {
 mod auto_continue_tests {
     use super::*;
 
+    fn continued(accounts: &[&str]) -> Vec<String> {
+        accounts
+            .iter()
+            .map(|account| (*account).to_string())
+            .collect()
+    }
+
     #[test]
     fn only_a_quota_failure_that_moved_accounts_continues() {
-        let moved = auto_continue_account_changed(true, false, true, Some("one"), Some("two"));
-        assert!(moved);
+        let none: &[String] = &[];
+        assert!(auto_continue_account_changed(
+            true,
+            true,
+            Some("one"),
+            Some("two"),
+            none
+        ));
         // The same account, an unknown previous account, or no change never continues.
         assert!(!auto_continue_account_changed(
             true,
-            false,
             true,
             Some("one"),
-            Some("one")
+            Some("one"),
+            none
         ));
         assert!(!auto_continue_account_changed(
             true,
-            false,
             true,
             None,
-            Some("two")
-        ));
-        assert!(!auto_continue_account_changed(
-            true,
-            false,
-            true,
-            Some("one"),
-            None
-        ));
-        // Ordinary failures, the disabled setting, and a second failure stay put.
-        assert!(!auto_continue_account_changed(
-            false,
-            false,
-            true,
-            Some("one"),
-            Some("two")
-        ));
-        assert!(!auto_continue_account_changed(
-            true,
-            false,
-            false,
-            Some("one"),
-            Some("two")
+            Some("two"),
+            none
         ));
         assert!(!auto_continue_account_changed(
             true,
             true,
+            Some("one"),
+            None,
+            none
+        ));
+        // An ordinary failure and the disabled setting stay put.
+        assert!(!auto_continue_account_changed(
+            false,
             true,
             Some("one"),
-            Some("two")
+            Some("two"),
+            none
+        ));
+        assert!(!auto_continue_account_changed(
+            true,
+            false,
+            Some("one"),
+            Some("two"),
+            none
+        ));
+    }
+
+    #[test]
+    fn every_quota_move_in_the_chain_continues() {
+        let none: &[String] = &[];
+        assert!(auto_continue_account_changed(
+            true,
+            true,
+            Some("primary"),
+            Some("secondary"),
+            none
+        ));
+        // The secondary account runs out later in the same prompt and the chain
+        // still continues, which the single boolean used to block.
+        let used = continued(&["secondary"]);
+        assert!(auto_continue_account_changed(
+            true,
+            true,
+            Some("secondary"),
+            Some("tertiary"),
+            &used
+        ));
+        let used = continued(&["secondary", "tertiary"]);
+        assert!(auto_continue_account_changed(
+            true,
+            true,
+            Some("tertiary"),
+            Some("quaternary"),
+            &used
+        ));
+    }
+
+    #[test]
+    fn a_chain_that_revisits_an_account_stops() {
+        let used = continued(&["secondary", "tertiary"]);
+        assert!(!auto_continue_account_changed(
+            true,
+            true,
+            Some("tertiary"),
+            Some("secondary"),
+            &used
+        ));
+        assert!(!auto_continue_account_changed(
+            true,
+            true,
+            Some("tertiary"),
+            Some("tertiary"),
+            &used
         ));
     }
 }

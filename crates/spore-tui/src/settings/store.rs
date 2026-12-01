@@ -5,10 +5,44 @@
 
 use crate::settings::{Effect, Window, kind_of, tab_of};
 use serde_json::Value;
-use spore_protocol::settings::{Setting, Snapshot, Update};
+use spore_protocol::settings::{QUOTA_FIELDS, Setting, Snapshot, Update};
+use std::collections::BTreeMap;
 
 impl Window {
-    pub fn load(&mut self, snapshot: Snapshot) {
+    pub fn load(&mut self, mut snapshot: Snapshot) {
+        if let Some(quota) = snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.key == "quota")
+            .cloned()
+        {
+            let backend = snapshot
+                .entries
+                .iter()
+                .find(|entry| entry.key == "backend")
+                .and_then(|entry| entry.value.as_str())
+                .unwrap_or("configured");
+            let fields = QUOTA_FIELDS
+                .iter()
+                .enumerate()
+                .map(|(index, field)| {
+                    let mut entry = quota.clone();
+                    entry.key = format!("quota.{field}");
+                    entry.kind = "quota-number".into();
+                    entry.value = quota.value[*field].clone();
+                    entry.saved = quota.saved.as_ref().map(|value| value[*field].clone());
+                    entry.default = quota.default[*field].clone();
+                    entry.order = quota.order.saturating_add(index as u32);
+                    entry.max_length = 20;
+                    entry.choices.clear();
+                    entry.description = format!(
+                        "Tool-execution resource limit for the {backend} backend, not a model or provider quota. Clear the value to remove this limit."
+                    );
+                    entry
+                })
+                .collect::<Vec<_>>();
+            snapshot.entries.extend(fields);
+        }
         self.snapshot = Some(snapshot);
         self.drafts.clear();
         self.saving = false;
@@ -76,6 +110,33 @@ impl Window {
             })
             .unwrap_or(0)
     }
+    /// Keep UI-only quota rows out of the protocol and preserve untouched limits.
+    pub(super) fn merge_quota_changes(&self, changes: &mut BTreeMap<String, Value>) {
+        if !changes.keys().any(|key| key.starts_with("quota.")) {
+            return;
+        }
+        let mut quota = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.entries.iter().find(|entry| entry.key == "quota"))
+            .and_then(|entry| entry.saved.as_ref().unwrap_or(&entry.value).as_object())
+            .cloned()
+            .unwrap_or_default();
+        for field in QUOTA_FIELDS {
+            let key = format!("quota.{field}");
+            if let Some(value) = changes
+                .remove(&key)
+                .or_else(|| self.drafts.get(&key).cloned())
+            {
+                if value.is_null() {
+                    quota.remove(field);
+                } else {
+                    quota.insert(field.into(), value);
+                }
+            }
+        }
+        changes.insert("quota".into(), Value::Object(quota));
+    }
     pub(super) fn apply(&mut self) -> Effect {
         if self.drafts.is_empty() {
             return Effect::None;
@@ -87,6 +148,7 @@ impl Window {
             self.message = format!("Risk: {}", risks.join(" "));
         }
         let mut changes = self.drafts.clone();
+        self.merge_quota_changes(&mut changes);
         if changes
             .keys()
             .any(|key| spore_protocol::settings::DEFAULT_MODEL_KEYS.contains(&key.as_str()))

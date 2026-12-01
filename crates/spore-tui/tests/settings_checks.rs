@@ -99,15 +99,15 @@ fn tools_open_as_checkboxes_and_apply_a_stable_array() {
     assert!(menu.note.contains("jobs") && menu.note.contains("bash"));
     assert_eq!(
         window.checks.as_ref().unwrap().checked_count(),
-        3,
-        "checks adds jobs and bash"
+        4,
+        "checks adds discover_tools, jobs, and bash"
     );
     let Effect::Apply(update) = window.key(key(KeyCode::Enter)) else {
         panic!("expected apply");
     };
     assert_eq!(
         update.changes["tools"],
-        json!(["bash", "jobs", "checks"]),
+        json!(["bash", "jobs", "discover_tools", "checks"]),
         "choices order is stable"
     );
 }
@@ -302,8 +302,8 @@ fn p_cycles_profiles_and_enter_applies_exact_preset_arrays() {
             "edit",
             "bash",
             "jobs",
-            "ask_user_question",
             "discover_tools",
+            "ask_user_question",
             "web_search"
         ]),
         "Default applies exactly the preset in choices order"
@@ -380,8 +380,8 @@ fn manual_toggle_after_a_preset_derives_custom() {
             "edit",
             "bash",
             "jobs",
-            "ask_user_question",
             "discover_tools",
+            "ask_user_question",
             "web_search"
         ])
     );
@@ -407,4 +407,113 @@ fn tools_row_and_checkbox_menu_draw_the_derived_profile() {
     window.key(key(KeyCode::Char('p')));
     let text = render(&window, 100, 40);
     assert!(text.contains("Profile: Minimal"), "{text}");
+}
+
+#[test]
+fn the_tools_menu_draws_minimal_and_optional_sections() {
+    use spore_protocol::settings::MINIMAL_TOOL_CHOICES;
+
+    let mut window = window(vec![tool_settings(json!(["discover_tools"]))]);
+    window.key(key(KeyCode::Enter));
+    let menu = window.checks.as_ref().unwrap();
+    let position = |name: &str| {
+        menu.choices
+            .iter()
+            .position(|choice| choice.as_str() == Some(name))
+            .unwrap_or_else(|| panic!("missing {name}"))
+    };
+    assert_eq!(menu.section_start(0), Some("Minimal"));
+    assert_eq!(menu.section_start(position("jobs")), None);
+    assert_eq!(
+        menu.section_start(position("discover_tools")),
+        Some("Optional")
+    );
+    assert_eq!(menu.section_start(position("web_search")), None);
+    let first_optional = menu
+        .choices
+        .iter()
+        .position(|choice| {
+            choice
+                .as_str()
+                .is_some_and(|name| !MINIMAL_TOOL_CHOICES.contains(&name))
+        })
+        .unwrap();
+    assert_eq!(
+        menu.choices[first_optional].as_str(),
+        Some("discover_tools"),
+        "discovery is the first optional row"
+    );
+
+    let text = render(&window, 100, 40);
+    let minimal = text.find("Minimal").expect("a Minimal heading");
+    let optional = text.find("Optional").expect("an Optional heading");
+    let read = text.find("read").expect("the first minimal row");
+    let jobs = text.find("jobs").expect("the last minimal row");
+    let discovery = text.find("discover_tools").expect("the first optional row");
+    let search = text.find("search").expect("the second optional row");
+    assert!(minimal < read, "{text}");
+    assert!(read < jobs, "{text}");
+    assert!(jobs < optional, "{text}");
+    assert!(optional < discovery, "{text}");
+    assert!(discovery < search, "{text}");
+}
+
+#[test]
+fn a_space_press_on_a_disabled_optional_row_enables_discovery_and_the_row() {
+    let mut window = window(vec![tool_settings(json!(["read"]))]);
+    window.key(key(KeyCode::Enter));
+    for c in "web_search".chars() {
+        window.key(key(KeyCode::Char(c)));
+    }
+    let index = window.checks.as_ref().unwrap().visible()[0];
+    assert!(
+        !window.checks.as_ref().unwrap().row_enabled(index),
+        "web_search is disabled without discovery"
+    );
+    window.key(key(KeyCode::Char(' ')));
+    let menu = window.checks.as_ref().unwrap();
+    let checked = |name: &str| {
+        let index = menu
+            .choices
+            .iter()
+            .position(|choice| choice.as_str() == Some(name))
+            .unwrap();
+        menu.checked[index]
+    };
+    assert!(checked("discover_tools"), "the press enables discovery");
+    assert!(checked("web_search"), "the press enables the row");
+    let Effect::Apply(update) = window.key(key(KeyCode::Enter)) else {
+        panic!("expected apply");
+    };
+    assert_eq!(
+        update.changes["tools"],
+        json!(["read", "discover_tools", "web_search"])
+    );
+}
+
+#[test]
+fn turning_discovery_off_clears_every_optional_row() {
+    let mut window = window(vec![tool_settings(json!([
+        "read",
+        "discover_tools",
+        "web_search",
+        "ask_user_question"
+    ]))]);
+    window.key(key(KeyCode::Enter));
+    let menu = window.checks.as_mut().unwrap();
+    let index = menu
+        .choices
+        .iter()
+        .position(|choice| choice.as_str() == Some("discover_tools"))
+        .unwrap();
+    menu.toggle(index);
+    assert!(menu.note.contains("discover_tools is off"), "{}", menu.note);
+    let Effect::Apply(update) = window.key(key(KeyCode::Enter)) else {
+        panic!("expected apply");
+    };
+    assert_eq!(
+        update.changes["tools"],
+        json!(["read"]),
+        "optional rows cannot be saved without discovery"
+    );
 }

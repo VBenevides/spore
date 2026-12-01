@@ -552,8 +552,14 @@ fn a_restart_keeps_queued_follow_ups_for_the_replacement() {
         .unwrap();
     assert!(state.ready);
     assert!(!state.busy);
-    assert_eq!(state.queued.pop_front().as_deref(), Some("first"));
-    assert_eq!(state.queued.pop_front().as_deref(), Some("second"));
+    assert_eq!(
+        state.queued.pop_front().map(|queued| queued.text),
+        Some("first".into())
+    );
+    assert_eq!(
+        state.queued.pop_front().map(|queued| queued.text),
+        Some("second".into())
+    );
 }
 
 #[test]
@@ -881,7 +887,12 @@ fn a_failure_replaces_the_empty_row_with_the_reason() {
     state.ready = true;
     for (sequence, kind) in [
         (1, EventKind::TurnStarted),
-        (2, EventKind::TextDelta { text: "half an answer".into() }),
+        (
+            2,
+            EventKind::TextDelta {
+                text: "half an answer".into(),
+            },
+        ),
         (
             3,
             EventKind::TurnFinished {

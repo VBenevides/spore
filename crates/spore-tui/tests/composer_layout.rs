@@ -1,6 +1,8 @@
-use ratatui::{Terminal, backend::TestBackend};
+use ratatui::{Terminal, backend::TestBackend, layout::Rect};
 use spore_tui::{
     ClientState, Editor,
+    commands::Interaction,
+    completion::{Completion, popup_rect},
     theme::{Theme, Token},
 };
 
@@ -168,4 +170,62 @@ fn wrapped_composer_caret_sits_after_the_last_character() {
             );
         }
     }
+}
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n0000";
+
+#[test]
+fn an_open_popup_and_a_pending_attachment_never_share_a_row() {
+    let directory = tempfile::tempdir().unwrap();
+    let images = directory.path().join("images");
+    std::fs::create_dir_all(&images).unwrap();
+    let mut interaction = Interaction::default();
+    interaction
+        .attach_image_bytes(PNG, directory.path(), Some((&images, "session-1")))
+        .expect("a png header is accepted");
+    let mut editor = Editor::default();
+    editor.insert('/');
+    let mut completion = Completion::default();
+    completion.refresh(&editor, true, &[]);
+    assert!(completion.is_open(), "the command popup is not open");
+    let state = ClientState::default();
+    let (width, height) = (80u16, 30u16);
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal
+        .draw(|frame| {
+            spore_tui::ui::draw_with_completion(
+                frame,
+                &state,
+                &editor,
+                0,
+                &interaction,
+                &completion,
+                false,
+            );
+        })
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let row_text = |y: u16| -> String { (0..width).map(|x| buffer[(x, y)].symbol()).collect() };
+    let rows = || (0..height).map(row_text).collect::<Vec<_>>();
+    let caption = (0..height)
+        .find(|&y| row_text(y).contains("[Image 1]"))
+        .unwrap_or_else(|| panic!("no attachment caption: {:?}", rows()));
+    let composer = (0..height)
+        .find(|&y| row_text(y).contains('▎'))
+        .unwrap_or_else(|| panic!("no composer gutter: {:?}", rows()));
+    let popup = popup_rect(
+        buffer.area,
+        Rect::new(0, composer, width, 1),
+        completion.popup_height(),
+    );
+    // The preview band ends on the caption row, so a caption above the popup is
+    // above every preview row.
+    assert!(
+        caption < popup.y,
+        "the preview shares a row with the popup: caption {caption}, popup {popup:?}"
+    );
+    assert!(
+        popup.bottom() <= composer,
+        "the popup does not end above the composer: popup {popup:?}, composer {composer}"
+    );
 }

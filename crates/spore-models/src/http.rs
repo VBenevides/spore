@@ -140,6 +140,7 @@ pub struct HttpProvider {
     reasoning: Option<crate::ReasoningEffort>,
     plan: Option<ReasoningPlan>,
     replay_reasoning: bool,
+    cache_routing: std::sync::Arc<std::sync::OnceLock<String>>,
 }
 /// Provider endpoints are HTTPS, except loopback. Credentials and query parameters are refused.
 pub(crate) fn check_endpoint(endpoint: &reqwest::Url) -> Result<(), ModelError> {
@@ -261,6 +262,7 @@ impl HttpProvider {
             plan: catalog_model
                 .and_then(|model| ReasoningPlan::from_catalog(kind, model, responses)),
             replay_reasoning: true,
+            cache_routing: Default::default(),
         })
     }
     pub fn reasoning_levels(&self) -> &[crate::ReasoningEffort] {
@@ -457,6 +459,7 @@ impl HttpProvider {
             "stream": true
         });
         if self.kind == Kind::OpenAi {
+            body["prompt_cache_key"] = json!(self.cache_routing_key(request));
             body["max_completion_tokens"] = json!(request.max_output_tokens);
             body["stream_options"] = json!({"include_usage": true});
             body["tools"] = json!(tools);
@@ -651,6 +654,9 @@ impl HttpProvider {
             Self::responses_message(message, &mut input)?;
         }
         let mut body = json!({"model":self.model.id,"instructions":request.system,"input":input,"store":false,"stream":true,"include":["reasoning.encrypted_content"],"tools":request.tools.iter().map(|tool|json!({"type":"function","name":tool.name,"description":tool.description,"parameters":tool.parameters,"strict":false})).collect::<Vec<_>>()});
+        if matches!(self.kind, Kind::OpenAi | Kind::Codex) {
+            body["prompt_cache_key"] = json!(self.cache_routing_key(request));
+        }
         if self.kind == Kind::OpenAi {
             body["max_output_tokens"] = json!(request.max_output_tokens);
         }
@@ -669,10 +675,23 @@ impl HttpProvider {
             ("chatgpt-account-id", account.to_owned()),
             ("OpenAI-Beta", "responses=experimental".into()),
             ("originator", "pi".into()),
-            ("session_id", self.session_id(request)),
+            ("session_id", self.cache_routing_key(request).to_owned()),
         ]
     }
-    /// Stable routing identity for one conversation. Never secret-derived.
+    /// Pin GPT cache routing before context pruning or checkpoints can change
+    /// the leading messages. Subscription requests share this cell even though
+    /// their authenticated HTTP provider is rebuilt for each request.
+    pub(crate) fn with_cache_routing(
+        mut self,
+        routing: std::sync::Arc<std::sync::OnceLock<String>>,
+    ) -> Self {
+        self.cache_routing = routing;
+        self
+    }
+    fn cache_routing_key(&self, request: &Request) -> &str {
+        self.cache_routing.get_or_init(|| self.session_id(request))
+    }
+    /// Initial routing identity for one conversation. Never secret-derived.
     fn session_id(&self, request: &Request) -> String {
         let mut hash = 0xcbf2_9ce4_8422_2325u64;
         let mut update = |bytes: &[u8]| {

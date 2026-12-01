@@ -273,6 +273,46 @@ fn a_null_value_removes_a_saved_override() {
 }
 
 #[test]
+fn a_failed_save_reports_the_real_validation_message() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::new(root.path().join("settings.json"));
+    let error = store
+        .apply(&update(
+            0,
+            json!({"backend":"none","delegation_enabled":true}),
+        ))
+        .err()
+        .expect("the isolation conflict is refused");
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert!(
+        error
+            .to_string()
+            .contains("delegation requires an isolated execution backend"),
+        "the isolation reason survives: {error}"
+    );
+    assert!(
+        !config_path(root.path()).exists(),
+        "a refused save writes nothing"
+    );
+}
+
+#[test]
+fn a_malformed_saved_file_keeps_the_generic_message() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(config_path(root.path()), "backend: [unclosed\n").unwrap();
+    let store = Store::new(root.path().join("settings.json"));
+    let error = store
+        .apply(&update(0, json!({"model":"saved"})))
+        .err()
+        .expect("a malformed saved file is refused");
+    assert_eq!(error.to_string(), "saved configuration is invalid");
+    assert!(
+        !error.to_string().contains("unclosed"),
+        "a parse error never echoes file content"
+    );
+}
+
+#[test]
 fn settings_have_no_project_scope() {
     let root = tempfile::tempdir().unwrap();
     let config = Config {

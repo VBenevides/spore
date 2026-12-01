@@ -5,17 +5,15 @@ use spore_protocol::settings::{self, Setting, Snapshot};
 
 /// The stdio host is trusted; model/tool calls never enter this control path.
 /// Passing validation permits persistence only, never live environment mutation.
+/// A save is allowed while a turn runs: the store takes the values at once and
+/// the host applies them before the next interaction.
 pub fn authorize(
     update: &settings::Update,
     revision: u64,
-    busy: bool,
     trusted: bool,
 ) -> Result<(), &'static str> {
     if !trusted {
         return Err("settings require the trusted client control channel");
-    }
-    if busy {
-        return Err("wait for the active operation before saving settings");
     }
     if update.revision != revision {
         return Err("settings changed; reload before applying");
@@ -51,6 +49,7 @@ pub fn inventory(config: &Config) -> Snapshot {
             "read_only_roots",
             "session_retention_days",
             "archived_tool_limit_kb",
+            "quota",
         ]
         .contains(&key);
         let mut value = values[key].clone();
@@ -219,7 +218,7 @@ pub fn inventory(config: &Config) -> Snapshot {
         let field = key.strip_prefix("api_proxy.").expect("proxy key");
         entries.push(Setting {
             key: key.into(),
-            group: settings::GROUPS[7].into(),
+            group: settings::GROUPS[6].into(),
             value: proxy[field].clone(),
             saved: None,
             source: "active configuration".into(),
@@ -239,7 +238,7 @@ pub fn inventory(config: &Config) -> Snapshot {
         let default = settings::default_value(key);
         entries.push(Setting {
             key: key.into(),
-            group: settings::GROUPS[5].into(),
+            group: settings::GROUPS[4].into(),
             value: default.clone(),
             saved: None,
             source: "default".into(),

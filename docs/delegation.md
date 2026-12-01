@@ -1,6 +1,6 @@
 # Agent delegation
 
-Delegation runs child agents in isolated workspace copies. It is on by default and requires an isolated backend; an explicit `--backend none` must be paired with `--no-delegate`. The main agent remains the orchestrator; `max_agents` limits additional, concurrent children, not the main agent.
+Delegation runs child agents in isolated workspace copies. It is off by default and requires an isolated backend; an explicit `--backend none` cannot be combined with it. The main agent remains the orchestrator; `max_agents` limits additional, concurrent children, not the main agent.
 
 ## Configure
 
@@ -9,7 +9,7 @@ spore-tui --max-agents 2
 spore-tui --no-delegate
 ```
 
-The server accepts the same flags. Configuration files use `delegation_enabled` and `max_agents`. Delegation is enabled by default; `--no-delegate` or `delegation_enabled: false` disables it. The default limit is 2; the accepted range is 1–8. Both settings are available in `/settings` and take effect once the server restarts.
+The server accepts the same flags. Configuration files use `delegation_enabled` and `max_agents`. Delegation is disabled by default; `--delegate` or `delegation_enabled: true` enables it, and a saved value wins over the default. The default limit is 2; the accepted range is 1–8. Both settings are available in `/settings` and take effect once the server restarts.
 
 Delegation requires an isolated backend. `none` is refused unless delegation is disabled, including when it was explicitly authorized for other work. Unsupported sandbox limits remain errors; there is no weaker-backend fallback.
 

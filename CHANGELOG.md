@@ -2,6 +2,40 @@
 
 All notable changes to Spore are documented here.
 
+## [0.1.1] - 2026-11-30
+
+### Features
+
+- Added persistent account priorities with Alt+Up and Alt+Down controls, including reordering during active turns.
+- Added keyboard and pointer selection for tool approvals, with visible arguments and Allow once, Always allow, and Deny choices.
+- Combined Tools and Execution settings, separated minimal and optional tools, and exposed execution quotas as named fields.
+- Added readable object settings and deferred settings application during turns and compaction without changing the active configuration.
+- Added 64k, 128k, 256k, and 512k compaction presets, custom values with `k` or `K` suffixes, and a Disabled option.
+
+### Bugfixes
+
+- Preserved queued image attachments and restored them when recalling a follow-up into the composer.
+- Preserved idle composer drafts on Escape and kept authentication cancellation separate from active work and compaction.
+- Kept image previews separate from command popups so overlays do not hide attached images.
+- Displayed all stored accounts after login and filtered model choices to configured providers while retaining the current route.
+- Continued interrupted tasks after each quota-driven account move, with cycle detection to stop repeated account use.
+- Displayed configuration save errors and refreshed unresolved default model routes after settings saves without replacing valid selections.
+- Added explicit OpenAI and Codex cache keys that remain stable across context changes and subscription HTTP-provider rebuilds.
+- Reused previously pruned tool results to preserve prompt prefixes when explicit stale-tool limits are enabled.
+- Kept unresolved tool calls inspectable and reconcilable after later prompts without replaying tools.
+
+### Other
+
+- Refactored picker rendering and wrapped-link calculations, with regression coverage for repeated wide-character links.
+- Expanded tests and documentation for approvals, account priorities, model filtering, queued images, settings, caching, and recovery.
+- Aligned Cargo package versions with `VERSION` and added a regression test to detect version drift.
+- Corrected Rust and Python formatting, release-test subprocess checks, and the host-inspection fixture location without weakening protected-path rules.
+
+### Breaking Changes
+
+- Delegation is now disabled by default. Set `delegation_enabled: true` or pass `--delegate` to enable sub-agents with an isolated backend.
+- Optional tool schemas, including `ask_user_question`, now require discovery by default. Set `defer_optional_tools: false` to advertise enabled schemas eagerly.
+
 ## [0.1.0] - 2026-11-30
 
 ### Features

@@ -327,6 +327,7 @@ fn render(
     completion: Option<&Completion>,
 ) -> Overlays {
     state.question_area.set(None);
+    state.approval_area.set(None);
     state.link_hits.borrow_mut().clear();
     let mut image = None;
     let mut attachments = Vec::new();
@@ -361,6 +362,10 @@ fn render(
             .saturating_add(question.question.options.len() as u16)
             .saturating_add(u16::from(question.question.allow_custom));
         rows.clamp(4, 13)
+    } else if state.approval.is_some() {
+        // The approval prompt owns the composer: one title row and one row of
+        // choices.
+        2
     } else {
         input_rows.clamp(1, 8) as u16
     };
@@ -391,9 +396,36 @@ fn render(
     } else {
         0
     };
+    // The completion popup is drawn from the composer upward, where it would
+    // cover the bottom rows of the preview band. Reserve the rows it needs
+    // above the status strip, so the order stays preview, popup, composer.
+    let composer_top = frame
+        .area()
+        .bottom()
+        .saturating_sub(1)
+        .saturating_sub(crate::footer::data_rows_at(state, frame.area().height))
+        .saturating_sub(composer_height);
+    let popup_height = completion
+        .filter(|completion| completion.is_open())
+        .map_or(0, |completion| completion.popup_height());
+    let popup_spacer = if preview_height > 0 && composer_top >= popup_height {
+        let transcript_room = frame
+            .area()
+            .height
+            .saturating_sub(fixed_rows)
+            .saturating_sub(preview_height);
+        popup_height
+            .saturating_sub(3 + queue_height)
+            .min(transcript_room.saturating_sub(1))
+    } else {
+        0
+    };
     let mut constraints = vec![Constraint::Length(1), Constraint::Min(0)];
     if preview_height > 0 {
         constraints.push(Constraint::Length(preview_height));
+    }
+    if popup_spacer > 0 {
+        constraints.push(Constraint::Length(popup_spacer));
     }
     if queue_height > 0 {
         constraints.push(Constraint::Length(queue_height));
@@ -407,10 +439,11 @@ fn render(
     ]);
     let areas = Layout::vertical(constraints).split(frame.area());
     let offset = usize::from(preview_height > 0);
-    let base = 2 + offset + usize::from(queue_height > 0);
+    let spacer = usize::from(popup_spacer > 0);
+    let base = 2 + offset + spacer + usize::from(queue_height > 0);
     let transcript_area = areas[1];
     let preview_area = (preview_height > 0).then(|| areas[2]);
-    let queue_area = (queue_height > 0).then(|| areas[2 + offset]);
+    let queue_area = (queue_height > 0).then(|| areas[2 + offset + spacer]);
     let status_area = areas[base];
     let composer_area = areas[base + 1];
     let footer_area = areas[base + 3];
@@ -437,8 +470,8 @@ fn render(
             theme.style(Token::Muted),
         ));
         let start = count.saturating_sub(3);
-        for (offset, text) in state.queued.iter().skip(start).enumerate() {
-            let message = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        for (offset, queued) in state.queued.iter().skip(start).enumerate() {
+            let message = queued.text.split_whitespace().collect::<Vec<_>>().join(" ");
             let line = format!("[{}/{}] {message}", start + offset + 1, count);
             lines.push(Line::styled(
                 crate::components::ellipsize(&line, area.width as usize, theme.ascii),
@@ -584,24 +617,39 @@ fn render(
             width,
             height: composer.height,
         };
-        let prefix = sanitize(&editor.before_cursor());
-        let inner_width = area.width.max(1) as usize;
-        let (cursor_row, cursor_column) = crate::components::caret_position(&prefix, inner_width);
-        let scroll = cursor_row
-            .saturating_sub(area.height.saturating_sub(1) as usize)
-            .min(u16::MAX as usize) as u16;
-        frame.render_widget(
-            Paragraph::new(crate::components::wrap_lines(&input, inner_width).join("\n"))
-                .scroll((scroll, 0)),
-            area,
-        );
-        if area.width > 0 && area.height > 0 {
-            frame.set_cursor_position((
-                area.x.saturating_add(cursor_column as u16),
-                area.y
-                    + (cursor_row.saturating_sub(scroll as usize))
-                        .min(area.height.saturating_sub(1) as usize) as u16,
-            ));
+        if let Some(approval) = &state.approval {
+            state.approval_area.set(Some(area));
+            frame.render_widget(
+                Paragraph::new(crate::components::approval_prompt(
+                    approval,
+                    state.approval_cursor,
+                    area.width as usize,
+                    theme,
+                )),
+                area,
+            );
+        } else {
+            let prefix = sanitize(&editor.before_cursor());
+            let inner_width = area.width.max(1) as usize;
+            let (cursor_row, cursor_column) =
+                crate::components::caret_position(&prefix, inner_width);
+            let scroll = cursor_row
+                .saturating_sub(area.height.saturating_sub(1) as usize)
+                .min(u16::MAX as usize) as u16;
+            frame.render_widget(
+                Paragraph::new(crate::components::wrap_lines(&input, inner_width).join("\n"))
+                    .scroll((scroll, 0)),
+                area,
+            );
+            if area.width > 0 && area.height > 0 {
+                frame.set_cursor_position((
+                    area.x.saturating_add(cursor_column as u16),
+                    area.y
+                        + (cursor_row.saturating_sub(scroll as usize))
+                            .min(area.height.saturating_sub(1) as usize)
+                            as u16,
+                ));
+            }
         }
     }
     let footer_rows =
