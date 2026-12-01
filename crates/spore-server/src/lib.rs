@@ -2013,9 +2013,6 @@ where
                                 send(&out_tx,result(&request.id,json!({"approval_policy":snapshot["approval_policy"]}))).await?;
                                 continue;
                             }
-                            if host_is_read_only(state.application(),&snapshot) {
-                                send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"read-only host inspection does not allow approval policy changes")).await?;continue;
-                            }
                             let mode=match mode.as_deref().and_then(spore_policy::approval_policy::Mode::parse){Some(mode)=>mode,None=>{send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"invalid approval policy mode")).await?;continue;}};
                             let Some(app)=state.application_mut() else {
                                 send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"wait for the active turn before using this command")).await?;continue;

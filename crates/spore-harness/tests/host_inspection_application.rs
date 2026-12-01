@@ -49,7 +49,7 @@ async fn forced_host_inspection_opens_without_a_provider_and_locks_act() {
 }
 
 #[tokio::test]
-async fn forced_host_inspection_forces_strict_and_rejects_lowering() {
+async fn forced_host_inspection_keeps_tools_read_only_when_user_changes_approval() {
     let root = tempfile::tempdir().unwrap();
     let work = workspace(root.path());
     let mut config = Config {
@@ -73,7 +73,7 @@ async fn forced_host_inspection_forces_strict_and_rejects_lowering() {
 
     let mut app = open(config).await;
     assert!(app.read_only_host());
-    assert_eq!(app.snapshot()["approval_policy"], json!("strict"));
+    assert_eq!(app.snapshot()["approval_policy"], json!("off"));
 
     let guard = Guard::new(app.config.guard_policy()).unwrap();
     guard.set_approval_policy(spore_policy::approval_policy::Mode::Strict);
@@ -92,13 +92,15 @@ async fn forced_host_inspection_forces_strict_and_rejects_lowering() {
             blocked.display()
         );
     }
-    let before = app.snapshot();
-    let error = app
-        .set_approval_policy(spore_policy::approval_policy::Mode::Off)
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("read-only host inspection requires the strict approval policy"));
-    assert_eq!(app.snapshot()["approval_policy"], before["approval_policy"]);
+    app.set_approval_policy(spore_policy::approval_policy::Mode::Lax)
+        .unwrap();
+    assert_eq!(app.snapshot()["approval_policy"], "lax");
+    assert_eq!(
+        spore_harness::approval_policy::load(&app.config.state_dir),
+        spore_policy::approval_policy::Mode::Lax
+    );
+    assert!(app.set_mode_checked(Mode::Act).is_err());
+    assert_eq!(app.snapshot()["tools"], json!(["read", "inspect"]));
     app.set_approval_policy(spore_policy::approval_policy::Mode::Strict)
         .unwrap();
     app.shutdown().await.unwrap();

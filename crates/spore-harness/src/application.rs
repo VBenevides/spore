@@ -723,10 +723,12 @@ impl Application {
         let worker_path = worker.clone();
         config.validate().map_err(AppError::Config)?;
         config.prepare_state()?;
-        // A launch flag wins over the persisted policy. Forced read-only host
-        // inspection always uses strict and refuses to lower it.
+        // User approval preferences are independent of forced read-only tools.
+        // The read-only guard retains strict enforcement below.
         let approval_policy = if config.read_only_host {
-            spore_policy::approval_policy::Mode::Strict
+            config
+                .approval_policy
+                .unwrap_or_else(|| crate::approval_policy::load(&config.state_dir))
         } else {
             config
                 .launch_approval_policy()
@@ -738,7 +740,11 @@ impl Application {
             Guard::new(config.guard_policy()).map_err(AppError::Config)?,
         ));
         if let Some(guard) = &guard {
-            guard.set_approval_policy(approval_policy);
+            guard.set_approval_policy(if config.read_only_host {
+                spore_policy::approval_policy::Mode::Strict
+            } else {
+                approval_policy
+            });
         }
         let _ = crate::attachments::prune_session_images(&config.sessions_dir());
         let defaults = config.effective_default_models();
@@ -1186,14 +1192,13 @@ impl Application {
         &mut self,
         mode: spore_policy::approval_policy::Mode,
     ) -> Result<(), AppError> {
-        if self.read_only_host && mode != spore_policy::approval_policy::Mode::Strict {
-            return Err(AppError::Config(
-                "read-only host inspection requires the strict approval policy".into(),
-            ));
-        }
         crate::approval_policy::save(&self.config.state_dir, mode)?;
         if let Some(guard) = &self.guard {
-            guard.set_approval_policy(mode);
+            guard.set_approval_policy(if self.read_only_host {
+                spore_policy::approval_policy::Mode::Strict
+            } else {
+                mode
+            });
         }
         self.approval_policy = mode;
         Ok(())
