@@ -21,20 +21,18 @@ mod store;
 use editors::draw_editor;
 
 /// Short display labels for the protocol tabs, in protocol order.
-pub const TAB_LABELS: [&str; 7] = [
+pub const TAB_LABELS: [&str; 6] = [
     "General",
-    "Model",
-    "Auth",
+    "Auth & Models",
     "Tools & execution",
     "Interface",
     "Compaction",
     "API Proxy",
 ];
 /// Index of the Interface tab, which owns the live context preview.
-pub const TAB_INTERFACE: usize = 4;
-/// Index of the Authentication tab, which owns provider and usage sections.
-pub const TAB_AUTH: usize = 2;
-/// Index of the Model & provider tab, which owns the model shortcuts.
+pub const TAB_INTERFACE: usize = 3;
+/// The merged tab owns provider and usage sections and model shortcuts.
+pub const TAB_AUTH: usize = 1;
 pub const TAB_MODEL: usize = 1;
 
 pub struct Preferences {
@@ -906,7 +904,19 @@ impl Window {
             return Vec::new();
         }
         if self.group == TAB_AUTH {
-            return vec!["Providers", "Usage"];
+            let mut sections: Vec<&'static str> = Vec::new();
+            for entry in self.tab_entries(self.group) {
+                let name = section(&entry.key);
+                if sections.last().copied() != Some(name) {
+                    sections.push(name);
+                }
+            }
+            for name in ["Providers", "Usage"] {
+                if !sections.contains(&name) {
+                    sections.push(name);
+                }
+            }
+            return sections;
         }
         let mut sections: Vec<&'static str> = Vec::new();
         for entry in self.tab_entries(self.group) {
@@ -916,6 +926,17 @@ impl Window {
             }
         }
         sections
+    }
+    /// Rows of an Auth section. Providers shows credential entries; Usage is
+    /// drawn from the usage panel and has no setting rows.
+    fn auth_entries(&self, name: &str) -> Vec<&Setting> {
+        if name != "Providers" {
+            return Vec::new();
+        }
+        self.tab_entries(self.group)
+            .into_iter()
+            .filter(|entry| entry.key.starts_with("auth."))
+            .collect()
     }
     pub fn active_section(&self) -> Option<&'static str> {
         let sections = self.sections();
@@ -963,6 +984,9 @@ impl Window {
             return Vec::new();
         }
         let active = sections[self.section.min(sections.len() - 1)];
+        if self.group == TAB_AUTH && matches!(active, "Providers" | "Usage") {
+            return self.auth_entries(active);
+        }
         self.tab_entries(self.group)
             .into_iter()
             .filter(|entry| section(&entry.key) == active)
@@ -1309,10 +1333,10 @@ impl Window {
         self.selected = 0;
         self.focus = Focus::Fields;
     }
-    /// Select an Auth section (0 Providers, 1 Usage) with focus on its rows.
-    pub fn open_auth(&mut self, section: usize) {
+    /// Open the merged tab on a named Auth section.
+    pub fn open_auth(&mut self, section: &str) {
         self.open_group(TAB_AUTH);
-        self.section = section;
+        self.select_section(section);
     }
     /// Open one top-level tab with the first field selected.
     pub fn open_group(&mut self, group: usize) {
@@ -1336,7 +1360,7 @@ impl Window {
         self.usage_requested = false;
     }
     pub fn auth_usage_visible(&self) -> bool {
-        self.group == TAB_AUTH && self.section == 1 && self.search.is_none()
+        self.group == TAB_AUTH && self.active_section() == Some("Usage") && self.search.is_none()
     }
     pub fn set_usage(&mut self, accounts: Vec<spore_protocol::UsageAccount>) {
         self.usage_requested = false;
@@ -1778,7 +1802,7 @@ impl Window {
                     .get(self.selected)
                     .map(|entry| (*entry).clone());
                 if let Some(entry) = entry {
-                    if entry.group == GROUPS[2] {
+                    if entry.key.starts_with("auth.") {
                         if let Some(provider) = entry
                             .key
                             .strip_prefix("auth.")

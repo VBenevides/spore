@@ -33,16 +33,17 @@ fn inventory_covers_every_config_field_and_six_groups() {
         assert!(spore_protocol::api_proxy::KEYS.contains(&key.as_str()));
         assert!(inventory.entries.iter().any(|entry| entry.key == key));
     }
-    assert_eq!(GROUPS.len(), 7);
+    assert_eq!(GROUPS.len(), 6);
     assert_eq!(GROUPS[0], "General");
+    assert_eq!(GROUPS[1], "Auth & Models", "model and auth share one tab");
     assert_eq!(
-        GROUPS[3], "Tools & execution",
+        GROUPS[2], "Tools & execution",
         "one tab owns tools and execution"
     );
     assert!(
         spore_protocol::api_proxy::KEYS
             .iter()
-            .all(|key| group(key) == GROUPS[6])
+            .all(|key| group(key) == GROUPS[5])
     );
     assert_eq!(CONFIG_KEYS.len(), 52);
     for key in [
@@ -51,11 +52,11 @@ fn inventory_covers_every_config_field_and_six_groups() {
         "compact_after_tokens",
         "compact_background",
     ] {
-        assert_eq!(group(key), GROUPS[5], "{key}");
+        assert_eq!(group(key), GROUPS[4], "{key}");
     }
-    assert!(INTERFACE_KEYS.iter().all(|key| group(key) == GROUPS[4]));
+    assert!(INTERFACE_KEYS.iter().all(|key| group(key) == GROUPS[3]));
     for key in ["tools", "permission_mode", "backend", "sandbox_network"] {
-        assert_eq!(group(key), GROUPS[3], "{key} joins the merged tab");
+        assert_eq!(group(key), GROUPS[2], "{key} joins the merged tab");
     }
     assert!(
         spore_protocol::settings::STORAGE_KEYS
@@ -82,7 +83,7 @@ fn the_merged_tab_owns_every_key_of_both_old_tabs() {
         "backend",
         "sandbox_network",
     ] {
-        assert_eq!(group(key), GROUPS[3], "{key} joins the merged tab");
+        assert_eq!(group(key), GROUPS[2], "{key} joins the merged tab");
     }
     assert!(
         !GROUPS

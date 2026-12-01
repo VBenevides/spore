@@ -51,7 +51,7 @@ fn window() -> Window {
             },
             Setting {
                 key: "interface.colors".into(),
-                group: GROUPS[5].into(),
+                group: GROUPS[4].into(),
                 value: json!(true),
                 saved: None,
                 source: "default".into(),
@@ -164,22 +164,22 @@ fn layouts_keep_rail_rows_and_hints_visible_without_panicking() {
 #[test]
 fn switch_tabs_from_any_pane_and_keep_the_section_selection() {
     use spore_tui::settings::{TAB_INTERFACE, TAB_LABELS};
-    assert_eq!(TAB_INTERFACE, 4, "Interface follows the merged tab");
+    assert_eq!(TAB_INTERFACE, 3, "Interface follows the merged tab");
     assert_eq!(TAB_LABELS[TAB_INTERFACE], "Interface");
     assert_eq!(GROUPS.len(), TAB_LABELS.len());
-    assert_eq!(GROUPS[5], "Compaction");
-    assert_eq!(TAB_LABELS[5], "Compaction");
-    assert_eq!(GROUPS[6], "API Proxy");
-    assert_eq!(TAB_LABELS[6], "API Proxy");
+    assert_eq!(GROUPS[4], "Compaction");
+    assert_eq!(TAB_LABELS[4], "Compaction");
+    assert_eq!(GROUPS[5], "API Proxy");
+    assert_eq!(TAB_LABELS[5], "API Proxy");
     let mut w = window();
     w.group = TAB_INTERFACE;
     w.section = 0;
     w.key(key(KeyCode::Left));
-    assert_eq!(w.group, 3);
+    assert_eq!(w.group, 2);
     assert_eq!(w.section, 0);
     w.focus = Focus::Sections;
     w.key(key(KeyCode::Right));
-    assert_eq!(w.group, 4);
+    assert_eq!(w.group, 3);
     w.key(key(KeyCode::Down));
-    assert_eq!(w.group, 4, "Down moves inside the rail, not between tabs");
+    assert_eq!(w.group, 3, "Down moves inside the rail, not between tabs");
 }

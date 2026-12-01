@@ -12,7 +12,7 @@ use spore_tui::{
 fn auth_entry(provider: &str, state: &str, order: u32) -> Setting {
     Setting {
         key: format!("auth.{provider}"),
-        group: GROUPS[2].into(),
+        group: GROUPS[1].into(),
         kind: "status".into(),
         value: json!(state),
         saved: None,

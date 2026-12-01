@@ -7,7 +7,7 @@ use spore_tui::settings::{Effect, ToolProfile, Window};
 fn setting(key: &str, kind: &str, value: Value, options: Vec<Value>) -> Setting {
     Setting {
         key: key.into(),
-        group: GROUPS[3].into(),
+        group: GROUPS[2].into(),
         value,
         saved: None,
         source: "default".into(),
@@ -30,7 +30,7 @@ fn window(entries: Vec<Setting>) -> Window {
         revision: 2,
         entries,
     });
-    window.group = 3;
+    window.group = 2;
     window
 }
 

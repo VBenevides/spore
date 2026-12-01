@@ -41,7 +41,7 @@ fn snapshot() -> Snapshot {
             setting("provider", GROUPS[1], json!("codex")),
             setting("model", GROUPS[1], json!("gpt-5")),
             setting("workspace", GROUPS[0], json!("/work")),
-            setting("interface.colors", GROUPS[5], json!(true)),
+            setting("interface.colors", GROUPS[4], json!(true)),
         ],
     }
 }
@@ -89,8 +89,8 @@ fn full_screen_sheet_renders_tab_bar_section_rail_and_value_pane() {
     assert!(!text.contains("Settings * unsaved"));
     for tab in [
         "General",
-        "Model",
-        "Auth",
+        "Auth & Models",
+        "Auth & Models",
         "Tools & execution",
         "Interface",
         "Compaction",
@@ -212,7 +212,7 @@ fn interface_setting(
 ) -> Setting {
     Setting {
         key: key.into(),
-        group: GROUPS[5].into(),
+        group: GROUPS[4].into(),
         value: value.clone(),
         saved: None,
         source: "default".into(),
@@ -254,7 +254,7 @@ fn interface_window() -> Window {
             ),
         ],
     });
-    window.group = 5;
+    window.group = 4;
     window.focus = Focus::Fields;
     window
 }
@@ -290,7 +290,7 @@ fn malformed_interface_defaults_are_normalized_and_use_protocol_editors() {
             interface_setting("interface.status_segments", "boolean", json!(true), vec![]),
         ],
     });
-    window.group = 5;
+    window.group = 4;
     window.focus = Focus::Fields;
     let text = render(&window, 120, 32);
     assert!(text.contains("dark"));

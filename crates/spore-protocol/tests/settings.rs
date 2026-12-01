@@ -219,10 +219,10 @@ fn the_general_tab_owns_storage_workspace_and_startup_keys() {
     }
     assert_eq!(
         group("backend"),
-        GROUPS[3],
+        GROUPS[2],
         "the sandbox joins the merged tab"
     );
-    assert_eq!(GROUPS[3], "Tools & execution");
+    assert_eq!(GROUPS[2], "Tools & execution");
 }
 
 #[test]
@@ -246,7 +246,7 @@ fn permission_mode_is_a_nullable_resettable_enum() {
     );
     assert_eq!(kind("permission_mode"), "enum");
     assert_eq!(title("permission_mode"), "Permission mode");
-    assert_eq!(group("permission_mode"), GROUPS[3]);
+    assert_eq!(group("permission_mode"), GROUPS[2]);
 
     for mode in [
         json!(null),

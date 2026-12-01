@@ -66,7 +66,7 @@ fn window() -> Window {
 #[test]
 fn settings_show_seven_combined_rows_instead_of_provider_model_and_reasoning() {
     let window = window();
-    assert_eq!(window.sections(), ["Default Models"]);
+    assert_eq!(window.sections(), ["Default Models", "Providers", "Usage"]);
     assert_eq!(
         window
             .entries()

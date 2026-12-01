@@ -218,7 +218,7 @@ pub fn inventory(config: &Config) -> Snapshot {
         let field = key.strip_prefix("api_proxy.").expect("proxy key");
         entries.push(Setting {
             key: key.into(),
-            group: settings::GROUPS[6].into(),
+            group: settings::GROUPS[5].into(),
             value: proxy[field].clone(),
             saved: None,
             source: "active configuration".into(),

@@ -1342,7 +1342,7 @@ pub struct Interaction {
     account_focus: Option<(String, String)>,
     account_provider: Option<String>,
     /// Auth section to select when the settings snapshot arrives.
-    settings_section: Option<usize>,
+    settings_section: Option<&'static str>,
     /// Named section to select after the settings snapshot loads.
     settings_section_name: Option<&'static str>,
     /// Top-level settings tab a command asked for, applied with the snapshot.
@@ -3834,7 +3834,8 @@ impl Interaction {
                     return Err(format!("Usage: {}", spec.usage));
                 }
                 self.settings = Some(crate::settings::Window::default());
-                self.settings_section = Some(1);
+                self.settings_tab = Some(crate::settings::TAB_AUTH);
+                self.settings_section = Some("Usage");
                 (Command::GetSettings, Pending::Settings)
             }
             CommandKind::Compact => {
@@ -3930,7 +3931,8 @@ impl Interaction {
                 };
                 if provider.is_none() {
                     self.settings = Some(crate::settings::Window::default());
-                    self.settings_section = Some(0);
+                    self.settings_tab = Some(crate::settings::TAB_AUTH);
+                    self.settings_section = Some("Providers");
                     return Ok(Some(Action {
                         command: Command::GetSettings,
                         pending: Pending::Settings,
@@ -4181,7 +4183,7 @@ impl Interaction {
                                 window.open_group(tab);
                             }
                             if let Some(section) = self.settings_section.take() {
-                                window.open_auth(section);
+                                window.select_section(section);
                             }
                             if let Some(section) = self.settings_section_name.take() {
                                 window.select_section(section);

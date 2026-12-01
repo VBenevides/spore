@@ -69,38 +69,38 @@ fn entry_index(window: &Window, key: &str) -> usize {
 fn all_groups() -> Vec<Setting> {
     vec![
         setting("model", GROUPS[1], "text", json!("gpt-5"), vec![]),
-        setting("auth.codex", GROUPS[2], "status", json!("present"), vec![]),
+        setting("auth.codex", GROUPS[1], "status", json!("present"), vec![]),
         setting(
             "tools",
-            GROUPS[3],
+            GROUPS[2],
             "list",
             json!(["read"]),
             choices(&TOOL_CHOICES),
         ),
         setting(
             "backend",
-            GROUPS[4],
+            GROUPS[3],
             "enum",
             json!("bubblewrap"),
             choices(&["bubblewrap", "none"]),
         ),
         setting(
             "interface.colors",
-            GROUPS[5],
+            GROUPS[4],
             "boolean",
             json!(true),
             vec![],
         ),
         setting(
             "interface.theme",
-            GROUPS[5],
+            GROUPS[4],
             "enum",
             json!("dark"),
             choices(&THEME_CHOICES),
         ),
         setting(
             "compact_threshold_percent",
-            GROUPS[6],
+            GROUPS[5],
             "number",
             json!(80),
             vec![],
@@ -134,20 +134,20 @@ fn clicking_a_section_rail_row_selects_that_section() {
     let mut window = load_window(vec![
         setting(
             "tools",
-            GROUPS[3],
+            GROUPS[2],
             "list",
             json!(["read"]),
             choices(&TOOL_CHOICES),
         ),
         setting(
             "mode",
-            GROUPS[3],
+            GROUPS[2],
             "enum",
             json!("ask"),
             choices(&["ask", "auto"]),
         ),
     ]);
-    window.group = 3;
+    window.group = 2;
     draw(&window);
     assert_eq!(window.sections(), vec!["Capabilities", "Other"]);
     let rect = hit(&window.rail_hits, 1);
@@ -162,12 +162,12 @@ fn clicking_a_section_rail_row_selects_that_section() {
 fn clicking_a_boolean_field_toggles_its_draft_on_the_first_click() {
     let mut window = load_window(vec![setting(
         "interface.colors",
-        GROUPS[5],
+        GROUPS[4],
         "boolean",
         json!(true),
         vec![],
     )]);
-    window.group = 5;
+    window.group = 4;
     draw(&window);
     let index = entry_index(&window, "interface.colors");
     let rect = hit(&window.field_hits, index);
@@ -184,12 +184,12 @@ fn clicking_a_boolean_field_toggles_its_draft_on_the_first_click() {
 fn clicking_enum_and_list_fields_opens_their_menus() {
     let mut window = load_window(vec![setting(
         "interface.theme",
-        GROUPS[5],
+        GROUPS[4],
         "enum",
         json!("dark"),
         choices(&THEME_CHOICES),
     )]);
-    window.group = 5;
+    window.group = 4;
     draw(&window);
     let index = entry_index(&window, "interface.theme");
     let rect = hit(&window.field_hits, index);
@@ -200,12 +200,12 @@ fn clicking_enum_and_list_fields_opens_their_menus() {
 
     let mut window = load_window(vec![setting(
         "tools",
-        GROUPS[3],
+        GROUPS[2],
         "list",
         json!(["read"]),
         choices(&TOOL_CHOICES),
     )]);
-    window.group = 3;
+    window.group = 2;
     draw(&window);
     let index = entry_index(&window, "tools");
     let rect = hit(&window.field_hits, index);
@@ -219,12 +219,12 @@ fn clicking_enum_and_list_fields_opens_their_menus() {
 fn clicking_a_checkbox_row_toggles_that_choice() {
     let mut window = load_window(vec![setting(
         "tools",
-        GROUPS[3],
+        GROUPS[2],
         "list",
         json!(["read"]),
         choices(&TOOL_CHOICES),
     )]);
-    window.group = 3;
+    window.group = 2;
     draw(&window);
     let index = entry_index(&window, "tools");
     let rect = hit(&window.field_hits, index);
@@ -257,12 +257,12 @@ fn clicking_a_checkbox_row_toggles_that_choice() {
 fn clicking_a_choice_row_applies_that_choice() {
     let mut window = load_window(vec![setting(
         "interface.theme",
-        GROUPS[5],
+        GROUPS[4],
         "enum",
         json!("dark"),
         choices(&THEME_CHOICES),
     )]);
-    window.group = 5;
+    window.group = 4;
     draw(&window);
     let index = entry_index(&window, "interface.theme");
     let rect = hit(&window.field_hits, index);
@@ -294,7 +294,7 @@ fn clicking_a_choice_row_applies_that_choice() {
 #[test]
 fn clicking_outside_the_panel_is_a_no_op() {
     let mut window = load_window(all_groups());
-    window.group = 3;
+    window.group = 2;
     draw(&window);
     let group = window.group;
     let section = window.section;
@@ -319,12 +319,12 @@ fn wheel_scrolling_moves_the_open_menu_selection() {
     };
     let mut window = load_window(vec![setting(
         "interface.theme",
-        GROUPS[5],
+        GROUPS[4],
         "enum",
         json!("dark"),
         choices(&THEME_CHOICES),
     )]);
-    window.group = 5;
+    window.group = 4;
     draw(&window);
     let index = entry_index(&window, "interface.theme");
     let rect = hit(&window.field_hits, index);
@@ -337,12 +337,12 @@ fn wheel_scrolling_moves_the_open_menu_selection() {
 
     let mut window = load_window(vec![setting(
         "tools",
-        GROUPS[3],
+        GROUPS[2],
         "list",
         json!(["read"]),
         choices(&TOOL_CHOICES),
     )]);
-    window.group = 3;
+    window.group = 2;
     draw(&window);
     let index = entry_index(&window, "tools");
     let rect = hit(&window.field_hits, index);
@@ -358,12 +358,12 @@ fn wheel_scrolling_moves_the_open_menu_selection() {
 fn scrolled_menus_register_rows_at_their_rendered_positions() {
     let mut window = load_window(vec![setting(
         "tools",
-        GROUPS[3],
+        GROUPS[2],
         "list",
         json!(["read"]),
         choices(&TOOL_CHOICES),
     )]);
-    window.group = 3;
+    window.group = 2;
     draw(&window);
     let index = entry_index(&window, "tools");
     let rect = hit(&window.field_hits, index);
@@ -384,12 +384,12 @@ fn scrolled_menus_register_rows_at_their_rendered_positions() {
         .collect::<Vec<_>>();
     let mut window = load_window(vec![setting(
         "backend",
-        GROUPS[4],
+        GROUPS[3],
         "enum",
         json!("choice-0"),
         many,
     )]);
-    window.group = 4;
+    window.group = 3;
     draw(&window);
     let index = entry_index(&window, "backend");
     let rect = hit(&window.field_hits, index);

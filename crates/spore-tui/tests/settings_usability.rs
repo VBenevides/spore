@@ -73,36 +73,36 @@ fn all_groups() -> Vec<Setting> {
         setting("model", GROUPS[1], "text", json!("gpt-5"), json!("gpt-5")),
         setting(
             "auth.codex",
-            GROUPS[2],
+            GROUPS[1],
             "status",
             json!("present"),
             Value::Null,
         ),
-        setting("tools", GROUPS[3], "list", json!(["read"]), json!(["read"])),
+        setting("tools", GROUPS[2], "list", json!(["read"]), json!(["read"])),
         setting(
             "backend",
-            GROUPS[3],
+            GROUPS[2],
             "enum",
             json!("bubblewrap"),
             json!("bubblewrap"),
         ),
         setting(
             "interface.colors",
-            GROUPS[4],
+            GROUPS[3],
             "boolean",
             json!(true),
             json!(true),
         ),
         setting(
             "compact_threshold_percent",
-            GROUPS[5],
+            GROUPS[4],
             "number",
             json!(80),
             json!(80),
         ),
         setting(
             "api_proxy.port",
-            GROUPS[6],
+            GROUPS[5],
             "number",
             json!(9001),
             json!(9001),
@@ -116,8 +116,8 @@ fn tab_bar_uses_short_labels_and_left_right_switch_tabs() {
     let text = render(&window, 120, 32);
     for label in [
         "General",
-        "Model",
-        "Auth",
+        "Auth & Models",
+        "Auth & Models",
         "Tools & execution",
         "Interface",
         "Compaction",
@@ -140,37 +140,37 @@ fn compaction_tab_lists_thresholds_and_edits_apply_typed_updates() {
     let mut window = load_window(vec![
         setting(
             "compact_reserve_tokens",
-            GROUPS[5],
+            GROUPS[4],
             "number",
             json!(16_384),
             json!(16_384),
         ),
         setting(
             "compact_threshold_percent",
-            GROUPS[5],
+            GROUPS[4],
             "number",
             json!(80),
             json!(80),
         ),
         setting(
             "compact_after_tokens",
-            GROUPS[5],
+            GROUPS[4],
             "number",
             json!(0),
             json!(0),
         ),
         setting(
             "compact_background",
-            GROUPS[5],
+            GROUPS[4],
             "boolean",
             json!(false),
             json!(false),
         ),
     ]);
     window.key(key(KeyCode::Left));
-    assert_eq!(window.group, 6, "Left wraps to the API Proxy tab");
+    assert_eq!(window.group, 5, "Left wraps to the API Proxy tab");
     window.key(key(KeyCode::Left));
-    assert_eq!(window.group, 5, "Left reaches the Compaction tab");
+    assert_eq!(window.group, 4, "Left reaches the Compaction tab");
     assert_eq!(window.sections(), vec!["Compaction"]);
     assert_eq!(window.entries().len(), 4);
     let text = render(&window, 110, 32);
@@ -223,10 +223,10 @@ fn compaction_tab_lists_thresholds_and_edits_apply_typed_updates() {
 #[test]
 fn section_rail_lists_unique_sections_and_right_pane_filters_to_selection() {
     let mut window = load_window(vec![
-        setting("tools", GROUPS[3], "list", json!(["read"]), json!(["read"])),
-        setting("mode", GROUPS[3], "enum", json!("ask"), json!("ask")),
+        setting("tools", GROUPS[2], "list", json!(["read"]), json!(["read"])),
+        setting("mode", GROUPS[2], "enum", json!("ask"), json!("ask")),
     ]);
-    window.group = 3;
+    window.group = 2;
     assert_eq!(window.sections(), vec!["Capabilities", "Other"]);
     assert_eq!(window.section, 0);
     assert_eq!(window.entries().len(), 1);
@@ -249,7 +249,7 @@ fn section_rail_lists_unique_sections_and_right_pane_filters_to_selection() {
 fn execution_tab_groups_bubblewrap_controls_and_keeps_typed_editors() {
     let mut backend = setting(
         "backend",
-        GROUPS[4],
+        GROUPS[3],
         "enum",
         json!("bubblewrap"),
         json!("bubblewrap"),
@@ -262,27 +262,27 @@ fn execution_tab_groups_bubblewrap_controls_and_keeps_typed_editors() {
         backend,
         setting(
             "sandbox_network",
-            GROUPS[4],
+            GROUPS[3],
             "boolean",
             json!(true),
             json!(true),
         ),
         setting(
             "read_only_roots",
-            GROUPS[4],
+            GROUPS[3],
             "list",
             json!(["/one", "/two"]),
             json!([]),
         ),
         setting(
             "quota",
-            GROUPS[4],
+            GROUPS[3],
             "read-only",
             json!("default"),
             json!("default"),
         ),
     ]);
-    window.group = 4;
+    window.group = 3;
     assert_eq!(
         window.sections(),
         vec!["Bubblewrap", "Tool execution limits"]
@@ -325,7 +325,7 @@ fn execution_tab_groups_bubblewrap_controls_and_keeps_typed_editors() {
 #[test]
 fn tab_and_backtab_toggle_focus_and_enter_on_the_rail_opens_fields() {
     let mut window = load_window(all_groups());
-    window.group = 3;
+    window.group = 2;
     assert_eq!(window.focus, Focus::Fields);
     window.key(key(KeyCode::Tab));
     assert_eq!(window.focus, Focus::Sections);
@@ -340,11 +340,11 @@ fn tab_and_backtab_toggle_focus_and_enter_on_the_rail_opens_fields() {
 #[test]
 fn home_end_and_page_keys_move_in_the_focused_pane() {
     let mut window = load_window(vec![
-        setting("tools", GROUPS[3], "list", json!(["read"]), json!(["read"])),
-        setting("modules", GROUPS[3], "list", json!([]), json!([])),
-        setting("mode", GROUPS[3], "enum", json!("ask"), json!("ask")),
+        setting("tools", GROUPS[2], "list", json!(["read"]), json!(["read"])),
+        setting("modules", GROUPS[2], "list", json!([]), json!([])),
+        setting("mode", GROUPS[2], "enum", json!("ask"), json!("ask")),
     ]);
-    window.group = 3;
+    window.group = 2;
     assert_eq!(window.section, 0);
     assert_eq!(window.entries().len(), 2);
     window.key(key(KeyCode::End));
@@ -383,12 +383,12 @@ fn printable_characters_start_search_counts_tab_jump_and_enter_selects() {
     assert!(window.search.is_some());
     assert!(window.entries().iter().any(|entry| entry.key == "backend"));
     assert_eq!(window.search_matches(), Some(1));
-    assert_eq!(window.search_counts()[3], 1);
+    assert_eq!(window.search_counts()[2], 1);
     let text = render(&window, 120, 32);
     assert!(text.contains("Tools & execution (1)"));
 
     window.key(key(KeyCode::Tab));
-    assert_eq!(window.group, 3, "Tab jumps to the tab with matches");
+    assert_eq!(window.group, 2, "Tab jumps to the tab with matches");
     window.key(key(KeyCode::Esc));
     assert!(window.search.is_none());
 
@@ -396,8 +396,8 @@ fn printable_characters_start_search_counts_tab_jump_and_enter_selects() {
     let count = window.entries().len();
     assert!(count >= 2);
     let counts = window.search_counts();
-    assert_eq!(counts.len(), 7, "one search count per protocol group");
-    assert!(counts[3] >= 2, "both tool keys sit in the merged tab");
+    assert_eq!(counts.len(), 6, "one search count per protocol group");
+    assert!(counts[2] >= 2, "both tool keys sit in the merged tab");
     window.key(key(KeyCode::Tab));
     let first_tab = window.group;
     assert!(counts[first_tab] > 0, "jump lands on a matching tab");
@@ -459,7 +459,7 @@ fn slash_still_opens_search_and_empty_results_have_their_own_message() {
 fn enum_opens_a_framed_choice_menu_with_filter_and_immediate_apply() {
     let mut backend = setting(
         "backend",
-        GROUPS[4],
+        GROUPS[3],
         "enum",
         json!("bubblewrap"),
         json!("bubblewrap"),
@@ -470,7 +470,7 @@ fn enum_opens_a_framed_choice_menu_with_filter_and_immediate_apply() {
         .collect();
     backend.confirmation = Some("Disabling isolation exposes host files.".into());
     let mut window = load_window(vec![backend]);
-    window.group = 4;
+    window.group = 3;
     assert!(matches!(window.key(key(KeyCode::Enter)), Effect::None));
     assert!(window.drafts.is_empty(), "Enter opens a menu, not a cycle");
     let text = render(&window, 80, 24);
@@ -513,7 +513,7 @@ fn rows_show_values_unsaved_and_read_only_at_wide_and_compact_widths() {
     model.description = "Model identity.".into();
     let mut workspace = setting(
         "workspace",
-        GROUPS[4],
+        GROUPS[3],
         "read-only",
         json!("/work"),
         json!("/home"),
@@ -557,13 +557,13 @@ fn footer_details_toggle_and_interface_preview() {
         ),
         setting(
             "interface.colors",
-            GROUPS[4],
+            GROUPS[3],
             "boolean",
             json!(true),
             json!(true),
         ),
     ]);
-    window.group = 4;
+    window.group = 3;
     window.context_used = 1_200;
     window.context_limit = 200_000;
     let text = render(&window, 120, 40);

@@ -50,7 +50,7 @@ fn server_described_risky_changes_apply_immediately_and_keep_the_risk_visible() 
             "Disabling isolation exposes host files and network. Applies on the next trusted launch.",
         ))],
     });
-    window.group = 3;
+    window.group = 2;
     window.drafts.insert("backend".into(), json!("none"));
     let Effect::Apply(update) = window.key(key(KeyCode::Char('a'))) else {
         panic!("risky drafts apply without a review modal")

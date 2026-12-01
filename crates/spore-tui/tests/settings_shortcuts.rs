@@ -50,9 +50,15 @@ fn shortcuts_open_the_same_window_groups_and_keep_configuration_drafts() {
 #[test]
 fn model_shortcuts_are_tab_scoped_and_letters_search_elsewhere() {
     let mut window = Window {
-        group: 2,
+        group: 1,
         ..Default::default()
     };
+    // The merged tab keeps the old model shortcuts.
+    assert!(matches!(
+        window.key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE)),
+        Effect::Models
+    ));
+    window.group = 2;
     assert!(matches!(
         window.key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE)),
         Effect::None

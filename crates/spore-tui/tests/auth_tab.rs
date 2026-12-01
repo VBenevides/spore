@@ -15,7 +15,7 @@ fn entry(provider: &str, order: u32) -> Setting {
     let key = format!("auth.{provider}");
     Setting {
         key: key.clone(),
-        group: GROUPS[2].into(),
+        group: GROUPS[1].into(),
         kind: "text".into(),
         value: json!("connected"),
         saved: None,
@@ -38,7 +38,8 @@ fn window() -> Window {
         revision: 1,
         entries: vec![entry("codex", 0), entry("claude", 1)],
     });
-    window.group = 2;
+    window.group = 1;
+    window.select_section("Providers");
     window
 }
 
@@ -93,7 +94,11 @@ fn auth_has_providers_and_usage_subtabs_without_auth_prefixes() {
 #[test]
 fn provider_row_opens_that_providers_accounts_with_add_and_remove() {
     let mut window = window();
-    window.selected = 1;
+    window.selected = window
+        .entries()
+        .iter()
+        .position(|entry| entry.key == "auth.claude")
+        .unwrap();
     let Effect::Accounts(provider) = window.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
     else {
         panic!("accounts expected")
@@ -141,7 +146,10 @@ fn an_empty_provider_still_offers_add_account_and_unknown_providers_are_rejected
 fn usage_subtab_requests_quotas_once_and_renders_accounts() {
     let mut window = window();
     window.focus = spore_tui::settings::Focus::Sections;
-    let effect = window.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    let mut effect = Effect::None;
+    while !window.auth_usage_visible() {
+        effect = window.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    }
     assert!(matches!(effect, Effect::Usage));
     assert!(window.auth_usage_visible());
     let usage: Vec<spore_protocol::UsageAccount> = serde_json::from_value(json!([{
@@ -160,7 +168,8 @@ fn usage_subtab_requests_quotas_once_and_renders_accounts() {
 
 #[test]
 fn accounts_and_usage_commands_open_the_auth_settings_sections() {
-    for (command, section, usage) in [("/accounts", 0, false), ("/usage", 1, true)] {
+    for (command, section, usage) in [("/accounts", "Providers", false), ("/usage", "Usage", true)]
+    {
         let mut state = ClientState::default();
         let mut ui = Interaction::default();
         let action = ui.submit(command, &mut state).unwrap().unwrap();
@@ -172,7 +181,8 @@ fn accounts_and_usage_commands_open_the_auth_settings_sections() {
         };
         ui.receive(&json!({"id":"settings","result":snapshot}), &mut state);
         let window = ui.settings.as_ref().unwrap();
-        assert_eq!((window.group, window.section), (2, section), "{command}");
+        assert_eq!(window.group, 1, "{command}");
+        assert_eq!(window.active_section(), Some(section), "{command}");
         assert_eq!(window.auth_usage_visible(), usage);
         let follow = ui.refresh_settings();
         assert_eq!(
@@ -266,7 +276,7 @@ fn failed_usage_requests_require_an_explicit_retry() {
     ] {
         let mut ui = Interaction::default();
         let mut window = window();
-        window.open_auth(1);
+        window.open_auth("Usage");
         window.requested = true;
         ui.settings = Some(window);
         let action = ui.refresh_settings().expect("initial usage request");
@@ -297,4 +307,52 @@ fn account_changes_invalidate_the_cached_provider_counts() {
     window.requested = true;
     window.accounts_stale();
     assert!(!window.requested);
+}
+
+#[test]
+fn model_rows_providers_and_usage_share_one_auth_and_models_tab() {
+    let mut snapshot = Snapshot {
+        revision: 1,
+        entries: vec![
+            entry("codex", 0),
+            entry("claude", 1),
+            Setting {
+                key: "pinned_model".into(),
+                ..entry("codex", 2)
+            },
+        ],
+    };
+    for item in &mut snapshot.entries {
+        if item.key == "pinned_model" {
+            item.group = GROUPS[1].into();
+        }
+    }
+    let mut window = Window::default();
+    window.load(snapshot);
+    window.group = 1;
+    assert_eq!(
+        spore_tui::settings::TAB_AUTH,
+        spore_tui::settings::TAB_MODEL
+    );
+    assert_eq!(
+        window.sections(),
+        ["Default Models", "Providers", "Usage"],
+        "model rows come first, then providers, then usage"
+    );
+    window.select_section("Providers");
+    assert!(
+        window
+            .entries()
+            .iter()
+            .all(|entry| entry.key.starts_with("auth.")),
+        "the Providers section shows credential rows only"
+    );
+    window.select_section("Default Models");
+    assert!(
+        window
+            .entries()
+            .iter()
+            .any(|entry| entry.key == "pinned_model"),
+        "model rows stay on the merged tab"
+    );
 }
