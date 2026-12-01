@@ -1373,18 +1373,25 @@ impl Application {
         Ok(())
     }
 
+    /// The next default route that can serve. A pinned session starts at the
+    /// first slot, because the pinned route does not need a slot.
     fn next_default_route(&self) -> Option<crate::default_models::DefaultModel> {
-        if self.config.script.is_some() || self.config.pinned_model.is_some() {
+        if self.config.script.is_some() {
             return None;
         }
         let defaults = self.config.effective_default_models();
         let routes: Vec<_> = defaults.routes().map(|(_, route)| route).collect();
-        let current = routes.iter().position(|route| {
-            self.config.provider == Some(route.provider) && self.config.model_id() == route.model
-        })?;
+        let skip = if self.config.pinned_model.is_some() {
+            0
+        } else {
+            routes.iter().position(|route| {
+                self.config.provider == Some(route.provider)
+                    && self.config.model_id() == route.model
+            })? + 1
+        };
         routes
             .into_iter()
-            .skip(current + 1)
+            .skip(skip)
             .find(|route| {
                 !(self.config.provider == Some(route.provider)
                     && self.config.model_id() == route.model)
@@ -1393,9 +1400,18 @@ impl Application {
             .cloned()
     }
 
+    /// Move to the next default route. A pinned session drops its pin for the
+    /// rest of the session only. The saved setting stays unchanged.
     fn switch_to_fallback(&mut self) -> bool {
-        self.next_default_route()
-            .is_some_and(|route| self.select_default_route(&route).is_ok())
+        let Some(route) = self.next_default_route() else {
+            return false;
+        };
+        let pinned = self.config.pinned_model.take();
+        if self.select_default_route(&route).is_ok() {
+            return true;
+        }
+        self.config.pinned_model = pinned;
+        false
     }
 
     /// Move back to a higher-priority route once it has quota again. Every turn
@@ -1992,16 +2008,31 @@ impl Application {
             }
             break outcome;
         };
-        if result.as_ref().is_err_and(quota_error) && self.switch_to_fallback() {
-            let fallback = self.config.fallback.clone();
-            if let Some(fallback) = fallback {
-                let message = format!(
-                    "Quota exhausted; switched to {}/{} for the next turn.",
-                    interaction::route_name(fallback.provider),
-                    fallback.model
-                );
-                let _ = notice_events.send(AgentEvent::Notice { message }).await;
-            }
+        if result.as_ref().is_err_and(quota_error) {
+            let ended = format!(
+                "{}/{}",
+                interaction::route_name(
+                    self.config
+                        .provider
+                        .unwrap_or(spore_models::http::Kind::Codex)
+                ),
+                self.config.model_id()
+            );
+            let message = if self.switch_to_fallback() {
+                format!(
+                    "Quota ended for {ended}. Switched to {}/{} for the next turn and the rest of this session.",
+                    interaction::route_name(
+                        self.config
+                            .provider
+                            .unwrap_or(spore_models::http::Kind::Codex)
+                    ),
+                    self.config.model_id()
+                )
+            } else {
+                reset_quota_fallback(&self.fallback_used);
+                format!("Quota ended for {ended}. No other listed model has quota.")
+            };
+            let _ = notice_events.send(AgentEvent::Notice { message }).await;
         } else if result.is_err() {
             reset_quota_fallback(&self.fallback_used);
         }
