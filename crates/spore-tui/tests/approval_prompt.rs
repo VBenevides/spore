@@ -50,6 +50,28 @@ fn the_modal_names_the_tool_arguments_and_every_choice() {
 }
 
 #[test]
+fn arguments_show_lines_and_hide_sensitive_fields() {
+    let (rows, _) = render(
+        0,
+        &request(serde_json::json!({
+            "command": "echo \"one\"\necho two",
+            "content": "abc",
+            "api_token": "private-value",
+        })),
+        80,
+        30,
+    );
+    assert!(rows.contains("command: echo \"one\""));
+    assert!(
+        rows.lines()
+            .any(|line| line.contains("echo two") && !line.contains("echo \"one\""))
+    );
+    assert!(rows.contains("content: 3 bytes"));
+    assert!(rows.contains("api_token: [redacted]"));
+    assert!(!rows.contains("private-value"));
+}
+
+#[test]
 fn the_highlight_moves_with_the_cursor() {
     for (cursor, expected) in APPROVAL_CHOICES.iter().enumerate() {
         let (rows, _) = render(cursor, &request(serde_json::json!({})), 100, 30);

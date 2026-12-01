@@ -328,12 +328,57 @@ pub fn notification(text: &str, theme: Theme) -> Paragraph<'static> {
 /// Most argument rows the approval modal shows before it clips.
 const APPROVAL_ARGUMENT_ROWS: usize = 6;
 
+fn approval_argument_rows(arguments: &serde_json::Value, width: usize) -> Vec<String> {
+    let Some(fields) = arguments.as_object() else {
+        return vec!["No named arguments".into()];
+    };
+    let mut keys: Vec<_> = fields.keys().collect();
+    keys.sort_by_key(|key| {
+        (
+            match key.as_str() {
+                "command" => 0,
+                "path" => 1,
+                _ => 2,
+            },
+            *key,
+        )
+    });
+    keys.into_iter()
+        .flat_map(|key| {
+            let value = &fields[key];
+            let lower = key.to_ascii_lowercase();
+            let display = if [
+                "password",
+                "token",
+                "secret",
+                "api_key",
+                "authorization",
+                "credential",
+            ]
+            .iter()
+            .any(|word| lower.contains(word))
+            {
+                "[redacted]".into()
+            } else if matches!(key.as_str(), "content" | "old_text" | "new_text") {
+                format!("{} bytes", value.as_str().map_or(0, str::len))
+            } else if let Some(text) = value.as_str() {
+                sanitize(text)
+            } else if value.is_object() || value.is_array() {
+                "[structured value]".into()
+            } else {
+                value.to_string()
+            };
+            wrap_lines(&format!("{}: {display}", sanitize(key)), width)
+        })
+        .collect()
+}
+
 /// Centered rectangle of the approval modal. The height follows the wrapped
 /// arguments, and the choice rows always sit at the bottom.
 pub fn approval_modal_rect(screen: Rect, request: &spore_protocol::ApprovalRequest) -> Rect {
     let width = theme::modal_width(screen.width).min(90).min(screen.width);
     let inner = usize::from(width.saturating_sub(4).max(1));
-    let argument_rows = wrap_lines(&sanitize(&request.arguments.to_string()), inner)
+    let argument_rows = approval_argument_rows(&request.arguments, inner)
         .len()
         .clamp(1, APPROVAL_ARGUMENT_ROWS);
     // Borders, tool row, label row, arguments, gap, three choices, hint.
@@ -370,11 +415,18 @@ pub fn draw_approval(
         ),
     ])];
     lines.push(Line::styled("Arguments", muted));
-    let mut rows = wrap_lines(&sanitize(&request.arguments.to_string()), width);
-    if rows.len() > APPROVAL_ARGUMENT_ROWS {
-        rows.truncate(APPROVAL_ARGUMENT_ROWS);
-        if let Some(last) = rows.last_mut() {
-            *last = ellipsize(&format!("{last}{}", " ".repeat(width)), width, theme.ascii);
+    let mut rows = approval_argument_rows(&request.arguments, width);
+    let budget = APPROVAL_ARGUMENT_ROWS.min(usize::from(inner.height.saturating_sub(7)));
+    if rows.len() > budget {
+        let shown = budget.saturating_sub(1);
+        let hidden = rows.len() - shown;
+        rows.truncate(shown);
+        if budget > 0 {
+            rows.push(ellipsize(
+                &format!("… {hidden} rows hidden"),
+                width,
+                theme.ascii,
+            ));
         }
     }
     lines.extend(rows.into_iter().map(|row| Line::styled(row, text)));
