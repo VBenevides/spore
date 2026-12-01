@@ -38,10 +38,9 @@ classifies shell commands and file-tool paths after resolving them.
 - **Deny** is not used as a security verdict by `lax` or `strict`; legacy
   denial rules become high-risk asks. The sandbox remains the hard boundary.
 
-Under `lax`, a read-only command or read-tool call is allowed before path
-checks. An ask whose operations are all reads also becomes Allow. Under
-`strict`, those read asks remain visible. Under `off`, every guard decision is
-Allow.
+Under `lax`, shell commands and read-tool calls pass path checks first, so a
+protected or outside-workspace read asks. Under `strict`, read asks remain
+visible. Under `off`, every guard decision is Allow.
 
 The legacy `bash_allow` list still validates for compatibility but is not a
 safety source and does not create prompts. `bash_default` no longer produces
@@ -92,6 +91,13 @@ The approval policy is toggled through the protocol command
 `SetApprovalPolicy` and persisted by the server. `None` reads the current mode;
 `off`, `lax`, or `strict` sets it. A set requires an idle application and is
 rejected on a read-only host, which is locked to `strict`.
+
+`ApprovalProfile` reads the command profile. Each bash call is appended to
+`approval-profile.jsonl` in the private state directory, shared by every session
+there, and the newest 1,000 entries are kept. Every entry records the policy in
+use plus what `lax` and `strict` would decide, so the history stays meaningful
+while approvals are `off`. The file is owner-only, and recording never changes a
+tool call.
 
 The guard policy still comes from `permissions` and the workspace/backend
 configuration. The example below shows these legacy guard inputs; it does not

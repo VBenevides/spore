@@ -142,6 +142,80 @@ async fn off_attaches_no_approval_gate_and_runs_the_protected_write() {
 }
 
 #[tokio::test]
+async fn off_still_records_the_command_profile_with_enforcing_verdicts() {
+    let root = tempfile::tempdir().unwrap();
+    let work = root.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let script = root.path().join("script.json");
+    std::fs::write(
+        &script,
+        serde_json::to_vec(&vec![
+            Step {
+                reply: Reply {
+                    tool_calls: vec![ToolCall {
+                        id: "one".into(),
+                        name: "bash".into(),
+                        arguments: json!({"command": "pwd"}),
+                    }],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Step {
+                reply: Reply {
+                    text: "done".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ])
+        .unwrap(),
+    )
+    .unwrap();
+    let state_dir = root.path().join("state");
+    let mut app = Application::open(
+        Config {
+            workspace: work,
+            state_dir: state_dir.clone(),
+            backend: "none".into(),
+            delegation_enabled: false,
+            script: Some(script),
+            mode: Mode::Act,
+            approval_policy: Some(spore_policy::approval_policy::Mode::Off),
+            ..Default::default()
+        },
+        std::env::current_exe().unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    let (tx, _rx) = mpsc::channel(128);
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        app.prompt("work", tx, CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(result, "done");
+    // The live policy allowed the command; the shared profile still shows what
+    // the enforcing policies would decide.
+    let entries = spore_policy::approval_profile::Profile::open(&state_dir).entries();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0].command, "pwd");
+    assert_eq!(entries[0].mode, "off");
+    assert_eq!(
+        entries[0].lax,
+        spore_policy::approval_profile::Verdict::Pass
+    );
+    assert_eq!(
+        entries[0].strict,
+        spore_policy::approval_profile::Verdict::Pass
+    );
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn rpc_approval_requires_exact_identity_and_does_not_change_act_mode() {
     let root = tempfile::tempdir().unwrap();
     let work = root.path().join("work");

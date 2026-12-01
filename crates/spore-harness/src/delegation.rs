@@ -367,7 +367,11 @@ impl Pool {
             let context: Arc<dyn ContextPass> = Arc::new(ContextManager::new(provider.clone()));
             let mut policy = ToolPolicy::new(config.mode, names);
             if let (Some(mode), Some(guard)) = (self.0.config.permission_mode, &self.0.guard) {
-                policy = policy.with_guard(mode, guard.clone());
+                policy = policy
+                    .with_guard(mode, guard.clone())
+                    .with_profile(Arc::new(spore_policy::approval_profile::Profile::open(
+                        &config.state_dir,
+                    )));
             }
             let agent = Agent::new(provider, tools, environment.clone(), policy)
                 .map_err(failed)?

@@ -2152,3 +2152,35 @@ fn goal_commands_parse_set_status_resume_and_clear() {
     ));
     assert!(interaction.submit("/goal set", &mut state).is_err());
 }
+
+#[test]
+fn approval_policy_profile_requests_the_stored_history_and_summarizes_it() {
+    let mut ui = Interaction::default();
+    let mut state = ClientState::default();
+    let action = ui
+        .submit("/approval-policy profile", &mut state)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(action.command, Command::ApprovalProfile));
+    assert!(matches!(action.pending, Pending::ApprovalPolicy));
+    ui.track("profile".into(), action.pending);
+    ui.receive(
+        &json!({
+            "id": "profile",
+            "result": {
+                "entries": [
+                    {"mode": "off", "lax": "pass", "strict": "pass", "command": "pwd"},
+                    {"mode": "off", "lax": "ask", "strict": "ask", "command": "npm test"},
+                ],
+                "path": "/state/approval-profile.jsonl"
+            }
+        }),
+        &mut state,
+    );
+    let note = state.command_note.as_deref().unwrap();
+    assert!(note.contains("2 commands"), "{note}");
+    assert!(note.contains("lax pass/ask/block 1/1/0"), "{note}");
+    assert!(note.contains("/state/approval-profile.jsonl"), "{note}");
+    assert!(note.contains("[off ask] npm test"), "{note}");
+    assert!(!state.busy);
+}

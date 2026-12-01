@@ -1002,10 +1002,14 @@ impl Application {
         };
         let model = provider.model();
         let context = context_manager(provider.clone(), &config);
-        let policy = ToolPolicy::new(config.mode, config.effective_tools()).with_guard(
-            PermissionMode::Guarded,
-            guard.as_ref().expect("guard").clone(),
-        );
+        let policy = ToolPolicy::new(config.mode, config.effective_tools())
+            .with_guard(
+                PermissionMode::Guarded,
+                guard.as_ref().expect("guard").clone(),
+            )
+            .with_profile(Arc::new(spore_policy::approval_profile::Profile::open(
+                &config.state_dir,
+            )));
         let approvals = crate::approvals::Approvals::with_grants(
             &id,
             &json!({"mode":config.mode,"tools":config.effective_tools(),"backend":config.backend,"delegation_enabled":config.delegation_enabled,"max_agents":config.max_agents}),

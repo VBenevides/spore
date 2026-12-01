@@ -154,6 +154,8 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<String>,
     },
+    /// Read the stored shell-command profile shared by all sessions.
+    ApprovalProfile,
     /// Toggle delegated sub-agents. `None` toggles the current state.
     SetDelegation {
         #[serde(default, skip_serializing_if = "Option::is_none")]

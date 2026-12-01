@@ -1624,10 +1624,10 @@ where
                     if state.login_id.is_some() && matches!(request.command,Command::Prompt{..}|Command::Btw{..}|Command::Request{..}|Command::Exec{..}|Command::GoalResume) {
                         send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"Finish or cancel login before starting a turn.")).await?;continue;
                     }
-                    if state.authenticating.is_some() && !matches!(request.command,Command::Cancel|Command::LoginCancel|Command::State|Command::Shutdown|Command::GoalStatus|Command::GoalSet{..}|Command::GoalClear|Command::SetApprovalPolicy{..}) {
+                    if state.authenticating.is_some() && !matches!(request.command,Command::Cancel|Command::LoginCancel|Command::State|Command::Shutdown|Command::GoalStatus|Command::GoalSet{..}|Command::GoalClear|Command::SetApprovalPolicy{..}|Command::ApprovalProfile) {
                         send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"login is in progress; cancel or wait")).await?;continue;
                     }
-                    if state.compacting.is_some() && !matches!(request.command,Command::Cancel|Command::LoginCancel|Command::State|Command::Shutdown|Command::GoalStatus|Command::GoalSet{..}|Command::GoalClear|Command::SetApprovalPolicy{..}|Command::ApplySettings{..}) {
+                    if state.compacting.is_some() && !matches!(request.command,Command::Cancel|Command::LoginCancel|Command::State|Command::Shutdown|Command::GoalStatus|Command::GoalSet{..}|Command::GoalClear|Command::SetApprovalPolicy{..}|Command::ApplySettings{..}|Command::ApprovalProfile) {
                         if matches!(request.command,Command::Prompt{..}|Command::Request{..}) {
                             if deferred_turn.is_none() {
                                 deferred_turn=Some(DeferredTurn{id:request.id,command:request.command});
@@ -2194,6 +2194,11 @@ where
                             sequence+=1;
                             send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::State{snapshot:snapshot.clone().into()}})).await?;
                             send(&out_tx,result(&request.id,json!({"approval_policy":mode.as_str()}))).await?;
+                            continue;
+                        }
+                        Command::ApprovalProfile=>{
+                            let profile=spore_policy::approval_profile::Profile::open(&state_dir);
+                            send(&out_tx,result(&request.id,json!({"entries":profile.entries(),"path":profile.path().to_string_lossy()}))).await?;
                             continue;
                         }
                         Command::SetDelegation{enabled}=>{

@@ -4,7 +4,7 @@
 //! match an explicit allow rule, contain no opaque shell constructs, and touch
 //! only permitted paths are allowed.
 
-use crate::approval_policy::{self, Mode as ApprovalPolicyMode};
+use crate::approval_policy::Mode as ApprovalPolicyMode;
 use globset::{GlobBuilder, GlobMatcher};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -258,8 +258,12 @@ impl Guard {
         self.approval_policy.store(mode as u8, Ordering::Relaxed);
     }
 
-    fn apply_approval_policy(&self, decision: GuardDecision) -> GuardDecision {
-        match self.approval_policy() {
+    fn apply_approval_policy(
+        &self,
+        mode: ApprovalPolicyMode,
+        decision: GuardDecision,
+    ) -> GuardDecision {
+        match mode {
             ApprovalPolicyMode::Off => GuardDecision::Allow,
             ApprovalPolicyMode::Lax => match decision {
                 GuardDecision::Deny(reason) => GuardDecision::Ask(GuardAsk {
@@ -268,15 +272,6 @@ impl Guard {
                     operations: Vec::new(),
                     matched_rule: None,
                 }),
-                GuardDecision::Ask(ask)
-                    if !ask.operations.is_empty()
-                        && ask
-                            .operations
-                            .iter()
-                            .all(|operation| operation.starts_with("read ")) =>
-                {
-                    GuardDecision::Allow
-                }
                 other => other,
             },
             ApprovalPolicyMode::Strict => match decision {
@@ -293,22 +288,35 @@ impl Guard {
 
     /// Check one shell command string.
     pub fn check_command(&self, command: &str) -> GuardDecision {
-        let mode = self.approval_policy();
+        self.check_command_with(self.approval_policy(), command)
+    }
+
+    /// Decisions the enforcing policies reach for one command. The profile uses
+    /// them while approvals are off, so the history still shows what `lax` and
+    /// `strict` would do.
+    pub fn preview_command(&self, command: &str) -> (GuardDecision, GuardDecision) {
+        (
+            self.check_command_with(ApprovalPolicyMode::Lax, command),
+            self.check_command_with(ApprovalPolicyMode::Strict, command),
+        )
+    }
+
+    fn check_command_with(&self, mode: ApprovalPolicyMode, command: &str) -> GuardDecision {
         if mode == ApprovalPolicyMode::Off {
             return GuardDecision::Allow;
         }
         if command.trim().is_empty() {
-            return self.apply_approval_policy(ask(Risk::Medium, "empty command"));
+            return self.apply_approval_policy(mode, ask(Risk::Medium, "empty command"));
         }
-        if mode == ApprovalPolicyMode::Lax && approval_policy::read_only_command(command) {
-            return GuardDecision::Allow;
-        }
+        // Path rules always run. The old literal read-only shortcut used to
+        // return Allow here, which let `cat .env` and `cat ~/.ssh/id_rsa`
+        // bypass protected and outside-workspace reads.
         let mut collected = Collected::default();
         let decision = match self.collect(command, 0, &mut collected) {
             Ok(()) => self.evaluate(collected),
             Err(reason) => GuardDecision::Deny(reason),
         };
-        self.apply_approval_policy(decision)
+        self.apply_approval_policy(mode, decision)
     }
 
     /// Check a file-oriented tool call. Missing paths are left to the tool.
@@ -320,21 +328,18 @@ impl Guard {
         let Some(access) = file_tool_access(name) else {
             return GuardDecision::Allow;
         };
-        if mode == ApprovalPolicyMode::Lax
-            && access == Access::Read
-            && approval_policy::read_tool(name)
-        {
-            return GuardDecision::Allow;
-        }
         let Some(value) = arguments.get("path") else {
             return GuardDecision::Allow;
         };
         let Some(path) = value.as_str() else {
-            return self
-                .apply_approval_policy(ask(Risk::High, format!("{name} path must be a string")));
+            return self.apply_approval_policy(
+                mode,
+                ask(Risk::High, format!("{name} path must be a string")),
+            );
         };
         if path.is_empty() {
-            return self.apply_approval_policy(ask(Risk::High, format!("{name} path is empty")));
+            return self
+                .apply_approval_policy(mode, ask(Risk::High, format!("{name} path is empty")));
         }
 
         let mut collected = Collected::default();
@@ -343,7 +348,7 @@ impl Guard {
             Ok(resolved) => resolved,
             Err(reason) => {
                 collected.note(Risk::High, reason, None);
-                return self.apply_approval_policy(collected.finish());
+                return self.apply_approval_policy(mode, collected.finish());
             }
         };
         if resolved.uncertain {
@@ -352,12 +357,12 @@ impl Guard {
                 format!("cannot fully resolve path {path:?}"),
                 None,
             );
-            return self.apply_approval_policy(collected.finish());
+            return self.apply_approval_policy(mode, collected.finish());
         }
         if let Err(reason) = self.apply_path_rules(&resolved.path, access, false, &mut collected) {
-            return self.apply_approval_policy(GuardDecision::Deny(reason));
+            return self.apply_approval_policy(mode, GuardDecision::Deny(reason));
         }
-        self.apply_approval_policy(collected.finish())
+        self.apply_approval_policy(mode, collected.finish())
     }
 
     fn evaluate(&self, mut collected: Collected) -> GuardDecision {
@@ -552,20 +557,39 @@ impl Guard {
         let destinations = node
             .children_by_field_name("destination", &mut cursor)
             .collect::<Vec<_>>();
+        let access = Self::redirect_access(node, source);
         let mut stores = false;
         for destination in destinations {
             let target = literal_text(destination, source);
             if is_file_descriptor(&target) || is_null_device(&target) {
                 continue;
             }
-            stores = true;
-            collected.operate(format!("redirect write {target}"));
-            self.check_shell_path(&target, Access::Write, false, collected)?;
+            if access == Access::Write {
+                stores = true;
+                collected.operate(format!("redirect write {target}"));
+            }
+            self.check_shell_path(&target, access, false, collected)?;
         }
         if stores {
             collected.note(Risk::Medium, "redirection", None);
         }
         Ok(())
+    }
+
+    /// Classify a file redirect by its operator. Input redirection reads its
+    /// destination; all other operators store to it. A leading file descriptor
+    /// (`2>`) is skipped so the operator is still visible.
+    fn redirect_access(node: Node<'_>, source: &str) -> Access {
+        let text = node_text(node, source).trim_start();
+        let text = text.trim_start_matches(|character: char| character.is_ascii_digit());
+        let operator = text
+            .chars()
+            .take_while(|character| matches!(character, '<' | '>' | '&' | '|'))
+            .collect::<String>();
+        match operator.as_str() {
+            "<" | "<&" => Access::Read,
+            _ => Access::Write,
+        }
     }
 
     fn check_command_paths(
@@ -1781,11 +1805,76 @@ mod tests {
     }
 
     #[test]
-    fn redirection_and_heredoc_are_never_allowed() {
+    fn output_redirection_and_opaque_inputs_ask() {
         let fixture = fixture();
         assert_ask(&fixture.guard.check_command("echo hi > out.txt"));
         assert_ask(&fixture.guard.check_command("cat <<EOF\nhi\nEOF"));
         assert_ask(&fixture.guard.check_command("cat <(echo hi)"));
+    }
+
+    #[test]
+    fn input_redirection_reads_the_source_and_checks_its_path() {
+        let fixture = approval_fixture();
+        for command in [
+            "cat < README.md",
+            "wc -l < README.md",
+            "head -1 < README.md",
+            "grep read < README.md",
+            "tr a-z A-Z < README.md",
+            "while read -r line; do echo \"$line\"; done < README.md",
+        ] {
+            assert_allow(&fixture.guard.check_command(command));
+        }
+        assert_ask(&fixture.guard.check_command("cat < .env"));
+        assert_ask(&fixture.guard.check_command("cat < /etc/passwd"));
+    }
+
+    #[test]
+    fn lax_path_rules_apply_before_the_literal_read_only_subset() {
+        let fixture = approval_fixture();
+        for command in [
+            "cat .env",
+            "cat ~/.ssh/id_rsa",
+            "head /etc/passwd",
+            "rg secret .env",
+            "cat .env | head -1",
+        ] {
+            assert_ask(&fixture.guard.check_command(command));
+        }
+        assert_allow(&fixture.guard.check_command("cat README.md"));
+        assert_allow(&fixture.guard.check_command("cat README.md | head -1"));
+    }
+
+    #[test]
+    fn lax_read_tools_apply_path_rules() {
+        let fixture = approval_fixture();
+        assert_allow(
+            &fixture
+                .guard
+                .check_file_tool("read", &json!({"path": "README.md"})),
+        );
+        for tool in ["read", "search", "ast_search"] {
+            assert_ask(
+                &fixture
+                    .guard
+                    .check_file_tool(tool, &json!({"path": ".env"})),
+            );
+        }
+        assert_ask(
+            &fixture
+                .guard
+                .check_file_tool("read", &json!({"path": "../outside.txt"})),
+        );
+        assert_ask(
+            &fixture
+                .guard
+                .check_file_tool("read", &json!({"path": "/etc/passwd"})),
+        );
+        assert_allow(
+            &fixture
+                .guard
+                .check_file_tool("search", &json!({"path": "."})),
+        );
     }
 
     #[test]
@@ -1871,7 +1960,7 @@ mod tests {
         let fixture = approval_fixture();
         assert_eq!(fixture.guard.approval_policy(), ApprovalPolicyMode::Lax);
         assert_allow(&fixture.guard.check_command("cat README.md"));
-        assert_allow(
+        assert_ask(
             &fixture
                 .guard
                 .check_file_tool("read", &json!({"path": ".env"})),
@@ -1917,6 +2006,20 @@ mod tests {
                 .guard
                 .check_file_tool("write", &json!({"path": ".env"})),
         );
+    }
+
+    #[test]
+    fn preview_command_keeps_the_enforcing_verdicts_while_off() {
+        let fixture = approval_fixture();
+        fixture.guard.set_approval_policy(ApprovalPolicyMode::Off);
+        // Off runs anything; the preview still reports what lax and strict decide.
+        assert_allow(&fixture.guard.check_command("rm -rf /"));
+        let (lax, strict) = fixture.guard.preview_command("cat .env");
+        assert_ask(&lax);
+        assert_ask(&strict);
+        let (lax, strict) = fixture.guard.preview_command("rm -rf /");
+        assert_ask(&lax);
+        assert_ask(&strict);
     }
 
     #[test]

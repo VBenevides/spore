@@ -22,6 +22,7 @@ pub struct ToolPolicy {
     enabled: BTreeSet<String>,
     permission_mode: Option<PermissionMode>,
     guard: Option<Arc<Guard>>,
+    profile: Option<Arc<crate::approval_profile::Profile>>,
 }
 impl ToolPolicy {
     pub fn mode(&self) -> Mode {
@@ -41,11 +42,18 @@ impl ToolPolicy {
             enabled: enabled.into_iter().map(Into::into).collect(),
             permission_mode: None,
             guard: None,
+            profile: None,
         }
     }
     pub fn with_guard(mut self, mode: PermissionMode, guard: Arc<Guard>) -> Self {
         self.permission_mode = Some(mode);
         self.guard = Some(guard);
+        self
+    }
+    /// Record every shell command with the verdict both enforcing policies
+    /// would give it. Recording works while approvals are off.
+    pub fn with_profile(mut self, profile: Arc<crate::approval_profile::Profile>) -> Self {
+        self.profile = Some(profile);
         self
     }
     pub fn permission_mode(&self) -> Option<PermissionMode> {
@@ -66,19 +74,30 @@ impl ToolPolicy {
         arguments: &serde_json::Value,
     ) -> Option<GuardDecision> {
         let guard = self.guard.as_ref()?;
-        Some(if name == "bash" {
-            match arguments.get("command").and_then(serde_json::Value::as_str) {
-                Some(command) => guard.check_command(command),
-                None => GuardDecision::Ask(GuardAsk {
-                    risk: Risk::High,
-                    reasons: vec!["bash command must be a string".into()],
-                    operations: Vec::new(),
-                    matched_rule: None,
-                }),
-            }
-        } else {
-            guard.check_file_tool(name, arguments)
-        })
+        if name != "bash" {
+            return Some(guard.check_file_tool(name, arguments));
+        }
+        let Some(command) = arguments.get("command").and_then(serde_json::Value::as_str) else {
+            return Some(GuardDecision::Ask(GuardAsk {
+                risk: Risk::High,
+                reasons: vec!["bash command must be a string".into()],
+                operations: Vec::new(),
+                matched_rule: None,
+            }));
+        };
+        let decision = guard.check_command(command);
+        if let Some(profile) = &self.profile {
+            // Preview first: the live decision may short-circuit while off.
+            let (lax, strict) = guard.preview_command(command);
+            profile.record(crate::approval_profile::Entry::new(
+                guard.approval_policy().as_str(),
+                (&lax).into(),
+                (&strict).into(),
+                command,
+                crate::approval_profile::now_millis(),
+            ));
+        }
+        Some(decision)
     }
     pub fn authorize_call(
         &self,
@@ -148,6 +167,36 @@ mod tests {
             policy.guard_decision("bash", &json!({"command": "python script.py"})),
             Some(GuardDecision::Ask(_))
         ));
+    }
+
+    #[test]
+    fn the_profile_records_commands_with_both_verdicts_while_off() {
+        let directory = tempfile::tempdir().unwrap();
+        let guard = Arc::new(Guard::new(GuardPolicy::default()).expect("guard"));
+        guard.set_approval_policy(crate::approval_policy::Mode::Off);
+        let profile = Arc::new(crate::approval_profile::Profile::open(directory.path()));
+        let policy = ToolPolicy::new(Mode::Act, ["bash"])
+            .with_guard(PermissionMode::Guarded, guard)
+            .with_profile(profile.clone());
+
+        // Off allows both; the profile still stores what lax and strict decide.
+        assert_eq!(
+            policy.guard_decision("bash", &json!({"command": "pwd"})),
+            Some(GuardDecision::Allow)
+        );
+        assert_eq!(
+            policy.guard_decision("bash", &json!({"command": "rm -rf /"})),
+            Some(GuardDecision::Allow)
+        );
+        let entries = profile.entries();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].command, "pwd");
+        assert_eq!(entries[0].mode, "off");
+        assert_eq!(entries[0].lax, crate::approval_profile::Verdict::Pass);
+        assert_eq!(entries[0].strict, crate::approval_profile::Verdict::Pass);
+        assert_eq!(entries[1].command, "rm -rf /");
+        assert_eq!(entries[1].lax, crate::approval_profile::Verdict::Ask);
+        assert_eq!(entries[1].strict, crate::approval_profile::Verdict::Ask);
     }
 
     #[test]

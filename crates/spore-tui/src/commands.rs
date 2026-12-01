@@ -312,8 +312,8 @@ pub const COMMAND_SPECS: [CommandSpec; 33] = [
     CommandSpec {
         kind: CommandKind::ApprovalPolicy,
         name: "/approval-policy",
-        usage: "/approval-policy [status|off|lax|strict]",
-        description: "Show or set the approval policy",
+        usage: "/approval-policy [status|off|lax|strict|profile]",
+        description: "Show or set the approval policy, or read the command profile",
         context: CommandContext::Chat,
         aliases: &[],
     },
@@ -3813,6 +3813,7 @@ impl Interaction {
                     Command::SetApprovalPolicy { mode: None },
                     Pending::ApprovalPolicy,
                 ),
+                [_, "profile"] => (Command::ApprovalProfile, Pending::ApprovalPolicy),
                 [_, mode @ ("off" | "lax" | "strict")] => (
                     Command::SetApprovalPolicy {
                         mode: Some((*mode).into()),
@@ -4407,6 +4408,11 @@ impl Interaction {
                         .as_str()
                         .unwrap_or("Approval policy change failed"),
                 );
+                return;
+            }
+            if let Some(entries) = message["result"]["entries"].as_array() {
+                let path = message["result"]["path"].as_str().unwrap_or("");
+                state.command_note(profile_note(entries, path));
                 return;
             }
             let policy = message["result"]["approval_policy"]
@@ -5112,6 +5118,78 @@ impl Interaction {
                 "This route uses API billing, not subscription access.".into(),
             ],
         }
+    }
+}
+
+/// One compact line for the stored command profile. The file keeps the full
+/// history; the note stays within the single-line command result limit.
+fn profile_note(entries: &[serde_json::Value], path: &str) -> String {
+    let mut pass = 0;
+    let mut ask = 0;
+    let mut block = 0;
+    for entry in entries {
+        match entry["lax"].as_str() {
+            Some("pass") => pass += 1,
+            Some("ask") => ask += 1,
+            Some("block") => block += 1,
+            _ => {}
+        }
+    }
+    let mut note = format!(
+        "approval profile: {} commands · lax pass/ask/block {pass}/{ask}/{block} · file {path}",
+        entries.len()
+    );
+    for entry in entries.iter().rev().take(3) {
+        let mode = entry["mode"].as_str().unwrap_or("?");
+        let verdict = entry["lax"].as_str().unwrap_or("?");
+        let mut command = entry["command"]
+            .as_str()
+            .unwrap_or("")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if command.chars().count() > 40 {
+            command = command.chars().take(39).collect::<String>();
+            command.push('…');
+        }
+        note.push_str(&format!(" · [{mode} {verdict}] {command}"));
+    }
+    note
+}
+
+#[cfg(test)]
+mod profile_note_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn counts_verdicts_and_shows_the_newest_three() {
+        let entries = vec![
+            json!({"mode": "off", "lax": "pass", "command": "ls -la"}),
+            json!({"mode": "off", "lax": "ask", "command": "npm test"}),
+            json!({"mode": "lax", "lax": "ask", "command": "python x.py"}),
+            json!({"mode": "strict", "lax": "block", "command": "rm -rf /"}),
+            json!({"mode": "off", "lax": "pass", "command": "pwd"}),
+        ];
+        let note = profile_note(&entries, "/state/approval-profile.jsonl");
+        assert!(note.contains("5 commands"));
+        assert!(note.contains("lax pass/ask/block 2/2/1"));
+        assert!(note.contains("/state/approval-profile.jsonl"));
+        assert!(note.contains("[off pass] pwd"));
+        assert!(note.contains("[strict block] rm -rf /"));
+        assert!(!note.contains("ls -la"));
+    }
+
+    #[test]
+    fn long_commands_are_shortened_and_whitespace_is_flat() {
+        let entries = vec![json!({
+            "mode": "lax",
+            "lax": "ask",
+            "command": format!("echo {}\nmore", "x".repeat(80)),
+        })];
+        let note = profile_note(&entries, "file");
+        assert!(!note.contains('\n'));
+        assert!(note.contains('…'));
     }
 }
 

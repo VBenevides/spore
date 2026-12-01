@@ -64,6 +64,9 @@ fn read_only_words(words: &[String]) -> bool {
 }
 
 /// Recognize a deliberately small, literal read-only shell subset.
+///
+/// This is a syntax predicate, not an approval decision: callers must still
+/// apply the path rules for every operand before allowing the command.
 pub fn read_only_command(command: &str) -> bool {
     if command.is_empty() || command.len() > 64 * 1024 {
         return false;
@@ -135,6 +138,8 @@ pub fn read_only_command(command: &str) -> bool {
 }
 
 /// Reviewed local read tools with path-scoped behavior.
+///
+/// This names the tools; it does not exempt them from path checks.
 pub fn read_tool(name: &str) -> bool {
     matches!(name, "read" | "search" | "ast_search")
 }

@@ -7,6 +7,7 @@ All notable changes to Spore are documented here.
 ### Features
 
 - Allowed users to save approval policy changes during read-only host inspection. Agent tools remain read-only, and the guard retains strict enforcement.
+- Added `/approval-policy profile`. It shows the stored shell-command history shared by all sessions in the state directory. Every entry records what the `lax` and `strict` policies would decide, including while approvals are off. The history keeps the newest 1,000 commands.
 
 ### Bugfixes
 
@@ -15,6 +16,8 @@ All notable changes to Spore are documented here.
 - Allowed unsandboxed sessions to start when the state directory is inside the workspace, including when the workspace is `$HOME`.
 - Restored approval prompts when users switch from `off` to `lax` or `strict` without restarting.
 - Added system certificate trust to provider connections alongside bundled roots. Certificate validation remains enabled.
+- Fixed `lax` allowing protected and outside-workspace reads through `cat`, `head`, `tail`, `grep`, `rg`, `ls`, `wc`, `stat`, `strings`, `readlink`, and the `read`, `search`, and `ast_search` tools. Path rules now run for every read, so `cat .env`, `read .env`, and `cat ~/.ssh/id_rsa` ask.
+- Input redirection such as `wc -l < file` is treated as a read instead of a write, so safe redirects run without an approval prompt.
 
 ### Other
 
