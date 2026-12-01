@@ -60,6 +60,39 @@ fn uri(path: &Path) -> Result<String, ExecutionError> {
     Ok(uri)
 }
 
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decode `%XX` escapes. A truncated or non-hex escape is refused.
+fn percent_decode(encoded: &str) -> Result<Vec<u8>, ExecutionError> {
+    let invalid = || denied("rename edit URI has invalid percent encoding");
+    let bytes = encoded.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'%' {
+            decoded.push(bytes[index]);
+            index += 1;
+            continue;
+        }
+        let high = *bytes.get(index + 1).ok_or_else(invalid)?;
+        let low = *bytes.get(index + 2).ok_or_else(invalid)?;
+        let value = hex_digit(high)
+            .zip(hex_digit(low))
+            .map(|(high, low)| (high << 4) | low)
+            .ok_or_else(invalid)?;
+        decoded.push(value);
+        index += 3;
+    }
+    Ok(decoded)
+}
+
 fn file_uri_path(uri: &str) -> Result<PathBuf, ExecutionError> {
     if uri.len() > MAX_URI_BYTES || uri.chars().any(char::is_control) {
         return Err(denied("rename edit URI is invalid or too long"));
@@ -82,34 +115,7 @@ fn file_uri_path(uri: &str) -> Result<PathBuf, ExecutionError> {
             "rename edit URI must not contain a query or fragment",
         ));
     }
-    let mut decoded = Vec::with_capacity(encoded.len());
-    let bytes = encoded.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' {
-            let high = *bytes
-                .get(index + 1)
-                .ok_or_else(|| denied("rename edit URI has invalid percent encoding"))?;
-            let low = *bytes
-                .get(index + 2)
-                .ok_or_else(|| denied("rename edit URI has invalid percent encoding"))?;
-            let digit = |byte: u8| match byte {
-                b'0'..=b'9' => Some(byte - b'0'),
-                b'a'..=b'f' => Some(byte - b'a' + 10),
-                b'A'..=b'F' => Some(byte - b'A' + 10),
-                _ => None,
-            };
-            let value = digit(high)
-                .zip(digit(low))
-                .map(|(high, low)| (high << 4) | low)
-                .ok_or_else(|| denied("rename edit URI has invalid percent encoding"))?;
-            decoded.push(value);
-            index += 3;
-        } else {
-            decoded.push(bytes[index]);
-            index += 1;
-        }
-    }
+    let decoded = percent_decode(encoded)?;
     if decoded
         .iter()
         .any(|byte| *byte == 0 || byte.is_ascii_control())

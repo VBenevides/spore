@@ -318,106 +318,134 @@ fn push_decimal(out: &mut String, mut value: usize) {
     out.push_str(std::str::from_utf8(&digits[index..]).expect("decimal digits are ASCII"));
 }
 
+/// Open a regular file for reading without following a final symlink.
+fn open_for_read(path: &Path) -> Result<fs::File, ExecutionError> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    Ok(options.open(path)?)
+}
+
+fn fingerprint(profile: &ExecutionProfile, path: &str) -> Result<String, ExecutionError> {
+    use sha2::{Digest, Sha256};
+    let path = resolve_path(profile, path, false)?;
+    let file = open_for_read(&path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(ExecutionError::Denied(
+            "check inputs must be regular files".into(),
+        ));
+    }
+    let mut bytes = Vec::with_capacity(metadata.len().min(1_048_577) as usize);
+    file.take(1_048_577).read_to_end(&mut bytes)?;
+    if bytes.len() > 1_048_576 {
+        return Err(ExecutionError::Denied("check input exceeds 1 MiB".into()));
+    }
+    Ok(format!("{:x}", Sha256::digest(&bytes)))
+}
+
+/// Result of reading a path: a directory listing or a numbered text window.
+enum FileRead {
+    Directory(ExecutionOutput),
+    Text { body: String, cut: bool },
+}
+
+fn read_file(
+    profile: &ExecutionProfile,
+    path: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<FileRead, ExecutionError> {
+    use sha2::{Digest, Sha256};
+    if offset == 0 || limit == 0 || limit > 2000 {
+        return Err(ExecutionError::Denied(
+            "offset must be positive; limit must be 1..2000".into(),
+        ));
+    }
+    let path = resolve_path(profile, path, false)?;
+    let file = open_for_read(&path)?;
+    let metadata = file.metadata()?;
+    if metadata.is_dir() {
+        return read_directory(&path, offset, limit).map(FileRead::Directory);
+    }
+    if !metadata.is_file() {
+        return Err(ExecutionError::Denied(
+            "read requires a regular file or directory".into(),
+        ));
+    }
+    let mut bytes = Vec::with_capacity(metadata.len().min(1_048_577) as usize);
+    file.take(1_048_577).read_to_end(&mut bytes)?;
+    let mut cut = bytes.len() > 1_048_576;
+    bytes.truncate(1_048_576);
+    if bytes.contains(&0) {
+        return Err(ExecutionError::Denied(
+            "binary files are not supported".into(),
+        ));
+    }
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let text =
+        String::from_utf8(bytes).map_err(|_| ExecutionError::Denied("file is not UTF-8".into()))?;
+    let (rows, end, rows_cut) = numbered_rows(&text, offset, limit);
+    cut |= rows_cut;
+    Ok(FileRead::Text {
+        body: format!("Version: {digest}\nRead-Range: {offset}-{end}\n{rows}"),
+        cut,
+    })
+}
+
+/// Number the lines from `offset`. The body is capped at 32 KiB, so the
+/// reservation is bounded even for a full 1 MiB input. Returns the body, the
+/// last line shown, and whether a limit cut the window.
+fn numbered_rows(text: &str, offset: usize, limit: usize) -> (String, usize, bool) {
+    let mut body = String::with_capacity(text.len().min(32_000));
+    let mut end = 0;
+    let last_index = (offset - 1).saturating_add(limit);
+    let mut number = offset;
+    let mut number_width = decimal_width(number);
+    let mut next_width = 10usize
+        .checked_pow(number_width as u32)
+        .unwrap_or(usize::MAX);
+    for (index, line) in text.lines().enumerate().skip(offset - 1) {
+        let rendered_len = number_width + line.len() + 3;
+        if index >= last_index || body.len() + rendered_len > 32_000 {
+            return (body, end, true);
+        }
+        push_decimal(&mut body, number);
+        body.push_str(": ");
+        body.push_str(line);
+        body.push('\n');
+        end = index + 1;
+        number = number.saturating_add(1);
+        if number == next_width {
+            number_width += 1;
+            next_width = next_width.saturating_mul(10);
+        }
+    }
+    (body, end, false)
+}
+
 pub(crate) fn perform_file_operation(
     profile: &ExecutionProfile,
     operation: Operation,
 ) -> Result<ExecutionOutput, ExecutionError> {
     let mut truncated = false;
     let stdout = match operation {
-        Operation::Fingerprint { path } => {
-            use sha2::{Digest, Sha256};
-            let path = resolve_path(profile, &path, false)?;
-            let mut options = fs::OpenOptions::new();
-            options.read(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-            }
-            let file = options.open(path)?;
-            let metadata = file.metadata()?;
-            if !metadata.is_file() {
-                return Err(ExecutionError::Denied(
-                    "check inputs must be regular files".into(),
-                ));
-            }
-            let mut bytes = Vec::with_capacity(metadata.len().min(1_048_577) as usize);
-            file.take(1_048_577).read_to_end(&mut bytes)?;
-            if bytes.len() > 1_048_576 {
-                return Err(ExecutionError::Denied("check input exceeds 1 MiB".into()));
-            }
-            format!("{:x}", Sha256::digest(&bytes))
-        }
+        Operation::Fingerprint { path } => fingerprint(profile, &path)?,
         Operation::Read {
             path,
             offset,
             limit,
-        } => {
-            if offset == 0 || limit == 0 || limit > 2000 {
-                return Err(ExecutionError::Denied(
-                    "offset must be positive; limit must be 1..2000".into(),
-                ));
+        } => match read_file(profile, &path, offset, limit)? {
+            FileRead::Directory(output) => return Ok(output),
+            FileRead::Text { body, cut } => {
+                truncated = cut;
+                body
             }
-            let path = resolve_path(profile, &path, false)?;
-            let mut options = fs::OpenOptions::new();
-            options.read(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-            }
-            let file = options.open(&path)?;
-            let metadata = file.metadata()?;
-            if metadata.is_dir() {
-                return read_directory(&path, offset, limit);
-            }
-            if !metadata.is_file() {
-                return Err(ExecutionError::Denied(
-                    "read requires a regular file or directory".into(),
-                ));
-            }
-            let mut bytes = Vec::with_capacity(metadata.len().min(1_048_577) as usize);
-            file.take(1_048_577).read_to_end(&mut bytes)?;
-            truncated = bytes.len() > 1_048_576;
-            bytes.truncate(1_048_576);
-            if bytes.contains(&0) {
-                return Err(ExecutionError::Denied(
-                    "binary files are not supported".into(),
-                ));
-            }
-            use sha2::{Digest, Sha256};
-            let digest = format!("{:x}", Sha256::digest(&bytes));
-            let text = String::from_utf8(bytes)
-                .map_err(|_| ExecutionError::Denied("file is not UTF-8".into()))?;
-            // The body is capped at 32 KiB, so this reservation is bounded even
-            // for a full 1 MiB input.
-            let mut body = String::with_capacity(text.len().min(32_000));
-            let mut end = 0;
-            let last_index = (offset - 1).saturating_add(limit);
-            let mut number = offset;
-            let mut number_width = decimal_width(number);
-            let mut next_width = 10usize
-                .checked_pow(number_width as u32)
-                .unwrap_or(usize::MAX);
-            for (index, line) in text.lines().enumerate().skip(offset - 1) {
-                let rendered_len = number_width + line.len() + 3;
-                if index >= last_index || body.len() + rendered_len > 32_000 {
-                    truncated = true;
-                    break;
-                }
-                push_decimal(&mut body, number);
-                body.push_str(": ");
-                body.push_str(line);
-                body.push('\n');
-                end = index + 1;
-                number = number.saturating_add(1);
-                if number == next_width {
-                    number_width += 1;
-                    next_width = next_width.saturating_mul(10);
-                }
-            }
-            format!("Version: {digest}\nRead-Range: {offset}-{end}\n{body}")
-        }
+        },
         Operation::VerifiedEdit {
             path,
             old_text,
