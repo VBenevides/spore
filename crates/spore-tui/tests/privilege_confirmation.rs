@@ -10,7 +10,7 @@ fn key(code: KeyCode) -> KeyEvent {
 fn backend(confirmation: Option<&str>) -> Setting {
     Setting {
         key: "backend".into(),
-        group: "Tools & execution".into(),
+        group: "Tools & Skills".into(),
         value: json!("bubblewrap"),
         saved: None,
         source: "active".into(),

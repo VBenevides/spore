@@ -465,7 +465,7 @@ fn execution_limits_keep_restrictions_and_reject_zero() {
 #[test]
 fn list_editors_split_on_commas_and_descriptions_replace_generic_help() {
     let mut window = window(vec![setting(
-        "tools",
+        "modules",
         "list",
         json!(["read"]),
         json!(["read"]),
@@ -478,19 +478,19 @@ fn list_editors_split_on_commas_and_descriptions_replace_generic_help() {
     let Effect::Apply(update) = window.key(key(KeyCode::Enter)) else {
         panic!("list changes commit on Enter")
     };
-    assert_eq!(update.changes["tools"], json!(["read", "write"]));
+    assert_eq!(update.changes["modules"], json!(["read", "write"]));
     let entry = window
         .entries()
         .into_iter()
-        .find(|e| e.key == "tools")
+        .find(|e| e.key == "modules")
         .unwrap();
-    assert!(entry.description.contains("tools explanation"));
+    assert!(entry.description.contains("modules explanation"));
 }
 
 #[test]
 fn inline_editor_supports_readline_bindings() {
     let mut window = window(vec![setting(
-        "tools",
+        "modules",
         "list",
         json!(["alpha", "beta", "gamma"]),
         json!(["alpha", "beta", "gamma"]),

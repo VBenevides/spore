@@ -148,11 +148,12 @@ fn clicking_a_section_rail_row_selects_that_section() {
         ),
     ]);
     window.group = 2;
+    window.section = 1;
     draw(&window);
-    assert_eq!(window.sections(), vec!["Capabilities", "Other"]);
-    let rect = hit(&window.rail_hits, 1);
+    assert_eq!(window.sections(), vec!["Other", "Tools"]);
+    let rect = hit(&window.rail_hits, 0);
     assert!(matches!(window.click(rect.x, rect.y), Effect::None));
-    assert_eq!(window.section, 1);
+    assert_eq!(window.section, 0);
     assert_eq!(window.selected, 0);
     assert_eq!(window.focus, Focus::Fields);
     assert_eq!(window.entries()[0].key, "mode");
@@ -199,7 +200,7 @@ fn clicking_enum_and_list_fields_opens_their_menus() {
     assert!(window.checks.is_none());
 
     let mut window = load_window(vec![setting(
-        "tools",
+        "modules",
         GROUPS[2],
         "list",
         json!(["read"]),
@@ -207,18 +208,18 @@ fn clicking_enum_and_list_fields_opens_their_menus() {
     )]);
     window.group = 2;
     draw(&window);
-    let index = entry_index(&window, "tools");
+    let index = entry_index(&window, "modules");
     let rect = hit(&window.field_hits, index);
     assert!(matches!(window.click(rect.x, rect.y), Effect::None));
     let checks = window.checks.as_ref().expect("list field opens check menu");
-    assert_eq!(checks.key, "tools");
+    assert_eq!(checks.key, "modules");
     assert!(window.menu.is_none());
 }
 
 #[test]
 fn clicking_a_checkbox_row_toggles_that_choice() {
     let mut window = load_window(vec![setting(
-        "tools",
+        "modules",
         GROUPS[2],
         "list",
         json!(["read"]),
@@ -226,7 +227,7 @@ fn clicking_a_checkbox_row_toggles_that_choice() {
     )]);
     window.group = 2;
     draw(&window);
-    let index = entry_index(&window, "tools");
+    let index = entry_index(&window, "modules");
     let rect = hit(&window.field_hits, index);
     assert!(matches!(window.click(rect.x, rect.y), Effect::None));
     draw(&window);
@@ -336,7 +337,7 @@ fn wheel_scrolling_moves_the_open_menu_selection() {
     assert_eq!(window.menu.as_ref().unwrap().selected, start);
 
     let mut window = load_window(vec![setting(
-        "tools",
+        "modules",
         GROUPS[2],
         "list",
         json!(["read"]),
@@ -344,7 +345,7 @@ fn wheel_scrolling_moves_the_open_menu_selection() {
     )]);
     window.group = 2;
     draw(&window);
-    let index = entry_index(&window, "tools");
+    let index = entry_index(&window, "modules");
     let rect = hit(&window.field_hits, index);
     window.click(rect.x, rect.y);
     assert_eq!(window.checks.as_ref().unwrap().selected, 0);
@@ -357,7 +358,7 @@ fn wheel_scrolling_moves_the_open_menu_selection() {
 #[test]
 fn scrolled_menus_register_rows_at_their_rendered_positions() {
     let mut window = load_window(vec![setting(
-        "tools",
+        "modules",
         GROUPS[2],
         "list",
         json!(["read"]),
@@ -365,7 +366,7 @@ fn scrolled_menus_register_rows_at_their_rendered_positions() {
     )]);
     window.group = 2;
     draw(&window);
-    let index = entry_index(&window, "tools");
+    let index = entry_index(&window, "modules");
     let rect = hit(&window.field_hits, index);
     window.click(rect.x, rect.y);
     window.checks.as_mut().unwrap().selected = 14;

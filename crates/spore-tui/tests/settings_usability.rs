@@ -118,7 +118,7 @@ fn tab_bar_uses_short_labels_and_left_right_switch_tabs() {
         "General",
         "Auth & Models",
         "Auth & Models",
-        "Tools & execution",
+        "Tools & Skills",
         "Interface",
         "Compaction",
         "API Proxy",
@@ -222,27 +222,31 @@ fn compaction_tab_lists_thresholds_and_edits_apply_typed_updates() {
 
 #[test]
 fn section_rail_lists_unique_sections_and_right_pane_filters_to_selection() {
+    let mut tools = setting("tools", GROUPS[2], "list", json!(["read"]), json!(["read"]));
+    tools.choices = vec![json!("read")];
     let mut window = load_window(vec![
-        setting("tools", GROUPS[2], "list", json!(["read"]), json!(["read"])),
+        tools,
         setting("mode", GROUPS[2], "enum", json!("ask"), json!("ask")),
     ]);
     window.group = 2;
-    assert_eq!(window.sections(), vec!["Capabilities", "Other"]);
-    assert_eq!(window.section, 0);
+    assert_eq!(window.sections(), vec!["Other", "Tools"]);
+    window.section = 1;
     assert_eq!(window.entries().len(), 1);
     assert_eq!(window.entries()[0].key, "tools");
+    window.selected = 1; // First tool, after the selectable profile field.
     let first = render(&window, 100, 24);
-    assert!(first.contains("Capabilities"));
+    assert!(first.contains("Tools"));
     assert!(first.contains("Other"));
-    assert!(first.contains("Enabled tools"));
+    assert!(first.contains("Core tools"));
+    assert!(first.contains("read"));
     assert!(!first.contains("Tool mode"));
 
-    window.section = 1;
+    window.section = 0;
     assert_eq!(window.entries().len(), 1);
     assert_eq!(window.entries()[0].key, "mode");
     let second = render(&window, 100, 24);
     assert!(second.contains("Tool mode"));
-    assert!(!second.contains("Enabled tools"));
+    assert!(!second.contains("Core tools"));
 }
 
 #[test]
@@ -339,19 +343,26 @@ fn tab_and_backtab_toggle_focus_and_enter_on_the_rail_opens_fields() {
 
 #[test]
 fn home_end_and_page_keys_move_in_the_focused_pane() {
+    let mut tools = setting("tools", GROUPS[2], "list", json!(["read"]), json!(["read"]));
+    tools.choices = spore_protocol::settings::TOOL_CHOICES
+        .iter()
+        .map(|name| json!(name))
+        .collect();
     let mut window = load_window(vec![
-        setting("tools", GROUPS[2], "list", json!(["read"]), json!(["read"])),
+        tools,
         setting("modules", GROUPS[2], "list", json!([]), json!([])),
         setting("mode", GROUPS[2], "enum", json!("ask"), json!("ask")),
     ]);
     window.group = 2;
-    assert_eq!(window.section, 0);
+    window.section = 1;
     assert_eq!(window.entries().len(), 2);
+    let last_row = spore_protocol::settings::TOOL_CHOICES.len() + 1;
     window.key(key(KeyCode::End));
-    assert_eq!(window.selected, 1);
+    assert_eq!(window.selected, last_row);
     window.key(key(KeyCode::Home));
     assert_eq!(window.selected, 0);
     window.focus = Focus::Sections;
+    window.section = 0;
     window.key(key(KeyCode::Down));
     assert_eq!(window.section, 1);
     window.key(key(KeyCode::End));
@@ -361,9 +372,9 @@ fn home_end_and_page_keys_move_in_the_focused_pane() {
     window.key(key(KeyCode::PageDown));
     assert_eq!(window.section, 1);
     window.focus = Focus::Fields;
-    window.section = 0;
+    window.section = 1;
     window.key(key(KeyCode::PageDown));
-    assert_eq!(window.selected, 1, "paging clamps to the last row");
+    assert_eq!(window.selected, 5, "paging moves through catalog rows");
     window.details = true;
     window.detail_scroll = 0;
     window.key(key(KeyCode::PageDown));
@@ -385,7 +396,7 @@ fn printable_characters_start_search_counts_tab_jump_and_enter_selects() {
     assert_eq!(window.search_matches(), Some(1));
     assert_eq!(window.search_counts()[2], 1);
     let text = render(&window, 120, 32);
-    assert!(text.contains("Tools & execution (1)"));
+    assert!(text.contains("Tools & Skills (1)"));
 
     window.key(key(KeyCode::Tab));
     assert_eq!(window.group, 2, "Tab jumps to the tab with matches");
@@ -414,7 +425,7 @@ fn printable_characters_start_search_counts_tab_jump_and_enter_selects() {
             .unwrap()
     );
     let expected_section = match selected.key.as_str() {
-        "tools" => "Capabilities",
+        "tools" => "Tools",
         "backend" => "Bubblewrap",
         "interface.tool_details" => "Interface",
         k if k.starts_with("compact_") => "Compaction",

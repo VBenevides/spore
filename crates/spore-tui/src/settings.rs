@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+mod catalog;
 mod editors;
 mod store;
 
@@ -24,7 +25,7 @@ use editors::draw_editor;
 pub const TAB_LABELS: [&str; 6] = [
     "General",
     "Auth & Models",
-    "Tools & execution",
+    "Tools & Skills",
     "Interface",
     "Compaction",
     "API Proxy",
@@ -233,10 +234,11 @@ fn section(key: &str) -> &'static str {
         k if k.starts_with("interface.") => "Interface",
         k if k.starts_with("api_proxy.") => "API Proxy",
         k if k.starts_with("auth.") => "Providers",
+        k if k.starts_with("skills.") => "Skills",
         k if k.starts_with("compact_") => "Compaction",
         "workspace" | "state_dir" => "Workspace",
         "auto_resume" | "profile" => "Startup",
-        "tools" | "modules" | "defer_optional_tools" => "Capabilities",
+        "tools" | "modules" | "defer_optional_tools" => "Tools",
         "backend"
         | "container_image"
         | "sandbox_network"
@@ -421,6 +423,12 @@ impl ChoiceMenu {
             .map(|(index, _)| index)
             .collect()
     }
+    pub(super) fn focus_current(&mut self) {
+        self.selected = self
+            .current
+            .and_then(|current| self.visible().iter().position(|index| *index == current))
+            .unwrap_or(0);
+    }
     pub fn selected_choice(&self) -> Option<&Value> {
         let visible = self.visible();
         visible
@@ -454,6 +462,12 @@ impl CheckMenu {
             })
             .map(|(index, _)| index)
             .collect()
+    }
+    fn choice_group(&self, index: usize) -> bool {
+        self.key == "tools"
+            && self.choices[index]
+                .as_str()
+                .is_some_and(|name| !MINIMAL_TOOL_CHOICES.contains(&name))
     }
     pub fn selected_choice(&self) -> Option<usize> {
         let visible = self.visible();
@@ -511,17 +525,18 @@ impl CheckMenu {
         if self.key != "tools" {
             return None;
         }
-        let name = self.choices.get(index)?.as_str()?;
-        let first_optional = self.choices.iter().position(|choice| {
-            choice
-                .as_str()
-                .is_some_and(|name| !MINIMAL_TOOL_CHOICES.contains(&name))
-        });
-        if MINIMAL_TOOL_CHOICES.contains(&name) {
-            (index == 0).then_some(MINIMAL_TOOL_HEADING)
+        self.choices.get(index)?;
+        let group = self.choice_group(index);
+        (self
+            .visible()
+            .into_iter()
+            .find(|candidate| self.choice_group(*candidate) == group)
+            == Some(index))
+        .then_some(if group {
+            OPTIONAL_TOOL_HEADING
         } else {
-            (Some(index) == first_optional).then_some(OPTIONAL_TOOL_HEADING)
-        }
+            MINIMAL_TOOL_HEADING
+        })
     }
     /// Optional rows stay disabled until `discover_tools` is checked, so the
     /// menu never offers a schema that cannot be advertised.
@@ -759,6 +774,8 @@ pub struct Window {
     pub focus: Focus,
     pub details: bool,
     pub detail_scroll: u16,
+    pub catalog_expanded: std::collections::BTreeSet<String>,
+    pub catalog_column: usize,
     pub exit_choice: usize,
     pub drafts: BTreeMap<String, Value>,
     /// Query text. `search_editor` holds the same text plus its cursor.
@@ -1099,11 +1116,24 @@ impl Window {
             .iter()
             .position(|name| *name == target_section)
             .unwrap_or(0);
-        self.selected = self
-            .entries()
-            .iter()
-            .position(|candidate| candidate.key == entry.key)
-            .unwrap_or(0);
+        self.selected = if self.catalog_visible() {
+            let target = entry
+                .key
+                .strip_suffix(".agent_visible")
+                .or_else(|| entry.key.strip_suffix(".invocation"))
+                .or_else(|| entry.key.strip_suffix(".user_visible"))
+                .map(|name| format!("{name}.enabled"))
+                .unwrap_or_else(|| entry.key.clone());
+            self.catalog_rows()
+                .iter()
+                .position(|row| row.entry.key == target)
+                .unwrap_or(0)
+        } else {
+            self.entries()
+                .iter()
+                .position(|candidate| candidate.key == entry.key)
+                .unwrap_or(0)
+        };
         self.focus = Focus::Fields;
     }
     fn open_choices(&mut self, entry: &Setting, value: &Value) {
@@ -1119,10 +1149,11 @@ impl Window {
             key: entry.key.clone(),
             title: format!("Select {}", label(&entry.key)),
             current,
-            selected: current.unwrap_or(0),
+            selected: 0,
             choices,
             filter: String::new(),
         });
+        self.menu.as_mut().unwrap().focus_current();
     }
     /// List settings with known choices open a checkbox menu instead of the
     /// comma-separated text editor. Only offered choices survive apply.
@@ -1259,7 +1290,7 @@ impl Window {
                     && event.row >= self.list_y.get() =>
             {
                 if let Some(index) = hit_at(&self.field_hits, event.column, event.row)
-                    && index < self.entries().len()
+                    && index < self.field_count()
                 {
                     self.selected = index;
                 }
@@ -1290,6 +1321,9 @@ impl Window {
             self.selected = 0;
             self.focus = Focus::Fields;
             return self.usage_effect();
+        }
+        if let Some(effect) = self.catalog_click(column, row) {
+            return effect;
         }
         if let Some(index) = hit_at(&self.field_hits, column, row) {
             self.selected = index;
@@ -1378,6 +1412,8 @@ impl Window {
     fn field_count(&self) -> usize {
         if self.auth_usage_visible() {
             self.usage.as_ref().map_or(0, |usage| usage.len())
+        } else if self.catalog_visible() {
+            self.catalog_rows().len()
         } else {
             self.entries().len()
         }
@@ -1578,6 +1614,9 @@ impl Window {
                 KeyCode::End => menu.selected = menu.visible().len().saturating_sub(1),
                 KeyCode::Enter => {
                     if let Some(choice) = menu.selected_choice().cloned() {
+                        if menu.key == "tools.profile" {
+                            return self.select_tool_profile(&choice);
+                        }
                         if menu.key == "compact_after_tokens" && choice.as_str() == Some("Custom") {
                             let value = self
                                 .snapshot
@@ -1718,6 +1757,9 @@ impl Window {
         if was_editing {
             return Effect::None;
         }
+        if let Some(effect) = self.catalog_key(key) {
+            return effect;
+        }
         match key.code {
             KeyCode::Esc => {
                 if self.drafts.is_empty() {
@@ -1797,65 +1839,8 @@ impl Window {
             }
             KeyCode::Char('a') if key.modifiers.is_empty() => return self.apply(),
             KeyCode::Enter => {
-                let entry = self
-                    .entries()
-                    .get(self.selected)
-                    .map(|entry| (*entry).clone());
-                if let Some(entry) = entry {
-                    if entry.key.starts_with("auth.") {
-                        if let Some(provider) = entry
-                            .key
-                            .strip_prefix("auth.")
-                            .filter(|provider| spore_protocol::providers::is_known(provider))
-                        {
-                            return Effect::Accounts(provider.into());
-                        }
-                        return Effect::Login;
-                    }
-                    if let Some(reason) = &entry.restriction {
-                        self.message = reason.clone();
-                    } else {
-                        if matches!(entry.key.as_str(), "provider" | "model" | "pinned_model")
-                            || spore_protocol::settings::DEFAULT_MODEL_KEYS
-                                .contains(&entry.key.as_str())
-                            || entry.key == "api_proxy.provider_model"
-                        {
-                            return Effect::Models;
-                        }
-                        let value = self.effective_value(&entry);
-                        let kind = self.kind_of_key(&entry.key).to_owned();
-                        if kind == "boolean" {
-                            let next = !value.as_bool().unwrap_or(false);
-                            self.drafts.insert(entry.key.clone(), Value::Bool(next));
-                            return self.apply();
-                        }
-                        if !choices_of(&entry).is_empty() {
-                            if kind == "list" {
-                                self.open_check_choices(&entry, &value);
-                            } else {
-                                self.open_choices(&entry, &value);
-                            }
-                            return Effect::None;
-                        }
-                        let mut editor = Editor::default();
-                        let text = match (kind.as_str(), &value) {
-                            ("list", Value::Array(items)) => items
-                                .iter()
-                                .filter_map(Value::as_str)
-                                .collect::<Vec<_>>()
-                                .join(","),
-                            (_, Value::String(text)) => text.clone(),
-                            (_, Value::Number(number)) => number.to_string(),
-                            _ => String::new(),
-                        };
-                        for c in text.chars() {
-                            editor.insert(c);
-                        }
-                        self.editing = Some((entry.key.clone(), editor));
-                        if entry.key == "read_only_roots" {
-                            self.refresh_path_suggestions();
-                        }
-                    }
+                if let Some(entry) = self.selected_setting().cloned() {
+                    return self.activate_entry(entry);
                 }
             }
             KeyCode::Char(c)
@@ -1982,7 +1967,7 @@ pub fn draw(frame: &mut Frame, window: &Window, colors: bool) {
         rows[1],
     );
     let entries = window.entries();
-    let selected = entries.get(window.selected).copied();
+    let selected = window.selected_setting();
     let body = rows[2];
     if window.search.is_some() {
         draw_fields(frame, window, theme, body, &entries);
@@ -2103,6 +2088,10 @@ pub fn draw(frame: &mut Frame, window: &Window, colors: bool) {
             Span::styled(
                 if window.auth_usage_visible() {
                     " · r Refresh · Space account details"
+                } else if window.catalog_visible() && window.active_section() == Some("Skills") {
+                    " · Space Details · ←/→ Checkbox · Enter Toggle"
+                } else if window.catalog_visible() {
+                    " · Space Details · Enter/click Change"
                 } else {
                     " · r Default · d Details"
                 },
@@ -2232,6 +2221,10 @@ fn draw_rail(frame: &mut Frame, window: &Window, theme: Theme, area: Rect) {
 
 fn draw_fields(frame: &mut Frame, window: &Window, theme: Theme, area: Rect, entries: &[&Setting]) {
     window.field_hits.borrow_mut().clear();
+    if window.catalog_visible() {
+        catalog::draw(frame, window, theme, area);
+        return;
+    }
     if window.auth_usage_visible() {
         if let Some(usage) = &window.usage {
             *window.field_hits.borrow_mut() =
@@ -2611,6 +2604,18 @@ fn draw_choice_menu(
 }
 
 fn label(key: &str) -> String {
+    if let Some((name, field)) = key
+        .strip_prefix("skills.")
+        .and_then(|key| key.rsplit_once('.'))
+    {
+        let label = match field {
+            "enabled" => "Active",
+            "invocation" => "Current invocation",
+            "user_visible" => "User visible",
+            _ => "Visible to agent",
+        };
+        return format!("{name} — {label}");
+    }
     match key {
         "quota.max_processes" => "Max concurrent processes".into(),
         "quota.memory_bytes" => "Memory limit (bytes)".into(),
