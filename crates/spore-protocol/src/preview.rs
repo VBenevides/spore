@@ -103,27 +103,25 @@ pub fn write_preview(path: &str, content: &str) -> String {
     body.finish(WRITE_TRUNCATED)
 }
 
+/// Push the header of one hunk. `false` means the preview is full.
+fn push_hunk_header(body: &mut PreviewBody, path: &str, index: usize, batch: bool) -> bool {
+    if batch {
+        return body.push(&format!("@@ edit {} @@", index + 1));
+    }
+    body.push(&format!("--- {path}")) && body.push(&format!("+++ {path}"))
+}
+
 /// Build an edit preview from one or more `(old_text, new_text)` hunks.
 pub fn edit_preview(path: &str, hunks: &[(&str, &str)]) -> String {
     let mut body = PreviewBody::new(format!("edit {path} · running"));
     let batch = hunks.len() > 1;
     for (index, (old, new)) in hunks.iter().enumerate() {
-        if batch {
-            if !body.push(&format!("@@ edit {} @@", index + 1)) {
-                break;
-            }
-        } else if !body.push(&format!("--- {path}")) || !body.push(&format!("+++ {path}")) {
+        if !push_hunk_header(&mut body, path, index, batch) {
             break;
         }
         let remaining = MAX_PREVIEW_LINES.saturating_sub(body.lines);
         let diff = diff_lines_limited(old, new, remaining);
-        let mut full = false;
-        for line in &diff.lines {
-            if !body.push(line) {
-                full = true;
-                break;
-            }
-        }
+        let full = !diff.lines.iter().all(|line| body.push(line));
         if full || diff.truncated {
             break;
         }
@@ -204,6 +202,48 @@ pub fn match_ranges(output: &str) -> Option<Vec<(usize, usize)>> {
     ranges
 }
 
+/// Running line counters while a preview is numbered.
+#[derive(Default)]
+struct Numbering {
+    next_range: usize,
+    active: bool,
+    old: usize,
+    new: usize,
+}
+
+impl Numbering {
+    fn start(&mut self, first: usize) {
+        (self.old, self.new) = (first, first);
+        self.active = true;
+    }
+
+    /// Append one preview line, numbered when it is diff content.
+    fn line(&mut self, line: &str, batch: bool, ranges: &[(usize, usize)], out: &mut String) {
+        if batch && line.starts_with("@@ edit ") {
+            self.start(ranges[self.next_range].0);
+            self.next_range += 1;
+            out.push_str(line);
+        } else if !batch && !self.active && line.starts_with("+++") {
+            self.start(ranges[0].0);
+            out.push_str(line);
+        } else if !self.active {
+            out.push_str(line);
+        } else if let Some(text) = line.strip_prefix('-') {
+            out.push_str(&format!("-{}: {text}", self.old));
+            self.old += 1;
+        } else if let Some(text) = line.strip_prefix('+') {
+            out.push_str(&format!("+{}: {text}", self.new));
+            self.new += 1;
+        } else if let Some(text) = line.strip_prefix(' ') {
+            out.push_str(&format!(" {}: {text}", self.old));
+            self.old += 1;
+            self.new += 1;
+        } else {
+            out.push_str(line);
+        }
+    }
+}
+
 /// Annotate diff content lines with absolute one-based file lines. The preview
 /// is returned unchanged when the range count does not match its hunk count,
 /// so an incomplete tool result never invents line numbers.
@@ -219,45 +259,12 @@ pub fn number_preview(preview: &str, ranges: &[(usize, usize)]) -> String {
     let batch = hunk_headers > 0;
 
     let mut numbered = String::with_capacity(preview.len());
-    let mut next_range = 0;
-    let mut active = false;
-    let (mut old, mut new) = (0, 0);
+    let mut state = Numbering::default();
     for (index, line) in preview.split('\n').enumerate() {
         if index > 0 {
             numbered.push('\n');
         }
-        if batch && line.starts_with("@@ edit ") {
-            let (first, _) = ranges[next_range];
-            next_range += 1;
-            (old, new) = (first, first);
-            active = true;
-            numbered.push_str(line);
-            continue;
-        }
-        if !batch && !active && line.starts_with("+++") {
-            let (first, _) = ranges[0];
-            (old, new) = (first, first);
-            active = true;
-            numbered.push_str(line);
-            continue;
-        }
-        if !active {
-            numbered.push_str(line);
-            continue;
-        }
-        if let Some(text) = line.strip_prefix('-') {
-            numbered.push_str(&format!("-{old}: {text}"));
-            old += 1;
-        } else if let Some(text) = line.strip_prefix('+') {
-            numbered.push_str(&format!("+{new}: {text}"));
-            new += 1;
-        } else if let Some(text) = line.strip_prefix(' ') {
-            numbered.push_str(&format!(" {old}: {text}"));
-            old += 1;
-            new += 1;
-        } else {
-            numbered.push_str(line);
-        }
+        state.line(line, batch, ranges, &mut numbered);
     }
     numbered
 }
@@ -291,83 +298,55 @@ fn diff_lines_limited(old: &str, new: &str, max_lines: usize) -> Diff {
     let new_middle = &new_lines[prefix..new_lines.len() - suffix];
 
     let mut lines = Vec::new();
-    let mut push = |line: String| -> bool {
-        if lines.len() >= max_lines {
-            return false;
-        }
-        lines.push(line);
-        true
+    let cap = max_lines.saturating_add(1);
+    lines.extend(
+        old_lines[..prefix]
+            .iter()
+            .take(cap)
+            .map(|line| format!(" {line}")),
+    );
+    lines.extend(middle_lines(old_middle, new_middle));
+    lines.extend(
+        old_lines[old_lines.len() - suffix..]
+            .iter()
+            .take(cap)
+            .map(|line| format!(" {line}")),
+    );
+    let truncated = lines.len() > max_lines;
+    lines.truncate(max_lines);
+    Diff { lines, truncated }
+}
+
+/// Diff lines for the changed middle of two texts.
+fn middle_lines(old_middle: &[&str], new_middle: &[&str]) -> Vec<String> {
+    let removed = |lines: &[&str]| {
+        lines
+            .iter()
+            .map(|line| format!("-{line}"))
+            .collect::<Vec<_>>()
     };
-
-    for line in &old_lines[..prefix] {
-        if !push(format!(" {line}")) {
-            return Diff {
-                lines,
-                truncated: true,
-            };
-        }
-    }
-
+    let added = |lines: &[&str]| {
+        lines
+            .iter()
+            .map(|line| format!("+{line}"))
+            .collect::<Vec<_>>()
+    };
     if old_middle.is_empty() || new_middle.is_empty() {
-        for line in new_middle {
-            if !push(format!("+{line}")) {
-                return Diff {
-                    lines,
-                    truncated: true,
-                };
-            }
-        }
-        for line in old_middle {
-            if !push(format!("-{line}")) {
-                return Diff {
-                    lines,
-                    truncated: true,
-                };
-            }
-        }
-    } else if old_middle.len().saturating_mul(new_middle.len()) <= MAX_DIFF_CELLS {
-        for (kind, line) in lcs_operations(old_middle, new_middle) {
-            if !push(format!("{kind}{line}")) {
-                return Diff {
-                    lines,
-                    truncated: true,
-                };
-            }
-        }
-    } else {
-        // Too large for the DP table: keep the bounded all-removed then
-        // all-added fallback rather than dropping the preview entirely.
-        for line in old_middle {
-            if !push(format!("-{line}")) {
-                return Diff {
-                    lines,
-                    truncated: true,
-                };
-            }
-        }
-        for line in new_middle {
-            if !push(format!("+{line}")) {
-                return Diff {
-                    lines,
-                    truncated: true,
-                };
-            }
-        }
+        let mut lines = added(new_middle);
+        lines.extend(removed(old_middle));
+        return lines;
     }
-
-    for line in &old_lines[old_lines.len() - suffix..] {
-        if !push(format!(" {line}")) {
-            return Diff {
-                lines,
-                truncated: true,
-            };
-        }
+    if old_middle.len().saturating_mul(new_middle.len()) <= MAX_DIFF_CELLS {
+        return lcs_operations(old_middle, new_middle)
+            .into_iter()
+            .map(|(kind, line)| format!("{kind}{line}"))
+            .collect();
     }
-
-    Diff {
-        lines,
-        truncated: false,
-    }
+    // Too large for the DP table: keep the bounded all-removed then
+    // all-added fallback rather than dropping the preview entirely.
+    let mut lines = removed(old_middle);
+    lines.extend(added(new_middle));
+    lines
 }
 
 fn lcs_operations<'a>(old: &[&'a str], new: &[&'a str]) -> Vec<(char, &'a str)> {
