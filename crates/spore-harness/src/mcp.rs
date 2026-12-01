@@ -73,56 +73,59 @@ impl Arguments {
         }
     }
 
+    /// A listing takes no tool, uri, prompt, or arguments.
+    fn reject_listing_fields(&self, message: &str) -> Result<(), ExecutionError> {
+        if self.tool.is_some()
+            || !self.uri.is_empty()
+            || !self.prompt.is_empty()
+            || self.arguments.is_some()
+        {
+            return Err(denied(message));
+        }
+        Ok(())
+    }
+
+    fn validate_call(&self) -> Result<(), ExecutionError> {
+        let tool = self
+            .tool
+            .as_deref()
+            .ok_or_else(|| denied("MCP call requires a tool"))?;
+        validate_tool(tool)?;
+        if !self.uri.is_empty() || !self.prompt.is_empty() {
+            return Err(denied("MCP call does not accept uri or prompt"));
+        }
+        match &self.arguments {
+            Some(arguments) => validate_call_arguments(arguments),
+            None => Ok(()),
+        }
+    }
+
     fn validate(&self, action: McpAction) -> Result<(), ExecutionError> {
         match action {
             McpAction::Tools => {
-                if self.tool.is_some()
-                    || !self.uri.is_empty()
-                    || !self.prompt.is_empty()
-                    || self.arguments.is_some()
-                {
-                    return Err(denied("MCP tools listing does not accept call fields"));
-                }
+                self.reject_listing_fields("MCP tools listing does not accept call fields")
             }
-            McpAction::Call => {
-                let tool = self
-                    .tool
-                    .as_deref()
-                    .ok_or_else(|| denied("MCP call requires a tool"))?;
-                validate_tool(tool)?;
-                if !self.uri.is_empty() || !self.prompt.is_empty() {
-                    return Err(denied("MCP call does not accept uri or prompt"));
-                }
-                if let Some(arguments) = &self.arguments {
-                    validate_call_arguments(arguments)?;
-                }
-            }
+            McpAction::Call => self.validate_call(),
             McpAction::Resources | McpAction::Prompts => {
-                if self.tool.is_some()
-                    || !self.uri.is_empty()
-                    || !self.prompt.is_empty()
-                    || self.arguments.is_some()
-                {
-                    return Err(denied("MCP catalog listing does not accept call fields"));
-                }
+                self.reject_listing_fields("MCP catalog listing does not accept call fields")
             }
             McpAction::ReadResource => {
                 if self.tool.is_some() || !self.prompt.is_empty() || self.arguments.is_some() {
                     return Err(denied("MCP resource read does not accept those fields"));
                 }
-                validate_resource_uri(&self.uri)?;
+                validate_resource_uri(&self.uri)
             }
             McpAction::GetPrompt => {
                 if self.tool.is_some() || !self.uri.is_empty() {
                     return Err(denied("MCP prompt get does not accept those fields"));
                 }
                 validate_prompt(&self.prompt)?;
-                if let Some(arguments) = &self.arguments {
-                    validate_prompt_arguments(arguments)?;
+                match &self.arguments {
+                    Some(arguments) => validate_prompt_arguments(arguments),
+                    None => Ok(()),
                 }
             }
         }
-        Ok(())
     }
 }
 fn denied(message: &str) -> ExecutionError {
@@ -268,6 +271,40 @@ pub(super) fn validate_resource_uri(uri: &str) -> Result<(), ExecutionError> {
     }
     Ok(())
 }
+/// Skip the escape sequence that follows an ESC character.
+fn skip_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    match chars.peek().copied() {
+        Some('[') => {
+            chars.next();
+            for next in chars.by_ref() {
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+        }
+        Some(']') => {
+            chars.next();
+            while let Some(next) = chars.next() {
+                if next == '\u{7}' {
+                    break;
+                }
+                if next == '\u{1b}' && chars.peek() == Some(&'\\') {
+                    chars.next();
+                    break;
+                }
+            }
+        }
+        Some('(') | Some(')') => {
+            chars.next();
+            chars.next();
+        }
+        Some(_) => {
+            chars.next();
+        }
+        None => {}
+    }
+}
+
 /// Remove terminal control sequences and non-printing controls. Newlines and
 /// tabs remain; the result is bounded by the caller.
 pub(super) fn sanitize_text(input: &str) -> String {
@@ -275,36 +312,7 @@ pub(super) fn sanitize_text(input: &str) -> String {
     let mut chars = input.chars().peekable();
     while let Some(ch) = chars.next() {
         match ch {
-            '\u{1b}' => match chars.peek().copied() {
-                Some('[') => {
-                    chars.next();
-                    for next in chars.by_ref() {
-                        if ('@'..='~').contains(&next) {
-                            break;
-                        }
-                    }
-                }
-                Some(']') => {
-                    chars.next();
-                    while let Some(next) = chars.next() {
-                        if next == '\u{7}' {
-                            break;
-                        }
-                        if next == '\u{1b}' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                Some('(') | Some(')') => {
-                    chars.next();
-                    chars.next();
-                }
-                Some(_) => {
-                    chars.next();
-                }
-                None => {}
-            },
+            '\u{1b}' => skip_escape(&mut chars),
             '\r' => {
                 if chars.peek() == Some(&'\n') {
                     chars.next();
@@ -475,6 +483,45 @@ fn normalize_resource_contents(result: &Value) -> Result<Value, ExecutionError> 
     }
     Ok(json!({"contents": output}))
 }
+fn normalize_prompt_argument(argument: &Value) -> Result<Value, ExecutionError> {
+    let name = argument["name"]
+        .as_str()
+        .ok_or_else(|| failed("invalid MCP prompt argument name"))?;
+    if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
+        return Err(failed("invalid MCP prompt argument name"));
+    }
+    let mut item = json!({"name": name});
+    if let Some(description) = optional_text(
+        argument.get("description"),
+        "prompt argument description",
+        DESCRIPTION_LIMIT,
+    )? {
+        item["description"] = json!(description);
+    }
+    if let Some(required) = argument.get("required") {
+        item["required"] = json!(
+            required
+                .as_bool()
+                .ok_or_else(|| failed("invalid MCP prompt argument flag"))?
+        );
+    }
+    Ok(item)
+}
+
+fn normalize_prompt_arguments(arguments: &Value) -> Result<Value, ExecutionError> {
+    let arguments = arguments
+        .as_array()
+        .ok_or_else(|| failed("invalid MCP prompt arguments"))?;
+    if arguments.len() > PROMPT_ARGUMENT_LIMIT {
+        return Err(failed("MCP prompt argument limit exceeded"));
+    }
+    arguments
+        .iter()
+        .map(normalize_prompt_argument)
+        .collect::<Result<Vec<_>, _>>()
+        .map(Value::Array)
+}
+
 fn normalize_prompts(result: &Value) -> Result<Value, ExecutionError> {
     if result
         .get("nextCursor")
@@ -503,38 +550,7 @@ fn normalize_prompts(result: &Value) -> Result<Value, ExecutionError> {
             entry["description"] = json!(description);
         }
         if let Some(arguments) = prompt.get("arguments") {
-            let arguments = arguments
-                .as_array()
-                .ok_or_else(|| failed("invalid MCP prompt arguments"))?;
-            if arguments.len() > PROMPT_ARGUMENT_LIMIT {
-                return Err(failed("MCP prompt argument limit exceeded"));
-            }
-            let mut bounded = Vec::with_capacity(arguments.len());
-            for argument in arguments {
-                let name = argument["name"]
-                    .as_str()
-                    .ok_or_else(|| failed("invalid MCP prompt argument name"))?;
-                if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
-                    return Err(failed("invalid MCP prompt argument name"));
-                }
-                let mut item = json!({"name": name});
-                if let Some(description) = optional_text(
-                    argument.get("description"),
-                    "prompt argument description",
-                    DESCRIPTION_LIMIT,
-                )? {
-                    item["description"] = json!(description);
-                }
-                if let Some(required) = argument.get("required") {
-                    item["required"] = json!(
-                        required
-                            .as_bool()
-                            .ok_or_else(|| failed("invalid MCP prompt argument flag"))?
-                    );
-                }
-                bounded.push(item);
-            }
-            entry["arguments"] = Value::Array(bounded);
+            entry["arguments"] = normalize_prompt_arguments(arguments)?;
         }
         output.push(entry);
     }
@@ -614,6 +630,46 @@ pub(super) fn visible_limit(action: McpAction) -> usize {
         McpAction::GetPrompt => 80_000,
     }
 }
+/// A server name is 1 to 64 letters, digits, or single underscores.
+fn validate_server_name(server: &str) -> Result<(), ExecutionError> {
+    if server.is_empty()
+        || server.len() > 64
+        || server.contains("__")
+        || !server
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        return Err(denied("invalid MCP server identity"));
+    }
+    Ok(())
+}
+
+impl Mcp {
+    /// The listed schema of the tool a call names. The call is authorized for
+    /// that tool, and an unlisted tool is refused.
+    fn listed_schema(
+        &self,
+        arguments: &Arguments,
+        key: &str,
+        policy: &spore_policy::ToolPolicy,
+        cancel: &CancellationToken,
+    ) -> Result<Value, ExecutionError> {
+        let tool = arguments
+            .tool
+            .as_deref()
+            .ok_or_else(|| denied("MCP call requires a tool"))?;
+        policy.authorize(&format!("mcp__{}__{tool}", arguments.server), false, cancel)?;
+        let catalogs = self
+            .catalogs
+            .lock()
+            .map_err(|_| denied("MCP catalog lock failed"))?;
+        catalogs
+            .get(key)
+            .and_then(|catalog| catalog.iter().find(|entry| entry["name"] == *tool).cloned())
+            .ok_or_else(|| denied("list current MCP schemas before calling"))
+    }
+}
+
 #[async_trait]
 impl Tool for Mcp {
     fn definition(&self) -> ToolDefinition {
@@ -635,16 +691,7 @@ impl Tool for Mcp {
     ) -> Result<String, ExecutionError> {
         let arguments: Arguments =
             serde_json::from_value(arguments).map_err(|error| denied(&error.to_string()))?;
-        if arguments.server.is_empty()
-            || arguments.server.len() > 64
-            || arguments.server.contains("__")
-            || !arguments
-                .server
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-        {
-            return Err(denied("invalid MCP server identity"));
-        }
+        validate_server_name(&arguments.server)?;
         let action = arguments.action();
         arguments.validate(action)?;
         let policy = spore_policy::ToolPolicy::new(self.config.mode, self.config.tools.clone());
@@ -683,27 +730,7 @@ impl Tool for Mcp {
             }
         };
         let expected_schema = if action == McpAction::Call {
-            let tool = arguments
-                .tool
-                .as_deref()
-                .ok_or_else(|| denied("MCP call requires a tool"))?;
-            policy.authorize(
-                &format!("mcp__{}__{tool}", arguments.server),
-                false,
-                &cancel,
-            )?;
-            let catalogs = self
-                .catalogs
-                .lock()
-                .map_err(|_| denied("MCP catalog lock failed"))?;
-            Some(
-                catalogs
-                    .get(&key)
-                    .and_then(|catalog| {
-                        catalog.iter().find(|entry| entry["name"] == *tool).cloned()
-                    })
-                    .ok_or_else(|| denied("list current MCP schemas before calling"))?,
-            )
+            Some(self.listed_schema(&arguments, &key, &policy, &cancel)?)
         } else {
             None
         };
