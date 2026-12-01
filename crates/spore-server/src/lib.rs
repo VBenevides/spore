@@ -260,8 +260,13 @@ fn apply_saved_settings(
         let pinned = value
             .as_str()
             .and_then(|label| spore_harness::roles::RoleRoute::parse(label).ok());
+        let unpinned = pinned.is_none();
         app.set_session_pin(pinned)
             .map_err(|error| error.to_string())?;
+        if unpinned {
+            app.refresh_route_after_unpin()
+                .map_err(|error| error.to_string())?;
+        }
     }
     if changes.keys().any(|key| {
         key.starts_with("default_models.") || matches!(key.as_str(), "provider" | "fallback")

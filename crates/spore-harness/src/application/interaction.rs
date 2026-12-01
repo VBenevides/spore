@@ -863,6 +863,27 @@ impl Application {
         Ok(())
     }
 
+    /// After settings clear the pin, serve the next turn from the first
+    /// default route that has credentials and quota.
+    pub fn refresh_route_after_unpin(&mut self) -> Result<(), AppError> {
+        if self.config.script.is_some() || self.config.pinned_model.is_some() {
+            return Ok(());
+        }
+        let defaults = self.config.effective_default_models();
+        let route = defaults
+            .routes()
+            .map(|(_, route)| route)
+            .find(|route| super::route_available(route.provider, &self.config.state_dir))
+            .cloned();
+        let Some(route) = route else {
+            return Ok(());
+        };
+        if self.config.provider == Some(route.provider) && self.config.model_id() == route.model {
+            return Ok(());
+        }
+        self.select_default_route(&route)
+    }
+
     fn select_model_with_thinking(
         &mut self,
         name: &str,
