@@ -22,6 +22,7 @@ awk -v version="$version" '$1 == "##" && ($2 == "[" version "]" || $2 == version
 tag="v$version"
 git rev-parse --verify HEAD >/dev/null
 [[ -z $(git status --porcelain --untracked-files=normal) ]] || fail 'Commit or remove pending changes before generating a release.'
+bash scripts/sync_version.sh --check
 head=$(git rev-parse HEAD)
 name="spore-v$version-linux-x86_64"
 output="$root/target/releases"

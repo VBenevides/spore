@@ -2,7 +2,7 @@
   <img src="assets/spore-icon.png" alt="Spore" width="160">
 </div>
 
-Spore 0.1.0 is an early Rust terminal coding agent built for Linux first. A full-screen terminal client drives a separate headless server over a versioned JSON-RPC protocol, with sandboxed tool execution, durable sessions, provider accounts, and optional delegated agents. The TUI never runs tools or reads credentials itself; the server owns policy, execution, sessions, and state.
+Spore is an early Rust terminal coding agent built for Linux first. A full-screen terminal client drives a separate headless server over a versioned JSON-RPC protocol, with sandboxed tool execution, durable sessions, provider accounts, and optional delegated agents. The TUI never runs tools or reads credentials itself; the server owns policy, execution, sessions, and state.
 
 ## At a glance
 
@@ -27,13 +27,15 @@ Install the latest release with one command. The script downloads the archive an
 curl -fsSL https://raw.githubusercontent.com/VBenevides/spore/main/scripts/get_spore.sh | bash
 ```
 
-Set `SPORE_VERSION=0.1.0` to select a version. The script stops if the checksum is missing or does not match. It does not authenticate the publisher. To inspect it first, download `scripts/get_spore.sh`, read it, then run it with `bash`.
+Set `SPORE_VERSION` to the release version you want to install. The script stops if the checksum is missing or does not match. It does not authenticate the publisher. To inspect it first, download `scripts/get_spore.sh`, read it, then run it with `bash`.
 
 To install manually, download the release archive and its matching `.tar.gz.sha256` file when available. Keep both files in the same directory.
 
 ```bash
-tar -xzf spore-v0.1.0-linux-x86_64.tar.gz
-cd spore-v0.1.0-linux-x86_64
+# Replace X.Y.Z with the version of the downloaded release.
+version=X.Y.Z
+tar -xzf "spore-v${version}-linux-x86_64.tar.gz"
+cd "spore-v${version}-linux-x86_64"
 ./install.sh
 spore
 ```
@@ -51,8 +53,10 @@ Source builds require Linux and Rust 1.89 or newer.
 Build the workspace:
 
 ```bash
-cargo build --workspace --locked
+make build
 ```
+
+[`VERSION`](VERSION) is the source of truth for the release version. Edit only that file to set the version. `make build` and `make install` synchronize `Cargo.toml` and `Cargo.lock` before building. To update the version without building, run `make sync-version`. Commit the generated Cargo changes with `VERSION` before packaging a release.
 
 Install the release binaries and create the state layout:
 
