@@ -339,6 +339,9 @@ struct LoopState {
     /// waits for the turn that owns the main application.
     side: Option<Application>,
     side_running: Option<Running>,
+    /// Writer for the session journal that stays usable while a turn owns the
+    /// application. Refreshed whenever the application returns.
+    journal: Option<spore_harness::sessions::JournalHandle>,
 }
 
 impl LoopState {
@@ -348,6 +351,7 @@ impl LoopState {
             side_worker: application.worker().to_path_buf(),
             side: None,
             side_running: None,
+            journal: Some(application.journal_handle()),
             application: Some(application),
             running: None,
             turn_account: None,
@@ -422,7 +426,11 @@ impl LoopState {
     fn take_application(&mut self) -> Option<Application> {
         self.application.take()
     }
-    fn set_application(&mut self, application: Application) {
+    fn set_application(&mut self, mut application: Application) {
+        // Records a handle wrote during the turn join the application's list
+        // before anything reads it.
+        application.sync_journal();
+        self.journal = Some(application.journal_handle());
         self.application = Some(application);
     }
     fn running(&self) -> Option<&Running> {
@@ -483,6 +491,31 @@ impl HistoryCache {
         }
         &self.pages
     }
+}
+
+/// Save a favorite while a turn owns the application. The check runs on the
+/// cached records, and the write goes through the shared journal handle.
+fn favorite_during_turn(
+    journal: Option<&spore_harness::sessions::JournalHandle>,
+    cache: &mut HistoryCache,
+    update: &FavoriteUpdate,
+) -> Result<Value, String> {
+    let journal = journal.ok_or("session unavailable")?;
+    spore_harness::pages::validate_metadata(cache.records()).map_err(|error| error.to_string())?;
+    let mut page = spore_harness::pages::index(cache.records())
+        .into_iter()
+        .find(|page| page.prompt_id == update.prompt_id)
+        .ok_or("prompt identity does not exist")?;
+    if page.favorite != update.favorite {
+        let record =
+            json!({"type":"page_favorite","prompt_id":update.prompt_id,"favorite":update.favorite});
+        journal
+            .append(record.clone())
+            .map_err(|error| error.to_string())?;
+        cache.push(record);
+        page.favorite = update.favorite;
+    }
+    Ok(json!({"session_id":update.session,"page":page}))
 }
 
 fn login_notification(attempt: &str, status: &str, message: &str) -> Value {
@@ -1138,7 +1171,6 @@ where
     let mut ids = RequestIds::new(100_000);
     let mut sequence = 0;
     let mut restart: Option<String> = None;
-    let mut deferred_favorite: Option<(String, FavoriteUpdate)> = None;
     // Bounded and connection-local. Accepted selections take effect before the
     // next primary interaction, never between tool/model calls of a running turn.
     let mut pending_selections = std::collections::VecDeque::<Command>::new();
@@ -1167,11 +1199,6 @@ where
     let outcome: io::Result<()> = async {
         loop{
             api_proxy.refresh(state.application().map(|app| &app.config).unwrap_or(&state.side_config));
-            if let Some(app)=state.application_mut() && let Some((id,update))=deferred_favorite.take() {
-                let reply=app.set_favorite(update);
-                snapshot=app.snapshot();history_cache.replace(app.display_records());
-                send(&out_tx,match reply {Ok(value)=>result(&id,value),Err(e)=>spore_protocol::error(Some(&id),-32000,&e.to_string())}).await?;
-            }
             // A saved settings change that needs a fresh process waits until no
             // turn owns the application. The client keeps its streams across
             // the replacement, so this never interrupts a running interaction.
@@ -1354,11 +1381,6 @@ where
                             send(&out_tx,spore_protocol::error(Some(&deferred.id),-32000,"the session is unavailable for the queued turn")).await?;
                             continue;
                         };
-                        if let Some((id,update))=deferred_favorite.take() {
-                            let reply=app.set_favorite(update);
-                            snapshot=app.snapshot();
-                            send(&out_tx,match reply {Ok(value)=>result(&id,value),Err(e)=>spore_protocol::error(Some(&id),-32000,&e.to_string())}).await?;
-                        }
                         if matches!(&deferred.command,Command::Prompt{..}) && !pending_selections.is_empty() {
                             if let Err(error)=apply_pending_selections(&mut app,&settings_store,&mut pending_selections) {
                                 snapshot=app.snapshot();
@@ -1580,10 +1602,6 @@ where
                                 sequence+=1;
                                 send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::State{snapshot:snapshot.clone().into()}})).await?;
                             }
-                            if let Some((id,update))=deferred_favorite.take() {
-                                let reply=app.set_favorite(update);snapshot=app.snapshot();
-                                send(&out_tx,match reply {Ok(value)=>result(&id,value),Err(e)=>spore_protocol::error(Some(&id),-32000,&e.to_string())}).await?;
-                            }
                             if !pending_selections.is_empty() {
                                 if let Err(error)=apply_pending_selections(&mut app,&settings_store,&mut pending_selections) {
                                     snapshot=app.snapshot();
@@ -1678,16 +1696,16 @@ where
                             if snapshot["session"]!=update.session {
                                 send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"stale favorite session identity")).await?;continue;
                             }
-                            if state.running().is_some() && !history_cache.pages().iter().any(|p|p.prompt_id==update.prompt_id) {
-                                send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"prompt identity does not exist")).await?;continue;
-                            }
                             if let Some(app)=state.application_mut() {
                                 let reply=app.set_favorite(update);
                                 snapshot=app.snapshot();history_cache.replace(app.display_records());
                                 send(&out_tx,match reply {Ok(value)=>result(&request.id,value),Err(e)=>spore_protocol::error(Some(&request.id),-32000,&e.to_string())}).await?;
-                            } else if state.running().is_some() && deferred_favorite.is_none() {
-                                deferred_favorite=Some((request.id,update));
-                            } else { send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"favorite update already pending or session unavailable")).await?; }
+                            } else if state.running().is_some() {
+                                // A turn owns the application, so the favorite goes through
+                                // the shared journal handle and does not wait for the turn.
+                                let reply=favorite_during_turn(state.journal.as_ref(),&mut history_cache,&update);
+                                send(&out_tx,match reply {Ok(value)=>result(&request.id,value),Err(e)=>spore_protocol::error(Some(&request.id),-32000,&e)}).await?;
+                            } else { send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"session unavailable")).await?; }
                         }
                         Command::ReadFavorite{session,prompt_id,direction}=>{
                             let records=state.application().map(|a|a.display_records()).unwrap_or(history_cache.records());
@@ -2251,13 +2269,9 @@ where
                         }
                         Command::Request{text}=>{
                             if state.running().is_some(){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"wait for the active turn before creating a request")).await?;continue;}
-                            let Ok(mut app)=state.take_idle() else {
+                            let Ok(app)=state.take_idle() else {
                                 send(&out_tx,spore_protocol::error(Some(&request.id),-32000,LoopState::UNAVAILABLE)).await?;continue;
                             };
-                            if let Some((id,update))=deferred_favorite.take() {
-                                let reply=app.set_favorite(update);snapshot=app.snapshot();
-                                send(&out_tx,match reply {Ok(value)=>result(&id,value),Err(e)=>spore_protocol::error(Some(&id),-32000,&e.to_string())}).await?;
-                            }
                             history_cache.replace(app.display_records());
                             let turn=app.next_turn_id();let cancel=CancellationToken::new();let task_cancel=cancel.clone();let tx=events_tx.clone();
                             send(&out_tx,result(&request.id,json!({"accepted":true,"turn_id":turn,"detached":true}))).await?;

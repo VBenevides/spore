@@ -1095,6 +1095,15 @@ impl Application {
     pub fn display_records(&self) -> &[Value] {
         self.session.records()
     }
+    /// A writer for the session journal that stays usable while a turn owns
+    /// this application. It stops working after the session changes.
+    pub fn journal_handle(&self) -> crate::sessions::JournalHandle {
+        self.session.handle()
+    }
+    /// Merge records a journal handle wrote while a turn owned the application.
+    pub fn sync_journal(&mut self) {
+        self.session.sync_external();
+    }
     pub fn set_favorite(
         &mut self,
         update: spore_protocol::FavoriteUpdate,
