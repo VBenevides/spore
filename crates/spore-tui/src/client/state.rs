@@ -700,6 +700,8 @@ impl ClientState {
             ));
         }
         if self.snapshot["session"] != snapshot["session"] {
+            self.context_tokens = 0;
+            self.interaction_context_start = 0;
             self.cache_route.clear();
             self.cache_base = (0, 0, 0);
             self.cache_reset = false;
