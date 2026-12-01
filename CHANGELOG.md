@@ -2,6 +2,27 @@
 
 All notable changes to Spore are documented here.
 
+## [0.1.2] - 2026-12-01
+
+### Features
+
+- Allowed users to save approval policy changes during read-only host inspection. Agent tools remain read-only, and the guard retains strict enforcement.
+
+### Bugfixes
+
+- Reset footer context measurements when users create or switch sessions. Restored sessions show their own context usage.
+- Allowed unsandboxed sessions to start when the state directory is inside the workspace, including when the workspace is `$HOME`.
+- Restored approval prompts when users switch from `off` to `lax` or `strict` without restarting.
+- Added system certificate trust to provider connections alongside bundled roots. Certificate validation remains enabled.
+
+### Other
+
+- Added regression coverage for the existing `lax` session default and for preserving explicit `off` and `strict` policies.
+
+### Breaking Changes
+
+- Unsandboxed reads can now reach files outside the workspace and normally protected paths, subject to operating system permissions. This does not change sandboxed or forced read-only host inspection rules.
+
 ## [0.1.1] - 2026-11-30
 
 ### Features
