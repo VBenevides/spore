@@ -515,6 +515,10 @@ impl Agent {
         self.approvals = Some(approvals);
         self
     }
+    /// Update the host approval gate when the user changes approval policy.
+    pub fn set_approvals(&mut self, approvals: Option<Arc<dyn ApprovalGate>>) {
+        self.approvals = approvals;
+    }
     pub fn steering(&self) -> Arc<crate::steering::Steering> {
         self.steering.clone()
     }

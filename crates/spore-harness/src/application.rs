@@ -1200,6 +1200,10 @@ impl Application {
                 mode
             });
         }
+        self.agent.set_approvals(
+            (mode != spore_policy::approval_policy::Mode::Off)
+                .then(|| Arc::new(self.approvals.clone()) as Arc<dyn spore_agent::ApprovalGate>),
+        );
         self.approval_policy = mode;
         Ok(())
     }
