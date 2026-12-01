@@ -10,6 +10,7 @@ All notable changes to Spore are documented here.
 - Added keyboard and pointer selection for tool approvals, with visible arguments and Allow once, Always allow, and Deny choices.
 - Combined Tools and Execution settings, separated minimal and optional tools, and exposed execution quotas as named fields.
 - Added readable object settings and deferred settings application during turns and compaction without changing the active configuration.
+- Added 64k, 128k, 256k, and 512k compaction presets, custom values with `k` or `K` suffixes, and a Disabled option.
 
 ### Bugfixes
 
@@ -27,6 +28,8 @@ All notable changes to Spore are documented here.
 
 - Refactored picker rendering and wrapped-link calculations, with regression coverage for repeated wide-character links.
 - Expanded tests and documentation for approvals, account priorities, model filtering, queued images, settings, caching, and recovery.
+- Aligned Cargo package versions with `VERSION` and added a regression test to detect version drift.
+- Corrected Rust and Python formatting, release-test subprocess checks, and the host-inspection fixture location without weakening protected-path rules.
 
 ### Breaking Changes
 
