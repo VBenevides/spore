@@ -436,11 +436,16 @@ impl Editor {
         self.take(start, end);
     }
     /// Delete from the cursor to the start of the current line into the kill
-    /// buffer.
+    /// buffer. At a line start, delete the preceding line break instead, so
+    /// repeated presses remove earlier lines one at a time.
     pub fn kill_to_line_start(&mut self) {
         let start = self.line_start_at(self.cursor);
         let end = self.cursor;
-        self.take(start, end);
+        if start == end && start > 0 {
+            self.take(start - 1, end);
+        } else {
+            self.take(start, end);
+        }
     }
     /// Delete from the cursor to the end of the current line into the kill
     /// buffer.
@@ -972,6 +977,25 @@ mod tests {
         editor.kill_to_line_end();
         assert_eq!(editor.kill_text(), "two");
         assert_eq!(editor.text(), "one\n");
+    }
+
+    #[test]
+    fn repeated_kill_to_line_start_removes_earlier_lines() {
+        let mut editor = composer("one\ntwo\nthree", 13);
+        editor.kill_to_line_start();
+        assert_eq!(editor.text(), "one\ntwo\n");
+        editor.kill_to_line_start();
+        assert_eq!(editor.text(), "one\ntwo");
+        editor.kill_to_line_start();
+        assert_eq!(editor.text(), "one\n");
+        editor.kill_to_line_start();
+        assert_eq!(editor.text(), "one");
+        editor.kill_to_line_start();
+        assert_eq!(editor.text(), "");
+        editor.kill_to_line_start();
+        assert_eq!(editor.text(), "");
+        assert!(editor.undo());
+        assert_eq!(editor.text(), "one");
     }
 
     #[test]
