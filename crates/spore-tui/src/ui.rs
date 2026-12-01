@@ -625,6 +625,47 @@ fn render(
                 .scroll((scroll, 0)),
             area,
         );
+        // Selection overlay. Both ends use the same wrapper as the caret, so
+        // wrapped rows and the scroll offset line up with the rendered text.
+        if let Some((start, end)) = editor.selection() {
+            let text = sanitize(&editor.text());
+            let characters: Vec<char> = text.chars().collect();
+            let start = start.min(characters.len());
+            let end = end.min(characters.len());
+            let head: String = characters[..start].iter().collect();
+            let tail: String = characters[..end].iter().collect();
+            let (start_row, start_column) = crate::components::caret_position(&head, inner_width);
+            let (end_row, end_column) = crate::components::caret_position(&tail, inner_width);
+            let buffer = frame.buffer_mut();
+            for row in start_row..=end_row {
+                if row < scroll as usize {
+                    continue;
+                }
+                let screen_row = area.y + (row - scroll as usize) as u16;
+                if screen_row >= area.bottom() {
+                    break;
+                }
+                let from = if row == start_row { start_column } else { 0 };
+                let to = if row == end_row {
+                    // A caret at column 0 of a later row ends the selection on
+                    // the previous row; a wrap point owns no cell.
+                    if end_column == 0 && row > start_row {
+                        0
+                    } else {
+                        end_column
+                    }
+                } else {
+                    inner_width
+                };
+                for column in from..to {
+                    let x = area.x.saturating_add(column as u16);
+                    if x >= area.right() {
+                        break;
+                    }
+                    buffer[(x, screen_row)].set_style(theme.selection());
+                }
+            }
+        }
         if area.width > 0 && area.height > 0 && state.approval.is_none() {
             frame.set_cursor_position((
                 area.x.saturating_add(cursor_column as u16),
@@ -717,6 +758,41 @@ fn render(
             for x in first..=last.min(area.right().saturating_sub(1)) {
                 if x >= area.x && y >= area.y {
                     buffer[(x, y)].set_style(theme.selection());
+                }
+            }
+        }
+    }
+    // The transcript selection is stored in content cells, so it is converted
+    // back to screen cells here. Scrolling only changes that conversion: the
+    // same text stays highlighted, and rows outside the body are not painted.
+    if let Some(((sx, sy), (ex, ey))) = state.transcript_selection {
+        let (start, end) = if (sy, sx) <= (ey, ex) {
+            ((sx, sy), (ex, ey))
+        } else {
+            ((ex, ey), (sx, sy))
+        };
+        if let Some(body) = state.transcript_area.get() {
+            let buffer = frame.buffer_mut();
+            let frame_area = buffer.area;
+            for row in start.1..=end.1 {
+                let Some((first, y)) = state.transcript_screen((start.0, row)) else {
+                    continue;
+                };
+                let last = if row == end.1 {
+                    state
+                        .transcript_screen((end.0, row))
+                        .map(|(x, _)| x)
+                        .unwrap_or(first)
+                } else {
+                    body.right().saturating_sub(1)
+                };
+                if y >= frame_area.bottom() {
+                    continue;
+                }
+                for x in first..=last.min(frame_area.right().saturating_sub(1)) {
+                    if x >= body.x && x < body.right() && y >= body.y && y < body.bottom() {
+                        buffer[(x, y)].set_style(theme.selection());
+                    }
                 }
             }
         }

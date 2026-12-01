@@ -110,6 +110,11 @@ pub struct ClientState {
     /// Mouse selection in terminal cells. Rendered as a highlight and copied
     /// when the drag ends.
     pub selection: Option<((u16, u16), (u16, u16))>,
+    /// Mouse selection in transcript content cells: column counted from the
+    /// left of the transcript body, row from its first rendered row. Screen
+    /// cells cover other text as soon as the output scrolls, so the transcript
+    /// selection lives in the content and is converted on every frame.
+    pub transcript_selection: Option<((u16, usize), (u16, usize))>,
     pub notes: VecDeque<String>,
     /// Latest slash-command result. Replaced by the next result, never queued
     /// and never appended to the conversation.
@@ -159,6 +164,15 @@ pub struct ClientState {
     /// Rectangle the last frame painted the scroll hint in, when it painted one.
     /// A click there returns the reader to the last line.
     pub scroll_hint: std::cell::Cell<Option<ratatui::layout::Rect>>,
+    /// Transcript body painted by the last frame.
+    pub transcript_area: std::cell::Cell<Option<ratatui::layout::Rect>>,
+    /// Content rows scrolled off the top of the transcript body last frame.
+    pub transcript_view: std::cell::Cell<usize>,
+    /// Native-graphics flags the last transcript frame was painted with, so a
+    /// copy renders the same rows the reader saw.
+    pub transcript_native: std::cell::Cell<bool>,
+    pub transcript_native_attachments: std::cell::Cell<bool>,
+    pub transcript_alternate: std::cell::Cell<bool>,
     /// Copy-only Markdown targets refreshed on every frame.
     pub(crate) link_hits: RefCell<Vec<links::LinkHit>>,
     /// Cached block list keyed by a cheap transcript signature. Scrolling does
@@ -297,6 +311,51 @@ impl ClientState {
     /// travel with it, so a recalled image is still attached.
     pub fn recall_queued(&mut self) -> Option<QueuedPrompt> {
         self.queued.pop_back()
+    }
+    /// Drop the mouse highlight. Terminal cells are screen positions, not
+    /// content: once rows scroll or text changes, the same cells cover other
+    /// text, so the highlight is dropped instead of staying put.
+    pub fn clear_selection(&mut self) {
+        self.selection = None;
+        self.transcript_selection = None;
+    }
+    /// Convert a screen cell inside the transcript body to a content cell.
+    pub fn transcript_cell(&self, column: u16, row: u16) -> Option<(u16, usize)> {
+        let area = self.transcript_area.get()?;
+        if column < area.x || column >= area.right() || row < area.y || row >= area.bottom() {
+            return None;
+        }
+        Some((
+            column - area.x,
+            self.transcript_view.get() + (row - area.y) as usize,
+        ))
+    }
+    /// Convert a transcript content cell to the screen cell that shows it.
+    /// `None` when the cell is scrolled out of the body.
+    pub fn transcript_screen(&self, cell: (u16, usize)) -> Option<(u16, u16)> {
+        let area = self.transcript_area.get()?;
+        let row = cell.1.checked_sub(self.transcript_view.get())?;
+        if row >= area.height as usize {
+            return None;
+        }
+        Some((
+            area.x.saturating_add(cell.0),
+            area.y.saturating_add(row as u16),
+        ))
+    }
+    /// Content cell under a screen point, clamped to the transcript body so a
+    /// drag past the edge keeps extending to the first or last visible row.
+    pub fn transcript_cell_clamped(&self, column: u16, row: u16) -> Option<(u16, usize)> {
+        let area = self.transcript_area.get()?;
+        if area.width == 0 || area.height == 0 {
+            return None;
+        }
+        if self.transcript_cell(column, row).is_some() {
+            return self.transcript_cell(column, row);
+        }
+        let column = column.clamp(area.x, area.right().saturating_sub(1)) - area.x;
+        let row = row.clamp(area.y, area.bottom().saturating_sub(1)) - area.y;
+        Some((column, self.transcript_view.get() + row as usize))
     }
     fn active_scroll_mut(&mut self) -> &mut u16 {
         if self.page_selected() {
@@ -629,7 +688,7 @@ impl ClientState {
         self.cancel_prompt = false;
         self.cancellation_requested = false;
         self.command_note = None;
-        self.selection = None;
+        self.clear_selection();
         self.interaction_output_start = self.output_tokens;
         self.interaction_context_start = self.context_tokens;
         self.entries.clear();
@@ -669,7 +728,7 @@ impl ClientState {
         self.cancel_prompt = false;
         self.cancellation_requested = false;
         self.command_note = Some("Continuing detached context...".into());
-        self.selection = None;
+        self.clear_selection();
         self.interaction_output_start = self.output_tokens;
         self.interaction_context_start = self.context_tokens;
         self.status = "Waiting for model".into();

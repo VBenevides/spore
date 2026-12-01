@@ -844,6 +844,10 @@ fn editor_key(editor: &mut Editor, key: KeyEvent, digits_only: bool, limit: usiz
         }
         KeyCode::Backspace if alt || ctrl => editor.kill_word_left(),
         KeyCode::Delete if ctrl => editor.kill_word_right(),
+        KeyCode::Left if shift => editor.select_left(),
+        KeyCode::Right if shift => editor.select_right(),
+        KeyCode::Home if shift => editor.select_home(),
+        KeyCode::End if shift => editor.select_end(),
         KeyCode::Left if ctrl || alt => editor.word_left(),
         KeyCode::Right if ctrl || alt => editor.word_right(),
         KeyCode::Home => editor.home(),

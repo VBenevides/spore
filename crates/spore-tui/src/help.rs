@@ -345,6 +345,10 @@ ENVIRONMENT
         Interface theme and accessibility controls. NO_COLOR takes precedence
         over interface colors. TERM=dumb also selects portable markers.
 
+    SPORE_KEY_TRACE
+        Append every received key code, modifier set, and event kind to the
+        named file. Use it to find out whether a terminal delivers a chord.
+
 EXAMPLES
     spore
         Start the TUI in the current workspace.

@@ -1,10 +1,9 @@
 mod help;
 
 use crossterm::event::{
-    Event as InputEvent, EventStream, KeyCode, KeyEventKind, KeyModifiers, MouseButton,
+    Event as InputEvent, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton,
     MouseEventKind,
 };
-use futures_util::StreamExt;
 use ratatui::layout::Rect;
 use spore_protocol::{Command, VERSION};
 use spore_tui::{
@@ -477,6 +476,23 @@ fn save_before_exit(
     }
     *last_saved = text;
 }
+/// Append each received key to the file named by `SPORE_KEY_TRACE`. Some
+/// terminals swallow chords before they reach the app; the trace shows exactly
+/// which code and modifiers arrived, so a dead shortcut can be diagnosed
+/// without guessing.
+fn trace_key(key: &KeyEvent) {
+    let Some(path) = std::env::var_os("SPORE_KEY_TRACE") else {
+        return;
+    };
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    else {
+        return;
+    };
+    let _ = writeln!(file, "{:?} {:?} {:?}", key.code, key.modifiers, key.kind);
+}
 /// Session image destination derived from the client snapshot. The session id
 /// is owned so callers can borrow it alongside the directory path.
 fn session_image_target(state: &ClientState) -> (Option<PathBuf>, String) {
@@ -523,7 +539,7 @@ fn paste_clipboard_text(
             }
         }
     }
-    let clean: String = text
+    let clean: String = spore_tui::normalize_newlines(text)
         .chars()
         .filter(|character| !character.is_control() || matches!(character, '\n' | '\t'))
         .collect();
@@ -561,7 +577,7 @@ async fn interactive(
             crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
         )
     );
-    let mut keys = EventStream::new();
+    let mut keys = spore_tui::terminal_events::TerminalEvents::new(EventStream::new());
     let mut redraw = spore_tui::redraw::Redraw::default();
     let mut drawn_size = None;
     let mut graphics = spore_tui::graphics::Graphics::new(spore_tui::graphics::detected());
@@ -584,6 +600,12 @@ async fn interactive(
     let mut mouse_captured = false;
     let mut selection_start: Option<(u16, u16)> = None;
     let mut selection_end: Option<(u16, u16)> = None;
+    // Anchor of a held transcript drag, in content cells, so scrolling while
+    // the button stays down extends the selection instead of moving the
+    // start onto other text.
+    let mut transcript_anchor: Option<(u16, usize)> = None;
+    // Last pointer cell, used to extend a held drag when the view scrolls.
+    let mut pointer = (0u16, 0u16);
     // Snapshot of the rendered buffer captured while a selection is active.
     // After `Terminal::draw` the terminal's current buffer is the back buffer,
     // so copying from it on mouse-up would yield empty or stale text.
@@ -705,6 +727,16 @@ async fn interactive(
             // Commit the offset using the geometry just rendered. The viewport
             // applies its growth compensation while painting this same frame.
             state.hold_transcript_position();
+            // A held drag follows the text under the pointer. The frame that
+            // just settled the offset also settled the view, so a scroll shows
+            // the new end cell on the next repaint.
+            if let Some(start) = transcript_anchor
+                && let Some(end) = state.transcript_cell_clamped(pointer.0, pointer.1)
+                && state.transcript_selection != Some((start, end))
+            {
+                state.transcript_selection = Some((start, end));
+                redraw.changed();
+            }
             graphics.show(&mut io::stdout(), overlays.greeting)?;
             attachment_graphics.show(&mut io::stdout(), &overlays.attachments)?;
             redraw.drawn(std::time::Instant::now());
@@ -805,6 +837,7 @@ async fn interactive(
                     attachment_graphics.invalidate(&mut io::stdout())?;
                 }
                 if let InputEvent::Key(key) = &event {
+                    trace_key(key);
                     if key.kind==KeyEventKind::Release{continue;}
                     let control=key.modifiers.contains(KeyModifiers::CONTROL);
                     let alt=key.modifiers.contains(KeyModifiers::ALT);
@@ -827,6 +860,29 @@ async fn interactive(
                     // Every other key, busy turn, populated composer, or modal
                     // breaks the triple-Ctrl+C sequence.
                     if !quit_eligible { quit.reset(); }
+                    if state.transcript_selection.is_some() {
+                        let copy_shortcut =
+                            control && matches!(key.code, KeyCode::Char('c' | 'C'));
+                        let yank_shortcut = !control
+                            && !alt
+                            && matches!(key.code, KeyCode::Char('y' | 'Y'));
+                        if copy_shortcut || yank_shortcut {
+                            copy_transcript_selection(&mut state).await;
+                            state.transcript_selection = None;
+                            redraw.changed();
+                            continue;
+                        }
+                        if key.code == KeyCode::Esc {
+                            state.transcript_selection = None;
+                            redraw.changed();
+                            continue;
+                        }
+                        // Any other key dismisses the highlight and then falls
+                        // through to the composer, so typing works immediately
+                        // after selecting transcript text.
+                        state.transcript_selection = None;
+                        redraw.changed();
+                    }
                     if state.selection.is_some() {
                         let points = state.selection;
                         let copy_shortcut =
@@ -968,6 +1024,19 @@ async fn interactive(
                         continue;
                     }
                     if state.proxy_status.is_some() {
+                        if matches!(
+                            key.code,
+                            KeyCode::Up
+                                | KeyCode::Down
+                                | KeyCode::PageUp
+                                | KeyCode::PageDown
+                                | KeyCode::Home
+                                | KeyCode::End
+                        ) {
+                            // The panel text moves under the highlight, so a
+                            // screen-cell selection can no longer be trusted.
+                            state.clear_selection();
+                        }
                         match key.code {
                             KeyCode::Esc => state.proxy_status = None,
                             KeyCode::Up => state.proxy_scroll = state.proxy_scroll.saturating_sub(1),
@@ -1284,15 +1353,36 @@ async fn interactive(
                         KeyCode::Char('z') if control && shift=>{editor.redo();},
                         KeyCode::Char('Z') if control=>{editor.redo();},
                         KeyCode::Char('z') if control=>{editor.undo();},
+                        KeyCode::Home if shift && (control || alt)=>editor.select_buffer_start(),
+                        KeyCode::End if shift && (control || alt)=>editor.select_buffer_end(),
+                        KeyCode::Home if shift=>editor.select_home(),
+                        KeyCode::End if shift=>editor.select_end(),
                         KeyCode::Home if control && alt=>editor.buffer_start(),
                         KeyCode::End if control && alt=>editor.buffer_end(),
                         KeyCode::Home if alt=>editor.buffer_start(),
                         KeyCode::Home=>editor.home(),
                         KeyCode::End=>editor.end(),
+                        KeyCode::Left if shift=>editor.select_left(),
+                        KeyCode::Right if shift=>editor.select_right(),
+                        // Vim-style selection aliases. The bare letters must keep
+                        // typing, so they select only with Shift held under Ctrl.
+                        // Terminals that drop the Shift bit still send the upper
+                        // case letter, so match that with Control alone too.
+                        KeyCode::Char('H') if control=>editor.select_left(),
+                        KeyCode::Char('J') if control=>editor.select_down(),
+                        KeyCode::Char('K') if control=>editor.select_up(),
+                        KeyCode::Char('L') if control=>editor.select_right(),
+                        KeyCode::Char('h') if control && shift=>editor.select_left(),
+                        KeyCode::Char('j') if control && shift=>editor.select_down(),
+                        KeyCode::Char('k') if control && shift=>editor.select_up(),
+                        KeyCode::Char('l') if control && shift=>editor.select_right(),
+                        KeyCode::Char('a' | 'A') if control && shift=>editor.select_all(),
                         KeyCode::Left if control=>editor.word_left(),
                         KeyCode::Right if control=>editor.word_right(),
                         KeyCode::Left=>editor.left(),
                         KeyCode::Right=>editor.right(),
+                        KeyCode::Up if shift && interaction.is_chat()=>editor.select_up(),
+                        KeyCode::Down if shift && interaction.is_chat()=>editor.select_down(),
                         KeyCode::Up if alt && interaction.is_chat()=>{
                             match state.recall_queued() {
                                 None => state.note("No queued messages to recall."),
@@ -1358,6 +1448,7 @@ async fn interactive(
                         redraw.changed();
                     }
                 } else if let InputEvent::Mouse(mouse) = event {
+                    pointer = (mouse.column, mouse.row);
                     if state.proxy_status.is_some() {
                         match mouse.kind {
                             MouseEventKind::Down(MouseButton::Left) => {
@@ -1394,10 +1485,12 @@ async fn interactive(
                                 }
                             }
                             MouseEventKind::ScrollUp => {
+                                state.clear_selection();
                                 state.proxy_scroll = state.proxy_scroll.saturating_sub(3);
                                 redraw.changed();
                             }
                             MouseEventKind::ScrollDown => {
+                                state.clear_selection();
                                 state.proxy_scroll = state.proxy_scroll.saturating_add(3);
                                 redraw.changed();
                             }
@@ -1551,25 +1644,28 @@ async fn interactive(
                         }
                         match mouse.kind {
                             MouseEventKind::Down(MouseButton::Left) => {
-                                selection_start = Some((mouse.column, mouse.row));
-                                selection_end = selection_start;
-                                selection_buffer = None;
-                                state.selection = selection_start.map(|point| (point, point));
+                                let cell =
+                                    state.transcript_cell(mouse.column, mouse.row);
+                                transcript_anchor = cell;
+                                state.transcript_selection = cell.map(|point| (point, point));
                                 redraw.changed();
                             }
                             MouseEventKind::Drag(MouseButton::Left) => {
-                                if let Some(start) = selection_start {
-                                    selection_end = Some((mouse.column, mouse.row));
-                                    state.selection = Some((start, (mouse.column, mouse.row)));
+                                if let Some(start) = transcript_anchor
+                                    && let Some(end) =
+                                        state.transcript_cell_clamped(mouse.column, mouse.row)
+                                {
+                                    state.transcript_selection = Some((start, end));
                                     redraw.changed();
                                 }
                             }
                             MouseEventKind::Up(MouseButton::Left) => {
-                                if let (Some(start), Some(end)) =
-                                    (selection_start.take(), selection_end.take())
-                                {
+                                let end = state
+                                    .transcript_cell_clamped(mouse.column, mouse.row)
+                                    .or(transcript_anchor);
+                                if let (Some(start), Some(end)) = (transcript_anchor.take(), end) {
                                     if start == end {
-                                        state.selection = None;
+                                        state.transcript_selection = None;
                                         if let Some(target) = state.link_target_at(mouse.column, mouse.row) {
                                             copy_transcript_text(&mut state, &target).await;
                                             redraw.changed();
@@ -1580,22 +1676,19 @@ async fn interactive(
                                             redraw.changed();
                                         }
                                     } else {
-                                        // Keep the post-release highlight and
-                                        // copy the rendered transcript captured
-                                        // during the drag.
-                                        state.selection = Some((start, end));
-                                        copy_region(
-                                            &mut state,
-                                            selection_buffer.as_ref(),
-                                            start,
-                                            end,
-                                        )
-                                        .await;
+                                        // Keep the post-release highlight and copy
+                                        // the whole selected range. Scrolling may
+                                        // have pushed part of it out of view, so
+                                        // the rows come from the full transcript.
+                                        state.transcript_selection = Some((start, end));
+                                        copy_transcript_selection(&mut state).await;
                                         redraw.changed();
                                     }
                                 }
                             }
                             MouseEventKind::ScrollUp => {
+                                // The selection follows the content, so scrolling
+                                // extends a held drag instead of dropping it.
                                 state.wheel_up();
                                 redraw.changed();
                             }
@@ -1628,6 +1721,34 @@ async fn interactive(
             }
         }
     }
+}
+
+/// Copy the transcript selection. The buffer holds every content row, so a
+/// selection that was extended by scrolling keeps the rows above the viewport.
+/// Returns whether the clipboard path succeeded so callers can leave the
+/// selection in place on failure.
+async fn copy_transcript_selection(state: &mut ClientState) -> bool {
+    let Some(((first_column, first_row), (last_column, last_row))) = state.transcript_selection
+    else {
+        state.note("Nothing to copy.");
+        return false;
+    };
+    let Some(buffer) = spore_tui::transcript_content_buffer(state) else {
+        state.note("Nothing to copy.");
+        return false;
+    };
+    // The buffer is capped at the largest addressable height.
+    let last_row = last_row.min(buffer.area.height.saturating_sub(1) as usize);
+    let text = selection_text(
+        &buffer,
+        (first_column, first_row.min(u16::MAX as usize) as u16),
+        (last_column, last_row as u16),
+    );
+    if text.is_empty() {
+        state.note("Nothing to copy.");
+        return false;
+    }
+    copy_transcript_text(state, &text).await
 }
 
 /// Copy a transcript region from a rendered buffer. Returns whether the

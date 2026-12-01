@@ -106,6 +106,45 @@ fn word_wrapped_composer_rows_do_not_repeat_text() {
     assert_eq!(payload, text, "no word may repeat across rows: {screen:?}");
 }
 
+/// Selected composer cells carry a background so the shift range is visible.
+#[test]
+fn selected_composer_text_renders_with_a_selection_background() {
+    let state = ClientState::default();
+    let mut editor = typed("hello world");
+    editor.buffer_start();
+    editor.select_right();
+    editor.select_right();
+    let ui = Interaction::default();
+    let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+    terminal
+        .draw(|frame| spore_tui::ui::draw_interactive(frame, &state, &editor, 0, &ui))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let row = (0..20)
+        .find(|row| (0..60).any(|column| buffer[(column, *row)].symbol() == "▎"))
+        .expect("composer row");
+    let start = (0..60)
+        .find(|column| buffer[(*column, row)].symbol() == "h")
+        .expect("first payload cell");
+    let plain = buffer[(start + 2, row)].bg;
+    assert_ne!(
+        buffer[(start, row)].bg,
+        plain,
+        "selected cell is highlighted"
+    );
+    assert_ne!(buffer[(start + 1, row)].bg, plain);
+    assert_eq!(
+        buffer[(start + 2, row)].bg,
+        plain,
+        "cells after the selection stay plain"
+    );
+    assert_eq!(
+        buffer[(start + 2, row)].symbol(),
+        "l",
+        "highlight covers exactly the selected characters"
+    );
+}
+
 #[test]
 fn a_tall_wrapped_composer_keeps_the_tail_visible() {
     let state = ClientState::default();

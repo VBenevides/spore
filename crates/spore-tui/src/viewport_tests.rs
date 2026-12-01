@@ -162,3 +162,64 @@ fn virtual_view_matches_full_paragraph_across_resize_scroll_and_expansion() {
         }
     }
 }
+
+#[test]
+fn the_copy_buffer_matches_the_painted_rows() {
+    let mut state = ClientState::default();
+    state.pages.total = 2; // No first-page greeting in this oracle.
+    state.entries.push(Entry {
+        role: "assistant".into(),
+        text: (0..60)
+            .map(|i| format!("Line {i:03} of the answer\n"))
+            .collect(),
+        turn: None,
+        tool_id: None,
+        images: Vec::new(),
+    });
+    state.entries.push(Entry {
+        role: "tool".into(),
+        text: "$ printf wrapped-output\nline one\nline two\nline three\n".into(),
+        turn: None,
+        tool_id: None,
+        images: Vec::new(),
+    });
+    let theme = Theme::new(ColorMode::TrueColor, false);
+    let mut terminal = Terminal::new(TestBackend::new(50, 12)).unwrap();
+    let render = |state: &mut ClientState, terminal: &mut Terminal<TestBackend>| {
+        terminal
+            .draw(|frame| {
+                draw(
+                    frame,
+                    state,
+                    frame.area(),
+                    theme,
+                    &[],
+                    false,
+                    false,
+                    false,
+                    0,
+                );
+            })
+            .unwrap();
+    };
+    render(&mut state, &mut terminal);
+    state.transcript_scroll = 9;
+    render(&mut state, &mut terminal);
+
+    let frame = terminal.backend().buffer().clone();
+    let content = content_buffer(&state).expect("content buffer");
+    let view = state.transcript_view.get();
+    assert!(view > 0, "the state must be scrolled for this check");
+    for y in 0..frame.area.height {
+        let visible: String = (0..frame.area.width)
+            .map(|x| frame[(x, y)].symbol())
+            .collect();
+        let copied: String = (0..frame.area.width)
+            .map(|x| content[(x, (y as usize + view) as u16)].symbol())
+            .collect();
+        assert_eq!(
+            copied, visible,
+            "copy row {y} must hold the text painted on that row"
+        );
+    }
+}
