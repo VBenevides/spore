@@ -38,6 +38,20 @@ fn failed_turn(with_page: bool) -> ClientState {
 }
 
 #[test]
+fn a_quota_failure_does_not_block_the_next_prompt() {
+    let mut state = failed_turn(false);
+    assert!(!state.busy);
+    state.submitted("next prompt");
+    assert!(state.busy);
+    assert!(
+        state
+            .entries
+            .iter()
+            .any(|entry| entry.text == "next prompt")
+    );
+}
+
+#[test]
 fn a_failed_turn_shows_its_error_and_a_stopped_timer() {
     for with_page in [true, false] {
         let state = failed_turn(with_page);
