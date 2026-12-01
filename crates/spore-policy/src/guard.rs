@@ -1051,6 +1051,26 @@ fn command_info(node: Node<'_>, source: &str) -> Option<CommandInfo> {
     })
 }
 
+/// Index of the first token after the wrapper's options and assignments.
+fn wrapped_command_start(wrapper: &str, tokens: &[String]) -> usize {
+    let mut index = 1;
+    while index < tokens.len() {
+        let token = &tokens[index];
+        if token == "--" {
+            return index + 1;
+        }
+        if is_assignment(token) {
+            index += 1;
+        } else if token.starts_with('-') && token != "-" {
+            index +=
+                1 + usize::from(option_takes_value(wrapper, token) && index + 1 < tokens.len());
+        } else {
+            break;
+        }
+    }
+    index
+}
+
 fn unwrap_tokens(mut tokens: Vec<String>) -> Vec<String> {
     for _ in 0..MAX_SHELL_DEPTH {
         if tokens.len() < 2 {
@@ -1063,26 +1083,7 @@ fn unwrap_tokens(mut tokens: Vec<String>) -> Vec<String> {
         ) {
             break;
         }
-        let mut index = 1;
-        while index < tokens.len() {
-            let token = &tokens[index];
-            if is_assignment(token) {
-                index += 1;
-                continue;
-            }
-            if token == "--" {
-                index += 1;
-                break;
-            }
-            if token.starts_with('-') && token != "-" {
-                index += 1;
-                if option_takes_value(wrapper, token) && index < tokens.len() {
-                    index += 1;
-                }
-                continue;
-            }
-            break;
-        }
+        let index = wrapped_command_start(wrapper, &tokens);
         if index >= tokens.len() {
             break;
         }
