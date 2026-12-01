@@ -304,7 +304,9 @@ def _check_pig_binary(
     actual = sha256_file(pig_path)
     entry["sha256"] = actual
     if isinstance(expected, str) and actual != expected:
-        report.error("pig-plugins binary SHA-256 does not match the external config pin")
+        report.error(
+            "pig-plugins binary SHA-256 does not match the external config pin"
+        )
 
 
 def _check_runtime_node(

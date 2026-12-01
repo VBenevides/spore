@@ -1274,7 +1274,11 @@ fn snapshot_quota_color_tracks_the_remaining_percentage() {
     let mut state = metrics_state();
     state.preferences.status_preset = StatusPreset::Full;
     let theme = Theme::current(state.preferences.colors);
-    for (percent, token) in [(25, Token::Emerald), (20, Token::Warning), (5, Token::Error)] {
+    for (percent, token) in [
+        (25, Token::Emerald),
+        (20, Token::Warning),
+        (5, Token::Error),
+    ] {
         state.snapshot["quota"]["remaining_percent"] = json!(percent);
         let (text, color) = quota_span(&state, percent).unwrap();
         assert_eq!(text, format!("quota {percent}%"));

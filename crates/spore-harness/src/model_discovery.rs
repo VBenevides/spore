@@ -276,9 +276,14 @@ pub(crate) async fn refresh_account(
         // refresh lock and compare-and-swap write.
         if matches!(kind, Kind::Claude | Kind::Codex) {
             let model = String::new();
-            return spore_models::oauth::SubscriptionProvider::new(kind, model, store.clone(), None)?
-                .credentials(account_id, cancel)
-                .await;
+            return spore_models::oauth::SubscriptionProvider::new(
+                kind,
+                model,
+                store.clone(),
+                None,
+            )?
+            .credentials(account_id, cancel)
+            .await;
         }
         return Err(subscription_credential_error());
     }

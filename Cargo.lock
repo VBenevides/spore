@@ -2207,7 +2207,7 @@ dependencies = [
 
 [[package]]
 name = "spore-agent"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "serde",
@@ -2221,7 +2221,7 @@ dependencies = [
 
 [[package]]
 name = "spore-harness"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "ignore",
@@ -2245,7 +2245,7 @@ dependencies = [
 
 [[package]]
 name = "spore-models"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2263,7 +2263,7 @@ dependencies = [
 
 [[package]]
 name = "spore-policy"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "globset",
@@ -2284,7 +2284,7 @@ dependencies = [
 
 [[package]]
 name = "spore-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2293,7 +2293,7 @@ dependencies = [
 
 [[package]]
 name = "spore-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2317,7 +2317,7 @@ dependencies = [
 
 [[package]]
 name = "spore-tools"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "serde_json",
@@ -2331,7 +2331,7 @@ dependencies = [
 
 [[package]]
 name = "spore-tui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "crossterm 0.28.1",

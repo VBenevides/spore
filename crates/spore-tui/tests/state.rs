@@ -887,7 +887,12 @@ fn a_failure_replaces_the_empty_row_with_the_reason() {
     state.ready = true;
     for (sequence, kind) in [
         (1, EventKind::TurnStarted),
-        (2, EventKind::TextDelta { text: "half an answer".into() }),
+        (
+            2,
+            EventKind::TextDelta {
+                text: "half an answer".into(),
+            },
+        ),
         (
             3,
             EventKind::TurnFinished {
