@@ -84,6 +84,34 @@ fn validate_url(profile: &ExecutionProfile, url: &str) -> Result<(), ExecutionEr
     Ok(())
 }
 
+/// Check one command of a browser session against the reviewed set and limits.
+fn validate_command(profile: &ExecutionProfile, command: &Value) -> Result<(), ExecutionError> {
+    let name = command["command"].as_str().unwrap_or_default();
+    if !ALLOWED_COMMANDS.contains(&name) {
+        return Err(ExecutionError::Denied(
+            "browser session command is not in the reviewed set".into(),
+        ));
+    }
+    if let Some(url) = command["url"].as_str() {
+        validate_url(profile, url)?;
+    }
+    if let Some(selector) = command["selector"].as_str()
+        && (selector.is_empty() || selector.len() > MAX_SELECTOR_CHARS || selector.contains('\0'))
+    {
+        return Err(ExecutionError::Denied(
+            "browser selector must be 1 to 512 characters".into(),
+        ));
+    }
+    if let Some(text) = command["text"].as_str()
+        && (text.len() > MAX_TEXT_CHARS || text.contains('\0'))
+    {
+        return Err(ExecutionError::Denied(
+            "browser text must not exceed 4096 characters".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn validate(
     profile: &ExecutionProfile,
     program: &str,
@@ -118,31 +146,7 @@ pub fn validate(
         ));
     }
     for command in commands {
-        let name = command["command"].as_str().unwrap_or_default();
-        if !ALLOWED_COMMANDS.contains(&name) {
-            return Err(ExecutionError::Denied(
-                "browser session command is not in the reviewed set".into(),
-            ));
-        }
-        if let Some(url) = command["url"].as_str() {
-            validate_url(profile, url)?;
-        }
-        if let Some(selector) = command["selector"].as_str()
-            && (selector.is_empty()
-                || selector.len() > MAX_SELECTOR_CHARS
-                || selector.contains('\0'))
-        {
-            return Err(ExecutionError::Denied(
-                "browser selector must be 1 to 512 characters".into(),
-            ));
-        }
-        if let Some(text) = command["text"].as_str()
-            && (text.len() > MAX_TEXT_CHARS || text.contains('\0'))
-        {
-            return Err(ExecutionError::Denied(
-                "browser text must not exceed 4096 characters".into(),
-            ));
-        }
+        validate_command(profile, command)?;
     }
     if timeout_ms == 0 || timeout_ms > MAX_TIMEOUT_MS {
         return Err(ExecutionError::Denied(

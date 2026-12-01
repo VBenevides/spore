@@ -140,6 +140,33 @@ impl ExecutionBackend for BubblewrapBackend {
 }
 
 impl BubblewrapBackend {
+    /// The read-only home mount, when the profile asks for one.
+    fn read_only_home(
+        &self,
+        profile: &ExecutionProfile,
+        masks: &mut Vec<(PathBuf, bool)>,
+    ) -> Result<Option<PathBuf>, ExecutionError> {
+        if !profile.read_only_home {
+            return Ok(None);
+        }
+        if self.container.is_some() {
+            return Err(ExecutionError::Denied(
+                "read-only home is available only with the bubblewrap backend".into(),
+            ));
+        }
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| ExecutionError::Denied("HOME is not set".into()))?
+            .canonicalize()?;
+        if home == Path::new("/") || !home.is_dir() {
+            return Err(ExecutionError::Denied(
+                "read-only home must be a non-root directory".into(),
+            ));
+        }
+        masks.extend(home_masks(&home));
+        Ok(Some(home))
+    }
+
     /// Validate a profile and build the confinement view. No process starts here.
     fn prepare(
         &self,
@@ -181,26 +208,7 @@ impl BubblewrapBackend {
                 self.scan_limit,
             )?;
         }
-        let home = if profile.read_only_home {
-            if self.container.is_some() {
-                return Err(ExecutionError::Denied(
-                    "read-only home is available only with the bubblewrap backend".into(),
-                ));
-            }
-            let home = std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .ok_or_else(|| ExecutionError::Denied("HOME is not set".into()))?
-                .canonicalize()?;
-            if home == Path::new("/") || !home.is_dir() {
-                return Err(ExecutionError::Denied(
-                    "read-only home must be a non-root directory".into(),
-                ));
-            }
-            masks.extend(home_masks(&home));
-            Some(home)
-        } else {
-            None
-        };
+        let home = self.read_only_home(&profile, &mut masks)?;
         let toolchains = if self.container.is_none() {
             crate::toolchains::Toolchains::discover(&profile.workspace, &profile.read_only_roots)?
         } else {
