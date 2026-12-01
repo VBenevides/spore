@@ -463,6 +463,8 @@ type ProviderBundle = (
 );
 
 fn provider(config: &Config) -> Result<ProviderBundle, AppError> {
+    let mut config = config.clone();
+    config.resolve_reasoning();
     if let Some(path) = &config.script {
         if config.reasoning_effort.is_some() {
             return Err(AppError::Config(
@@ -481,13 +483,13 @@ fn provider(config: &Config) -> Result<ProviderBundle, AppError> {
         let endpoint = (config.provider == Some(pinned.provider))
             .then(|| config.endpoint.clone())
             .flatten();
-        let primary = route_provider(config, pinned.provider, &pinned.model, endpoint)?;
+        let primary = route_provider(&config, pinned.provider, &pinned.model, endpoint)?;
         return Ok((primary, None, vec![]));
     }
     let Some(kind) = config.provider else {
         return Ok((Arc::new(UnconfiguredProvider), None, vec![]));
     };
-    let primary = route_provider(config, kind, config.model_id(), config.endpoint.clone())?;
+    let primary = route_provider(&config, kind, config.model_id(), config.endpoint.clone())?;
     let defaults = config.effective_default_models();
     let routes: Vec<_> = defaults.routes().map(|(_, route)| route.clone()).collect();
     let Some(current) = routes
@@ -512,8 +514,14 @@ fn provider(config: &Config) -> Result<ProviderBundle, AppError> {
         {
             continue;
         }
+        let thinking = crate::reasoning::resolve_reasoning_effort(
+            route.provider,
+            &config.state_dir,
+            &route.model,
+            route.thinking,
+        );
         let mut route_config = config.clone();
-        route_config.reasoning_effort = route.thinking;
+        route_config.reasoning_effort = thinking;
         let endpoint = (route.provider == kind)
             .then(|| config.endpoint.clone())
             .flatten();
@@ -523,9 +531,13 @@ fn provider(config: &Config) -> Result<ProviderBundle, AppError> {
             &route.model,
             endpoint,
         )?);
-        available.push(route.clone());
+        available.push(crate::default_models::DefaultModel {
+            provider: route.provider,
+            model: route.model.clone(),
+            thinking,
+        });
         roles.push(slot_name(&defaults, route.provider, &route.model));
-        thinkings.push(route.thinking);
+        thinkings.push(thinking);
     }
     if providers.len() == 1 {
         return Ok((providers.remove(0), None, vec![]));
@@ -742,6 +754,7 @@ impl Application {
             started = now;
         };
         let worker_path = worker.clone();
+        config.resolve_reasoning();
         config.validate().map_err(AppError::Config)?;
         config.prepare_state()?;
         // User approval preferences are independent of forced read-only tools.
@@ -817,6 +830,7 @@ impl Application {
                 config.reasoning_effort = None;
             }
         }
+        config.resolve_reasoning();
         mark("Model route selection");
         // The session is reserved before the backend starts so the execution
         // profile can name the scratch directory that the session owns.
@@ -875,7 +889,9 @@ impl Application {
             }
         } else {
             config = interaction::session_config(&config, session.records())?;
+            config.resolve_reasoning();
         }
+        config.resolve_reasoning();
         let (provider, fallback_used, fallback_routes) = provider(&config)?;
         if session.records()[0]["workspace"] != json!(config.workspace) {
             return Err(AppError::Config(
@@ -1350,6 +1366,7 @@ impl Application {
                         });
             }
             self.config.fallback = route;
+            self.config.resolve_reasoning();
             return Ok(());
         };
         defaults.secondary = route.map(|route| {
@@ -1364,6 +1381,7 @@ impl Application {
                 thinking,
             }
         });
+        config.resolve_reasoning();
         if config.script.is_some() {
             self.config = config;
             return Ok(());
@@ -1413,6 +1431,7 @@ impl Application {
                 config.reasoning_effort = route.thinking;
             }
         }
+        config.resolve_reasoning();
         let (provider, fallback_used, fallback_routes) = provider(&config)?;
         let context = context_manager(provider.clone(), &config);
         if config.provider != self.config.provider || config.model != self.config.model {
@@ -2424,6 +2443,7 @@ impl Application {
                 None
             };
         }
+        config.resolve_reasoning();
         let (provider, fallback_used, fallback_routes) = provider(&config)?;
         if id.is_none() && config.script.is_none() {
             session.append(json!({

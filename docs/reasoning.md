@@ -14,14 +14,24 @@ or live OpenCode and OpenCode Go discovery. Known OpenCode Go DeepSeek models
 have a reviewed fallback when the discovery cache has no entry. A model with no
 reasoning capability has no plan.
 
-The plan's supported levels are authoritative: the host accepts exactly those
-levels and never clamps, downgrades, or silently substitutes an effort. An
-unsupported level fails before the provider call with an error that lists the
-supported set, for example:
+The plan's supported levels are authoritative for explicit user commands.
+`--thinking-level` and `/thinking` accept exactly those levels: an unsupported
+level fails before the provider call with an error that lists the supported
+set, for example:
 
 ```text
 invalid model request: reasoning effort xhigh is unsupported for this model; supported: none, low, high, max
 ```
+
+## Stored preference resolution
+
+Preferences that are not an explicit live command do not block startup: saved
+`config.yml` default routes, launch defaults, restored session records, model
+switches, fallback routes, and settings saves. When a stored effort is
+unsupported for its model, Spore uses the highest level the model supports. A
+model with no reasoning plan clears the stored effort to unset. Explicit
+`--thinking-level` and `/thinking` remain strict and still reject an
+unsupported level.
 
 The adapter chooses the wire fields from metadata:
 

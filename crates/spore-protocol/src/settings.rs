@@ -87,7 +87,7 @@ fn mcp_tool(name: &str) -> bool {
 pub const GROUPS: [&str; 6] = [
     "General",
     "Auth & Models",
-    "Tools & execution",
+    "Tools & Skills",
     "Interface",
     "Compaction",
     "API Proxy",
@@ -269,7 +269,9 @@ pub fn restart_keys(changes: &BTreeMap<String, Value>) -> Vec<String> {
     changes
         .keys()
         .filter(|key| {
-            RESTART_KEYS.contains(&key.as_str()) || DEFAULT_MODEL_KEYS.contains(&key.as_str())
+            key.starts_with("skills.")
+                || RESTART_KEYS.contains(&key.as_str())
+                || DEFAULT_MODEL_KEYS.contains(&key.as_str())
         })
         .cloned()
         .collect()
@@ -359,6 +361,19 @@ impl Update {
                 return Err("this setting has no restorable default");
             }
             let valid = match key.as_str() {
+                k if k.starts_with("skills.") => {
+                    k.strip_prefix("skills.")
+                        .and_then(|key| key.rsplit_once('.'))
+                        .is_some_and(|(name, field)| {
+                            !name.is_empty()
+                                && name.len() <= 64
+                                && name
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+                                && ["enabled", "agent_visible", "user_visible"].contains(&field)
+                        })
+                        && value.is_boolean()
+                }
                 k if crate::api_proxy::KEYS.contains(&k) => crate::api_proxy::valid_value(k, value),
                 k if DEFAULT_MODEL_KEYS.contains(&k) => valid_default_model(value),
                 "provider" => value.as_str().is_some_and(crate::providers::is_known),
@@ -898,6 +913,7 @@ pub struct Snapshot {
 
 pub fn group(key: &str) -> &'static str {
     match key {
+        k if k.starts_with("skills.") => GROUPS[2],
         k if k.starts_with("api_proxy.") => GROUPS[5],
         k if STORAGE_KEYS.contains(&k) => GROUPS[0],
         "workspace" | "state_dir" | "auto_resume" | "profile" => GROUPS[0],

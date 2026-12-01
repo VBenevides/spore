@@ -313,6 +313,27 @@ fn a_malformed_saved_file_keeps_the_generic_message() {
 }
 
 #[test]
+fn providers_belong_only_to_auth_and_models() {
+    let root = tempfile::tempdir().unwrap();
+    let config = Config {
+        state_dir: root.path().into(),
+        ..Default::default()
+    };
+    let snapshot = Store::new(root.path().join("settings.json"))
+        .snapshot(&config)
+        .unwrap();
+    let providers: Vec<_> = snapshot
+        .entries
+        .iter()
+        .filter(|entry| entry.key.starts_with("auth."))
+        .collect();
+    assert_eq!(providers.len(), 6);
+    for provider in providers {
+        assert_eq!(provider.group, spore_protocol::settings::GROUPS[1]);
+    }
+}
+
+#[test]
 fn settings_have_no_project_scope() {
     let root = tempfile::tempdir().unwrap();
     let config = Config {
@@ -331,7 +352,13 @@ fn settings_have_no_project_scope() {
         assert!(
             matches!(
                 entry.source.as_str(),
-                "default" | "active configuration" | "credential service"
+                "default"
+                    | "active configuration"
+                    | "credential service"
+                    | "discovery"
+                    | "Built-in"
+                    | "Global"
+                    | "Workspace / configured"
             ),
             "{}",
             entry.key

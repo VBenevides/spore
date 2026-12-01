@@ -234,6 +234,80 @@ pub fn inventory(config: &Config) -> Snapshot {
             order: index as u32,
         });
     }
+    let resources = crate::resources::Resources::new(config.clone());
+    match resources.skill_inventory() {
+        Ok(skills) => {
+            for (index, skill) in skills.into_iter().enumerate() {
+                let source = if skill.path.starts_with("builtin") {
+                    "Built-in"
+                } else if skill.path.is_absolute() {
+                    "Global"
+                } else {
+                    "Workspace / configured"
+                };
+                let preference = resources.skill_preference(&skill.name);
+                let invocation = if !preference.enabled {
+                    "inactive"
+                } else if skill.description.starts_with("Unavailable:") {
+                    "unavailable"
+                } else if skill.model_invocable {
+                    "agent"
+                } else if preference.user_visible {
+                    "manual"
+                } else {
+                    "inactive"
+                };
+                entries.push(Setting {
+                    key: format!("skills.{}.invocation", skill.name),
+                    group: settings::GROUPS[2].into(),
+                    value: Value::String(invocation.into()), saved: None, source: source.into(),
+                    scope: "user default".into(), application: "current runtime".into(),
+                    restriction: Some("Effective invocation is determined by the running configuration, frontmatter, and file verification. It is not a file-access permission.".into()),
+                    choices: vec![], kind: "read-only".into(),
+                    description: "Current invocation access. Saved preferences apply at the next trusted launch. File-reading tools have separate sandbox and approval rules.".into(),
+                    default: Value::Null, max_length: 0,
+                    order: index as u32 * 4 + 3, confirmation: None,
+                });
+                for (field, value, label) in [
+                    ("enabled", preference.enabled, "Active"),
+                    ("user_visible", preference.user_visible, "User visible"),
+                    (
+                        "agent_visible",
+                        preference.agent_visible,
+                        "Visible to agent",
+                    ),
+                ] {
+                    entries.push(Setting {
+                    key: format!("skills.{}.{field}", skill.name),
+                    group: settings::GROUPS[2].into(),
+                    value: Value::Bool(value), saved: None, source: source.into(),
+                    scope: "user default".into(), application: "next trusted launch".into(),
+                    restriction: None, choices: vec![], kind: "boolean".into(),
+                    description: format!("{} — {label} [{source}]. Visibility never overrides explicit invocation requirements. {}", skill.name, skill.description),
+                    default: Value::Bool(field != "agent_visible"), max_length: 64,
+                    order: index as u32 * 4 + match field { "agent_visible" => 1, "user_visible" => 2, _ => 0 }, confirmation: None,
+                });
+                }
+            }
+        }
+        Err(error) => entries.push(Setting {
+            key: "skills.discovery_error".into(),
+            group: settings::GROUPS[2].into(),
+            value: Value::String(error.to_string()),
+            saved: None,
+            source: "discovery".into(),
+            scope: "user default".into(),
+            application: "reload after repair".into(),
+            restriction: Some("Repair the skill files or permissions before discovery.".into()),
+            choices: vec![],
+            kind: "string".into(),
+            description: "Skill discovery failed. No permissions were bypassed.".into(),
+            default: Value::Null,
+            max_length: 4096,
+            order: 0,
+            confirmation: None,
+        }),
+    }
     for key in settings::INTERFACE_KEYS {
         let default = settings::default_value(key);
         entries.push(Setting {

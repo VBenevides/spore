@@ -27,6 +27,7 @@ pub mod pages;
 pub mod project_trust;
 pub mod prompt;
 pub mod questions;
+pub mod reasoning;
 pub mod recovery;
 pub mod request;
 pub mod resources;

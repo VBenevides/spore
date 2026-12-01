@@ -10,6 +10,7 @@ All notable changes to Spore are documented here.
 
 ### Bugfixes
 
+- Resolved unavailable saved reasoning levels to the model's highest supported level instead of failing startup. Stored default routes, launch defaults, restored sessions, model switches, fallback routes, and settings saves now clear the preference when the model has no reasoning plan.
 - Reset footer context measurements when users create or switch sessions. Restored sessions show their own context usage.
 - Allowed unsandboxed sessions to start when the state directory is inside the workspace, including when the workspace is `$HOME`.
 - Restored approval prompts when users switch from `off` to `lax` or `strict` without restarting.

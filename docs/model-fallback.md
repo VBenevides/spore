@@ -30,7 +30,10 @@ default_models:
 
 Slots are optional. Null clears a slot; an explicitly empty `default_models`
 object selects no model. Each route has its own thinking level, which is validated against that
-model before saving. Unsupported levels do not overwrite the saved configuration.
+model before saving. Stale saved levels that the model no longer supports are
+resolved to the highest supported level when configuration loads; a route whose
+model has no reasoning plan clears its thinking level instead of blocking
+startup.
 Adding an API route explicitly permits API billing when Spore reaches that slot.
 Credentials remain separate and must be connected through `/login`.
 

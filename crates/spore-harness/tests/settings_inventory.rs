@@ -7,12 +7,15 @@ fn inventory_covers_every_config_field_and_six_groups() {
     let fields = value.as_object().unwrap();
     assert_eq!(
         fields.len(),
-        CONFIG_KEYS.len() + 2,
-        "permissions and api_proxy are nested configuration"
+        CONFIG_KEYS.len() + 3,
+        "permissions, api_proxy and skills are nested configuration"
     );
     for key in fields.keys() {
         assert!(
-            CONFIG_KEYS.contains(&key.as_str()) || key == "permissions" || key == "api_proxy",
+            CONFIG_KEYS.contains(&key.as_str())
+                || key == "permissions"
+                || key == "api_proxy"
+                || key == "skills",
             "{key}"
         );
     }
@@ -37,7 +40,7 @@ fn inventory_covers_every_config_field_and_six_groups() {
     assert_eq!(GROUPS[0], "General");
     assert_eq!(GROUPS[1], "Auth & Models", "model and auth share one tab");
     assert_eq!(
-        GROUPS[2], "Tools & execution",
+        GROUPS[2], "Tools & Skills",
         "one tab owns tools and execution"
     );
     assert!(

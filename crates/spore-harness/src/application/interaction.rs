@@ -829,6 +829,7 @@ impl Application {
                 route.thinking = effort;
             }
         }
+        config.resolve_reasoning();
         // Build and validate before changing any live state.
         let (provider, fallback_used, fallback_routes) = provider(&config)?;
         let context = context_manager(provider.clone(), &config);
@@ -938,10 +939,10 @@ impl Application {
             });
         }
         config.reasoning_effort = thinking;
+        config.resolve_reasoning();
         let (provider, fallback_used, fallback_routes) = provider(&config)?;
         let context = context_manager(provider.clone(), &config);
-        self.session
-            .append(json!({"type":"model","provider":kind,"model":model,"thinking":thinking,"pinned":config.pinned_model.is_some()}))?;
+        self.session.append(json!({"type":"model","provider":kind,"model":model,"thinking":config.reasoning_effort,"pinned":config.pinned_model.is_some()}))?;
         self.model = provider.model();
         if let Some(pool) = &self.delegation {
             pool.set_provider(provider.clone());

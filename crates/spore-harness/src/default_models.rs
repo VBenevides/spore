@@ -94,6 +94,20 @@ impl DefaultModels {
         .into_iter()
         .filter_map(|(slot, route)| route.as_ref().map(|route| (slot, route)))
     }
+
+    pub fn routes_mut(&mut self) -> impl Iterator<Item = (&'static str, &mut DefaultModel)> {
+        [
+            ("primary", &mut self.primary),
+            ("secondary", &mut self.secondary),
+            ("tertiary", &mut self.tertiary),
+            ("quaternary", &mut self.quaternary),
+            ("quinary", &mut self.quinary),
+            ("senary", &mut self.senary),
+            ("septenary", &mut self.septenary),
+        ]
+        .into_iter()
+        .filter_map(|(slot, route)| route.as_mut().map(|route| (slot, route)))
+    }
 }
 
 impl Config {

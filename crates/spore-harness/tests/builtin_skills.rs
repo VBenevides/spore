@@ -1,0 +1,567 @@
+use serde_json::json;
+use spore_agent::Tool;
+use spore_harness::{
+    config::Config,
+    resources::{Resources, SkillPreference},
+    settings_store::Store,
+};
+use spore_policy::fake::FakeEnvironment;
+use tokio_util::sync::CancellationToken;
+
+fn config(root: &std::path::Path) -> Config {
+    let workspace = root.join("work");
+    std::fs::create_dir_all(&workspace).unwrap();
+    Config {
+        workspace,
+        state_dir: root.join("state"),
+        ..Default::default()
+    }
+}
+
+fn local_skill(config: &Config, name: &str, source: &str) {
+    let path = config.state_dir.join("skills").join(name).join("SKILL.md");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, source).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for directory in [
+            &config.state_dir,
+            &config.state_dir.join("skills"),
+            path.parent().unwrap(),
+        ] {
+            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn bundle_is_available_without_installation_but_hidden_from_the_agent() {
+    let root = tempfile::tempdir().unwrap();
+    let resources = Resources::new(config(root.path()));
+    let skills = resources.skills().unwrap();
+    assert_eq!(skills.len(), 9);
+    assert!(
+        skills
+            .iter()
+            .all(|skill| skill.path.starts_with("builtin") && !skill.model_invocable)
+    );
+    let invocation = resources.invoke_manual("todo-solver").unwrap();
+    assert!(invocation.text.contains("TODO Solver"));
+    assert!(invocation.untrusted_reference_text);
+    let environment = FakeEnvironment::default();
+    let listed = resources
+        .execute(
+            json!({"action":"list"}),
+            &environment,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&listed).unwrap()["resources"],
+        json!([])
+    );
+    assert!(
+        resources
+            .execute(
+                json!({"action":"load", "name":"todo-solver"}),
+                &environment,
+                CancellationToken::new()
+            )
+            .await
+            .is_err()
+    );
+}
+
+#[test]
+fn a_local_copy_overrides_the_bundle_and_removal_restores_it() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    local_skill(
+        &config,
+        "todo-solver",
+        "---\nname: todo-solver\ndescription: Local solver\n---\nLOCAL BODY",
+    );
+    let resources = Resources::new(config.clone());
+    assert_eq!(
+        resources.invoke_manual("todo-solver").unwrap().text,
+        "LOCAL BODY"
+    );
+    let skill = resources
+        .skill_inventory()
+        .unwrap()
+        .into_iter()
+        .find(|skill| skill.name == "todo-solver")
+        .unwrap();
+    assert!(skill.path.is_absolute());
+    std::fs::remove_file(config.state_dir.join("skills/todo-solver/SKILL.md")).unwrap();
+    assert!(
+        resources
+            .invoke_manual("todo-solver")
+            .unwrap()
+            .text
+            .contains("TODO Solver")
+    );
+}
+
+#[test]
+fn a_bad_local_copy_blocks_fallback_without_hiding_other_skills() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    local_skill(&config, "todo-solver", "invalid skill");
+    let resources = Resources::new(config);
+    assert!(resources.invoke_manual("todo-solver").is_err());
+    assert!(resources.invoke_manual("format-commit").is_ok());
+    let inventory = resources.skill_inventory().unwrap();
+    assert!(
+        inventory
+            .iter()
+            .any(|skill| skill.name == "todo-solver"
+                && skill.description.starts_with("Unavailable:"))
+    );
+    assert!(
+        !resources
+            .skills()
+            .unwrap()
+            .iter()
+            .any(|skill| skill.name == "todo-solver")
+    );
+}
+
+#[tokio::test]
+async fn preferences_control_both_invocation_paths_and_preserve_frontmatter() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = config(root.path());
+    local_skill(
+        &config,
+        "restricted",
+        "---\nname: restricted\ndescription: Restricted\ndisable-model-invocation: true\n---\nBODY",
+    );
+    config.skills.insert(
+        "restricted".into(),
+        SkillPreference {
+            enabled: true,
+            user_visible: true,
+            agent_visible: true,
+        },
+    );
+    config.skills.insert(
+        "todo-solver".into(),
+        SkillPreference {
+            enabled: false,
+            user_visible: true,
+            agent_visible: true,
+        },
+    );
+    config.skills.insert(
+        "format-commit".into(),
+        SkillPreference {
+            enabled: true,
+            user_visible: true,
+            agent_visible: true,
+        },
+    );
+    let resources = Resources::new(config);
+    assert!(resources.invoke_manual("todo-solver").is_err());
+    assert!(
+        !resources
+            .skills()
+            .unwrap()
+            .iter()
+            .any(|skill| skill.name == "todo-solver")
+    );
+    assert!(resources.invoke_manual("restricted").is_ok());
+    let environment = FakeEnvironment::default();
+    for name in ["todo-solver", "restricted"] {
+        assert!(
+            resources
+                .execute(
+                    json!({"action":"load","name":name}),
+                    &environment,
+                    CancellationToken::new()
+                )
+                .await
+                .is_err()
+        );
+    }
+    let list = resources
+        .execute(
+            json!({"action":"list"}),
+            &environment,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(list.contains("format-commit"));
+    assert!(!list.contains("restricted"));
+    // Loading reference text still grants no execution authority.
+    let loaded = resources
+        .execute(
+            json!({"action":"load","name":"format-commit"}),
+            &environment,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(loaded.contains("host policy remains authoritative"));
+}
+
+#[tokio::test]
+async fn agent_and_user_visibility_are_independent_and_frontmatter_still_wins() {
+    let root = tempfile::tempdir().unwrap();
+    let base = config(root.path());
+    local_skill(
+        &base,
+        "independent",
+        "---\nname: independent\ndescription: Independent visibility\n---\nBODY",
+    );
+    local_skill(
+        &base,
+        "blocked",
+        "---\nname: blocked\ndescription: Frontmatter restriction\ndisable-model-invocation: true\n---\nBODY",
+    );
+    for (agent_visible, user_visible) in
+        [(true, false), (false, true), (true, true), (false, false)]
+    {
+        let mut config = base.clone();
+        for name in ["independent", "blocked"] {
+            config.skills.insert(
+                name.into(),
+                SkillPreference {
+                    enabled: true,
+                    agent_visible,
+                    user_visible,
+                },
+            );
+        }
+        let resources = Resources::new(config);
+        assert_eq!(
+            resources
+                .skills()
+                .unwrap()
+                .iter()
+                .any(|skill| skill.name == "independent"),
+            user_visible
+        );
+        assert_eq!(resources.invoke_manual("independent").is_ok(), user_visible);
+        assert_eq!(resources.invoke_manual("blocked").is_ok(), user_visible);
+        let environment = FakeEnvironment::default();
+        assert_eq!(
+            resources
+                .execute(
+                    json!({"action":"load", "name":"independent"}),
+                    &environment,
+                    CancellationToken::new()
+                )
+                .await
+                .is_ok(),
+            agent_visible
+        );
+        assert!(
+            resources
+                .execute(
+                    json!({"action":"load", "name":"blocked"}),
+                    &environment,
+                    CancellationToken::new()
+                )
+                .await
+                .is_err()
+        );
+    }
+    let legacy: SkillPreference =
+        serde_saphyr::from_str("enabled: true\nagent_visible: false\n").unwrap();
+    assert!(
+        legacy.user_visible,
+        "existing configurations keep manual invocation"
+    );
+}
+
+#[test]
+fn settings_expose_two_checkboxes_and_persist_preferences() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    spore_harness::state::ensure_layout(&config.state_dir).unwrap();
+    config
+        .save_yaml(&config.state_dir.join("config.yml"))
+        .unwrap();
+    let store = Store::new(config.state_dir.join("settings.json"));
+    let snapshot = store.snapshot(&config).unwrap();
+    for field in ["enabled", "agent_visible", "user_visible"] {
+        let key = format!("skills.todo-solver.{field}");
+        let entry = snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.key == key)
+            .unwrap();
+        assert_eq!(entry.kind, "boolean");
+        assert_eq!(entry.source, "Built-in");
+        assert_eq!(entry.group, "Tools & Skills");
+    }
+    let update = spore_protocol::settings::Update {
+        revision: snapshot.revision,
+        changes: std::collections::BTreeMap::from([
+            ("skills.todo-solver.enabled".into(), json!(false)),
+            ("skills.todo-solver.agent_visible".into(), json!(true)),
+            ("skills.todo-solver.user_visible".into(), json!(false)),
+        ]),
+    };
+    update.validate().unwrap();
+    assert_eq!(
+        spore_protocol::settings::restart_keys(&update.changes).len(),
+        3
+    );
+    store.apply(&update).unwrap();
+    let saved = Config::load(&config.state_dir.join("config.yml")).unwrap();
+    assert!(!saved.skills["todo-solver"].enabled);
+    assert!(saved.skills["todo-solver"].agent_visible);
+    assert!(!saved.skills["todo-solver"].user_visible);
+    assert!(Resources::new(saved).invoke_manual("todo-solver").is_err());
+}
+
+#[test]
+fn malformed_preference_keys_are_rejected() {
+    for key in [
+        "skills../enabled",
+        "skills.foo.unknown",
+        "skills..enabled",
+        "skills.foo.bar.enabled",
+    ] {
+        let update = spore_protocol::settings::Update {
+            revision: 0,
+            changes: std::collections::BTreeMap::from([(key.into(), json!(true))]),
+        };
+        assert!(update.validate().is_err(), "{key}");
+    }
+}
+
+#[tokio::test]
+async fn bundled_references_work_offline_without_path_traversal_or_local_fallback() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    let resources = Resources::new(config.clone());
+    let environment = FakeEnvironment::default();
+    let reference = resources
+        .execute(
+            json!({"action":"reference","name":"todo-solver/references/STE_WRITING.md"}),
+            &environment,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_str(&reference).unwrap();
+    assert_eq!(
+        value["text"],
+        include_str!("../../../skills/todo-solver/references/STE_WRITING.md")
+    );
+    assert_eq!(value["untrusted_reference_text"], true);
+    for path in [
+        "../todo-solver/references/STE_WRITING.md",
+        "todo-solver/../SKILL.md",
+        "todo-solver/SKILL.md",
+    ] {
+        assert!(
+            resources
+                .execute(
+                    json!({"action":"reference","name":path}),
+                    &environment,
+                    CancellationToken::new()
+                )
+                .await
+                .is_err()
+        );
+    }
+    local_skill(
+        &config,
+        "todo-solver",
+        "---\nname: todo-solver\ndescription: Local\n---\nLOCAL",
+    );
+    assert!(
+        resources
+            .execute(
+                json!({"action":"reference","name":"todo-solver/references/STE_WRITING.md"}),
+                &environment,
+                CancellationToken::new()
+            )
+            .await
+            .is_err()
+    );
+}
+
+#[test]
+fn a_global_bundled_copy_takes_priority_over_the_workspace_copy() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    let workspace_copy = config.workspace.join("skills/todo-solver/SKILL.md");
+    std::fs::create_dir_all(workspace_copy.parent().unwrap()).unwrap();
+    std::fs::write(
+        workspace_copy,
+        "---\nname: todo-solver\ndescription: Workspace\n---\nWORKSPACE",
+    )
+    .unwrap();
+    local_skill(
+        &config,
+        "todo-solver",
+        "---\nname: todo-solver\ndescription: Global\n---\nGLOBAL",
+    );
+    assert_eq!(
+        Resources::new(config)
+            .invoke_manual("todo-solver")
+            .unwrap()
+            .text,
+        "GLOBAL"
+    );
+}
+
+#[test]
+fn a_mismatched_local_bundle_name_does_not_restore_the_builtin() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    local_skill(
+        &config,
+        "todo-solver",
+        "---\nname: another-name\ndescription: Mismatched\n---\nBODY",
+    );
+    let resources = Resources::new(config);
+    assert!(resources.invoke_manual("todo-solver").is_err());
+    assert!(
+        resources
+            .skill_inventory()
+            .unwrap()
+            .iter()
+            .any(|skill| skill.name == "todo-solver"
+                && skill.description.contains("must match its directory"))
+    );
+}
+
+#[tokio::test]
+async fn settings_invocation_matches_the_agent_catalog_not_just_preferences() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = config(root.path());
+    local_skill(
+        &config,
+        "agent-skill",
+        "---\nname: agent-skill\ndescription: Available to the agent\n---\nBODY",
+    );
+    config.skills.insert(
+        "todo-solver".into(),
+        SkillPreference {
+            enabled: true,
+            user_visible: true,
+            agent_visible: true,
+        },
+    );
+    let resources = Resources::new(config.clone());
+    let environment = FakeEnvironment::default();
+    let listed: serde_json::Value = serde_json::from_str(
+        &resources
+            .execute(
+                json!({"action":"list"}),
+                &environment,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let snapshot = spore_harness::settings::inventory(&config);
+    for skill in resources.skill_inventory().unwrap() {
+        let key = format!("skills.{}.invocation", skill.name);
+        let entry = snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.key == key)
+            .unwrap();
+        let listed = listed["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["name"] == skill.name);
+        assert_eq!(entry.value == "agent", listed, "{}", skill.name);
+        assert_eq!(entry.kind, "read-only");
+        assert!(entry.restriction.is_some());
+    }
+    let blocked = snapshot
+        .entries
+        .iter()
+        .find(|entry| entry.key == "skills.todo-solver.invocation")
+        .unwrap();
+    assert_eq!(
+        blocked.value, "manual",
+        "visibility cannot override frontmatter"
+    );
+    let update = spore_protocol::settings::Update {
+        revision: 0,
+        changes: std::collections::BTreeMap::from([(
+            "skills.todo-solver.invocation".into(),
+            json!("agent"),
+        )]),
+    };
+    assert!(
+        update.validate().is_err(),
+        "runtime metadata is not writable"
+    );
+}
+
+#[test]
+fn saved_visibility_does_not_misreport_current_invocation() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    spore_harness::state::ensure_layout(&config.state_dir).unwrap();
+    config
+        .save_yaml(&config.state_dir.join("config.yml"))
+        .unwrap();
+    let store = Store::new(config.state_dir.join("settings.json"));
+    store
+        .apply(&spore_protocol::settings::Update {
+            revision: 0,
+            changes: std::collections::BTreeMap::from([(
+                "skills.bug-analysis.agent_visible".into(),
+                json!(true),
+            )]),
+        })
+        .unwrap();
+    let snapshot = store.snapshot(&config).unwrap();
+    let preference = snapshot
+        .entries
+        .iter()
+        .find(|entry| entry.key == "skills.bug-analysis.agent_visible")
+        .unwrap();
+    assert_eq!(preference.saved, Some(json!(true)));
+    let access = snapshot
+        .entries
+        .iter()
+        .find(|entry| entry.key == "skills.bug-analysis.invocation")
+        .unwrap();
+    assert_eq!(access.value, "manual");
+    assert!(access.saved.is_none());
+    let restarted = Config::load(&config.state_dir.join("config.yml")).unwrap();
+    assert!(
+        Resources::new(restarted)
+            .skill_inventory()
+            .unwrap()
+            .iter()
+            .find(|skill| skill.name == "bug-analysis")
+            .unwrap()
+            .model_invocable
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_local_copy_cannot_silently_restore_the_builtin() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    local_skill(
+        &config,
+        "todo-solver",
+        "---\nname: todo-solver\ndescription: Local\n---\nBODY",
+    );
+    let path = config.state_dir.join("skills/todo-solver/SKILL.md");
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(root.path().join("missing"), &path).unwrap();
+    let resources = Resources::new(config);
+    assert!(resources.invoke_manual("todo-solver").is_err());
+    assert!(resources.invoke_manual("format-commit").is_ok());
+}

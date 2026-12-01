@@ -137,6 +137,24 @@ impl Store {
                 if key.starts_with("interface.") {
                     continue;
                 }
+                if let Some(key) = key.strip_prefix("skills.") {
+                    let (name, field) = key
+                        .rsplit_once('.')
+                        .ok_or_else(|| invalid("invalid skill setting"))?;
+                    let preference = fields["skills"]
+                        .as_object_mut()
+                        .ok_or_else(|| invalid("invalid skill preferences"))?
+                        .entry(name)
+                        .or_insert_with(|| {
+                            serde_json::to_value(
+                                crate::resources::Resources::new(config.clone())
+                                    .skill_preference(name),
+                            )
+                            .expect("serializable skill preference")
+                        });
+                    preference[field] = value.clone();
+                    continue;
+                }
                 if let Some(field) = key.strip_prefix("api_proxy.") {
                     fields["api_proxy"][field] = if value.is_null() {
                         defaults["api_proxy"][field].clone()
@@ -171,6 +189,7 @@ impl Store {
             }
             config = serde_json::from_value(values)
                 .map_err(|_| invalid("saved configuration is invalid"))?;
+            config.resolve_reasoning();
             config.validate().map_err(|message| invalid(&message))?;
             config.save_yaml(&self.config_path()?)?;
         }
@@ -247,7 +266,7 @@ impl Store {
             let count = stored + usize::from(from_env);
             snapshot.entries.push(spore_protocol::settings::Setting {
                 key: format!("auth.{route}"),
-                group: spore_protocol::settings::GROUPS[2].into(),
+                group: spore_protocol::settings::GROUPS[1].into(),
                 value: Value::String(format!(
                     "{count} account{} configured",
                     if count == 1 { "" } else { "s" }
@@ -294,6 +313,20 @@ fn saved_general_values(config: &Config) -> BTreeMap<String, Value> {
         let field = key.strip_prefix("api_proxy.").expect("proxy key");
         values.insert(key.into(), raw["api_proxy"][field].clone());
     }
+    for (name, preference) in &config.skills {
+        values.insert(
+            format!("skills.{name}.enabled"),
+            Value::Bool(preference.enabled),
+        );
+        values.insert(
+            format!("skills.{name}.agent_visible"),
+            Value::Bool(preference.agent_visible),
+        );
+        values.insert(
+            format!("skills.{name}.user_visible"),
+            Value::Bool(preference.user_visible),
+        );
+    }
     if let Some(defaults) = &config.default_models {
         let raw = serde_json::to_value(defaults).unwrap_or(Value::Null);
         for key in spore_protocol::settings::DEFAULT_MODEL_KEYS {
@@ -329,11 +362,13 @@ pub fn apply_defaults(config: &mut Config, args: &[String]) -> io::Result<()> {
     }
     let saved = Store::new(config.state_dir.join("settings.json")).load()?;
     if args.iter().any(|arg| arg == "--config") {
+        config.resolve_reasoning();
         return Ok(());
     }
     // The state config is already the launch source. Only interface values stay
     // in settings.json; they are not launch configuration fields.
     if crate::state::config_path(&config.state_dir).is_file() {
+        config.resolve_reasoning();
         return Ok(());
     }
     let mut values = serde_json::to_value(&*config)
@@ -361,5 +396,6 @@ pub fn apply_defaults(config: &mut Config, args: &[String]) -> io::Result<()> {
     *config =
         serde_json::from_value(values).map_err(|_| invalid("saved configuration is invalid"))?;
     config.default_model_override = explicit_route;
+    config.resolve_reasoning();
     Ok(())
 }

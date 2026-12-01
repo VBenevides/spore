@@ -395,6 +395,9 @@ pub struct Config {
     pub sandbox_read_only_home: bool,
     pub tool_approvals: bool,
     pub resources: Vec<crate::resources::Entry>,
+    /// Per-skill availability. Frontmatter can only restrict these preferences.
+    #[serde(default)]
+    pub skills: BTreeMap<String, crate::resources::SkillPreference>,
     pub model: Option<String>,
     /// Explicit provider/model routes for named model roles.
     pub roles: BTreeMap<String, crate::roles::RoleRoute>,
@@ -491,6 +494,7 @@ impl Default for Config {
             sandbox_read_only_home: false,
             tool_approvals: false,
             resources: vec![],
+            skills: BTreeMap::new(),
             model: None,
             roles: BTreeMap::new(),
             prewalk: crate::roles::Prewalk::Off,
@@ -575,6 +579,7 @@ impl Config {
         } else {
             config.migrate_legacy_default_tools();
         }
+        config.resolve_reasoning();
         config.validate()?;
         Ok(config)
     }
@@ -1188,6 +1193,46 @@ impl Config {
             Some(Kind::OpenCode) | Some(Kind::OpenCodeGo) => "kimi-k3",
             Some(Kind::Codex) | None => "gpt-6.1-sol",
         })
+    }
+
+    /// Replace stored reasoning preferences the active model cannot honor.
+    pub fn resolve_reasoning(&mut self) {
+        let state_dir = self.state_dir.clone();
+        if let Some(defaults) = self.default_models.as_mut() {
+            for (_, route) in defaults.routes_mut() {
+                route.thinking = crate::reasoning::resolve_reasoning_effort(
+                    route.provider,
+                    &state_dir,
+                    &route.model,
+                    route.thinking,
+                );
+            }
+        }
+        if let Some(defaults) = self.launch_default_models.as_mut() {
+            for (_, route) in defaults.routes_mut() {
+                route.thinking = crate::reasoning::resolve_reasoning_effort(
+                    route.provider,
+                    &state_dir,
+                    &route.model,
+                    route.thinking,
+                );
+            }
+        }
+        if let Some(route) = self.pinned_model.clone() {
+            self.reasoning_effort = crate::reasoning::resolve_reasoning_effort(
+                route.provider,
+                &state_dir,
+                &route.model,
+                self.reasoning_effort,
+            );
+        } else if let Some(kind) = self.provider {
+            self.reasoning_effort = crate::reasoning::resolve_reasoning_effort(
+                kind,
+                &state_dir,
+                self.model_id(),
+                self.reasoning_effort,
+            );
+        }
     }
 }
 
