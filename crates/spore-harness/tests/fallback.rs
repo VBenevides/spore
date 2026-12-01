@@ -249,7 +249,10 @@ async fn secondary_route_failure(in_band: bool) -> spore_harness::application::A
             )
             .unwrap();
         let response = if in_band {
-            let body = "data: {\"error\":{\"type\":\"rate_limit_error\"}}\n\n";
+            let body = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"partial answer\"}}]}\n\n",
+                "data: {\"error\":{\"type\":\"rate_limit_error\"}}\n\n",
+            );
             format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
