@@ -95,6 +95,34 @@ fn escape(next: char) -> Option<char> {
     }
 }
 
+/// Read the quoted literal that starts at `index`. Prefixed and triple-quoted
+/// strings are refused. Returns the value and the index after the closing quote.
+fn string_literal(chars: &[char], start: usize) -> Option<(String, usize)> {
+    let quote = chars[start];
+    // A prefix such as f, b, r, or u changes how the literal reads.
+    if start > 0 && (chars[start - 1].is_alphanumeric() || chars[start - 1] == '_') {
+        return None;
+    }
+    if chars.get(start + 1) == Some(&quote) && chars.get(start + 2) == Some(&quote) {
+        return None;
+    }
+    let mut value = String::new();
+    let mut index = start + 1;
+    loop {
+        let character = *chars.get(index)?;
+        index += 1;
+        match character {
+            c if c == quote => return Some((value, index)),
+            '\n' => return None,
+            '\\' => {
+                value.push(escape(*chars.get(index)?)?);
+                index += 1;
+            }
+            c => value.push(c),
+        }
+    }
+}
+
 fn tokenize(script: &str) -> Option<Vec<Token>> {
     let chars: Vec<char> = script.chars().collect();
     let mut tokens = Vec::new();
@@ -112,30 +140,9 @@ fn tokenize(script: &str) -> Option<Vec<Token>> {
                 }
             }
             '\'' | '"' => {
-                // A prefix such as f, b, r, or u changes how the literal reads.
-                if index > 0 && (chars[index - 1].is_alphanumeric() || chars[index - 1] == '_') {
-                    return None;
-                }
-                if chars.get(index + 1) == Some(&current) && chars.get(index + 2) == Some(&current)
-                {
-                    return None;
-                }
-                let mut value = String::new();
-                index += 1;
-                loop {
-                    let character = *chars.get(index)?;
-                    index += 1;
-                    match character {
-                        c if c == current => break,
-                        '\n' => return None,
-                        '\\' => {
-                            value.push(escape(*chars.get(index)?)?);
-                            index += 1;
-                        }
-                        c => value.push(c),
-                    }
-                }
+                let (value, next) = string_literal(&chars, index)?;
                 tokens.push(Token::Literal(value));
+                index = next;
             }
             '\\' | '/' => return None,
             c if c.is_whitespace() => index += 1,
