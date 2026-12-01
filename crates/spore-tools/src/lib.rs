@@ -442,7 +442,55 @@ async fn record_shell_read_receipts(
     notes
 }
 
-fn push_shell_status(rendered: &mut String, command: &str, status: ShellStatus) {
+/// First line that looks like the cause of a failure, else the last non-empty
+/// line. The error preview shows it above the bounded output, so a truncated or
+/// filtered result still names what failed.
+fn failure_evidence(stdout: &str, stderr: &str) -> Option<String> {
+    const MARKERS: [&str; 5] = ["error", "failed", "panic", "fatal", "denied"];
+    fn marker(text: &str) -> Option<String> {
+        text.lines()
+            .map(str::trim)
+            .find(|line| {
+                !line.is_empty()
+                    && MARKERS
+                        .iter()
+                        .any(|marker| line.to_ascii_lowercase().contains(marker))
+            })
+            .map(str::to_owned)
+    }
+    fn last(text: &str) -> Option<String> {
+        text.lines()
+            .map(str::trim)
+            .rev()
+            .find(|line| !line.is_empty())
+            .map(str::to_owned)
+    }
+    let line = marker(stderr)
+        .or_else(|| marker(stdout))
+        .or_else(|| last(stderr))
+        .or_else(|| last(stdout))?;
+    Some(if line.chars().count() > 160 {
+        let mut line = line.chars().take(159).collect::<String>();
+        line.push('…');
+        line
+    } else {
+        line
+    })
+}
+
+/// A `|` that is not part of `||`.
+fn has_pipeline(command: &str) -> bool {
+    command.split("||").any(|part| part.contains('|'))
+}
+
+fn push_shell_status(
+    rendered: &mut String,
+    command: &str,
+    status: ShellStatus,
+    exit_code: i32,
+    stdout: &str,
+    stderr: &str,
+) {
     writeln!(rendered, "status: {}", status.label()).expect("writing to a String cannot fail");
     match status {
         ShellStatus::NoMatch => {
@@ -451,14 +499,22 @@ fn push_shell_status(rendered: &mut String, command: &str, status: ShellStatus) 
         ShellStatus::SigPipe => {
             rendered.push_str("note: a pipeline reader exited early; output may be truncated\n")
         }
-        ShellStatus::Failed
-            if command.contains(';') || command.contains("&&") || command.contains("||") =>
-        {
-            rendered.push_str(
-                "note: a compound shell's final or short-circuited command determined this status\n",
-            );
+        ShellStatus::Failed => {
+            if let Some(evidence) = failure_evidence(stdout, stderr) {
+                writeln!(rendered, "failure: exit {exit_code} · {evidence}")
+                    .expect("writing to a String cannot fail");
+            }
+            if has_pipeline(command) {
+                rendered.push_str(
+                    "note: a pipeline determines this status; with pipefail, the rightmost failing stage decides\n",
+                );
+            } else if command.contains(';') || command.contains("&&") || command.contains("||") {
+                rendered.push_str(
+                    "note: a compound shell's final or short-circuited command determined this status\n",
+                );
+            }
         }
-        ShellStatus::Ok | ShellStatus::Failed => {}
+        ShellStatus::Ok => {}
     }
 }
 
@@ -1129,7 +1185,14 @@ impl Tool for Builtin {
             .as_deref()
             .map(|command| shell_status(command, output.exit_code));
         if let (Some(command), Some(status)) = (shell_command.as_deref(), status) {
-            push_shell_status(&mut rendered, command, status);
+            push_shell_status(
+                &mut rendered,
+                command,
+                status,
+                output.exit_code,
+                &output.stdout,
+                &output.stderr,
+            );
             if matches!(status, ShellStatus::Ok) && test_command(command) {
                 rendered.push_str(
                     "note: check passed. Stop when the requested behavior is implemented; report optional tests, changelogs, or adjacent changes as follow-ups.\n",

@@ -332,6 +332,63 @@ async fn no_match_and_sigpipe_include_actionable_notes() {
 }
 
 #[tokio::test]
+async fn a_failed_pipeline_names_the_failing_output_and_the_stage_rule() {
+    let tool = builtins()
+        .into_iter()
+        .find(|tool| tool.definition().name == "bash")
+        .unwrap();
+    let environment = FakeEnvironment::with_outputs(vec![ExecutionOutput {
+        stdout: "test result: FAILED. 79 passed; 1 failed\n".into(),
+        stderr: String::new(),
+        exit_code: 101,
+        truncated: false,
+    }]);
+    let error = tool
+        .execute(
+            json!({"command":"cargo test | grep FAILED | head -6"}),
+            &environment,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("failure: exit 101 · test result: FAILED"),
+        "{error}"
+    );
+    assert!(error.contains("rightmost failing stage"), "{error}");
+    assert!(!error.contains("final or short-circuited"), "{error}");
+}
+
+#[tokio::test]
+async fn a_failed_command_shows_the_error_line_before_the_output() {
+    let tool = builtins()
+        .into_iter()
+        .find(|tool| tool.definition().name == "bash")
+        .unwrap();
+    let environment = FakeEnvironment::with_outputs(vec![ExecutionOutput {
+        stdout: String::new(),
+        stderr: "bash: cd: /nope: No such file or directory\n".into(),
+        exit_code: 1,
+        truncated: false,
+    }]);
+    let error = tool
+        .execute(
+            json!({"command":"cd /nope; ls"}),
+            &environment,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("failure: exit 1 · bash: cd: /nope: No such file or directory"),
+        "{error}"
+    );
+    assert!(error.contains("compound shell"), "{error}");
+}
+
+#[tokio::test]
 async fn long_bash_output_keeps_the_tail_and_marks_the_omission() {
     let tool = builtins()
         .into_iter()

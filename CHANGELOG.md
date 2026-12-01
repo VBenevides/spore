@@ -16,6 +16,7 @@ All notable changes to Spore are documented here.
 - Allowed unsandboxed sessions to start when the state directory is inside the workspace, including when the workspace is `$HOME`.
 - Restored approval prompts when users switch from `off` to `lax` or `strict` without restarting.
 - Added system certificate trust to provider connections alongside bundled roots. Certificate validation remains enabled.
+- Failed shell commands now show the failing output line and the exit code as a `failure:` line above the bounded output. A piped command states that pipefail reports the rightmost failing stage, so a filtered or truncated result still names the cause.
 - Fixed `lax` allowing protected and outside-workspace reads through `cat`, `head`, `tail`, `grep`, `rg`, `ls`, `wc`, `stat`, `strings`, `readlink`, and the `read`, `search`, and `ast_search` tools. Path rules now run for every read, so `cat .env`, `read .env`, and `cat ~/.ssh/id_rsa` ask.
 - Input redirection such as `wc -l < file` is treated as a read instead of a write, so safe redirects run without an approval prompt.
 
