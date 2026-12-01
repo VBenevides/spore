@@ -954,19 +954,13 @@ impl Agent {
             if cancel.is_cancelled() {
                 return Err(AgentError::Stopped("cancelled".into()));
             }
-            let mut attempt = request.clone();
-            if !segments.is_empty() {
-                attempt
-                    .messages
-                    .push(Message::assistant_text(accumulated.text.clone()));
-                attempt.messages.push(Message::user(CONTINUATION_PROMPT));
-                if attempt.check_budget(&info).is_err() {
-                    // The partial answer is kept and marked truncated rather than
-                    // failing a turn that already produced useful text.
-                    exhausted = true;
-                    break;
-                }
-            }
+            let Some(attempt) = continuation_attempt(&request, &accumulated, &segments, &info)
+            else {
+                // The partial answer is kept and marked truncated rather than
+                // failing a turn that already produced useful text.
+                exhausted = true;
+                break;
+            };
             let purpose = if segments.is_empty() {
                 purpose
             } else {
@@ -987,55 +981,31 @@ impl Agent {
                     "provider response limits exceeded".into(),
                 ));
             }
-            accumulated.usage.input_tokens = accumulated
-                .usage
-                .input_tokens
-                .saturating_add(reply.usage.input_tokens);
-            accumulated.usage.output_tokens = accumulated
-                .usage
-                .output_tokens
-                .saturating_add(reply.usage.output_tokens);
-            accumulated.usage.cache_read_tokens = accumulated
-                .usage
-                .cache_read_tokens
-                .saturating_add(reply.usage.cache_read_tokens);
-            accumulated.usage.cache_write_tokens = accumulated
-                .usage
-                .cache_write_tokens
-                .saturating_add(reply.usage.cache_write_tokens);
+            add_usage(&mut accumulated.usage, &reply.usage);
             accumulated.stop_reason = reply.stop_reason.clone();
             store.append(json!({"type":"usage","usage":reply.usage}))?;
             emit(events, AgentEvent::Usage(reply.usage.clone())).await?;
             if let Some(context) = &self.context {
                 context.observe(&reply.usage);
             }
-            if !reply.tool_calls.is_empty() {
+            let has_tools = !reply.tool_calls.is_empty();
+            if has_tools || !reply.truncated {
                 // A turn with tool calls is never continued automatically.
                 accumulated.text.push_str(&reply.text);
-                accumulated.tool_calls = reply.tool_calls;
-                accumulated.truncated = reply.truncated;
                 if segments.is_empty() {
                     accumulated.provider_data = reply.provider_data;
                     accumulated.reasoning = reply.reasoning;
                 }
-                early = reply_early;
-                break;
-            }
-            if !reply.truncated {
-                accumulated.text.push_str(&reply.text);
-                if segments.is_empty() {
-                    accumulated.provider_data = reply.provider_data;
-                    accumulated.reasoning = reply.reasoning;
+                if has_tools {
+                    accumulated.tool_calls = reply.tool_calls;
+                    accumulated.truncated = reply.truncated;
+                    early = reply_early;
                 }
                 break;
             }
             let segment = reply.text;
-            if segment.is_empty() || segments.iter().any(|previous| previous == &segment) {
-                // Empty or repeated output makes no progress; stop without a loop.
-                exhausted = true;
-                break;
-            }
-            if accumulated.text.len().saturating_add(segment.len()) > MAX_REPLY_BYTES {
+            if segment_stalls(&segment, &segments, accumulated.text.len()) {
+                // Empty, repeated, or oversized output ends the loop.
                 exhausted = true;
                 break;
             }
@@ -1414,6 +1384,34 @@ impl Agent {
         }
         Ok(tool)
     }
+    /// Run one prepared call, reusing an early start when one exists.
+    async fn run_single_call(
+        &self,
+        prepared: &PreparedCall,
+        early: &mut EarlyStarts,
+        cancel: &CancellationToken,
+    ) -> (Result<String, ExecutionError>, u64) {
+        if let Some(run) = early.take(&prepared.call) {
+            return match run.handle.await {
+                Ok(result) => result,
+                Err(_) => (
+                    Err(ExecutionError::Failed("early tool task failed".into())),
+                    0,
+                ),
+            };
+        }
+        let tool_started = Instant::now();
+        let outcome = prepared
+            .tool
+            .execute(
+                prepared.call.arguments.clone(),
+                self.environment.as_ref(),
+                cancel.clone(),
+            )
+            .await;
+        let duration_ms = u64::try_from(tool_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        (outcome, duration_ms)
+    }
     /// Preflight and execute one contiguous group in call order. A group with
     /// more than one call is entirely parallel-safe read-only calls, so its
     /// calls run concurrently. Intents, start announcements, outcomes, history,
@@ -1448,69 +1446,15 @@ impl Agent {
                     tool,
                 }),
                 Err(error) => {
-                    // The assistant message containing these calls is already
-                    // durable, so record an outcome for every call that was not
-                    // started. Otherwise a denied or cancelled approval leaves
-                    // the journal looking like the call may have run.
-                    let text = format!("tool call not executed: {error}");
-                    let mut recorded = HashSet::new();
-                    for call in calls {
-                        if call.id.is_empty() || !recorded.insert(call.id.clone()) {
-                            continue;
-                        }
-                        let message = Message::tool(&call.id, &text, true);
-                        turn.store.append(json!({
-                            "type":"tool_outcome",
-                            "id":call.id,
-                            "message":message,
-                        }))?;
-                        turn.history.push(message);
-                    }
+                    record_unstarted_calls(calls, &error, turn)?;
                     return Err(error);
                 }
             }
         }
-        for prepared in &prepared {
-            turn.store.append(json!({
-                "type":"tool_intent",
-                "id":prepared.call.id,
-                "name":prepared.call.name,
-            }))?;
-            emit(
-                events,
-                AgentEvent::ToolStarted {
-                    id: prepared.call.id.clone(),
-                    name: prepared.call.name.clone(),
-                    arguments: prepared.call.arguments.clone(),
-                },
-            )
-            .await?;
-        }
+        announce_prepared(&prepared, turn, events).await?;
         if prepared.len() == 1 {
             let prepared = prepared.pop().expect("one prepared call");
-            let (outcome, duration_ms) = match early.take(&prepared.call) {
-                Some(run) => match run.handle.await {
-                    Ok((outcome, duration_ms)) => (outcome, duration_ms),
-                    Err(_) => (
-                        Err(ExecutionError::Failed("early tool task failed".into())),
-                        0,
-                    ),
-                },
-                None => {
-                    let tool_started = Instant::now();
-                    let outcome = prepared
-                        .tool
-                        .execute(
-                            prepared.call.arguments.clone(),
-                            self.environment.as_ref(),
-                            cancel.clone(),
-                        )
-                        .await;
-                    let duration_ms =
-                        u64::try_from(tool_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                    (outcome, duration_ms)
-                }
-            };
+            let (outcome, duration_ms) = self.run_single_call(&prepared, early, cancel).await;
             self.finish_tool_call(&prepared.call, outcome, duration_ms, turn, events)
                 .await?;
         } else {
@@ -1988,6 +1932,94 @@ impl Agent {
             }
         }
     }
+}
+
+/// The assistant message that holds these calls is already durable, so record
+/// an outcome for every call that was not started. Otherwise a denied or
+/// cancelled approval leaves the journal looking like the call may have run.
+fn record_unstarted_calls(
+    calls: &[ToolCall],
+    error: &AgentError,
+    turn: &mut Turn<'_>,
+) -> Result<(), AgentError> {
+    let text = format!("tool call not executed: {error}");
+    let mut recorded = HashSet::new();
+    for call in calls {
+        if call.id.is_empty() || !recorded.insert(call.id.clone()) {
+            continue;
+        }
+        let message = Message::tool(&call.id, &text, true);
+        turn.store.append(json!({
+            "type":"tool_outcome",
+            "id":call.id,
+            "message":message,
+        }))?;
+        turn.history.push(message);
+    }
+    Ok(())
+}
+
+/// Write the intent record and the start event of each prepared call, in call order.
+async fn announce_prepared(
+    prepared: &[PreparedCall],
+    turn: &mut Turn<'_>,
+    events: &mpsc::Sender<AgentEvent>,
+) -> Result<(), AgentError> {
+    for prepared in prepared {
+        turn.store.append(json!({
+            "type":"tool_intent",
+            "id":prepared.call.id,
+            "name":prepared.call.name,
+        }))?;
+        emit(
+            events,
+            AgentEvent::ToolStarted {
+                id: prepared.call.id.clone(),
+                name: prepared.call.name.clone(),
+                arguments: prepared.call.arguments.clone(),
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Build the next request of a continuation loop. `None` means the continuation
+/// prompt no longer fits the model budget.
+fn continuation_attempt(
+    request: &Request,
+    accumulated: &spore_models::Reply,
+    segments: &[String],
+    info: &spore_models::ModelInfo,
+) -> Option<Request> {
+    let mut attempt = request.clone();
+    if segments.is_empty() {
+        return Some(attempt);
+    }
+    attempt
+        .messages
+        .push(Message::assistant_text(accumulated.text.clone()));
+    attempt.messages.push(Message::user(CONTINUATION_PROMPT));
+    attempt.check_budget(info).ok()?;
+    Some(attempt)
+}
+
+/// Whether a continuation segment makes no progress or would exceed the reply limit.
+fn segment_stalls(segment: &str, segments: &[String], accumulated_len: usize) -> bool {
+    segment.is_empty()
+        || segments.iter().any(|previous| previous == segment)
+        || accumulated_len.saturating_add(segment.len()) > MAX_REPLY_BYTES
+}
+
+fn add_usage(total: &mut spore_models::Usage, usage: &spore_models::Usage) {
+    total.input_tokens = total.input_tokens.saturating_add(usage.input_tokens);
+    total.output_tokens = total.output_tokens.saturating_add(usage.output_tokens);
+    total.cache_read_tokens = total
+        .cache_read_tokens
+        .saturating_add(usage.cache_read_tokens);
+    total.cache_write_tokens = total
+        .cache_write_tokens
+        .saturating_add(usage.cache_write_tokens);
 }
 
 #[cfg(test)]
