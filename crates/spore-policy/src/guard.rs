@@ -2065,6 +2065,31 @@ mod tests {
     }
 
     #[test]
+    fn scratch_folders_allow_deletes_but_redirects_ask() {
+        let fixture = approval_fixture();
+        let work = fixture._directory.path();
+        std::fs::create_dir_all(work.join(".agent-work")).unwrap();
+        std::fs::create_dir_all(work.join("tmp")).unwrap();
+        for mode in [ApprovalPolicyMode::Lax, ApprovalPolicyMode::Strict] {
+            fixture.guard.set_approval_policy(mode);
+            for command in ["rm -rf .agent-work/old", "rm -rf tmp/build"] {
+                assert_allow(&fixture.guard.check_command(command));
+            }
+            for command in [
+                "rm -rf /",
+                "rm -rf ../outside",
+                // Redirects keep asking, even into scratch folders.
+                "echo x > .agent-work/note.md",
+                "echo x > .env",
+                "echo x > ../outside.txt",
+                "echo x > /etc/passwd",
+            ] {
+                assert_ask(&fixture.guard.check_command(command));
+            }
+        }
+    }
+
+    #[test]
     fn guard_is_send_and_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<Guard>();
