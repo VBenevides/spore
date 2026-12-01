@@ -70,12 +70,12 @@ pub enum AppError {
 }
 
 impl AppError {
-    /// A typed quota rejection ended the turn, so another route or account may
+    /// A quota-shaped rejection ended the turn, so another route or account may
     /// serve a continuation. Local failures never count as quota.
     pub fn is_quota(&self) -> bool {
         match self {
-            Self::Model(error) => quota_model(error),
-            Self::Agent(error) => quota_error(error),
+            Self::Model(error) => quota_ended_model(error),
+            Self::Agent(error) => quota_ended(error),
             _ => false,
         }
     }
@@ -570,8 +570,21 @@ fn quota_model(error: &ModelError) -> bool {
     }
 }
 
-fn quota_error(error: &AgentError) -> bool {
-    matches!(error, AgentError::Model(error) if quota_model(error))
+/// Quota-shaped failures that end the turn. A provider can report exhaustion as
+/// an in-band rate-limit rejection after the stream opened, so that status also
+/// counts. Those rejections may follow partial output, so they move the next
+/// turn instead of replaying the request on another route.
+fn quota_ended(error: &AgentError) -> bool {
+    matches!(error, AgentError::Model(error) if quota_ended_model(error))
+}
+
+fn quota_ended_model(error: &ModelError) -> bool {
+    match error {
+        ModelError::Quota => true,
+        ModelError::ProviderRejected { status, .. } => matches!(status, 402 | 429),
+        ModelError::RetryExhausted { source, .. } => quota_ended_model(source),
+        _ => false,
+    }
 }
 
 /// The selected route could not serve the request at admission, so no model
@@ -2056,7 +2069,7 @@ impl Application {
             }
             break outcome;
         };
-        if result.as_ref().is_err_and(quota_error) {
+        if result.as_ref().is_err_and(quota_ended) {
             let ended = format!(
                 "{}/{}",
                 interaction::route_name(
@@ -3184,7 +3197,7 @@ mod quota_error_tests {
     use super::*;
 
     #[test]
-    fn typed_quota_rejections_are_the_only_continuation_signal() {
+    fn typed_quota_and_rate_limit_rejections_continue_but_local_failures_do_not() {
         assert!(AppError::Model(ModelError::Quota).is_quota());
         assert!(
             AppError::Model(ModelError::RetryExhausted {
@@ -3194,6 +3207,14 @@ mod quota_error_tests {
             .is_quota()
         );
         assert!(AppError::Agent(AgentError::Model(ModelError::Quota)).is_quota());
+        assert!(
+            AppError::Agent(AgentError::Model(ModelError::ProviderRejected {
+                status: 429,
+                message: "provider rejected the request".into(),
+                retry_after: None,
+            }))
+            .is_quota()
+        );
         assert!(!AppError::Model(ModelError::Provider("pay the bill".into())).is_quota());
         assert!(!AppError::Config("no model".into()).is_quota());
         assert!(
@@ -3203,5 +3224,35 @@ mod quota_error_tests {
             })
             .is_quota()
         );
+    }
+
+    #[test]
+    fn in_band_rate_limit_ends_the_turn_but_other_rejections_do_not() {
+        let rejected = |status| {
+            AgentError::Model(ModelError::ProviderRejected {
+                status,
+                message: "provider rejected the request".into(),
+                retry_after: None,
+            })
+        };
+        assert!(quota_ended(&rejected(429)));
+        assert!(quota_ended(&rejected(402)));
+        assert!(quota_ended(&AgentError::Model(ModelError::Quota)));
+        assert!(quota_ended(&AgentError::Model(
+            ModelError::RetryExhausted {
+                attempts: 3,
+                source: Box::new(ModelError::ProviderRejected {
+                    status: 429,
+                    message: "provider rejected the request".into(),
+                    retry_after: None,
+                }),
+            }
+        )));
+        assert!(!quota_ended(&rejected(401)));
+        assert!(!quota_ended(&rejected(500)));
+        assert!(!quota_ended(&AgentError::Model(ModelError::Provider(
+            "ordinary failure".into()
+        ))));
+        assert!(!quota_ended(&AgentError::Stopped("cancelled".into())));
     }
 }
