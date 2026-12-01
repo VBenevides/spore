@@ -262,6 +262,63 @@ fn join_shell_path(prefix: &str, path: &str) -> String {
 
 /// Detect a command that only reads file contents through `cat` or `sed -n`.
 /// Such commands are better served by the `read` tool, which creates a receipt.
+/// Track the directory that a `cd` segment selects.
+fn change_prefix(prefix: &mut String, target: &str) {
+    if target.is_empty() || target == "." {
+        prefix.clear();
+    } else if target.starts_with('/') || prefix.is_empty() {
+        *prefix = target.to_owned();
+    } else {
+        *prefix = format!("{prefix}/{target}");
+    }
+}
+
+fn cat_read(tokens: &[&str], prefix: &str) -> Option<ShellRead> {
+    let paths = tokens[1..]
+        .iter()
+        .filter(|token| !token.starts_with('-'))
+        .map(|token| unquote(token))
+        .collect::<Vec<_>>();
+    if paths.len() != 1 || paths[0].is_empty() || paths[0] == "-" {
+        return None;
+    }
+    Some(ShellRead {
+        path: join_shell_path(prefix, paths[0]),
+        offset: 1,
+        limit: 2000,
+    })
+}
+
+/// A `sed -n 'A,Bp' FILE` segment as a bounded read.
+fn sed_read(tokens: &[&str], prefix: &str) -> Option<ShellRead> {
+    if tokens.iter().any(|token| sed_writes_in_place(token))
+        || !tokens.iter().any(|token| token.starts_with("-n"))
+    {
+        return None;
+    }
+    let mut range = None;
+    let mut paths = Vec::new();
+    for token in &tokens[1..] {
+        let token = unquote(token);
+        if token.starts_with('-') {
+            continue;
+        }
+        match sed_range(token).filter(|_| range.is_none()) {
+            Some(parsed) => range = Some(parsed),
+            None => paths.push(token),
+        }
+    }
+    let (start, end) = range?;
+    if paths.len() != 1 || paths[0].is_empty() {
+        return None;
+    }
+    Some(ShellRead {
+        path: join_shell_path(prefix, paths[0]),
+        offset: start,
+        limit: end.saturating_sub(start).saturating_add(1).min(2000),
+    })
+}
+
 fn simple_shell_reads(command: &str) -> Option<Vec<ShellRead>> {
     if command.is_empty() || command.contains(['|', '>', '<', '`', '\n']) || command.contains("$(")
     {
@@ -277,65 +334,13 @@ fn simple_shell_reads(command: &str) -> Option<Vec<ShellRead>> {
         let tokens = segment.split_whitespace().collect::<Vec<_>>();
         let program = unquote(tokens.first()?);
         match program {
-            "cd" => {
-                let target = tokens.get(1).map(|token| unquote(token)).unwrap_or("");
-                if target.is_empty() || target == "." {
-                    prefix.clear();
-                } else if target.starts_with('/') || prefix.is_empty() {
-                    prefix = target.to_owned();
-                } else {
-                    prefix = format!("{prefix}/{target}");
-                }
-            }
+            "cd" => change_prefix(
+                &mut prefix,
+                tokens.get(1).map_or("", |token| unquote(token)),
+            ),
             "echo" => {}
-            "cat" => {
-                let paths = tokens[1..]
-                    .iter()
-                    .filter(|token| !token.starts_with('-'))
-                    .map(|token| unquote(token))
-                    .collect::<Vec<_>>();
-                if paths.len() != 1 || paths[0].is_empty() || paths[0] == "-" {
-                    return None;
-                }
-                reads.push(ShellRead {
-                    path: join_shell_path(&prefix, paths[0]),
-                    offset: 1,
-                    limit: 2000,
-                });
-            }
-            "sed" => {
-                if tokens.iter().any(|token| sed_writes_in_place(token))
-                    || !tokens
-                        .iter()
-                        .any(|token| *token == "-n" || token.starts_with("-n"))
-                {
-                    return None;
-                }
-                let mut range = None;
-                let mut paths = Vec::new();
-                for token in &tokens[1..] {
-                    let token = unquote(token);
-                    if token.starts_with('-') {
-                        continue;
-                    }
-                    if range.is_none()
-                        && let Some(parsed) = sed_range(token)
-                    {
-                        range = Some(parsed);
-                    } else {
-                        paths.push(token);
-                    }
-                }
-                let (start, end) = range?;
-                if paths.len() != 1 || paths[0].is_empty() {
-                    return None;
-                }
-                reads.push(ShellRead {
-                    path: join_shell_path(&prefix, paths[0]),
-                    offset: start,
-                    limit: end.saturating_sub(start).saturating_add(1).min(2000),
-                });
-            }
+            "cat" => reads.push(cat_read(&tokens, &prefix)?),
+            "sed" => reads.push(sed_read(&tokens, &prefix)?),
             _ => return None,
         }
     }
@@ -756,6 +761,40 @@ fn edit_failure(path: &str, receipts: &[Receipt], error: ExecutionError) -> Exec
     }
 }
 
+fn single_edit_pair(has_old_text: bool, has_new_text: bool) -> Result<(), ExecutionError> {
+    let message = match (has_old_text, has_new_text) {
+        (true, true) => return Ok(()),
+        (true, false) => "edit is missing new_text; provide both old_text and new_text",
+        (false, true) => "edit is missing old_text; provide both old_text and new_text",
+        (false, false) => "edit requires either old_text and new_text, or a non-empty edits array",
+    };
+    Err(ExecutionError::Denied(message.into()))
+}
+
+fn validate_edit_entry(index: usize, edit: &Value) -> Result<(), ExecutionError> {
+    let edit = edit.as_object().ok_or_else(|| {
+        ExecutionError::Denied(format!(
+            "edits[{index}] must be an object with old_text and new_text"
+        ))
+    })?;
+    if let Some(key) = edit
+        .keys()
+        .find(|key| !["old_text", "new_text"].contains(&key.as_str()))
+    {
+        return Err(ExecutionError::Denied(format!(
+            "edits[{index}] has unexpected field {key:?}; only old_text and new_text are allowed"
+        )));
+    }
+    for field in ["old_text", "new_text"] {
+        if !edit.get(field).is_some_and(Value::is_string) {
+            return Err(ExecutionError::Denied(format!(
+                "edits[{index}] is missing string field {field}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn validate_edit_arguments(map: &serde_json::Map<String, Value>) -> Result<bool, ExecutionError> {
     if let Some(key) = map
         .keys()
@@ -768,18 +807,7 @@ fn validate_edit_arguments(map: &serde_json::Map<String, Value>) -> Result<bool,
     let has_old_text = map.contains_key("old_text");
     let has_new_text = map.contains_key("new_text");
     if !map.contains_key("edits") {
-        return match (has_old_text, has_new_text) {
-            (true, true) => Ok(false),
-            (true, false) => Err(ExecutionError::Denied(
-                "edit is missing new_text; provide both old_text and new_text".into(),
-            )),
-            (false, true) => Err(ExecutionError::Denied(
-                "edit is missing old_text; provide both old_text and new_text".into(),
-            )),
-            (false, false) => Err(ExecutionError::Denied(
-                "edit requires either old_text and new_text, or a non-empty edits array".into(),
-            )),
-        };
+        return single_edit_pair(has_old_text, has_new_text).map(|()| false);
     }
     if has_old_text || has_new_text {
         return Err(ExecutionError::Denied(
@@ -799,28 +827,41 @@ fn validate_edit_arguments(map: &serde_json::Map<String, Value>) -> Result<bool,
         )));
     }
     for (index, edit) in edits.iter().enumerate() {
-        let edit = edit.as_object().ok_or_else(|| {
-            ExecutionError::Denied(format!(
-                "edits[{index}] must be an object with old_text and new_text"
-            ))
-        })?;
-        if let Some(key) = edit
-            .keys()
-            .find(|key| !["old_text", "new_text"].contains(&key.as_str()))
-        {
-            return Err(ExecutionError::Denied(format!(
-                "edits[{index}] has unexpected field {key:?}; only old_text and new_text are allowed"
-            )));
-        }
-        for field in ["old_text", "new_text"] {
-            if !edit.get(field).is_some_and(Value::is_string) {
-                return Err(ExecutionError::Denied(format!(
-                    "edits[{index}] is missing string field {field}"
-                )));
-            }
-        }
+        validate_edit_entry(index, edit)?;
     }
     Ok(true)
+}
+
+/// Fill the optional arguments of each built-in tool.
+fn apply_defaults(name: &str, map: &mut serde_json::Map<String, Value>) {
+    match name {
+        "read" => {
+            map.entry("offset").or_insert(json!(1));
+            map.entry("limit").or_insert(json!(200));
+        }
+        "ast_search" => {
+            map.entry("limit").or_insert(json!(100));
+        }
+        "search" => {
+            map.entry("kind").or_insert(json!("text"));
+            map.entry("limit").or_insert(json!(100));
+            map.entry("exclude").or_insert(json!([]));
+            map.entry("regex").or_insert(json!(false));
+            map.entry("case_insensitive").or_insert(json!(false));
+        }
+        _ => {}
+    }
+}
+
+/// Remove the `reduce_output` flag. It defaults to on and must be boolean.
+fn take_reduce_output(map: &mut serde_json::Map<String, Value>) -> Result<bool, ExecutionError> {
+    match map.remove("reduce_output") {
+        Some(Value::Bool(value)) => Ok(value),
+        None => Ok(true),
+        _ => Err(ExecutionError::Denied(
+            "reduce_output must be boolean".into(),
+        )),
+    }
 }
 
 struct Builtin(&'static str, Receipts);
@@ -976,31 +1017,10 @@ impl Tool for Builtin {
                 .map_err(|_| ExecutionError::Denied("read receipt lock failed".into()))?
                 .begin_mutation(&receipt_path);
         }
-        if self.0 == "read" {
-            map.entry("offset").or_insert(json!(1));
-            map.entry("limit").or_insert(json!(200));
-        }
-        if self.0 == "ast_search" {
-            map.entry("limit").or_insert(json!(100));
-        }
-        if self.0 == "search" {
-            map.entry("kind").or_insert(json!("text"));
-            map.entry("limit").or_insert(json!(100));
-            map.entry("exclude").or_insert(json!([]));
-            map.entry("regex").or_insert(json!(false));
-            map.entry("case_insensitive").or_insert(json!(false));
-        }
+        apply_defaults(self.0, &mut map);
         let reduce_output = if self.0 == "bash" {
             map.entry("timeout_ms").or_insert(json!(120_000));
-            match map.remove("reduce_output") {
-                Some(Value::Bool(value)) => value,
-                None => true,
-                _ => {
-                    return Err(ExecutionError::Denied(
-                        "reduce_output must be boolean".into(),
-                    ));
-                }
-            }
+            take_reduce_output(&mut map)?
         } else {
             false
         };
