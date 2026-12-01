@@ -1,0 +1,55 @@
+use serde_json::json;
+use spore_protocol::{Event, EventKind, Page};
+use spore_tui::{ClientState, sections::Kind};
+
+fn failed_turn(with_page: bool) -> ClientState {
+    let mut state = ClientState::default();
+    state.accept_snapshot(json!({"session":"one","messages":[],"page_count":0}));
+    state.submitted("prompt");
+    let mut kinds = vec![EventKind::TurnStarted];
+    if with_page {
+        kinds.push(EventKind::PageState {
+            page: Page {
+                index: 0,
+                prompt_id: 2,
+                archived: Some(false),
+                favorite: false,
+                detached: false,
+            },
+            total: 1,
+        });
+    }
+    kinds.push(EventKind::TurnFinished {
+        text: "openai/gpt-4.1: the quota ended".into(),
+        status: "failed".into(),
+        prompt_id: Some(2),
+        elapsed_ms: Some(4_000),
+    });
+    for (sequence, kind) in kinds.into_iter().enumerate() {
+        state
+            .apply(Event {
+                sequence: sequence as u64 + 1,
+                turn_id: Some("turn".into()),
+                kind,
+            })
+            .unwrap();
+    }
+    state
+}
+
+#[test]
+fn a_failed_turn_shows_its_error_and_a_stopped_timer() {
+    for with_page in [true, false] {
+        let state = failed_turn(with_page);
+        let sections = state.sections();
+        assert!(
+            sections.iter().any(|s| s.text.contains("the quota ended")),
+            "error missing (page={with_page})"
+        );
+        assert_eq!(
+            sections.iter().filter(|s| s.kind == Kind::Timer).count(),
+            1,
+            "timer missing (page={with_page})"
+        );
+    }
+}

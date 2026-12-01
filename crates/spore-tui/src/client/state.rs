@@ -1247,7 +1247,7 @@ impl ClientState {
                     self.entries.push(answer);
                 }
                 if let (Some(prompt_id), Some(elapsed_ms)) = (prompt_id, elapsed_ms)
-                    && self.snapshot["page"]["prompt_id"] == prompt_id
+                    && (status == "failed" || self.snapshot["page"]["prompt_id"] == prompt_id)
                 {
                     self.entries.push(Entry {
                         role: "timer".into(),
