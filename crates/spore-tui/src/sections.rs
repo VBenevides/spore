@@ -695,17 +695,8 @@ fn fence_line(info: &str, code: &mut bool, theme: crate::theme::Theme) -> Line<'
     )
 }
 
-fn code_line(body: &str, trimmed: &str, theme: crate::theme::Theme) -> Line<'static> {
-    let token = if trimmed.starts_with('+') && !trimmed.starts_with("+++") {
-        Token::Mint
-    } else if trimmed.starts_with('-') && !trimmed.starts_with("---") {
-        Token::Error
-    } else if trimmed.starts_with("@@") {
-        Token::Cyan
-    } else {
-        Token::Mint
-    };
-    Line::styled(body.to_string(), theme.style(token))
+fn code_line(body: &str, theme: crate::theme::Theme) -> Line<'static> {
+    Line::styled(body.to_string(), theme.style(Token::Text))
 }
 
 fn assistant_line(
@@ -720,7 +711,7 @@ fn assistant_line(
         return fence_line(info, code, theme);
     }
     if *code {
-        return code_line(body, trimmed, theme);
+        return code_line(body, theme);
     }
     if let Some(heading) = trimmed.strip_prefix('#') {
         let heading = heading.trim_start_matches('#').trim_start();
@@ -1481,7 +1472,6 @@ pub fn render_with_images(
     let mut body_lines = all_lines.iter().cloned();
     let mut header_rows = 0usize;
     let mut header_hidden = 0usize;
-    let mut write_preview = false;
     let mut edit_preview = false;
     if let Some((label, token)) = header {
         let first = body_lines.next().unwrap_or_default();
@@ -1490,8 +1480,6 @@ pub fn render_with_images(
             Kind::Skill => first.strip_prefix("SKILL ").unwrap_or(&first).to_owned(),
             _ => first,
         };
-        write_preview =
-            matches!(section.kind, Kind::Tool | Kind::Error) && caption.starts_with("write ");
         edit_preview =
             matches!(section.kind, Kind::Tool | Kind::Error) && caption.starts_with("edit ");
         let header_line = if matches!(section.kind, Kind::Tool | Kind::Error)
@@ -1552,11 +1540,7 @@ pub fn render_with_images(
             out.push(gutter_line(part, gutter, background, theme, width));
         }
     }
-    let diff_body = match section.kind {
-        Kind::Tool => !write_preview,
-        Kind::Error => edit_preview,
-        _ => false,
-    };
+    let diff_body = edit_preview;
     let diff_lines = if diff_body {
         diff_highlights(&all_lines, body_offset)
     } else {
@@ -1636,11 +1620,6 @@ pub fn render_with_images(
             // Write previews are plain file content: a leading `+` or `-` is
             // text, not a diff marker. Edits get diff colors in both their
             // running and failed forms; other tool/error bodies stay plain.
-            let diff_body = match section.kind {
-                Kind::Tool => !write_preview,
-                Kind::Error => edit_preview,
-                _ => false,
-            };
             let body_token = if diff_body && body.starts_with('+') && !body.starts_with("+++") {
                 Token::Mint
             } else if diff_body && body.starts_with('-') && !body.starts_with("---") {

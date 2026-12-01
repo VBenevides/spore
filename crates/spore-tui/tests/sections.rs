@@ -541,6 +541,40 @@ fn write_previews_are_plain_and_edits_keep_diff_colors() {
 }
 
 #[test]
+fn non_edit_output_does_not_use_diff_colors() {
+    let theme = Theme::current(true);
+    for (kind, text) in [
+        (
+            Kind::Assistant,
+            "```text\nchore: update toolbox\n- libs: replace wheel\n+ ordinary output\n@@ not a hunk\n```",
+        ),
+        (
+            Kind::Tool,
+            "read output.txt · completed\nchore: update toolbox\n- libs: replace wheel\n+ ordinary output\n@@ not a hunk",
+        ),
+    ] {
+        let section = Section {
+            kind,
+            text: text.into(),
+            images: Vec::new(),
+        };
+        let rendered = lines(&section, 80, true, true);
+        for needle in [
+            "chore: update toolbox",
+            "- libs: replace wheel",
+            "+ ordinary output",
+            "@@ not a hunk",
+        ] {
+            assert_eq!(
+                styled_line(&rendered, needle).style.fg,
+                Some(theme.color(Token::Text)),
+                "non-edit output stays plain: {needle:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn edit_diff_colors_only_the_changed_text() {
     let theme = Theme::current(true);
     let edit = Section {

@@ -43,7 +43,7 @@ fn headings_lists_quotes_and_links_get_distinct_styles() {
 }
 
 #[test]
-fn fences_label_their_language_and_diff_lines_keep_their_signs() {
+fn fences_label_their_language_and_keep_signs_without_edit_colors() {
     let theme = Theme::current(true);
     let rendered = markdown("```diff\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new\n```");
     let text = rendered.iter().map(ToString::to_string).collect::<Vec<_>>();
@@ -56,8 +56,8 @@ fn fences_label_their_language_and_diff_lines_keep_their_signs() {
         .iter()
         .find(|line| line.to_string().trim_start_matches(['█', ' ']).trim() == "+new")
         .unwrap();
-    assert_eq!(removed.style.fg, Some(theme.color(Token::Error)));
-    assert_eq!(added.style.fg, Some(theme.color(Token::Mint)));
+    assert_eq!(removed.style.fg, Some(theme.color(Token::Text)));
+    assert_eq!(added.style.fg, Some(theme.color(Token::Text)));
     assert!(text.iter().any(|line| line.contains("@@ -1 +1 @@")));
     assert!(!text.iter().any(|line| line.contains("``` diff dif")));
 }
