@@ -823,6 +823,63 @@ fn session_scoped(event: &AgentEvent) -> bool {
             | AgentEvent::SteeringRejected { .. }
     )
 }
+fn protocol_activity(activity: spore_models::RequestActivity) -> spore_protocol::RequestActivity {
+    use spore_models::RequestActivity as Source;
+    use spore_protocol::RequestActivity as Target;
+    match activity {
+        Source::WaitingForModel => Target::WaitingForModel,
+        Source::Thinking => Target::Thinking,
+        Source::Retrying => Target::Retrying,
+        Source::SwitchingAccount => Target::SwitchingAccount,
+        Source::SwitchingModel => Target::SwitchingModel,
+    }
+}
+
+/// First `limit` characters of a string argument.
+fn clipped(value: &Value, limit: usize) -> Option<String> {
+    value
+        .as_str()
+        .map(|text| text.chars().take(limit).collect())
+}
+
+/// Only bounded display-only preview fields and allowlisted numeric/identity
+/// fields cross this event surface, never arbitrary arguments. Write/edit text
+/// is truncated for rendering and is not the full tool input.
+fn display_arguments(arguments: &Value) -> Value {
+    let mut forwarded = json!({
+        "command": clipped(&arguments["command"], 2048),
+        "path": clipped(&arguments["path"], 2048),
+        "action": clipped(&arguments["action"], 32),
+        "id": clipped(&arguments["id"], 64),
+        "session": clipped(&arguments["session"], 128),
+        "timeout_ms": arguments["timeout_ms"].as_u64(),
+        "wait_ms": arguments["wait_ms"].as_u64(),
+        "content": clipped(&arguments["content"], 32768),
+        "old_text": clipped(&arguments["old_text"], 32768),
+        "new_text": clipped(&arguments["new_text"], 32768)
+    });
+    let mut edits = Vec::new();
+    let mut remaining = 32768usize;
+    if let Some(items) = arguments["edits"].as_array() {
+        let valid = items
+            .iter()
+            .filter_map(|item| Some((item["old_text"].as_str()?, item["new_text"].as_str()?)));
+        for (old_text, new_text) in valid.take(64) {
+            if remaining == 0 {
+                break;
+            }
+            let old_text: String = old_text.chars().take(remaining.min(8192)).collect();
+            remaining -= old_text.chars().count();
+            let new_text: String = new_text.chars().take(remaining.min(8192)).collect();
+            remaining -= new_text.chars().count();
+            edits.push(json!({"old_text": old_text, "new_text": new_text}));
+        }
+    }
+    if !edits.is_empty() {
+        forwarded["edits"] = Value::Array(edits);
+    }
+    forwarded
+}
 async fn forward(
     tx: &mpsc::Sender<Frame>,
     event: AgentEvent,
@@ -851,23 +908,7 @@ async fn forward(
             thinking,
         },
         AgentEvent::RequestActivity { activity } => EventKind::RequestActivity {
-            activity: match activity {
-                spore_models::RequestActivity::WaitingForModel => {
-                    spore_protocol::RequestActivity::WaitingForModel
-                }
-                spore_models::RequestActivity::Thinking => {
-                    spore_protocol::RequestActivity::Thinking
-                }
-                spore_models::RequestActivity::Retrying => {
-                    spore_protocol::RequestActivity::Retrying
-                }
-                spore_models::RequestActivity::SwitchingAccount => {
-                    spore_protocol::RequestActivity::SwitchingAccount
-                }
-                spore_models::RequestActivity::SwitchingModel => {
-                    spore_protocol::RequestActivity::SwitchingModel
-                }
-            },
+            activity: protocol_activity(activity),
         },
         AgentEvent::ContextCompaction { active } => EventKind::ContextCompaction { active },
         AgentEvent::Elapsed { elapsed_ms } => EventKind::TurnElapsed { elapsed_ms },
@@ -968,42 +1009,7 @@ async fn forward(
             name,
             arguments,
         } => {
-            // Only bounded display-only preview fields and allowlisted
-            // numeric/identity fields cross this event surface, never
-            // arbitrary arguments. Write/edit text is truncated for rendering
-            // and is not the full tool input.
-            let mut forwarded = json!({
-                "command": arguments["command"].as_str().map(|s| s.chars().take(2048).collect::<String>()),
-                "path": arguments["path"].as_str().map(|s| s.chars().take(2048).collect::<String>()),
-                "action": arguments["action"].as_str().map(|s| s.chars().take(32).collect::<String>()),
-                "id": arguments["id"].as_str().map(|s| s.chars().take(64).collect::<String>()),
-                "session": arguments["session"].as_str().map(|s| s.chars().take(128).collect::<String>()),
-                "timeout_ms": arguments["timeout_ms"].as_u64(),
-                "wait_ms": arguments["wait_ms"].as_u64(),
-                "content": arguments["content"].as_str().map(|s| s.chars().take(32768).collect::<String>()),
-                "old_text": arguments["old_text"].as_str().map(|s| s.chars().take(32768).collect::<String>()),
-                "new_text": arguments["new_text"].as_str().map(|s| s.chars().take(32768).collect::<String>())
-            });
-            let mut edits = Vec::new();
-            let mut remaining = 32768usize;
-            if let Some(items) = arguments["edits"].as_array() {
-                let valid = items.iter().filter_map(|item| {
-                    Some((item["old_text"].as_str()?, item["new_text"].as_str()?))
-                });
-                for (old_text, new_text) in valid.take(64) {
-                    if remaining == 0 {
-                        break;
-                    }
-                    let old_text: String = old_text.chars().take(remaining.min(8192)).collect();
-                    remaining -= old_text.chars().count();
-                    let new_text: String = new_text.chars().take(remaining.min(8192)).collect();
-                    remaining -= new_text.chars().count();
-                    edits.push(json!({"old_text": old_text, "new_text": new_text}));
-                }
-            }
-            if !edits.is_empty() {
-                forwarded["edits"] = Value::Array(edits);
-            }
+            let forwarded = display_arguments(&arguments);
             EventKind::ToolStarted {
                 id,
                 name,
