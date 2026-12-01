@@ -277,7 +277,14 @@ fn defer_saved_settings(
     restart: &mut Option<Vec<String>>,
     update: &spore_protocol::settings::Update,
 ) {
-    let keys = spore_protocol::settings::restart_keys(&update.changes);
+    let mut keys = spore_protocol::settings::restart_keys(&update.changes);
+    if update
+        .changes
+        .get("pinned_model")
+        .is_some_and(Value::is_null)
+    {
+        keys.retain(|key| key != "pinned_model");
+    }
     if !keys.is_empty() {
         let merged = restart.get_or_insert_with(Vec::new);
         for key in keys {
@@ -1294,6 +1301,26 @@ where
                 send_flushed(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::Restarting{keys}})).await?;
                 restart=Some(session.to_owned());
                 break;
+            }
+            if pending_restart.is_none()
+                && pending_settings.as_ref().is_some_and(|update| update.changes.get("pinned_model").is_some_and(Value::is_null))
+                && let Ok(app)=state.idle_mut()
+            {
+                let update=pending_settings.as_mut().expect("pending settings");
+                let changes=std::collections::BTreeMap::from([("pinned_model".into(), Value::Null)]);
+                update.changes.remove("pinned_model");
+                if update.changes.is_empty() { pending_settings=None; }
+                match apply_saved_settings(app,&changes,&mut api_proxy,&settings_store) {
+                    Ok(())=>{
+                        snapshot=app.snapshot();
+                        sequence+=1;
+                        send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::State{snapshot:snapshot.clone().into()}})).await?;
+                    }
+                    Err(reason)=>{
+                        sequence+=1;
+                        send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::Notice{message:format!("The saved unpin could not apply: {reason}")}})).await?;
+                    }
+                }
             }
             // A durable goal that is still active must never leave the server
             // idle. The Finished branch starts the next turn in the normal

@@ -13,8 +13,19 @@ use tokio_util::sync::CancellationToken;
 
 #[tokio::test]
 async fn unpinning_publishes_the_next_default_model_with_quota() {
+    check_unpin(false).await;
+}
+
+#[tokio::test]
+async fn unpinning_during_a_turn_updates_the_route_after_it_finishes() {
+    check_unpin(true).await;
+}
+
+async fn check_unpin(during_turn: bool) {
     let root = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = Config {
+        endpoint: Some(format!("http://{}/v1", listener.local_addr().unwrap())),
         workspace: root.path().join("work"),
         state_dir: root.path().join("state"),
         backend: "none".into(),
@@ -82,6 +93,22 @@ async fn unpinning_publishes_the_next_default_model_with_quota() {
             if value["id"] == request["id"] {
                 assert!(value["error"].is_null(), "{value}");
                 if request["id"] == "settings" {
+                    if during_turn {
+                        let prompt = json!({"jsonrpc":"2.0","id":"prompt","method":"prompt","params":{"text":"Hold this turn"}});
+                        write
+                            .write_all(format!("{prompt}\n").as_bytes())
+                            .await
+                            .unwrap();
+                        loop {
+                            let event: Value =
+                                serde_json::from_str(&lines.next_line().await.unwrap().unwrap())
+                                    .unwrap();
+                            if event["id"] == "prompt" {
+                                assert_eq!(event["result"]["accepted"], true, "{event}");
+                                break;
+                            }
+                        }
+                    }
                     let update = json!({"jsonrpc":"2.0","id":"apply","method":"apply_settings","params":{
                         "revision":value["result"]["revision"],
                         "changes":{"pinned_model":null}
@@ -111,7 +138,19 @@ async fn unpinning_publishes_the_next_default_model_with_quota() {
         }
         if value["id"] == "apply" {
             assert!(value["error"].is_null(), "{value}");
-            assert!(resolved, "the State event must precede the save reply");
+            if during_turn {
+                assert_eq!(value["result"]["deferred"], true, "{value}");
+                assert!(!resolved, "the running turn must keep the pinned model");
+                write
+                    .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":\"cancel\",\"method\":\"cancel\"}\n")
+                    .await
+                    .unwrap();
+            } else {
+                assert!(resolved, "the State event must precede the save reply");
+                break;
+            }
+        }
+        if during_turn && resolved {
             break;
         }
     }
