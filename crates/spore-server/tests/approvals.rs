@@ -332,3 +332,61 @@ async fn rpc_approval_requires_exact_identity_and_does_not_change_act_mode() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn lax_runs_a_scratch_folder_write_without_a_prompt() {
+    let root = tempfile::tempdir().unwrap();
+    let work = root.path().join("work");
+    std::fs::create_dir_all(work.join(".agent-work")).unwrap();
+    let script = root.path().join("script.json");
+    let step = |reply: Reply| Step {
+        reply,
+        ..Default::default()
+    };
+    std::fs::write(
+        &script,
+        serde_json::to_vec(&vec![
+            step(Reply {
+                tool_calls: vec![ToolCall {
+                    id: "one".into(),
+                    name: "write".into(),
+                    arguments: json!({"path":".agent-work/plan.md","content":"one"}),
+                }],
+                ..Default::default()
+            }),
+            step(Reply {
+                text: "done".into(),
+                ..Default::default()
+            }),
+        ])
+        .unwrap(),
+    )
+    .unwrap();
+    let mut app = Application::open(
+        Config {
+            workspace: work.clone(),
+            state_dir: root.path().join("state"),
+            backend: "none".into(),
+            delegation_enabled: false,
+            script: Some(script),
+            mode: Mode::Act,
+            tool_approvals: false,
+            ..Default::default()
+        },
+        std::env::current_exe().unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    let (tx, mut rx) = mpsc::channel(128);
+    app.prompt("work", tx, CancellationToken::new())
+        .await
+        .unwrap();
+    while let Ok(event) = rx.try_recv() {
+        assert!(!matches!(event, AgentEvent::ApprovalRequested { .. }));
+    }
+    assert_eq!(
+        std::fs::read_to_string(work.join(".agent-work/plan.md")).unwrap(),
+        "one"
+    );
+}
