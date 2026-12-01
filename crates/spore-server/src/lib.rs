@@ -3142,3 +3142,53 @@ mod panic_barrier {
         assert!(rx.try_recv().is_err(), "no failure event");
     }
 }
+
+#[cfg(test)]
+mod command_contract_tests {
+
+    /// How the server treats one command while a turn owns the application.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum DuringTurn {
+        Runs,
+        Deferred,
+        Refused,
+    }
+
+    fn classify(method: &str) -> DuringTurn {
+        match method {
+            // Read-only work, live steering, and detached turns.
+            "initialize" | "cancel" | "login_cancel" | "approve" | "steer" | "state"
+            | "approve_tool" | "answer_question" | "read_tasks" | "update_tasks"
+            | "read_interaction" | "read_favorite" | "session_tree" | "jobs" | "list_jobs"
+            | "job_output" | "list_agents" | "agent_detail" | "usage" | "list_accounts"
+            | "goal_status" | "goal_set" | "goal_clear" | "goal_pause" | "btw" | "exec"
+            | "list_sessions" | "list_models" | "get_settings" | "set_favorite"
+            | "clean_storage" | "login" | "login_complete" | "api_proxy" => DuringTurn::Runs,
+            // Saved now, applied when the turn or the next interaction ends.
+            "apply_settings"
+            | "select_model"
+            | "select_account"
+            | "set_adhd"
+            | "set_mode"
+            | "set_approval_policy"
+            | "set_delegation"
+            | "set_fallback" => DuringTurn::Deferred,
+            // These commands own the application or need a decision to run.
+            "prompt" | "new_session" | "resume" | "branch_session" | "rewind_session"
+            | "compact" | "request" | "goal_resume" | "move_account" | "logout_account"
+            | "add_model" | "set_thinking" | "shutdown" => DuringTurn::Refused,
+            other => panic!("unclassified command method {other}"),
+        }
+    }
+
+    #[test]
+    fn every_command_method_has_one_classification() {
+        let mut seen = std::collections::BTreeSet::new();
+        for method in spore_protocol::ALL_COMMAND_METHODS {
+            assert!(seen.insert(*method), "duplicate command method {method}");
+            let _ = classify(method);
+        }
+        assert!(seen.contains(&"set_favorite"));
+        assert!(seen.contains(&"goal_resume"));
+    }
+}

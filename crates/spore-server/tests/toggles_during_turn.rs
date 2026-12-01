@@ -335,3 +335,61 @@ async fn list_sessions_works_during_a_turn_and_goal_resume_does_not() {
     drop(write);
     task.abort();
 }
+
+#[tokio::test]
+async fn deferred_and_refused_commands_have_a_stable_contract() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut write, mut lines, task) = running_server(root.path(), spore_policy::Mode::Act).await;
+    let (session, prompt_id) = {
+        let state = state(&mut write, &mut lines, "init-state").await;
+        (
+            state["session"].as_str().unwrap().to_owned(),
+            state["page"]["prompt_id"].as_u64().unwrap(),
+        )
+    };
+    // Every deferred command answers while the turn runs. A refused command
+    // returns an error. Both keep the turn alive.
+    for (id, method, params) in [
+        (
+            "model",
+            "select_model",
+            json!({"provider":"scripted","model":"invalid"}),
+        ),
+        (
+            "account",
+            "select_account",
+            json!({"provider":"openai-api","account_id":"missing"}),
+        ),
+        ("adhd", "set_adhd", json!({"enabled":true})),
+        ("mode", "set_mode", json!({"mode":"ask"})),
+        ("approval", "set_approval_policy", json!({"mode":"strict"})),
+        ("delegate", "set_delegation", json!({"enabled":false})),
+        (
+            "fallback",
+            "set_fallback",
+            json!({"route":"claude/claude-sonnet-4-6"}),
+        ),
+        ("new", "new_session", Value::Null),
+        ("compact", "compact", Value::Null),
+    ] {
+        let reply = request(&mut write, &mut lines, id, method, params).await;
+        assert!(reply.get("id").is_some(), "{method}: {reply}");
+        let state = state(&mut write, &mut lines, &format!("state-{id}")).await;
+        assert!(
+            state["active_turn"].as_str().is_some(),
+            "{method} ended the turn: {state}"
+        );
+    }
+    let favorite = request(
+        &mut write,
+        &mut lines,
+        "favorite",
+        "set_favorite",
+        json!({"session":session,"prompt_id":prompt_id,"favorite":true}),
+    )
+    .await;
+    assert!(favorite["error"].is_null(), "{favorite}");
+    finish_turn(&mut write, &mut lines).await;
+    drop(write);
+    task.abort();
+}
