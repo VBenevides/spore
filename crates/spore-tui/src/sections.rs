@@ -1370,6 +1370,217 @@ pub fn lines_with_images(
     .lines
 }
 
+#[derive(Default)]
+struct RenderHeader {
+    body_offset: usize,
+    rows: usize,
+    hidden: usize,
+    diff: bool,
+}
+
+struct BlockRenderer<'a> {
+    kind: Kind,
+    width: usize,
+    theme: Theme,
+    workspace: Option<&'a std::path::Path>,
+    lines: &'a mut Vec<Line<'static>>,
+    links: &'a mut Vec<crate::links::RenderedLink>,
+    rows: usize,
+    shown: usize,
+    truncated: bool,
+    code: bool,
+}
+
+impl BlockRenderer<'_> {
+    fn content_width(&self) -> usize {
+        self.width.saturating_sub(2).max(1)
+    }
+
+    fn push(&mut self, line: Line<'static>) {
+        self.lines.push(gutter_line(
+            line,
+            gutter_token(self.kind),
+            self.theme.color(block_background(self.kind)),
+            self.theme,
+            self.width,
+        ));
+    }
+
+    fn header(&mut self, lines: &[String], folded: bool) -> RenderHeader {
+        let (label, token) = match self.kind {
+            Kind::Tool => ("", Token::Mint),
+            Kind::Error => ("ERROR", Token::Error),
+            Kind::Skill => ("SKILL", Token::Violet),
+            _ => return RenderHeader::default(),
+        };
+        let first = lines.first().cloned().unwrap_or_default();
+        let caption = match self.kind {
+            Kind::Tool | Kind::Error => tool_caption(&first),
+            Kind::Skill => first.strip_prefix("SKILL ").unwrap_or(&first).to_owned(),
+            _ => first,
+        };
+        let diff = matches!(self.kind, Kind::Tool | Kind::Error) && caption.starts_with("edit ");
+        let mut wrapped = wrap_line(
+            header_line(self.kind, label, token, caption, self.theme),
+            self.content_width(),
+        );
+        let mut header = RenderHeader {
+            body_offset: 1,
+            rows: wrapped.len(),
+            hidden: 0,
+            diff,
+        };
+        if folded && header.rows > COLLAPSED_HEADER_ROWS {
+            header.hidden = header.rows - COLLAPSED_HEADER_ROWS;
+            wrapped.truncate(COLLAPSED_HEADER_ROWS);
+            header.rows = COLLAPSED_HEADER_ROWS;
+        }
+        for part in wrapped {
+            self.push(part);
+        }
+        header
+    }
+
+    fn table(&mut self, line: &str, layout: Option<&TableLayout>) -> bool {
+        let Some(layout) = layout else {
+            return false;
+        };
+        let Some(cells) = table_cells(line) else {
+            return false;
+        };
+        for line in table_lines(&cells, layout, self.theme) {
+            self.push(line);
+        }
+        self.shown = self.shown.saturating_add(1);
+        self.rows = self.rows.saturating_sub(1);
+        true
+    }
+
+    fn diff(&mut self, prepared: &DiffLine) {
+        let mut spans = vec![Span::styled(
+            prepared.prefix.clone(),
+            self.theme.style(prepared.prefix_token),
+        )];
+        for (text, token) in &prepared.segments {
+            spans.push(Span::styled(text.clone(), self.theme.style(*token)));
+        }
+        let wrapped = wrap_line(Line::from(spans), self.content_width());
+        let count = wrapped.len();
+        let take = count.min(self.rows);
+        for part in wrapped.into_iter().take(take) {
+            self.push(part);
+        }
+        self.rows = self.rows.saturating_sub(take);
+        self.shown = self.shown.saturating_add(1);
+        self.truncated |= take < count;
+    }
+
+    fn body_line(
+        &mut self,
+        body: &str,
+        diff: bool,
+        context: &mut InlineContext<'_>,
+    ) -> Line<'static> {
+        if self.kind == Kind::Assistant {
+            return assistant_line(body, &mut self.code, self.theme, context);
+        }
+        // Write previews stay plain. Only edit previews receive diff colors.
+        let token = plain_body_token(self.kind, diff, body);
+        if self.kind == Kind::Thinking {
+            inline_line(
+                body,
+                self.theme.style(Token::Grey),
+                self.theme.style(Token::Mint),
+                self.theme,
+            )
+        } else {
+            highlight_inline(body, self.theme.style(token), self.theme.style(Token::Mint))
+        }
+    }
+
+    fn plain(&mut self, line: &str, diff: bool) {
+        let width = self.content_width();
+        let (body, columns, clipped) = clip_to_columns(line, width, self.rows);
+        self.truncated |= clipped;
+        let consumed = columns.max(1).div_ceil(width).min(self.rows);
+        self.rows = self.rows.saturating_sub(consumed);
+        self.shown = self.shown.saturating_add(1);
+        let mut context = InlineContext {
+            workspace: self.workspace,
+            links: Vec::new(),
+        };
+        let line = self.body_line(&body, diff, &mut context);
+        self.links.extend(crate::links::wrapped_links(
+            &line,
+            &context.links,
+            width,
+            self.lines.len(),
+        ));
+        for part in wrap_line(line, width) {
+            self.push(part);
+        }
+    }
+
+    fn body(&mut self, lines: &[String], header: &RenderHeader, folded: bool) {
+        let layouts = table_layouts(lines, self.theme, self.content_width());
+        let diffs = if header.diff {
+            diff_highlights(lines, header.body_offset)
+        } else {
+            vec![None; lines.len()]
+        };
+        for (index, line) in lines.iter().enumerate().skip(header.body_offset) {
+            if self.table(line, layouts.get(index).and_then(Option::as_ref)) {
+                continue;
+            }
+            if folded && line.trim().is_empty() {
+                continue;
+            }
+            if self.rows == 0 {
+                self.truncated = true;
+                break;
+            }
+            if let Some(prepared) = diffs.get(index).and_then(Option::as_ref) {
+                self.diff(prepared);
+            } else {
+                self.plain(line, header.diff);
+            }
+        }
+    }
+
+    fn fold_hint(&mut self, hidden_header: usize, body_total: usize, ascii: bool) {
+        let hidden = hidden_header.saturating_add(body_total.saturating_sub(self.shown));
+        if hidden == 0 && !self.truncated {
+            return;
+        }
+        let count = hidden.max(usize::from(self.truncated));
+        let text = fold_hint(count, ascii);
+        for part in wrap_line(
+            Line::styled(text, self.theme.style(Token::Muted)),
+            self.content_width(),
+        ) {
+            self.push(part);
+        }
+    }
+}
+
+fn exec_lines(section: &Section, width: usize, theme: Theme) -> Vec<Line<'static>> {
+    let content_width = width.saturating_sub(2).max(1);
+    let gutter = gutter_token(section.kind);
+    let background = theme.color(block_background(section.kind));
+    let mut lines = Vec::new();
+    // Shell output is literal text, not Markdown or a diff.
+    for line in section.text.lines() {
+        let line = Line::styled(
+            crate::sanitize(line).replace('\t', "    "),
+            theme.style(Token::Orange),
+        );
+        for wrapped in wrap_line(line, content_width) {
+            lines.push(gutter_line(wrapped, gutter, background, theme, width));
+        }
+    }
+    lines
+}
+
 /// Render a section and optionally request native Kitty placements for its
 /// image attachments. Native previews reserve blank rows; when decoding fails
 /// the portable half-block preview is used instead.
@@ -1410,17 +1621,7 @@ pub fn render_with_images(
         );
     }
     if section.kind == Kind::Exec {
-        // Shell output is literal text, not Markdown or a diff. Keep the
-        // command, streams, and failures in the same orange response block.
-        for line in section.text.lines() {
-            let line = Line::styled(
-                crate::sanitize(line).replace('\t', "    "),
-                theme.style(Token::Orange),
-            );
-            for wrapped in wrap_line(line, content_width) {
-                out.push(gutter_line(wrapped, gutter, background, theme, width));
-            }
-        }
+        out.extend(exec_lines(section, width, theme));
         return RenderOutput {
             lines: out,
             attachments,
@@ -1463,7 +1664,6 @@ pub fn render_with_images(
                 .to_owned()
         })
         .collect::<Vec<_>>();
-    let layouts = table_layouts(&all_lines, theme, content_width);
     let body_total = all_lines
         .iter()
         .skip(usize::from(matches!(
@@ -1472,140 +1672,27 @@ pub fn render_with_images(
         )))
         .filter(|line| !line.trim().is_empty())
         .count();
-    let header = match section.kind {
-        Kind::Tool => Some(("", Token::Mint)),
-        Kind::Error => Some(("ERROR", Token::Error)),
-        Kind::Skill => Some(("SKILL", Token::Violet)),
-        _ => None,
-    };
     let folded = !expanded && section.kind.collapsible();
-    let body_offset = usize::from(header.is_some());
-    let mut body_lines = all_lines.iter().cloned();
-    let mut header_rows = 0usize;
-    let mut header_hidden = 0usize;
-    let mut edit_preview = false;
-    if let Some((label, token)) = header {
-        let first = body_lines.next().unwrap_or_default();
-        let caption = match section.kind {
-            Kind::Tool | Kind::Error => tool_caption(&first),
-            Kind::Skill => first.strip_prefix("SKILL ").unwrap_or(&first).to_owned(),
-            _ => first,
-        };
-        edit_preview =
-            matches!(section.kind, Kind::Tool | Kind::Error) && caption.starts_with("edit ");
-        let header_line = header_line(section.kind, label, token, caption, theme);
-        let mut wrapped = wrap_line(header_line, content_width);
-        header_rows = wrapped.len();
-        if folded && header_rows > COLLAPSED_HEADER_ROWS {
-            header_hidden = header_rows - COLLAPSED_HEADER_ROWS;
-            wrapped.truncate(COLLAPSED_HEADER_ROWS);
-            header_rows = COLLAPSED_HEADER_ROWS;
-        }
-        for part in wrapped {
-            out.push(gutter_line(part, gutter, background, theme, width));
-        }
-    }
-    let diff_body = edit_preview;
-    let diff_lines = if diff_body {
-        diff_highlights(&all_lines, body_offset)
-    } else {
-        vec![None; all_lines.len()]
-    };
-    let mut rows = if folded {
-        COLLAPSED_BODY_ROWS
-    } else {
-        usize::MAX
-    };
-    let mut shown = 0usize;
-    let mut truncated = false;
-    let mut code = false;
-    for (offset, line) in body_lines.enumerate() {
-        let line_index = offset + body_offset;
-        if let Some(layout) = layouts.get(line_index).and_then(Option::as_ref)
-            && let Some(cells) = table_cells(&line)
-        {
-            for line in table_lines(&cells, layout, theme) {
-                out.push(gutter_line(line, gutter, background, theme, width));
-            }
-            shown = shown.saturating_add(1);
-            rows = rows.saturating_sub(1);
-            continue;
-        }
-        if folded && line.trim().is_empty() {
-            continue;
-        }
-        if rows == 0 {
-            truncated = true;
-            break;
-        }
-        if let Some(prepared) = diff_lines.get(line_index).and_then(Option::as_ref) {
-            let mut spans = vec![Span::styled(
-                prepared.prefix.clone(),
-                theme.style(prepared.prefix_token),
-            )];
-            for (text, token) in &prepared.segments {
-                spans.push(Span::styled(text.clone(), theme.style(*token)));
-            }
-            let wrapped = wrap_line(Line::from(spans), content_width);
-            let count = wrapped.len();
-            let take = count.min(rows);
-            for part in wrapped.into_iter().take(take) {
-                out.push(gutter_line(part, gutter, background, theme, width));
-            }
-            rows = rows.saturating_sub(take);
-            shown = shown.saturating_add(1);
-            if take < count {
-                truncated = true;
-            }
-            continue;
-        }
-        let (body, columns, clipped) = clip_to_columns(&line, content_width, rows);
-        truncated |= clipped;
-        let consumed = columns.max(1).div_ceil(content_width).min(rows);
-        rows = rows.saturating_sub(consumed);
-        shown = shown.saturating_add(1);
-        let markdown = section.kind == Kind::Assistant;
-        let mut context = InlineContext {
-            workspace,
-            links: Vec::new(),
-        };
-        let line = if markdown {
-            assistant_line(&body, &mut code, theme, &mut context)
+    let mut renderer = BlockRenderer {
+        kind: section.kind,
+        width,
+        theme,
+        workspace,
+        lines: &mut out,
+        links: &mut links,
+        rows: if folded {
+            COLLAPSED_BODY_ROWS
         } else {
-            // Write previews are plain file content: a leading `+` or `-` is
-            // text, not a diff marker. Edits get diff colors in both their
-            // running and failed forms; other tool/error bodies stay plain.
-            let body_token = plain_body_token(section.kind, diff_body, &body);
-            if section.kind == Kind::Thinking {
-                inline_line(
-                    &body,
-                    theme.style(Token::Grey),
-                    theme.style(Token::Mint),
-                    theme,
-                )
-            } else {
-                highlight_inline(&body, theme.style(body_token), theme.style(Token::Mint))
-            }
-        };
-        links.extend(crate::links::wrapped_links(
-            &line,
-            &context.links,
-            content_width,
-            out.len(),
-        ));
-        for part in wrap_line(line, content_width) {
-            out.push(gutter_line(part, gutter, background, theme, width));
-        }
-    }
+            usize::MAX
+        },
+        shown: 0,
+        truncated: false,
+        code: false,
+    };
+    let header = renderer.header(&all_lines, folded);
+    renderer.body(&all_lines, &header, folded);
     if folded {
-        let hidden = header_hidden.saturating_add(body_total.saturating_sub(shown));
-        if hidden > 0 || truncated {
-            let count = hidden.max(usize::from(truncated));
-            let text = fold_hint(count, ascii);
-            for part in wrap_line(Line::styled(text, theme.style(Token::Muted)), content_width) {
-                out.push(gutter_line(part, gutter, background, theme, width));
-            }
-        }
+        renderer.fold_hint(header.hidden, body_total, ascii);
     }
     // User attachments sit below the prompt so the newest, bottom-anchored
     // viewport shows the image instead of clipping it above the text.
@@ -1630,7 +1717,7 @@ pub fn render_with_images(
         lines: out,
         attachments,
         links,
-        header_rows,
+        header_rows: header.rows,
     }
 }
 
