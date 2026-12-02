@@ -805,6 +805,42 @@ impl Application {
         Ok(seeded)
     }
 
+    /// Select an available default unless a script or explicit override owns the route.
+    fn select_available_default(
+        config: &mut Config,
+        defaults: &crate::default_models::DefaultModels,
+    ) {
+        if config.script.is_some() || config.default_model_override || config.pinned_model.is_some()
+        {
+            return;
+        }
+        let route = defaults
+            .routes()
+            .find(|(_, route)| route_available(route.provider, &config.state_dir))
+            .or_else(|| defaults.routes().next())
+            .map(|(_, route)| route);
+        let Some(route) = route else {
+            if config.default_models.is_some() {
+                config.provider = None;
+                config.model = None;
+                config.reasoning_effort = None;
+            }
+            return;
+        };
+        let materialize_model = config.default_models.is_some()
+            || config.model.is_some()
+            || config.provider != Some(route.provider)
+            || config.model_id() != route.model;
+        if config.provider != Some(route.provider) {
+            config.endpoint = None;
+        }
+        config.provider = Some(route.provider);
+        if materialize_model {
+            config.model = Some(route.model.clone());
+        }
+        config.reasoning_effort = route.thinking;
+    }
+
     /// Choose the starting model route. Returns the primary provider, model,
     /// and endpoint that the configuration named before any override.
     fn select_route(
@@ -834,34 +870,7 @@ impl Application {
             config.model = Some(pinned.model.clone());
         }
         // Known quota cooldowns are handled without making a billed probe.
-        if config.script.is_none()
-            && !config.default_model_override
-            && config.pinned_model.is_none()
-        {
-            if let Some(route) = defaults
-                .routes()
-                .find(|(_, route)| route_available(route.provider, &config.state_dir))
-                .or_else(|| defaults.routes().next())
-                .map(|(_, route)| route)
-            {
-                let materialize_model = config.default_models.is_some()
-                    || config.model.is_some()
-                    || config.provider != Some(route.provider)
-                    || config.model_id() != route.model;
-                if config.provider != Some(route.provider) {
-                    config.endpoint = None;
-                }
-                config.provider = Some(route.provider);
-                if materialize_model {
-                    config.model = Some(route.model.clone());
-                }
-                config.reasoning_effort = route.thinking;
-            } else if config.default_models.is_some() {
-                config.provider = None;
-                config.model = None;
-                config.reasoning_effort = None;
-            }
-        }
+        Self::select_available_default(config, &defaults);
         config.resolve_reasoning();
         (primary_provider, primary_model, primary_endpoint)
     }
