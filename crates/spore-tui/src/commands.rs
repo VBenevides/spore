@@ -4070,6 +4070,33 @@ impl Interaction {
             state.command_note("Saved. The change applies when the current turn ends.");
             return;
         }
+        self.dispatch(message, state, pending);
+    }
+    /// Route a reply to the handler of the request it answers.
+    fn dispatch(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
+        match pending {
+            Pending::Favorite { .. } => self.receive_favorite(message, state, pending),
+            Pending::Page { .. } => self.receive_page(message, state, pending),
+            Pending::Settings => self.receive_settings(message, state, pending),
+            Pending::AuthUsage => self.receive_auth_usage(message, state, pending),
+            Pending::Usage => self.receive_usage(message, state, pending),
+            Pending::Compact => self.receive_compact(message, state, pending),
+            Pending::Accounts | Pending::AccountSelect | Pending::AccountLogout => {
+                self.receive_accounts(message, state, pending)
+            }
+            Pending::Delegate => self.receive_delegate(message, state, pending),
+            Pending::Steer => self.receive_steer(message, state, pending),
+            Pending::ApprovalPolicy => self.receive_approval_policy(message, state, pending),
+            Pending::Thinking => self.receive_thinking(message, state, pending),
+            Pending::Mode => self.receive_mode(message, state, pending),
+            Pending::Tree | Pending::RewindPicker => self.receive_tree(message, state, pending),
+            Pending::Jobs | Pending::Agents => self.receive_operations(message, state, pending),
+            Pending::JobOutput => self.receive_job_output(message, state, pending),
+            Pending::AgentDetail => self.receive_agent_detail(message, state, pending),
+            _ => self.receive_result(message, state, pending),
+        }
+    }
+    fn receive_favorite(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
         if let Pending::Favorite {
             prompt_id,
             favorite,
@@ -4103,8 +4130,9 @@ impl Interaction {
                 }
                 _ => state.command_note("Invalid favorite confirmation; saved state is unknown."),
             }
-            return;
         }
+    }
+    fn receive_page(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
         if let Pending::Page {
             latest, submission, ..
         } = pending
@@ -4137,8 +4165,9 @@ impl Interaction {
                     state.note(notice);
                 }
             }
-            return;
         }
+    }
+    fn receive_settings(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
         if matches!(pending, Pending::Settings) {
             if message.get("error").is_none()
                 && serde_json::from_value::<spore_protocol::settings::Snapshot>(
@@ -4203,39 +4232,40 @@ impl Interaction {
                     }
                 }
             }
-            return;
         }
-        if matches!(pending, Pending::AuthUsage) {
-            if let Some(window) = self.settings.as_mut() {
-                // A failed response must not restart the automatic request on
-                // every event-loop iteration. Success clears this in set_usage.
-                // The user can retry with r, or invalidate changed accounts.
-                window.usage_requested = true;
-                if let Some(error) = message.get("error") {
-                    window.message = sanitize(
-                        error["message"]
-                            .as_str()
-                            .unwrap_or("Could not load account quotas"),
-                    );
-                } else if let Some(accounts) = message["result"].get("accounts") {
-                    match serde_json::from_value::<Vec<spore_protocol::UsageAccount>>(
-                        accounts.clone(),
-                    ) {
-                        Ok(accounts) => {
-                            // Keep the active windows so the status line can show
-                            // them next to the route that spends them.
-                            state.remember_quota(&accounts);
-                            window.set_usage(accounts);
-                            window.message.clear();
-                        }
-                        Err(_) => window.message = "Account quota response is invalid".into(),
+    }
+    fn receive_auth_usage(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
+        if matches!(pending, Pending::AuthUsage)
+            && let Some(window) = self.settings.as_mut()
+        {
+            // A failed response must not restart the automatic request on
+            // every event-loop iteration. Success clears this in set_usage.
+            // The user can retry with r, or invalidate changed accounts.
+            window.usage_requested = true;
+            if let Some(error) = message.get("error") {
+                window.message = sanitize(
+                    error["message"]
+                        .as_str()
+                        .unwrap_or("Could not load account quotas"),
+                );
+            } else if let Some(accounts) = message["result"].get("accounts") {
+                match serde_json::from_value::<Vec<spore_protocol::UsageAccount>>(accounts.clone())
+                {
+                    Ok(accounts) => {
+                        // Keep the active windows so the status line can show
+                        // them next to the route that spends them.
+                        state.remember_quota(&accounts);
+                        window.set_usage(accounts);
+                        window.message.clear();
                     }
-                } else {
-                    window.message = "Account quota response is invalid".into();
+                    Err(_) => window.message = "Account quota response is invalid".into(),
                 }
+            } else {
+                window.message = "Account quota response is invalid".into();
             }
-            return;
         }
+    }
+    fn receive_usage(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
         if matches!(pending, Pending::Usage) {
             if let Some(error) = message.get("error") {
                 state.note(error["message"].as_str().unwrap_or("Usage request failed"));
@@ -4262,8 +4292,9 @@ impl Interaction {
                 focus: RailFocus::Models,
                 usage: Some(UsagePanel::from_accounts(&accounts)),
             });
-            return;
         }
+    }
+    fn receive_compact(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
         if matches!(pending, Pending::Compact) {
             if let Some(error) = message.get("error") {
                 state.note(
@@ -4284,8 +4315,9 @@ impl Interaction {
             } else {
                 state.command_note("Nothing to compact: no older interaction.");
             }
-            return;
         }
+    }
+    fn receive_accounts(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
         if matches!(
             pending,
             Pending::Accounts | Pending::AccountSelect | Pending::AccountLogout
@@ -4361,8 +4393,9 @@ impl Interaction {
                 return;
             }
             self.mode = Mode::Picker(self.account_picker(&accounts, self.account_focus.as_ref()));
-            return;
         }
+    }
+    fn receive_delegate(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
         if matches!(pending, Pending::Delegate) {
             if let Some(error) = message.get("error") {
                 state.note(
@@ -4379,8 +4412,9 @@ impl Interaction {
             } else {
                 "Sub-agents: OFF"
             });
-            return;
         }
+    }
+    fn receive_steer(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
         if matches!(pending, Pending::Steer) {
             if let Some(error) = message.get("error") {
                 state.note(
@@ -4399,8 +4433,14 @@ impl Interaction {
             } else {
                 "Steering request accepted."
             });
-            return;
         }
+    }
+    fn receive_approval_policy(
+        &mut self,
+        message: &Value,
+        state: &mut ClientState,
+        pending: Pending,
+    ) {
         if matches!(pending, Pending::ApprovalPolicy) {
             if let Some(error) = message.get("error") {
                 state.note(
@@ -4420,8 +4460,9 @@ impl Interaction {
                 .unwrap_or("lax");
             state.snapshot["approval_policy"] = serde_json::json!(policy);
             state.command_note(format!("Approval policy: {policy}."));
-            return;
         }
+    }
+    fn receive_thinking(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
         if matches!(pending, Pending::Thinking) {
             if let Some(error) = message.get("error") {
                 state.note(
@@ -4436,8 +4477,9 @@ impl Interaction {
                     .unwrap_or("default");
                 state.command_note(format!("Thinking level: {level}."));
             }
-            return;
         }
+    }
+    fn receive_mode(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
         if matches!(pending, Pending::Mode) {
             if let Some(error) = message.get("error") {
                 state.note(
@@ -4453,8 +4495,9 @@ impl Interaction {
                 .to_ascii_uppercase();
             state.snapshot["mode"] = serde_json::json!(mode.to_ascii_lowercase());
             state.command_note(format!("Tool mode: {mode}."));
-            return;
         }
+    }
+    fn receive_tree(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
         if matches!(pending, Pending::Tree | Pending::RewindPicker) {
             if let Some(error) = message.get("error") {
                 state.note(
@@ -4477,8 +4520,9 @@ impl Interaction {
                 return;
             }
             self.mode = Mode::Picker(view);
-            return;
         }
+    }
+    fn receive_operations(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
         if matches!(pending, Pending::Jobs | Pending::Agents) {
             if let Some(error) = message.get("error") {
                 state.note(
@@ -4499,8 +4543,9 @@ impl Interaction {
             };
             let session = session_id(state);
             self.rebuild_ops(kind, rows, session);
-            return;
         }
+    }
+    fn receive_job_output(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
         if matches!(pending, Pending::JobOutput) {
             if let Some(error) = message.get("error") {
                 state.note(
@@ -4588,8 +4633,9 @@ impl Interaction {
             });
             self.job_refresh_at =
                 running.then(|| Instant::now() + std::time::Duration::from_secs(1));
-            return;
         }
+    }
+    fn receive_agent_detail(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
         if matches!(pending, Pending::AgentDetail) {
             if let Some(error) = message.get("error") {
                 state.note(
@@ -4617,8 +4663,10 @@ impl Interaction {
                 follow: false,
                 bottom: std::cell::Cell::new(0),
             });
-            return;
         }
+    }
+    /// Handle the reply of a request that has no dedicated handler.
+    fn receive_result(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
         if message.get("error").is_some() {
             if self.btw_pending && matches!(pending, Pending::Turn) {
                 // No side page was written, so its origin must not attach to a
