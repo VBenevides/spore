@@ -46,9 +46,9 @@ Preparation performs one provider request. The usage of that request is recorded
 
 The summary request reuses the session's system prompt, tool schemas, message prefix, and model output cap. It adds one final instruction and does not execute tools. A prefix reply that calls a tool is rejected; the bounded standalone fallback has no tools and serializes only the covered messages. The validator rejects empty summaries, summaries with tool calls, and summaries whose generation stopped at the model output limit. The preparation request must pass local output and image validation; context size is the provider's decision. It is not truncated to fit.
 
-## Why preparation stays synchronous
+## Parallel preparation
 
-Automatic preparation still runs inline before the model turn. A background automatic task would add a shared lifecycle, cancellation and route-change races, and a second path that must preserve the exact boundary and content digest. The current path is bounded to one request per distinct boundary, and forced recovery can consume the result without a second request. Manual `/compact` can run in a spawned task when `compact_background` is enabled; it keeps the UI responsive and queues prompts until it completes, but it is a separate explicit command path.
+Automatic preparation starts one owned summary task per session near the trigger and returns before the task finishes, so the primary request continues. `compact_parallel_prepare` is enabled by default; set it to `false` to restore synchronous preparation. A blocking checkpoint waits for the owned task, applies it once, and falls back to a synchronous summary only when the result is stale or invalid. Cancellation and session changes discard the task. Manual `/compact` still uses `compact_background` as a separate explicit path.
 
 ## Failure rules
 

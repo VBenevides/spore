@@ -129,9 +129,12 @@ pub struct ContextManager {
     keep_recent_tokens: AtomicUsize,
     /// Output ceiling for one historical summary.
     summary_tokens: AtomicUsize,
+    /// Run one summary task while the primary request continues.
+    parallel_prepare: AtomicBool,
     /// Serialized summary of the context removed by the latest checkpoint.
     carried_summary: std::sync::Mutex<Option<String>>,
     speculation: std::sync::Mutex<Option<Speculation>>,
+    speculation_task: std::sync::Mutex<Option<SpeculationTask>>,
     /// The provider-measured context the last answered request left behind.
     /// Zero means no request has been measured yet on the current route.
     measured_context_tokens: AtomicUsize,
@@ -143,6 +146,13 @@ struct Speculation {
     digest: String,
     source_digest: String,
     summary: String,
+}
+
+struct SpeculationTask {
+    boundary: usize,
+    digest: String,
+    source_digest: String,
+    handle: tokio::task::JoinHandle<Result<Reply, ModelError>>,
 }
 
 struct SummaryRequest {
@@ -273,6 +283,35 @@ fn summary_message(text: &str) -> Message {
     summary.role = "assistant".into();
     summary
 }
+
+async fn summary_exchange(
+    provider: Arc<dyn Provider>,
+    request: Request,
+    cancel: CancellationToken,
+    events: Option<mpsc::Sender<AgentEvent>>,
+) -> Result<Reply, ModelError> {
+    if let Some(events) = &events {
+        let _ = events
+            .send(AgentEvent::ContextCompaction { active: true })
+            .await;
+    }
+    let (tx, mut rx) = mpsc::channel(16);
+    let pending = provider.stream(request, tx, cancel.clone());
+    tokio::pin!(pending);
+    let result = loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break Err(ModelError::Cancelled),
+            result = &mut pending => break result,
+            Some(_) = rx.recv() => {}
+        }
+    };
+    if let Some(events) = &events {
+        let _ = events
+            .send(AgentEvent::ContextCompaction { active: false })
+            .await;
+    }
+    result
+}
 impl ContextManager {
     pub fn new(provider: Arc<dyn Provider>) -> Self {
         Self {
@@ -287,14 +326,24 @@ impl ContextManager {
             compact_background: AtomicBool::new(false),
             keep_recent_tokens: AtomicUsize::new(DEFAULT_KEEP_RECENT_TOKENS),
             summary_tokens: AtomicUsize::new(DEFAULT_COMPACT_SUMMARY_TOKENS),
+            parallel_prepare: AtomicBool::new(true),
             carried_summary: std::sync::Mutex::new(None),
             speculation: std::sync::Mutex::new(None),
+            speculation_task: std::sync::Mutex::new(None),
             measured_context_tokens: AtomicUsize::new(0),
         }
     }
     /// Drop any prepared summary, for example when the operator changes the route.
     pub fn discard_speculation(&self) {
         *self.speculation.lock().expect("speculation lock") = None;
+        if let Some(task) = self
+            .speculation_task
+            .lock()
+            .expect("speculation task lock")
+            .take()
+        {
+            task.handle.abort();
+        }
         *self.carried_summary.lock().expect("carried summary lock") = None;
     }
     /// Effective recent-context budget for cut selection.
@@ -321,6 +370,35 @@ impl ContextManager {
     ) -> (Result<Option<usize>, ModelError>, Vec<Usage>) {
         self.speculate_reporting(request, cancel, None).await
     }
+    /// Wait for the owned preparation task, if one is running. Used by callers
+    /// that need the result before the next request.
+    pub async fn wait_speculation(&self) -> Vec<Usage> {
+        self.poll_speculation(true).await
+    }
+    async fn poll_speculation(&self, wait: bool) -> Vec<Usage> {
+        let task = {
+            let mut held = self.speculation_task.lock().expect("speculation task lock");
+            match held.as_ref() {
+                Some(task) if wait || task.handle.is_finished() => held.take(),
+                _ => None,
+            }
+        };
+        let Some(task) = task else {
+            return vec![];
+        };
+        if let Ok(Ok(reply)) = task.handle.await
+            && Self::validate_summary(&reply).is_ok()
+        {
+            *self.speculation.lock().expect("speculation lock") = Some(Speculation {
+                boundary: task.boundary,
+                digest: task.digest,
+                source_digest: task.source_digest,
+                summary: reply.text,
+            });
+            return vec![reply.usage];
+        }
+        vec![]
+    }
     async fn speculate_reporting(
         &self,
         request: &Request,
@@ -334,10 +412,14 @@ impl ContextManager {
         let after = self.compact_after_tokens.load(Ordering::Relaxed);
         let trigger = compaction_limit(window, reserve, percent, after);
         let context_tokens = self.context_tokens(request);
-        if window == 0
-            || context_tokens <= window.saturating_mul(SPECULATION_PERCENT) / 100
-            || context_tokens > trigger
-        {
+        let parallel = self.parallel_prepare.load(Ordering::Relaxed);
+        let start = if parallel {
+            let offset = (trigger.saturating_mul(15) / 100).min(40_000);
+            trigger.saturating_sub(offset)
+        } else {
+            window.saturating_mul(SPECULATION_PERCENT) / 100
+        };
+        if window == 0 || context_tokens <= start || context_tokens > trigger {
             return (Ok(None), vec![]);
         }
         let Some((split, _)) = boundary(request, self.keep_recent_tokens()) else {
@@ -356,6 +438,8 @@ impl ContextManager {
             Ok(digest) => digest,
             Err(error) => return (Err(error), vec![]),
         };
+        let mut usage = vec![];
+        usage.extend(self.poll_speculation(false).await);
         if self
             .speculation
             .lock()
@@ -367,7 +451,38 @@ impl ContextManager {
                     && held.source_digest == source_digest
             })
         {
-            return (Ok(None), vec![]);
+            return (Ok(None), usage);
+        }
+        if parallel {
+            let current = {
+                let mut held = self.speculation_task.lock().expect("speculation task lock");
+                if held.as_ref().is_some_and(|task| {
+                    task.boundary == split
+                        && task.digest == digest
+                        && task.source_digest == source_digest
+                        && !task.handle.is_finished()
+                }) {
+                    return (Ok(None), usage);
+                }
+                held.take()
+            };
+            if let Some(current) = current {
+                current.handle.abort();
+            }
+            let provider = self.provider.clone();
+            let handle = tokio::spawn(summary_exchange(
+                provider,
+                summary_request.request,
+                cancel,
+                events.cloned(),
+            ));
+            *self.speculation_task.lock().expect("speculation task lock") = Some(SpeculationTask {
+                boundary: split,
+                digest,
+                source_digest,
+                handle,
+            });
+            return (Ok(Some(split)), usage);
         }
         match self
             .summary_reply(summary_request.request, cancel, events)
@@ -375,7 +490,7 @@ impl ContextManager {
         {
             Ok(reply) => {
                 if let Err(error) = Self::validate_summary(&reply) {
-                    return (Err(error), vec![]);
+                    return (Err(error), usage);
                 }
                 *self.speculation.lock().expect("speculation lock") = Some(Speculation {
                     boundary: split,
@@ -383,9 +498,10 @@ impl ContextManager {
                     source_digest,
                     summary: reply.text,
                 });
-                (Ok(Some(split)), vec![reply.usage])
+                usage.push(reply.usage);
+                (Ok(Some(split)), usage)
             }
-            Err(error) => (Err(error), vec![]),
+            Err(error) => (Err(error), usage),
         }
     }
     async fn summary_reply(
@@ -394,27 +510,7 @@ impl ContextManager {
         cancel: CancellationToken,
         events: Option<&mpsc::Sender<AgentEvent>>,
     ) -> Result<Reply, ModelError> {
-        if let Some(events) = events {
-            let _ = events
-                .send(AgentEvent::ContextCompaction { active: true })
-                .await;
-        }
-        let (tx, mut rx) = mpsc::channel(16);
-        let pending = self.provider.stream(request, tx, cancel.clone());
-        tokio::pin!(pending);
-        let result = loop {
-            tokio::select! {
-                _ = cancel.cancelled() => break Err(ModelError::Cancelled),
-                result = &mut pending => break result,
-                Some(_) = rx.recv() => {}
-            }
-        };
-        if let Some(events) = events {
-            let _ = events
-                .send(AgentEvent::ContextCompaction { active: false })
-                .await;
-        }
-        result
+        summary_exchange(self.provider.clone(), request, cancel, events.cloned()).await
     }
     /// A summary is accepted only when it is plain, non-empty text within the bound.
     fn validate_summary(reply: &Reply) -> Result<(), ModelError> {
@@ -466,6 +562,13 @@ impl ContextManager {
             Ordering::Relaxed,
         );
         self
+    }
+    pub fn with_compact_parallel_prepare(self, enabled: bool) -> Self {
+        self.parallel_prepare.store(enabled, Ordering::Relaxed);
+        self
+    }
+    pub fn update_parallel_prepare(&self, enabled: bool) {
+        self.parallel_prepare.store(enabled, Ordering::Relaxed);
     }
     pub fn with_compact_keep_recent_tokens(self, tokens: usize) -> Self {
         self.keep_recent_tokens
@@ -864,6 +967,7 @@ impl ContextManager {
             view.estimated_tokens()
         };
         let over_trigger = tokens > threshold;
+        usage.extend(self.poll_speculation(manual || over_trigger).await);
         if !manual && !over_trigger {
             request.check_budget(&model)?;
             return Ok(request);
@@ -1071,6 +1175,31 @@ mod live_compaction_tests {
             128_000,
             "the active 1M window combines with the configured absolute trigger"
         );
+    }
+
+    #[tokio::test]
+    async fn speculation_returns_before_a_slow_summary_finishes() {
+        let provider = Arc::new(ScriptedProvider::new(vec![spore_models::scripted::Step {
+            delay_ms: 30_000,
+            ..Default::default()
+        }]));
+        let manager = ContextManager::new(provider);
+        manager.observe(&spore_models::Usage {
+            input_tokens: 14_000,
+            ..Default::default()
+        });
+        let request = Request {
+            system: "system".into(),
+            messages: vec![Message::user("old"), Message::user("current")],
+            tools: vec![],
+            max_output_tokens: 100,
+        };
+        let started = std::time::Instant::now();
+        let (result, usage) = manager.speculate(&request, CancellationToken::new()).await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(result.unwrap(), Some(1));
+        assert!(usage.is_empty());
+        manager.discard_speculation();
     }
 
     #[test]

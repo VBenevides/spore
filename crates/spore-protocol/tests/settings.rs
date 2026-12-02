@@ -377,6 +377,7 @@ fn every_config_key_is_either_live_or_restarted() {
         "compact_after_tokens",
         "compact_keep_recent_tokens",
         "compact_summary_tokens",
+        "compact_parallel_prepare",
         "compact_background",
         // A restart cannot resume this session name in the new state directory.
         "state_dir",

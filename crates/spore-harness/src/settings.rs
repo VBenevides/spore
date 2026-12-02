@@ -21,7 +21,7 @@ pub fn authorize(
     update.validate()
 }
 
-const EDITABLE_KEYS: [&str; 26] = [
+const EDITABLE_KEYS: [&str; 27] = [
     "provider",
     "pinned_model",
     "model",
@@ -41,6 +41,7 @@ const EDITABLE_KEYS: [&str; 26] = [
     "compact_after_tokens",
     "compact_keep_recent_tokens",
     "compact_summary_tokens",
+    "compact_parallel_prepare",
     "compact_background",
     "sandbox_network",
     "sandbox_read_only_home",

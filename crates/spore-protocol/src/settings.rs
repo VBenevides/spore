@@ -92,7 +92,7 @@ pub const GROUPS: [&str; 6] = [
     "Compaction",
     "API Proxy",
 ];
-pub const RESETTABLE: [&str; 45] = [
+pub const RESETTABLE: [&str; 46] = [
     "interface.composer_mode",
     "interface.composer_line_numbers",
     "pinned_model",
@@ -132,6 +132,7 @@ pub const RESETTABLE: [&str; 45] = [
     "compact_after_tokens",
     "compact_keep_recent_tokens",
     "compact_summary_tokens",
+    "compact_parallel_prepare",
     "compact_background",
     "sandbox_network",
     "sandbox_read_only_home",
@@ -163,7 +164,7 @@ pub const DEFAULT_MODEL_KEYS: [&str; 7] = [
     "default_models.septenary",
 ];
 
-pub const CONFIG_KEYS: [&str; 54] = [
+pub const CONFIG_KEYS: [&str; 55] = [
     "pinned_model",
     "workspace",
     "backend",
@@ -189,6 +190,7 @@ pub const CONFIG_KEYS: [&str; 54] = [
     "compact_after_tokens",
     "compact_keep_recent_tokens",
     "compact_summary_tokens",
+    "compact_parallel_prepare",
     "compact_background",
     "context_prune",
     "stale_tool_chars",
@@ -640,6 +642,7 @@ pub fn kind(key: &str) -> &'static str {
         | "provider_rotation"
         | "auto_continue_on_quota"
         | "compact_background"
+        | "compact_parallel_prepare"
         | "sandbox_network"
         | "sandbox_read_only_home"
         | "defer_optional_tools" => "boolean",
@@ -922,6 +925,7 @@ pub fn default_value(key: &str) -> Value {
         "compact_after_tokens" => Value::from(0),
         "compact_keep_recent_tokens" => Value::from(20_000),
         "compact_summary_tokens" => Value::from(16_384),
+        "compact_parallel_prepare" => Value::Bool(true),
         "context_prune" => serde_json::json!({"enabled": true, "max_chars": 4_096}),
         "mode" => Value::String("act".into()),
         "backend" => Value::String("bubblewrap".into()),
@@ -1001,6 +1005,7 @@ pub fn group(key: &str) -> &'static str {
         | "compact_after_tokens"
         | "compact_keep_recent_tokens"
         | "compact_summary_tokens"
+        | "compact_parallel_prepare"
         | "compact_background" => GROUPS[4],
         "adhd"
         | "interface.colors"

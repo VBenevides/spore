@@ -385,6 +385,8 @@ pub struct Config {
     pub compact_keep_recent_tokens: usize,
     /// Output ceiling for one historical summary.
     pub compact_summary_tokens: usize,
+    /// Prepare compaction while the primary agent continues.
+    pub compact_parallel_prepare: bool,
     /// Prepare compaction in a spawned task instead of blocking the command.
     pub compact_background: bool,
     /// Default model-free pruning of old successful tool-result text.
@@ -496,6 +498,7 @@ impl Default for Config {
             compact_keep_recent_tokens: DEFAULT_KEEP_RECENT_TOKENS,
             compact_summary_tokens: DEFAULT_COMPACT_SUMMARY_TOKENS,
             compact_background: false,
+            compact_parallel_prepare: true,
             context_prune: ContextPruneConfig::default(),
             stale_tool_chars: None,
             instruction_files: vec![],

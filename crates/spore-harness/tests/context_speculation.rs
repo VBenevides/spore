@@ -49,8 +49,9 @@ async fn a_prepared_summary_is_reused_when_the_input_boundary_still_matches() {
     let provider = Arc::new(ScriptedProvider::new(vec![summary_step("summary text")]));
     let manager = ContextManager::new(provider.clone()).with_compact_reserve_tokens(8_000);
     let request = history(1_000);
-    let (prepared, usage) = manager.speculate(&request, CancellationToken::new()).await;
+    let (prepared, _) = manager.speculate(&request, CancellationToken::new()).await;
     assert_eq!(prepared.unwrap(), Some(2));
+    let usage = manager.wait_speculation().await;
     assert_eq!(usage.len(), 1);
     assert_eq!(usage[0].output_tokens, 20);
     // The same boundary is not summarized twice.
@@ -76,10 +77,12 @@ async fn a_content_change_at_the_same_boundary_is_not_treated_as_a_duplicate() {
     let request = history(1_000);
     let (prepared, _) = manager.speculate(&request, CancellationToken::new()).await;
     assert_eq!(prepared.unwrap(), Some(2));
+    manager.wait_speculation().await;
     let mut changed = request.clone();
     changed.messages[0] = Message::user("Never delete user files, and never move them.");
     let (prepared, _) = manager.speculate(&changed, CancellationToken::new()).await;
     assert_eq!(prepared.unwrap(), Some(2));
+    manager.wait_speculation().await;
     assert_eq!(provider.requests().len(), 2);
     let transition = manager
         .apply(above_trigger(changed), CancellationToken::new())
@@ -103,6 +106,7 @@ async fn a_changed_boundary_cancellation_or_failure_discards_the_prepared_summar
     let request = history(1_000);
     let (prepared, _) = manager.speculate(&request, CancellationToken::new()).await;
     assert_eq!(prepared.unwrap(), Some(2));
+    manager.wait_speculation().await;
     // A changed input boundary invalidates the stored summary.
     let mut changed = above_trigger(history(1_000));
     changed.messages[0] = Message::user("Never delete user files, and never move them.");
@@ -116,20 +120,20 @@ async fn a_changed_boundary_cancellation_or_failure_discards_the_prepared_summar
         transition.messages[0].text
     );
     // A cancelled preparation stores nothing and keeps the synchronous fallback.
-    let (cancelled, usage) = manager
+    let (cancelled, _) = manager
         .speculate(&request, {
             let cancel = CancellationToken::new();
             cancel.cancel();
             cancel
         })
         .await;
-    assert!(cancelled.is_err());
-    assert!(usage.is_empty());
+    assert!(cancelled.is_ok());
+    assert!(manager.wait_speculation().await.is_empty());
     // A failed summarization is reported and stores nothing.
     manager.discard_speculation();
-    let (failed, usage) = manager.speculate(&request, CancellationToken::new()).await;
-    assert!(failed.is_err(), "the scripted failure is reported");
-    assert!(usage.is_empty());
+    let (failed, _) = manager.speculate(&request, CancellationToken::new()).await;
+    assert!(failed.is_ok());
+    assert!(manager.wait_speculation().await.is_empty());
 }
 
 #[tokio::test]
@@ -141,6 +145,7 @@ async fn unused_preparation_is_discarded_and_never_leaks_into_another_route() {
     let manager = ContextManager::new(provider.clone()).with_compact_reserve_tokens(8_000);
     let request = history(1_000);
     let _ = manager.speculate(&request, CancellationToken::new()).await;
+    manager.wait_speculation().await;
     manager.discard_speculation();
     let transition = manager
         .apply(above_trigger(history(1_000)), CancellationToken::new())

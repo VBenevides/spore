@@ -401,6 +401,7 @@ pub(crate) fn context_manager(provider: Arc<dyn Provider>, config: &Config) -> A
             .with_compact_threshold_percent(config.compact_threshold_percent)
             .with_compact_after_tokens(config.compact_after_tokens)
             .with_compact_background(config.compact_background)
+            .with_compact_parallel_prepare(config.compact_parallel_prepare)
             .with_compact_keep_recent_tokens(config.compact_keep_recent_tokens)
             .with_compact_summary_tokens(config.compact_summary_tokens)
             .with_stale_tool_chars(config.stale_tool_chars),
@@ -758,6 +759,7 @@ struct CompactionValues {
     percent: usize,
     after: usize,
     background: bool,
+    parallel: bool,
     keep_recent: usize,
     summary_tokens: usize,
 }
@@ -786,6 +788,11 @@ impl CompactionValues {
             "compact_after_tokens" => {
                 if let Some(tokens) = value.as_u64() {
                     self.after = tokens.min(MAX_COMPACT_AFTER_TOKENS as u64) as usize;
+                }
+            }
+            "compact_parallel_prepare" => {
+                if let Some(enabled) = value.as_bool() {
+                    self.parallel = enabled;
                 }
             }
             "compact_background" => {
@@ -1922,6 +1929,7 @@ impl Application {
             percent: self.config.compact_threshold_percent,
             after: self.config.compact_after_tokens,
             background: self.config.compact_background,
+            parallel: self.config.compact_parallel_prepare,
             keep_recent: self.context.recent_budget(),
             summary_tokens: self.context.summary_tokens(),
         };
@@ -1938,6 +1946,7 @@ impl Application {
             percent,
             after,
             background,
+            parallel,
             keep_recent,
             summary_tokens,
         } = settings;
@@ -1945,6 +1954,8 @@ impl Application {
         self.config.compact_threshold_percent = percent;
         self.config.compact_after_tokens = after;
         self.config.compact_background = background;
+        self.config.compact_parallel_prepare = parallel;
+        self.context.update_parallel_prepare(parallel);
         self.config.compact_keep_recent_tokens = keep_recent;
         self.config.compact_summary_tokens = summary_tokens;
         self.context

@@ -144,13 +144,14 @@ async fn every_compaction_path_summarizes_the_same_pruned_model_view() {
                     input_tokens: 22_000,
                     ..Default::default()
                 });
-                let (prepared, usage) = manager.speculate(&request, CancellationToken::new()).await;
+                let (prepared, _usage) =
+                    manager.speculate(&request, CancellationToken::new()).await;
                 assert_eq!(prepared.unwrap(), Some(split));
                 manager.compact_next();
                 let (result, reused_usage) =
                     manager.prepare(request, CancellationToken::new()).await;
-                assert!(reused_usage.is_empty());
-                (result, usage)
+                assert_eq!(reused_usage.len(), 1);
+                (result, reused_usage)
             }
         };
         let recovered = result.unwrap();
@@ -328,7 +329,7 @@ async fn speculative_summary_is_not_reused_after_effective_pruning_changes() {
     manager.compact_next();
     let (result, usage) = manager.prepare(request, CancellationToken::new()).await;
     assert!(result.unwrap().messages[0].text.contains("new view"));
-    assert_eq!(usage.len(), 1);
+    assert_eq!(usage.len(), 2);
     let calls = provider.requests();
     assert_eq!(calls.len(), 2);
     assert_ne!(calls[0].messages, calls[1].messages);
@@ -489,7 +490,10 @@ async fn summary_activity_brackets_success_and_failure_without_transcript_notice
                         input_tokens: 22_000,
                         ..Default::default()
                     });
-                    let _ = manager.speculate_with_events(&request, cancel, tx).await;
+                    let _ = manager
+                        .speculate_with_events(&request, cancel.clone(), tx)
+                        .await;
+                    manager.wait_speculation().await;
                 }
             }
             assert!(
