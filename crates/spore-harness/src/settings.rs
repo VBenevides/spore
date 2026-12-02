@@ -236,30 +236,47 @@ fn push_proxy(config: &Config, entries: &mut Vec<Setting>) {
     }
 }
 
+fn skill_source(path: &std::path::Path) -> &'static str {
+    if path.starts_with("builtin") {
+        return "Built-in";
+    }
+    if path.is_absolute() {
+        return "Global";
+    }
+    "Workspace / configured"
+}
+
+fn skill_invocation(
+    enabled: bool,
+    user_visible: bool,
+    model_invocable: bool,
+    description: &str,
+) -> &'static str {
+    if !enabled {
+        return "inactive";
+    }
+    if description.starts_with("Unavailable:") {
+        return "unavailable";
+    }
+    if model_invocable {
+        return "agent";
+    }
+    if user_visible { "manual" } else { "inactive" }
+}
+
 fn push_skills(config: &Config, entries: &mut Vec<Setting>) {
     let resources = crate::resources::Resources::new(config.clone());
     match resources.skill_inventory() {
         Ok(skills) => {
             for (index, skill) in skills.into_iter().enumerate() {
-                let source = if skill.path.starts_with("builtin") {
-                    "Built-in"
-                } else if skill.path.is_absolute() {
-                    "Global"
-                } else {
-                    "Workspace / configured"
-                };
+                let source = skill_source(&skill.path);
                 let preference = resources.skill_preference(&skill.name);
-                let invocation = if !preference.enabled {
-                    "inactive"
-                } else if skill.description.starts_with("Unavailable:") {
-                    "unavailable"
-                } else if skill.model_invocable {
-                    "agent"
-                } else if preference.user_visible {
-                    "manual"
-                } else {
-                    "inactive"
-                };
+                let invocation = skill_invocation(
+                    preference.enabled,
+                    preference.user_visible,
+                    skill.model_invocable,
+                    &skill.description,
+                );
                 entries.push(Setting {
                 key: format!("skills.{}.invocation", skill.name),
                 group: settings::GROUPS[2].into(),
