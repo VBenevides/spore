@@ -1112,6 +1112,59 @@ async fn job_notifications(
     Ok(())
 }
 
+/// Write queued frames to the output until the queue closes or a write fails.
+async fn write_frames<W: AsyncWrite + Unpin>(
+    mut output: W,
+    mut out_rx: mpsc::Receiver<Frame>,
+    stop: CancellationToken,
+) -> io::Result<()> {
+    while let Some(queued) = out_rx.recv().await {
+        let Frame { value, flushed } = queued;
+        let mut frame = serde_json::to_vec(&value).map_err(io::Error::other)?;
+        frame.push(b'\n');
+        if frame.len() > MAX_FRAME_BYTES {
+            stop.cancel();
+            return Err(io::Error::other(
+                "outgoing protocol frame exceeds size limit",
+            ));
+        }
+        let result = tokio::time::timeout(Duration::from_secs(3), async {
+            output.write_all(&frame).await?;
+            output.flush().await
+        })
+        .await;
+        let failure = match result {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => Some(error),
+            Err(_) => Some(io::Error::other("protocol output deadline exceeded")),
+        };
+        if let Some(error) = failure {
+            stop.cancel();
+            return Err(error);
+        }
+        if let Some(flushed) = flushed {
+            let _ = flushed.send(());
+        }
+    }
+    Ok(())
+}
+
+/// Cancel one background task and take its application back within three seconds.
+async fn settle_task<T>(
+    mut task: JoinHandle<(Application, T)>,
+    cancel: &CancellationToken,
+    state: &mut LoopState,
+) {
+    cancel.cancel();
+    match tokio::time::timeout(Duration::from_secs(3), &mut task).await {
+        Ok(Ok((app, _))) => state.set_application(app),
+        _ => {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
 /// Serve one client until it stops or the session ends. The returned session
 /// name asks the caller to replace its process image so settings that are only
 /// read at launch take effect; the client stays connected across the restart.
@@ -1126,42 +1179,8 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let environment = application.environment.clone();
-    let (out_tx, mut out_rx) = mpsc::channel::<Frame>(EVENT_QUEUE_CAPACITY);
-    let writer_stop = stop.clone();
-    let mut writer = tokio::spawn(async move {
-        let mut output = output;
-        while let Some(queued) = out_rx.recv().await {
-            let Frame { value, flushed } = queued;
-            let mut frame = serde_json::to_vec(&value).map_err(io::Error::other)?;
-            frame.push(b'\n');
-            if frame.len() > MAX_FRAME_BYTES {
-                writer_stop.cancel();
-                return Err(io::Error::other(
-                    "outgoing protocol frame exceeds size limit",
-                ));
-            }
-            let result = tokio::time::timeout(Duration::from_secs(3), async {
-                output.write_all(&frame).await?;
-                output.flush().await
-            })
-            .await;
-            match result {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    writer_stop.cancel();
-                    return Err(error);
-                }
-                Err(_) => {
-                    writer_stop.cancel();
-                    return Err(io::Error::other("protocol output deadline exceeded"));
-                }
-            }
-            if let Some(flushed) = flushed {
-                let _ = flushed.send(());
-            }
-        }
-        Ok(())
-    });
+    let (out_tx, out_rx) = mpsc::channel::<Frame>(EVENT_QUEUE_CAPACITY);
+    let mut writer = tokio::spawn(write_frames(output, out_rx, stop.clone()));
     let (input_tx, mut input_rx) = mpsc::channel(8);
     let reader = tokio::spawn(async move {
         let mut input = BufReader::new(input);
@@ -2527,38 +2546,17 @@ where
     } else {
         Ok(())
     };
-    if let Some(mut current) = state.take_running() {
-        current.cancel.cancel();
-        match tokio::time::timeout(Duration::from_secs(3), &mut current.task).await {
-            Ok(Ok((app, _))) => state.set_application(app),
-            _ => {
-                current.task.abort();
-                let _ = current.task.await;
-            }
-        }
+    if let Some(current) = state.take_running() {
+        settle_task(current.task, &current.cancel, &mut state).await;
         while let Ok(event) = events_rx.try_recv() {
             let _ = forward(&out_tx, event, &current.turn, &mut sequence).await;
         }
     }
-    if let Some(mut current) = state.compacting.take() {
-        current.cancel.cancel();
-        match tokio::time::timeout(Duration::from_secs(3), &mut current.task).await {
-            Ok(Ok((app, _))) => state.set_application(app),
-            _ => {
-                current.task.abort();
-                let _ = current.task.await;
-            }
-        }
+    if let Some(current) = state.compacting.take() {
+        settle_task(current.task, &current.cancel, &mut state).await;
     }
-    if let Some(mut current) = state.authenticating.take() {
-        current.cancel.cancel();
-        match tokio::time::timeout(Duration::from_secs(3), &mut current.task).await {
-            Ok(Ok((app, _))) => state.set_application(app),
-            _ => {
-                current.task.abort();
-                let _ = current.task.await;
-            }
-        }
+    if let Some(current) = state.authenticating.take() {
+        settle_task(current.task, &current.cancel, &mut state).await;
     }
     let cleanup = if let Some(mut app) = state.take_application() {
         app.shutdown().await.map_err(io::Error::other)
