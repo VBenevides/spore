@@ -719,6 +719,29 @@ struct ParsedInput {
     directives: Vec<String>,
 }
 
+/// Apply a `/fs` directive. A missing path shows the usage. A path replaces an
+/// empty composer or joins the prompt on a new line.
+fn fs_directive(
+    path: &str,
+    usage: &str,
+    state: &mut ClientState,
+    prompt: &mut String,
+    replacement: &mut Option<String>,
+) {
+    if path.is_empty() {
+        state.command_note(format!("Usage: {usage}"));
+        *replacement = None;
+        return;
+    }
+    let quoted = quote_path(path);
+    if prompt.trim().is_empty() {
+        *replacement = Some(quoted);
+    } else {
+        prompt.push('\n');
+        prompt.push_str(&quoted);
+    }
+}
+
 /// Commands may trail a prompt as whole lines or as the last tokens of its
 /// final line. Directives are returned in textual order so they execute in the
 /// order the user typed them.
@@ -3154,6 +3177,15 @@ impl Interaction {
             }
             return self.submit_core(text, state);
         }
+        self.submit_directives(parsed, state)
+    }
+    /// Run the directives that trail or lead a prompt, then send what is left
+    /// of the prompt.
+    fn submit_directives(
+        &mut self,
+        parsed: ParsedInput,
+        state: &mut ClientState,
+    ) -> Result<Option<Action>, String> {
         let mut prompt = parsed.prompt;
         if !prompt.is_empty() {
             for directive in &parsed.directives {
@@ -3187,18 +3219,7 @@ impl Interaction {
                 }
                 CommandKind::Fs => {
                     let path = directive.strip_prefix(spec.name).unwrap_or_default().trim();
-                    if path.is_empty() {
-                        state.command_note(format!("Usage: {}", spec.usage));
-                        replacement = None;
-                    } else {
-                        let quoted = quote_path(path);
-                        if prompt.trim().is_empty() {
-                            replacement = Some(quoted);
-                        } else {
-                            prompt.push('\n');
-                            prompt.push_str(&quoted);
-                        }
-                    }
+                    fs_directive(path, spec.usage, state, &mut prompt, &mut replacement);
                 }
                 CommandKind::Adhd => {
                     self.ensure_command_allowed(spec, state)?;
