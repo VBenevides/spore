@@ -362,6 +362,13 @@ fn draw_composer(
         composer,
     );
     let mut area = pane_border(frame, composer, !state.transcript_focused, theme);
+    if state.preferences.vim && composer.width > 14 && composer.height >= 3 {
+        let label = format!(" {} ", state.vim_mode.get().label());
+        frame.render_widget(
+            Paragraph::new(label).style(theme.accent()),
+            Rect::new(composer.x + 2, composer.y, 10, 1),
+        );
+    }
     let input = sanitize(&editor.text());
     let overflow = crate::components::wrap_lines(&input, usize::from(area.width.max(1))).len()
         > usize::from(area.height);
@@ -403,7 +410,17 @@ fn draw_composer(
     state.composer_scroll.set(usize::from(scroll));
     frame.render_widget(Paragraph::new(rows.join("\n")).scroll((scroll, 0)), area);
     // Selection and caret use the same wrapper and scroll offset.
-    if let Some((start, end)) = editor.selection() {
+    let selection = if state.preferences.vim && state.vim_mode.get() == crate::vim::Mode::Visual {
+        editor.anchor.map(|anchor| {
+            (
+                anchor.min(editor.cursor),
+                (anchor.max(editor.cursor) + 1).min(editor.buffer.len()),
+            )
+        })
+    } else {
+        editor.selection()
+    };
+    if let Some((start, end)) = selection {
         paint_composer_selection(frame, area, &input, (start, end), scroll, theme);
     }
     if area.width > 0

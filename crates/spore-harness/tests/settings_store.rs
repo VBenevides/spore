@@ -11,6 +11,38 @@ fn config_path(root: &std::path::Path) -> std::path::PathBuf {
 }
 
 #[test]
+fn vim_composer_setting_persists_and_resets_without_engine_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("settings.json");
+    Store::new(path.clone())
+        .apply(&update(0, json!({"interface.composer_mode":"vim"})))
+        .unwrap();
+    let store = Store::new(path);
+    assert_eq!(
+        store.load().unwrap().values["interface.composer_mode"],
+        "vim"
+    );
+    let snapshot = store.snapshot(&Config::default()).unwrap();
+    let entry = snapshot
+        .entries
+        .iter()
+        .find(|entry| entry.key == "interface.composer_mode")
+        .unwrap();
+    assert_eq!(entry.value, "vim");
+    assert_eq!(entry.kind, "enum");
+    store
+        .apply(&update(1, json!({"interface.composer_mode":null})))
+        .unwrap();
+    assert!(
+        !store
+            .load()
+            .unwrap()
+            .values
+            .contains_key("interface.composer_mode")
+    );
+}
+
+#[test]
 fn settings_are_atomic_private_revisioned_and_do_not_change_active_config() {
     let root = tempfile::tempdir().unwrap();
     let store = Store::new(root.path().join("settings.json"));

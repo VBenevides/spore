@@ -32,6 +32,7 @@ pub const TAB_MODEL: usize = 1;
 pub struct Preferences {
     /// Master color switch. The selected theme only chooses a palette.
     pub colors: bool,
+    pub vim: bool,
     pub theme: ThemeName,
     pub tool_details: bool,
     pub footer_details: bool,
@@ -42,6 +43,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             colors: true,
+            vim: false,
             theme: ThemeName::Dark,
             tool_details: false,
             footer_details: true,
@@ -80,6 +82,14 @@ impl Preferences {
 
     fn read_entry(&mut self, key: &str, value: &Value) {
         match key {
+            "interface.composer_mode" => {
+                if let Some(mode) = value
+                    .as_str()
+                    .filter(|mode| matches!(*mode, "default" | "vim"))
+                {
+                    self.vim = mode == "vim";
+                }
+            }
             "interface.colors" => {
                 if let Some(value) = value.as_bool() {
                     self.colors = value;

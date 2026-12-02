@@ -229,6 +229,7 @@ pub struct ClientState {
     pub composer_scroll: std::cell::Cell<usize>,
     pub composer_manual_scroll: std::cell::Cell<Option<usize>>,
     pub composer_max_scroll: std::cell::Cell<usize>,
+    pub vim_mode: std::cell::Cell<crate::vim::Mode>,
     /// Wrapped help scroll offset while the local help panel is open.
     pub help_scroll: Option<u16>,
     /// A successful goal resume opens a fresh live page on the next primary turn.

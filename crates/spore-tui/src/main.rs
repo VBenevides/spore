@@ -823,6 +823,8 @@ async fn interactive(
     let mut state = ClientState::default();
     state.status = "Connecting".into();
     let mut editor = Editor::default();
+    let mut vim = spore_tui::vim::Vim::default();
+    let mut vim_enabled = false;
     editor.load_history(persistence.history().to_vec());
     if let Some(draft) = persistence.set_workspace(workspace) {
         editor.restore_draft(&draft);
@@ -1053,6 +1055,35 @@ async fn interactive(
                         state.selection = None;
                         selection_buffer = None;
                         redraw.changed();
+                    }
+                    if vim_enabled != state.preferences.vim {
+                        vim_enabled = state.preferences.vim;
+                        vim = spore_tui::vim::Vim::default();
+                        crossterm::execute!(io::stdout(), crossterm::cursor::SetCursorStyle::DefaultUserShape)?;
+                        cancel.reset();
+                        state.cancel_prompt = false;
+                    }
+                    if vim_enabled && interaction.is_chat() && interaction.settings.is_none()
+                        && state.question.is_none() && state.approval.is_none()
+                        && !interaction.confirming() && !state.show_agents && !state.show_tasks
+                        && state.proxy_status.is_none() && !state.transcript_focused
+                        && (!completion.is_open() || key.code == KeyCode::Esc)
+                    {
+                        let handled = vim.key_with_cancel(*key, &mut editor, &mut cancel);
+                        state.vim_mode.set(vim.mode);
+                        let shape = if vim.mode == spore_tui::vim::Mode::Insert {
+                            crossterm::cursor::SetCursorStyle::SteadyBar
+                        } else {
+                            crossterm::cursor::SetCursorStyle::SteadyBlock
+                        };
+                        crossterm::execute!(io::stdout(), shape)?;
+                        if handled {
+                            if key.code == KeyCode::Esc { completion.dismiss(&editor); }
+                            cancel.reset();
+                            state.cancel_prompt = false;
+                            redraw.input_changed();
+                            continue;
+                        }
                     }
                     if key.code == KeyCode::Char('d') && control && editor.text().is_empty()
                         && interaction.ops_panel.is_none()
@@ -1448,6 +1479,8 @@ async fn interactive(
                                 submit(&text, &mut state, &mut interaction, connection).await?
                             };
                             if accepted {
+                                vim = spore_tui::vim::Vim::default();
+                                state.vim_mode.set(vim.mode);
                                 if remember {
                                     editor.remember();
                                     persistence.remember(&text);

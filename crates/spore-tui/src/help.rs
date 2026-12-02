@@ -328,6 +328,13 @@ KEYS
         Focus the output pane, or return to the composer. A click on the output
         also focuses it. The focused pane has the accent border.
 
+    Vim composer (Settings > General > Interface > Composer mode)
+        Choose vim for Normal, Insert, and Visual editing. Use i to edit and
+        v to select. Counts, d/c/y motions, f/t/F/T, undo, and dot repeat work.
+        Esc leaves Insert or Visual without counting toward interruption.
+        Entering Insert or Visual resets the interruption counter.
+        Enter still sends. Shift+Enter inserts a newline.
+
     Esc
         Close a menu, picker, panel, or editor. While a turn is active, the
         first Esc arms cancellation and a second Esc within 2 seconds cancels.

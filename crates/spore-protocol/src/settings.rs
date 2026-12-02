@@ -92,7 +92,8 @@ pub const GROUPS: [&str; 6] = [
     "Compaction",
     "API Proxy",
 ];
-pub const RESETTABLE: [&str; 41] = [
+pub const RESETTABLE: [&str; 42] = [
+    "interface.composer_mode",
     "pinned_model",
     "api_proxy.port",
     "api_proxy.provider_model",
@@ -276,7 +277,8 @@ pub fn restart_keys(changes: &BTreeMap<String, Value>) -> Vec<String> {
         .cloned()
         .collect()
 }
-pub const INTERFACE_KEYS: [&str; 6] = [
+pub const INTERFACE_KEYS: [&str; 7] = [
+    "interface.composer_mode",
     "interface.colors",
     "interface.theme",
     "interface.tool_details",
@@ -407,6 +409,9 @@ impl Update {
                 "compact_background" => value.is_boolean(),
                 "tools" => valid_tools(value),
                 "modules" => valid_modules(value),
+                "interface.composer_mode" => value
+                    .as_str()
+                    .is_some_and(|mode| matches!(mode, "default" | "vim")),
                 "interface.theme" => value
                     .as_str()
                     .is_some_and(|theme| THEME_CHOICES.contains(&theme)),
@@ -629,7 +634,7 @@ pub fn kind(key: &str) -> &'static str {
         | "sandbox_read_only_home"
         | "defer_optional_tools" => "boolean",
         "session_retention_days" | "archived_tool_limit_kb" => "number",
-        "interface.theme" | "interface.status_preset" => "enum",
+        "interface.theme" | "interface.status_preset" | "interface.composer_mode" => "enum",
         "interface.status_segments" => "list",
         "shell_environment" | "shell_home" => "read-only",
         k if INTERFACE_KEYS.contains(&k) => "boolean",
@@ -735,6 +740,9 @@ pub fn description(key: &str) -> &'static str {
         "interface.colors" => {
             "Master color switch. Off forces plain output regardless of the selected theme."
         }
+        "interface.composer_mode" => {
+            "Composer keys: default editing or Vim Normal, Insert, and Visual modes."
+        }
         "interface.theme" => {
             "Palette: dark, light, system, none, ascii, or custom. System uses terminal signals only."
         }
@@ -804,6 +812,7 @@ pub fn title(key: &str) -> String {
         "shell_home" => Some("Shell home"),
         "sandbox_scan_limit" => Some("Secret scan limit"),
         "interface.colors" => Some("Colors"),
+        "interface.composer_mode" => Some("Composer mode"),
         "interface.theme" => Some("Theme"),
         "interface.tool_details" => Some("Tool details"),
         "interface.footer_details" => Some("Footer details"),
@@ -831,7 +840,7 @@ pub fn max_length(key: &str) -> usize {
         "backend" => 16,
         "mode" => 8,
         "permission_mode" => 16,
-        "interface.theme" | "interface.status_preset" => 16,
+        "interface.theme" | "interface.status_preset" | "interface.composer_mode" => 16,
         "interface.status_segments" => 192,
         "read_only_roots" => 4096,
         "shell_environment" | "shell_home" => 4096,
@@ -870,6 +879,7 @@ pub fn default_value(key: &str) -> Value {
         "provider_rotation" => Value::Bool(true),
         "auto_continue_on_quota" => Value::Bool(true),
         "defer_optional_tools" => Value::Bool(true),
+        "interface.composer_mode" => Value::String("default".into()),
         "interface.theme" => Value::String("dark".into()),
         "interface.status_preset" => Value::String("compact".into()),
         "interface.status_segments" => Value::Array(
@@ -1018,6 +1028,9 @@ pub fn choices(key: &str) -> Vec<Value> {
             .iter()
             .map(|choice| Value::String((*choice).into()))
             .collect();
+    }
+    if key == "interface.composer_mode" {
+        return vec![Value::String("default".into()), Value::String("vim".into())];
     }
     if key == "interface.theme" {
         return THEME_CHOICES

@@ -33,6 +33,7 @@ pub mod theme;
 pub mod ui;
 pub mod usage_panel;
 mod viewport;
+pub mod vim;
 
 pub use viewport::content_buffer as transcript_content_buffer;
 
