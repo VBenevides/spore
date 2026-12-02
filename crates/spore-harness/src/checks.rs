@@ -455,163 +455,23 @@ fn detect_workspace(
     }
 
     let mut seen = BTreeSet::new();
+    let mut scan = Scan {
+        workspace,
+        tools,
+        seen: &mut seen,
+        detection: &mut detection,
+    };
     if rust {
-        if tools("cargo") {
-            push_check(
-                &mut detection.checkers,
-                &mut seen,
-                DetectedCheck {
-                    name: "rust-test".into(),
-                    language: "rust".into(),
-                    command: format!("{} {}", quote("cargo"), quote("test")),
-                    timeout_ms: RUST_TEST_TIMEOUT_MS,
-                    inputs: language_inputs(workspace, "rust"),
-                },
-            );
-            if tools("cargo-clippy") {
-                push_check(
-                    &mut detection.checkers,
-                    &mut seen,
-                    DetectedCheck {
-                        name: "rust-clippy".into(),
-                        language: "rust".into(),
-                        command: format!("{} {}", quote("cargo"), quote("clippy")),
-                        timeout_ms: RUST_CLIPPY_TIMEOUT_MS,
-                        inputs: language_inputs(workspace, "rust"),
-                    },
-                );
-            } else {
-                push_note(
-                    &mut detection.skipped,
-                    "rust-clippy: cargo-clippy not found in sandbox PATH",
-                );
-            }
-        } else {
-            push_note(
-                &mut detection.skipped,
-                "rust: cargo not found in sandbox PATH",
-            );
-        }
+        scan.rust();
     }
     if node {
-        let package =
-            crate::project_trust::approved_bytes(workspace, Path::new("package.json"), approvals);
-        match package {
-            Err(_) => push_note(
-                &mut detection.skipped,
-                "node: package.json is untrusted or changed; add its reviewed hash",
-            ),
-            Ok((_, bytes, _)) => match serde_json::from_slice::<Value>(&bytes) {
-                Err(_) => push_note(
-                    &mut detection.skipped,
-                    "node: package.json is not valid JSON",
-                ),
-                Ok(package) => {
-                    let scripts = package
-                        .get("scripts")
-                        .and_then(Value::as_object)
-                        .cloned()
-                        .unwrap_or_default();
-                    let existing = NODE_SCRIPTS
-                        .iter()
-                        .copied()
-                        .filter(|name| {
-                            scripts
-                                .get(*name)
-                                .and_then(Value::as_str)
-                                .is_some_and(|body| !body.trim().is_empty())
-                        })
-                        .collect::<Vec<_>>();
-                    if existing.is_empty() {
-                        push_note(
-                            &mut detection.skipped,
-                            "node: no test, build, or typecheck script",
-                        );
-                    } else {
-                        match node_manager(workspace) {
-                            Err(reason) => {
-                                push_note(&mut detection.skipped, format!("node: {reason}"))
-                            }
-                            Ok(manager) => {
-                                if tools(manager.program()) {
-                                    let inputs = language_inputs(workspace, "node");
-                                    for script in existing {
-                                        push_check(
-                                            &mut detection.checkers,
-                                            &mut seen,
-                                            DetectedCheck {
-                                                name: format!("node-{script}"),
-                                                language: "node".into(),
-                                                command: format!(
-                                                    "{} {} {}",
-                                                    quote(manager.program()),
-                                                    quote("run"),
-                                                    quote(script)
-                                                ),
-                                                timeout_ms: NODE_TIMEOUT_MS,
-                                                inputs: inputs.clone(),
-                                            },
-                                        );
-                                    }
-                                } else {
-                                    push_note(
-                                        &mut detection.skipped,
-                                        format!(
-                                            "node: {} not found in sandbox PATH",
-                                            manager.program()
-                                        ),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            },
-        }
+        scan.node(approvals);
     }
     if python {
-        if python_has_tests(workspace) || python_has_pytest_config(workspace) {
-            if tools("pytest") {
-                push_check(
-                    &mut detection.checkers,
-                    &mut seen,
-                    DetectedCheck {
-                        name: "python-test".into(),
-                        language: "python".into(),
-                        command: quote("pytest"),
-                        timeout_ms: PYTHON_TIMEOUT_MS,
-                        inputs: language_inputs(workspace, "python"),
-                    },
-                );
-            } else {
-                push_note(
-                    &mut detection.skipped,
-                    "python: pytest not found in sandbox PATH",
-                );
-            }
-        } else {
-            push_note(
-                &mut detection.skipped,
-                "python: no root tests or pytest configuration",
-            );
-        }
+        scan.python();
     }
     if go {
-        if tools("go") {
-            push_check(
-                &mut detection.checkers,
-                &mut seen,
-                DetectedCheck {
-                    name: "go-test".into(),
-                    language: "go".into(),
-                    command: format!("{} {} {}", quote("go"), quote("test"), quote("./...")),
-                    timeout_ms: GO_TIMEOUT_MS,
-                    inputs: language_inputs(workspace, "go"),
-                },
-            );
-        } else {
-            push_note(&mut detection.skipped, "go: go not found in sandbox PATH");
-        }
+        scan.go();
     }
     detection.selection = if detection.checkers.is_empty() {
         "none"
@@ -619,6 +479,151 @@ fn detect_workspace(
         "detected"
     };
     detection
+}
+
+/// One detection pass over the workspace root.
+struct Scan<'a> {
+    workspace: &'a Path,
+    tools: &'a dyn Fn(&str) -> bool,
+    seen: &'a mut BTreeSet<String>,
+    detection: &'a mut Detection,
+}
+
+impl Scan<'_> {
+    fn add(&mut self, check: DetectedCheck) {
+        push_check(&mut self.detection.checkers, self.seen, check);
+    }
+
+    fn skip(&mut self, note: impl Into<String>) {
+        push_note(&mut self.detection.skipped, note);
+    }
+
+    fn rust(&mut self) {
+        if !(self.tools)("cargo") {
+            self.skip("rust: cargo not found in sandbox PATH");
+            return;
+        }
+        let inputs = language_inputs(self.workspace, "rust");
+        self.add(DetectedCheck {
+            name: "rust-test".into(),
+            language: "rust".into(),
+            command: format!("{} {}", quote("cargo"), quote("test")),
+            timeout_ms: RUST_TEST_TIMEOUT_MS,
+            inputs: inputs.clone(),
+        });
+        if (self.tools)("cargo-clippy") {
+            self.add(DetectedCheck {
+                name: "rust-clippy".into(),
+                language: "rust".into(),
+                command: format!("{} {}", quote("cargo"), quote("clippy")),
+                timeout_ms: RUST_CLIPPY_TIMEOUT_MS,
+                inputs,
+            });
+        } else {
+            self.skip("rust-clippy: cargo-clippy not found in sandbox PATH");
+        }
+    }
+
+    fn node(&mut self, approvals: &[crate::project_trust::Approval]) {
+        let package = crate::project_trust::approved_bytes(
+            self.workspace,
+            Path::new("package.json"),
+            approvals,
+        );
+        let bytes = match package {
+            Ok((_, bytes, _)) => bytes,
+            Err(_) => {
+                self.skip("node: package.json is untrusted or changed; add its reviewed hash");
+                return;
+            }
+        };
+        let Ok(package) = serde_json::from_slice::<Value>(&bytes) else {
+            self.skip("node: package.json is not valid JSON");
+            return;
+        };
+        let scripts = package
+            .get("scripts")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let existing = NODE_SCRIPTS
+            .iter()
+            .copied()
+            .filter(|name| {
+                scripts
+                    .get(*name)
+                    .and_then(Value::as_str)
+                    .is_some_and(|body| !body.trim().is_empty())
+            })
+            .collect::<Vec<_>>();
+        if existing.is_empty() {
+            self.skip("node: no test, build, or typecheck script");
+            return;
+        }
+        let manager = match node_manager(self.workspace) {
+            Ok(manager) => manager,
+            Err(reason) => {
+                self.skip(format!("node: {reason}"));
+                return;
+            }
+        };
+        if !(self.tools)(manager.program()) {
+            self.skip(format!(
+                "node: {} not found in sandbox PATH",
+                manager.program()
+            ));
+            return;
+        }
+        let inputs = language_inputs(self.workspace, "node");
+        for script in existing {
+            self.add(DetectedCheck {
+                name: format!("node-{script}"),
+                language: "node".into(),
+                command: format!(
+                    "{} {} {}",
+                    quote(manager.program()),
+                    quote("run"),
+                    quote(script)
+                ),
+                timeout_ms: NODE_TIMEOUT_MS,
+                inputs: inputs.clone(),
+            });
+        }
+    }
+
+    fn python(&mut self) {
+        if !(python_has_tests(self.workspace) || python_has_pytest_config(self.workspace)) {
+            self.skip("python: no root tests or pytest configuration");
+            return;
+        }
+        if !(self.tools)("pytest") {
+            self.skip("python: pytest not found in sandbox PATH");
+            return;
+        }
+        let inputs = language_inputs(self.workspace, "python");
+        self.add(DetectedCheck {
+            name: "python-test".into(),
+            language: "python".into(),
+            command: quote("pytest"),
+            timeout_ms: PYTHON_TIMEOUT_MS,
+            inputs,
+        });
+    }
+
+    fn go(&mut self) {
+        if !(self.tools)("go") {
+            self.skip("go: go not found in sandbox PATH");
+            return;
+        }
+        let inputs = language_inputs(self.workspace, "go");
+        self.add(DetectedCheck {
+            name: "go-test".into(),
+            language: "go".into(),
+            command: format!("{} {} {}", quote("go"), quote("test"), quote("./...")),
+            timeout_ms: GO_TIMEOUT_MS,
+            inputs,
+        });
+    }
 }
 
 fn sandbox_executable(name: &str) -> bool {
