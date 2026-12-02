@@ -135,15 +135,18 @@ pub fn prune(messages: &mut [Message], policy: &Policy) -> usize {
     saved
 }
 
-fn decide(messages: &[Message], policy: &Policy) -> HashMap<usize, Decision> {
-    let calls = collect_calls(messages);
+/// File events by path, and the index of the last todo result.
+fn index_events(
+    messages: &[Message],
+    calls: &HashMap<String, ToolCall>,
+) -> (HashMap<String, Vec<PathEvent>>, Option<usize>) {
     let mut by_path: HashMap<String, Vec<PathEvent>> = HashMap::new();
-    let mut last_todo: Option<usize> = None;
+    let mut last_todo = None;
     for (index, message) in messages.iter().enumerate() {
         if message.role != TOOL {
             continue;
         }
-        let Some(call) = call_for(message, &calls) else {
+        let Some(call) = call_for(message, calls) else {
             continue;
         };
         match call.name.as_str() {
@@ -160,22 +163,33 @@ fn decide(messages: &[Message], policy: &Policy) -> HashMap<usize, Decision> {
             _ => {}
         }
     }
+    (by_path, last_todo)
+}
 
-    let protected_from = messages.len().saturating_sub(policy.keep_recent);
-    let mut tool_protected_from = protected_from;
-    if policy.keep_recent_groups > 0 {
-        let mut groups = 0;
-        for index in (0..messages.len()).rev() {
-            if messages[index].tool_calls.is_empty() {
-                continue;
-            }
-            groups += 1;
-            if groups == policy.keep_recent_groups {
-                tool_protected_from = index.min(protected_from);
-                break;
-            }
+/// Index from which tool results stay untouched. The newest groups of tool
+/// calls are kept, and never fewer messages than `protected_from` keeps.
+fn tool_boundary(messages: &[Message], policy: &Policy, protected_from: usize) -> usize {
+    if policy.keep_recent_groups == 0 {
+        return protected_from;
+    }
+    let mut groups = 0;
+    for index in (0..messages.len()).rev() {
+        if messages[index].tool_calls.is_empty() {
+            continue;
+        }
+        groups += 1;
+        if groups == policy.keep_recent_groups {
+            return index.min(protected_from);
         }
     }
+    protected_from
+}
+
+fn decide(messages: &[Message], policy: &Policy) -> HashMap<usize, Decision> {
+    let calls = collect_calls(messages);
+    let (by_path, last_todo) = index_events(messages, &calls);
+    let protected_from = messages.len().saturating_sub(policy.keep_recent);
+    let tool_protected_from = tool_boundary(messages, policy, protected_from);
 
     let mut decisions: HashMap<usize, Decision> = HashMap::new();
     for index in (0..protected_from.min(messages.len())).rev() {

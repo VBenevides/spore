@@ -36,6 +36,95 @@ fn directory(path: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+/// Whether an open file is private to this user.
+fn private_file(file: &File, limit: Option<u64>) -> io::Result<bool> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let metadata = file.metadata()?;
+    Ok(metadata.is_file()
+        && limit.is_none_or(|limit| metadata.len() <= limit)
+        && metadata.permissions().mode() & 0o077 == 0
+        && metadata.uid() == unsafe { libc::geteuid() })
+}
+
+/// Open and lock the private lock file of a session. Session switches wait for
+/// the old job tasks, but their lock file can be released a moment later under
+/// load. Retry briefly instead of turning a transient switch overlap into a
+/// false storage failure.
+fn private_lock(root: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let lock = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(root.join("lock"))?;
+    if !private_file(&lock, None)? {
+        return Err(invalid("job lock is not private"));
+    }
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(io::Error::other(error)),
+        }
+    }
+}
+
+/// Read one private, bounded job record file.
+fn read_record(path: &Path) -> io::Result<Record> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !private_file(&file, Some(1_048_576))? {
+        return Err(invalid("job record must be a private bounded file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(1_048_577).read_to_end(&mut bytes)?;
+    if bytes.len() > 1_048_576 {
+        return Err(invalid("job record exceeds size limit"));
+    }
+    let record: Record = serde_json::from_slice(&bytes)
+        .map_err(|_| invalid("invalid job record; contents were not logged"))?;
+    record.validate()?;
+    Ok(record)
+}
+
+/// Read every job record of a session directory within the storage limits.
+fn read_records(root: &Path, session: &str) -> io::Result<Vec<Record>> {
+    let mut records = Vec::new();
+    let mut sequences = BTreeSet::new();
+    for (index, entry) in fs::read_dir(root)?.enumerate() {
+        if index >= 256 {
+            return Err(invalid("job storage entry limit exceeded"));
+        }
+        let path = entry?.path();
+        if path.extension().is_none_or(|extension| extension != "json") {
+            continue;
+        }
+        if records.len() >= 128 {
+            return Err(invalid("job count exceeds 128"));
+        }
+        let record = read_record(&path)?;
+        if record.sequence != 0 && !sequences.insert(record.sequence) {
+            return Err(invalid("duplicate job completion sequence"));
+        }
+        if record.session_id != session
+            || path.file_stem().and_then(|stem| stem.to_str()) != Some(&record.id)
+        {
+            return Err(invalid("job record identity mismatch"));
+        }
+        records.push(record);
+    }
+    Ok(records)
+}
+
 impl Store {
     pub(super) fn open(state: &Path, session: &str) -> io::Result<(Self, Vec<Record>)> {
         if !valid_id(session, 80) {
@@ -45,78 +134,10 @@ impl Store {
         directory(&parent)?;
         let root = parent.join(session);
         directory(&root)?;
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-        let lock = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(root.join("lock"))?;
-        if !lock.metadata()?.is_file()
-            || lock.metadata()?.permissions().mode() & 0o077 != 0
-            || lock.metadata()?.uid() != unsafe { libc::geteuid() }
-        {
-            return Err(invalid("job lock is not private"));
-        }
-        // Session switches wait for the old job tasks, but their lock file can
-        // be released a moment later under load. Retry briefly instead of
-        // turning a transient switch overlap into a false storage failure.
-        let deadline = Instant::now() + Duration::from_secs(1);
-        loop {
-            match lock.try_lock() {
-                Ok(()) => break,
-                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(error) => return Err(io::Error::other(error)),
-            }
-        }
+        let lock = private_lock(&root)?;
         directory(&root.join("live"))?;
         let store = Self { root, _lock: lock };
-        let mut records = Vec::new();
-        let mut sequences = BTreeSet::new();
-        for (index, entry) in fs::read_dir(&store.root)?.enumerate() {
-            if index >= 256 {
-                return Err(invalid("job storage entry limit exceeded"));
-            }
-            let path = entry?.path();
-            if path.extension().is_none_or(|extension| extension != "json") {
-                continue;
-            }
-            if records.len() >= 128 {
-                return Err(invalid("job count exceeds 128"));
-            }
-            let file = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(&path)?;
-            if !file.metadata()?.is_file()
-                || file.metadata()?.len() > 1_048_576
-                || file.metadata()?.permissions().mode() & 0o077 != 0
-                || file.metadata()?.uid() != unsafe { libc::geteuid() }
-            {
-                return Err(invalid("job record must be a private bounded file"));
-            }
-            let mut bytes = Vec::new();
-            file.take(1_048_577).read_to_end(&mut bytes)?;
-            if bytes.len() > 1_048_576 {
-                return Err(invalid("job record exceeds size limit"));
-            }
-            let record: Record = serde_json::from_slice(&bytes)
-                .map_err(|_| invalid("invalid job record; contents were not logged"))?;
-            record.validate()?;
-            if record.sequence != 0 && !sequences.insert(record.sequence) {
-                return Err(invalid("duplicate job completion sequence"));
-            }
-            if record.session_id != session
-                || path.file_stem().and_then(|stem| stem.to_str()) != Some(&record.id)
-            {
-                return Err(invalid("job record identity mismatch"));
-            }
-            records.push(record);
-        }
+        let records = read_records(&store.root, session)?;
         File::open(&store.root)?.sync_all()?;
         Ok((store, records))
     }
