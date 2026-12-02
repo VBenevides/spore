@@ -933,6 +933,22 @@ impl Agent {
             }
         }
     }
+    /// Merge the final reply of a completion into the accumulated reply.
+    fn merge_final_reply(
+        accumulated: &mut spore_models::Reply,
+        reply: spore_models::Reply,
+        first_segment: bool,
+    ) {
+        accumulated.text.push_str(&reply.text);
+        if first_segment {
+            accumulated.provider_data = reply.provider_data;
+            accumulated.reasoning = reply.reasoning;
+        }
+        if !reply.tool_calls.is_empty() {
+            accumulated.tool_calls = reply.tool_calls;
+            accumulated.truncated = reply.truncated;
+        }
+    }
     /// Consume one model completion. A text-only length stop is retried with an
     /// ephemeral continuation instruction, bounded by [`MAX_CONTINUATIONS`].
     /// Intermediate prompts are never persisted in the visible history.
@@ -974,14 +990,9 @@ impl Agent {
             let has_tools = !reply.tool_calls.is_empty();
             if has_tools || !reply.truncated {
                 // A turn with tool calls is never continued automatically.
-                accumulated.text.push_str(&reply.text);
-                if segments.is_empty() {
-                    accumulated.provider_data = reply.provider_data;
-                    accumulated.reasoning = reply.reasoning;
-                }
+                let first_segment = segments.is_empty();
+                Self::merge_final_reply(&mut accumulated, reply, first_segment);
                 if has_tools {
-                    accumulated.tool_calls = reply.tool_calls;
-                    accumulated.truncated = reply.truncated;
                     early = reply_early;
                 }
                 break;
@@ -1773,6 +1784,42 @@ impl Agent {
         .await;
         result
     }
+    fn record_truncation(
+        turn: &mut Turn<'_>,
+        reply: &spore_models::Reply,
+        continuations: usize,
+        exhausted: bool,
+    ) -> Result<(), AgentError> {
+        if reply.truncated {
+            // Observable marker without provider text.
+            turn.store.append(json!({
+                "type":"truncated",
+                "continuations":continuations,
+                "exhausted":exhausted,
+                "stop_reason":reply.stop_reason,
+            }))?;
+        }
+        Ok(())
+    }
+    async fn emit_steering(
+        &self,
+        prompt_id: u64,
+        turn: &mut Turn<'_>,
+        events: &mpsc::Sender<AgentEvent>,
+    ) -> Result<(), AgentError> {
+        for input in self.steering.apply(prompt_id, turn.store, turn.history)? {
+            emit(
+                events,
+                AgentEvent::SteeringApplied {
+                    id: input.id,
+                    text: input.text,
+                    prompt_id,
+                },
+            )
+            .await?;
+        }
+        Ok(())
+    }
     async fn run_inner(
         &self,
         turn: &mut Turn<'_>,
@@ -1808,20 +1855,7 @@ impl Agent {
                 return Err(AgentError::Stopped("cancelled".into()));
             }
             model_requests += 1;
-            for input in self
-                .steering
-                .apply(current_prompt_id, turn.store, turn.history)?
-            {
-                emit(
-                    events,
-                    AgentEvent::SteeringApplied {
-                        id: input.id,
-                        text: input.text,
-                        prompt_id: current_prompt_id,
-                    },
-                )
-                .await?;
-            }
+            self.emit_steering(current_prompt_id, turn, events).await?;
             let policy = self.policy.read().expect("policy").clone();
             let info = self.provider.model();
             let request =
@@ -1859,16 +1893,7 @@ impl Agent {
             turn.store
                 .append(json!({"type":"message","message":assistant}))?;
             turn.history.push(assistant);
-            if reply.truncated {
-                // Observable marker without provider text. The assistant message
-                // itself already contains only the visible answer.
-                turn.store.append(json!({
-                    "type":"truncated",
-                    "continuations":continuations,
-                    "exhausted":exhausted,
-                    "stop_reason":reply.stop_reason,
-                }))?;
-            }
+            Self::record_truncation(turn, &reply, continuations, exhausted)?;
             if reply.tool_calls.is_empty() {
                 if self.steering.pending()? && !reply.truncated {
                     continue;
