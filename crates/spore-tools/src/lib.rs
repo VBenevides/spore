@@ -1088,42 +1088,12 @@ impl Tool for Builtin {
             read_event = self.begin_plain_receipt(&receipt_path)?;
         }
         apply_defaults(self.0, &mut map);
-        let reduce_output = if self.0 == "bash" {
-            map.entry("timeout_ms").or_insert(json!(120_000));
-            take_reduce_output(&mut map)?
-        } else {
-            false
-        };
-        let reduction = reduce_output
-            .then(|| {
-                map.get("command")
-                    .and_then(Value::as_str)
-                    .and_then(reduction::classify)
-            })
-            .flatten();
-        let shell_command = (self.0 == "bash")
-            .then(|| {
-                map.get("command")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            })
-            .flatten();
-        map.insert(
-            "operation".into(),
-            json!(match self.0 {
-                "bash" => "shell",
-                "edit" if edit.batch => "verified_edit_batch",
-                "edit" => "verified_edit",
-                name => name,
-            }),
-        );
-        let operation: Operation = match serde_json::from_value(Value::Object(map)) {
+        let (reduction, shell_command) = self.shell_request(&mut map)?;
+        let operation = match self.parse_operation(map, &edit) {
             Ok(operation) => operation,
             Err(error) => {
                 edit.restore(&self.1, &receipt_path);
-                return Err(ExecutionError::Denied(format!(
-                    "arguments do not match the tool schema: {error}"
-                )));
+                return Err(error);
             }
         };
         if let Operation::Shell {
@@ -1204,6 +1174,45 @@ impl Tool for Builtin {
 }
 
 impl Builtin {
+    /// Prepare shell arguments. Returns the output reduction profile and the command.
+    fn shell_request(
+        &self,
+        map: &mut serde_json::Map<String, Value>,
+    ) -> Result<(Option<reduction::Profile>, Option<String>), ExecutionError> {
+        if self.0 != "bash" {
+            return Ok((None, None));
+        }
+        map.entry("timeout_ms").or_insert(json!(120_000));
+        let reduce_output = take_reduce_output(map)?;
+        let command = map.get("command").and_then(Value::as_str);
+        let reduction = if reduce_output {
+            command.and_then(reduction::classify)
+        } else {
+            None
+        };
+        Ok((reduction, command.map(str::to_owned)))
+    }
+
+    /// Build the typed operation from the prepared arguments.
+    fn parse_operation(
+        &self,
+        mut map: serde_json::Map<String, Value>,
+        edit: &EditState,
+    ) -> Result<Operation, ExecutionError> {
+        map.insert(
+            "operation".into(),
+            json!(match self.0 {
+                "bash" => "shell",
+                "edit" if edit.batch => "verified_edit_batch",
+                "edit" => "verified_edit",
+                name => name,
+            }),
+        );
+        serde_json::from_value(Value::Object(map)).map_err(|error| {
+            ExecutionError::Denied(format!("arguments do not match the tool schema: {error}"))
+        })
+    }
+
     /// Open the receipt event for a plain read or write call.
     fn begin_plain_receipt(&self, receipt_path: &str) -> Result<u64, ExecutionError> {
         if self.0 != "read" && self.0 != "write" {
