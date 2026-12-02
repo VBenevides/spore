@@ -889,6 +889,58 @@ async fn open_application(
     Ok((Application::open(config, worker, None).await?, fallback_ms))
 }
 
+/// Apply the profile and the forced read-only posture to the configuration.
+fn finalize_config(config: &mut Config, cli: &Cli) {
+    if let Some(selected) = cli.profile {
+        selected.apply(config, &cli.overrides);
+    }
+    // Forced host inspection wins over every explicit flag and profile.
+    if let Some(reason) = &cli.read_only_reason {
+        config.force_read_only_host(reason.clone());
+    }
+}
+
+/// Handle a version or help request. Returns true when the request ended the run.
+fn answer_information_request(args: &[String]) -> bool {
+    if args.iter().any(|arg| arg == "-V" || arg == "--version") {
+        println!("spore-server {}", env!("CARGO_PKG_VERSION"));
+        return true;
+    }
+    if args.iter().any(|arg| arg == "-h" || arg == "--help") {
+        eprint!("{}", help::TEXT);
+        return true;
+    }
+    false
+}
+
+/// Add the startup timings and print the startup warnings.
+fn announce_startup(application: &mut Application, cli: &Cli, timings: (u64, u64, Option<u64>)) {
+    let (configuration_ms, preparation_ms, fallback_ms) = timings;
+    let mut steps = vec![
+        (
+            "Server configuration",
+            configuration_ms.saturating_sub(preparation_ms),
+        ),
+        ("Initial state preparation", preparation_ms),
+    ];
+    if let Some(ms) = fallback_ms {
+        steps.push(("Initial backend attempt and fallback", ms));
+    }
+    application.startup_steps.splice(..0, steps);
+    if application.read_only_host() {
+        eprintln!(
+            "READ-ONLY HOST INSPECTION: {}; backend none; tools read+inspect; ACT unavailable",
+            application
+                .read_only_reason()
+                .or(cli.read_only_reason.as_deref())
+                .unwrap_or("read-only mode is enforced")
+        );
+    }
+    if !application.environment.isolation().filesystem {
+        eprintln!("UNSANDBOXED: commands run with host-user permissions.");
+    }
+}
+
 async fn run() -> Result<(), BoxError> {
     let startup = std::time::Instant::now();
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -896,29 +948,15 @@ async fn run() -> Result<(), BoxError> {
         spore_policy::bubblewrap::worker_main().await?;
         return Ok(());
     }
-    if args
-        .iter()
-        .any(|argument| argument == "-V" || argument == "--version")
-    {
-        println!("spore-server {}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
-    }
-    if args.iter().any(|arg| arg == "-h" || arg == "--help") {
-        eprint!("{}", help::TEXT);
+    if answer_information_request(&args) {
         return Ok(());
     }
     let mut config = initial_config(&args)?;
     let mut cli = Cli::default();
     parse_arguments(&args, &mut config, &mut cli)?;
     apply_shell_environment(&mut config, std::mem::take(&mut cli.shell_environment))?;
-    if let Some(selected) = cli.profile {
-        selected.apply(&mut config, &cli.overrides);
-    }
-    // Forced host inspection wins over every explicit flag and profile, and it
-    // must be in place before validation and state preparation.
-    if let Some(reason) = &cli.read_only_reason {
-        config.force_read_only_host(reason.clone());
-    }
+    // The read-only posture must be in place before validation and state preparation.
+    finalize_config(&mut config, &cli);
     config.validate()?;
     if let Some((action, file)) = cli.prompt_command.take() {
         return run_prompt_command(&mut config, &cli, &action, file);
@@ -950,41 +988,18 @@ async fn run() -> Result<(), BoxError> {
     }
     spore_harness::settings_store::apply_defaults(&mut config, &args)?;
     cli.overrides.apply(&mut config);
-    if let Some(selected) = cli.profile {
-        selected.apply(&mut config, &cli.overrides);
-    }
     // Settings and the second profile application must not widen a forced
     // host-inspection posture.
-    if let Some(reason) = &cli.read_only_reason {
-        config.force_read_only_host(reason.clone());
-    }
+    finalize_config(&mut config, &cli);
     config.validate()?;
     let opening = std::time::Instant::now();
     let (mut application, fallback_ms) = open_application(config, &mut cli, opening).await?;
     let configuration_ms = (opening - startup).as_millis() as u64;
-    let mut steps = vec![
-        (
-            "Server configuration",
-            configuration_ms.saturating_sub(preparation_ms),
-        ),
-        ("Initial state preparation", preparation_ms),
-    ];
-    if let Some(ms) = fallback_ms {
-        steps.push(("Initial backend attempt and fallback", ms));
-    }
-    application.startup_steps.splice(..0, steps);
-    if application.read_only_host() {
-        eprintln!(
-            "READ-ONLY HOST INSPECTION: {}; backend none; tools read+inspect; ACT unavailable",
-            application
-                .read_only_reason()
-                .or(cli.read_only_reason.as_deref())
-                .unwrap_or("read-only mode is enforced")
-        );
-    }
-    if !application.environment.isolation().filesystem {
-        eprintln!("UNSANDBOXED: commands run with host-user permissions.");
-    }
+    announce_startup(
+        &mut application,
+        &cli,
+        (configuration_ms, preparation_ms, fallback_ms),
+    );
     let result =
         spore_server::serve(application, tokio::io::stdin(), tokio::io::stdout(), stop).await;
     handler.abort();
