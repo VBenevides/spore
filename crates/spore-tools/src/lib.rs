@@ -1120,12 +1120,14 @@ impl Tool for Builtin {
                 });
             }
         };
-        if self.0 == "read" && output.exit_code == 0 {
-            self.record_read_output(&receipt_path, &output.stdout, read_event)?;
-        }
-        if self.0 == "edit" && output.exit_code == 0 && edit.explicit {
-            self.carry_receipts_forward(environment, &path, &receipt_path, &edit, &cancel)
-                .await;
+        if output.exit_code == 0 {
+            if self.0 == "read" {
+                self.record_read_output(&receipt_path, &output.stdout, read_event)?;
+            }
+            if self.0 == "edit" && edit.explicit {
+                self.carry_receipts_forward(environment, &path, &receipt_path, &edit, &cancel)
+                    .await;
+            }
         }
         if let Some(profile) = reduction
             && let Err(error) = reduction::reduce(profile, &mut output)
@@ -1134,27 +1136,62 @@ impl Tool for Builtin {
                 "\nOutput reduction failed. Raw output is unchanged: {error}"
             ));
         }
+        let rendered = self
+            .render_result(
+                &output,
+                shell_command.as_deref(),
+                shell_reads.as_deref(),
+                environment,
+                &cancel,
+            )
+            .await?;
+        if rendered.failed {
+            edit.restore(&self.1, &receipt_path);
+            return Err(ExecutionError::Failed(rendered.text));
+        }
+        if matches!(self.0, "search" | "ast_search") {
+            return Ok(output.stdout);
+        }
+        Ok(rendered.text)
+    }
+}
+
+/// The rendered result of one call and whether it failed.
+struct Rendered {
+    text: String,
+    failed: bool,
+}
+
+impl Builtin {
+    /// Render the output. Shell reads that the `read` tool serves become edit
+    /// receipts when the output is complete.
+    async fn render_result(
+        &self,
+        output: &spore_policy::ExecutionOutput,
+        shell_command: Option<&str>,
+        shell_reads: Option<&[ShellRead]>,
+        environment: &dyn ExecutionEnvironment,
+        cancel: &CancellationToken,
+    ) -> Result<Rendered, ExecutionError> {
         // Keep stderr and its recovery reference before the bounded stdout preview.
         let truncated =
             output.truncated || output.stdout.len() > 48_000 || output.stderr.len() > 12_000;
         let mut receipt_notes = Vec::new();
         if output.exit_code == 0
-            && let Some(reads) = &shell_reads
+            && let Some(reads) = shell_reads
         {
             if truncated {
                 return Err(ExecutionError::Denied(shell_read_denial(reads)));
             }
-            receipt_notes = record_shell_read_receipts(environment, &self.1, reads, &cancel).await;
+            receipt_notes = record_shell_read_receipts(environment, &self.1, reads, cancel).await;
         }
-        let status = shell_command
-            .as_deref()
-            .map(|command| shell_status(command, output.exit_code));
-        let rendered = render_output(
-            shell_command.as_deref(),
+        let status = shell_command.map(|command| shell_status(command, output.exit_code));
+        let text = render_output(
+            shell_command,
             status,
             shell_reads.is_none(),
             &receipt_notes,
-            &output,
+            output,
             truncated,
         );
         let failed = match status {
@@ -1162,14 +1199,7 @@ impl Tool for Builtin {
             Some(ShellStatus::Failed) => true,
             None => output.exit_code != 0,
         };
-        if failed {
-            edit.restore(&self.1, &receipt_path);
-            return Err(ExecutionError::Failed(rendered));
-        }
-        if matches!(self.0, "search" | "ast_search") {
-            return Ok(output.stdout);
-        }
-        Ok(rendered)
+        Ok(Rendered { text, failed })
     }
 }
 
