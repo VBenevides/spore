@@ -72,6 +72,10 @@ fn validate_command(command: &Value) -> Result<(), String> {
             return Err(format!("browser command field {key} is not allowed"));
         }
     }
+    validate_command_fields(command, name)
+}
+
+fn validate_command_fields(command: &Value, name: &str) -> Result<(), String> {
     if name == "navigate" && command["url"].as_str().is_none_or(str::is_empty) {
         return Err("navigate needs a URL".into());
     }
@@ -85,6 +89,10 @@ fn validate_command(command: &Value) -> Result<(), String> {
     {
         return Err("type needs text of at most 4096 characters".into());
     }
+    validate_output_command_fields(command, name)
+}
+
+fn validate_output_command_fields(command: &Value, name: &str) -> Result<(), String> {
     if name == "evaluate"
         && command["text"]
             .as_str()

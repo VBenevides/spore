@@ -176,6 +176,41 @@ fn copy_into(parent: &Path, path: &Path, root: &Path) -> io::Result<(String, Str
     Ok((relative, digest(path)?))
 }
 
+fn copy_workspace_entry(
+    parent: &Path,
+    root: &Path,
+    base: &mut BTreeMap<String, String>,
+    total: &mut u64,
+    stack: &mut Vec<PathBuf>,
+    entry: fs::DirEntry,
+) -> io::Result<()> {
+    if secret_name(&entry.file_name().to_string_lossy()) {
+        return Ok(());
+    }
+    let path = entry.path();
+    let metadata = fs::symlink_metadata(&path)?;
+    if metadata.file_type().is_symlink() {
+        return Ok(());
+    }
+    if metadata.is_dir() {
+        stack.push(path);
+        return Ok(());
+    }
+    if !metadata.is_file() {
+        return Ok(());
+    }
+    *total = total.saturating_add(metadata.len());
+    if *total > MAX_TOTAL_BYTES || base.len() >= MAX_FILES {
+        let _ = fs::remove_dir_all(root);
+        return Err(invalid(
+            "workspace exceeds the subagent copy limits; reduce the workspace",
+        ));
+    }
+    let (relative, digest) = copy_into(parent, &path, root)?;
+    base.insert(relative, digest);
+    Ok(())
+}
+
 /// Copy the regular files of `parent` into `root` and record their digests.
 /// A workspace over the copy limits removes `root` and fails.
 fn copy_workspace(
@@ -187,31 +222,7 @@ fn copy_workspace(
     let mut stack = vec![parent.to_path_buf()];
     while let Some(directory) = stack.pop() {
         for entry in fs::read_dir(&directory)? {
-            let entry = entry?;
-            if secret_name(&entry.file_name().to_string_lossy()) {
-                continue;
-            }
-            let path = entry.path();
-            let metadata = fs::symlink_metadata(&path)?;
-            if metadata.file_type().is_symlink() {
-                continue;
-            }
-            if metadata.is_dir() {
-                stack.push(path);
-                continue;
-            }
-            if !metadata.is_file() {
-                continue;
-            }
-            total = total.saturating_add(metadata.len());
-            if total > MAX_TOTAL_BYTES || base.len() >= MAX_FILES {
-                let _ = fs::remove_dir_all(root);
-                return Err(invalid(
-                    "workspace exceeds the subagent copy limits; reduce the workspace",
-                ));
-            }
-            let (relative, digest) = copy_into(parent, &path, root)?;
-            base.insert(relative, digest);
+            copy_workspace_entry(parent, root, base, &mut total, &mut stack, entry?)?;
         }
     }
     Ok(())
