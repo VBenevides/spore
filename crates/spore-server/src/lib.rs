@@ -1212,6 +1212,84 @@ fn initial_snapshot(app: &Application) -> Value {
     snapshot
 }
 
+/// Send one notification with the next sequence number.
+async fn notify(
+    out_tx: &mpsc::Sender<Frame>,
+    sequence: &mut u64,
+    kind: EventKind,
+) -> io::Result<()> {
+    *sequence += 1;
+    send(
+        out_tx,
+        notification(&Event {
+            sequence: *sequence,
+            turn_id: None,
+            kind,
+        }),
+    )
+    .await
+}
+
+/// Apply the toggles that were sent during a turn once the application is idle.
+async fn apply_pending_toggles(
+    state: &mut LoopState,
+    toggles: &mut Vec<Toggle>,
+    snapshot: &mut Value,
+    out_tx: &mpsc::Sender<Frame>,
+    sequence: &mut u64,
+) -> io::Result<()> {
+    let Some(app) = state.application_mut() else {
+        return Ok(());
+    };
+    let failures = apply_toggles(app, toggles).await;
+    *snapshot = app.snapshot();
+    let kind = EventKind::State {
+        snapshot: snapshot.clone().into(),
+    };
+    notify(out_tx, sequence, kind).await?;
+    for reason in failures {
+        let message = format!("A setting saved during the turn could not apply: {reason}");
+        notify(out_tx, sequence, EventKind::Notice { message }).await?;
+    }
+    Ok(())
+}
+
+/// Apply a saved unpin that waited for the application to become idle.
+async fn apply_pending_unpin(
+    state: &mut LoopState,
+    pending_settings: &mut Option<spore_protocol::settings::Update>,
+    context: (
+        &mut api_proxy::control::Control,
+        &spore_harness::settings_store::Store,
+    ),
+    snapshot: &mut Value,
+    out_tx: &mpsc::Sender<Frame>,
+    sequence: &mut u64,
+) -> io::Result<()> {
+    let Ok(app) = state.idle_mut() else {
+        return Ok(());
+    };
+    let update = pending_settings.as_mut().expect("pending settings");
+    let changes = std::collections::BTreeMap::from([("pinned_model".into(), Value::Null)]);
+    update.changes.remove("pinned_model");
+    if update.changes.is_empty() {
+        *pending_settings = None;
+    }
+    match apply_saved_settings(app, &changes, context.0, context.1) {
+        Ok(()) => {
+            *snapshot = app.snapshot();
+            let kind = EventKind::State {
+                snapshot: snapshot.clone().into(),
+            };
+            notify(out_tx, sequence, kind).await
+        }
+        Err(reason) => {
+            let message = format!("The saved unpin could not apply: {reason}");
+            notify(out_tx, sequence, EventKind::Notice { message }).await
+        }
+    }
+}
+
 /// Serve one client until it stops or the session ends. The returned session
 /// name asks the caller to replace its process image so settings that are only
 /// read at launch take effect; the client stays connected across the restart.
@@ -1304,15 +1382,8 @@ where
     let outcome: io::Result<()> = async {
         loop{
             api_proxy.refresh(state.application().map(|app| &app.config).unwrap_or(&state.side_config));
-            if !pending_toggles.is_empty() && let Some(app)=state.application_mut() {
-                let failures=apply_toggles(app,&mut pending_toggles).await;
-                snapshot=app.snapshot();
-                sequence+=1;
-                send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::State{snapshot:snapshot.clone().into()}})).await?;
-                for reason in failures {
-                    sequence+=1;
-                    send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::Notice{message:format!("A setting saved during the turn could not apply: {reason}")}})).await?;
-                }
+            if !pending_toggles.is_empty() {
+                apply_pending_toggles(&mut state,&mut pending_toggles,&mut snapshot,&out_tx,&mut sequence).await?;
             }
             // A saved settings change that needs a fresh process waits until no
             // turn owns the application. The client keeps its streams across
@@ -1330,23 +1401,8 @@ where
             }
             if pending_restart.is_none()
                 && pending_settings.as_ref().is_some_and(|update| update.changes.get("pinned_model").is_some_and(Value::is_null))
-                && let Ok(app)=state.idle_mut()
             {
-                let update=pending_settings.as_mut().expect("pending settings");
-                let changes=std::collections::BTreeMap::from([("pinned_model".into(), Value::Null)]);
-                update.changes.remove("pinned_model");
-                if update.changes.is_empty() { pending_settings=None; }
-                match apply_saved_settings(app,&changes,&mut api_proxy,&settings_store) {
-                    Ok(())=>{
-                        snapshot=app.snapshot();
-                        sequence+=1;
-                        send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::State{snapshot:snapshot.clone().into()}})).await?;
-                    }
-                    Err(reason)=>{
-                        sequence+=1;
-                        send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::Notice{message:format!("The saved unpin could not apply: {reason}")}})).await?;
-                    }
-                }
+                apply_pending_unpin(&mut state,&mut pending_settings,(&mut api_proxy,&settings_store),&mut snapshot,&out_tx,&mut sequence).await?;
             }
             // A durable goal that is still active must never leave the server
             // idle. The Finished branch starts the next turn in the normal
