@@ -633,54 +633,47 @@ impl CheckMenu {
             self.note = format!("Added {} for {name}.", added.join(" and "));
         }
     }
+    /// Make the tool selection satisfy its dependencies and say what changed.
+    fn normalize_tools(&mut self) {
+        if !self.checked_name("discover_tools") {
+            self.clear_optional_tools();
+        }
+        let mut added = Vec::new();
+        let mut cleared = Vec::new();
+        if !self.checked_name("bash") {
+            for dependent in ["jobs", "checks"] {
+                if self.set_name(dependent, false) {
+                    cleared.push(dependent);
+                }
+            }
+        }
+        if self.checked_name("checks") && self.set_name("jobs", true) {
+            added.push("jobs");
+        }
+        if (self.checked_name("checks") || self.checked_name("jobs")) && self.set_name("bash", true)
+        {
+            added.push("bash");
+        }
+        let mut notes = Vec::new();
+        if !added.is_empty() {
+            notes.push(format!("Added {} for tool dependencies.", added.join(", ")));
+        }
+        if !cleared.is_empty() {
+            notes.push(format!(
+                "Cleared {} because bash is off.",
+                cleared.join(", ")
+            ));
+        }
+        if !notes.is_empty() {
+            self.note = notes.join(" ");
+        }
+    }
+
     /// Values to send, in choices order. Tool dependencies are normalized so
     /// the resulting update still passes protocol validation.
     fn apply_values(&mut self) -> Vec<Value> {
         if self.key == "tools" {
-            if !self.checked_name("discover_tools") {
-                self.clear_optional_tools();
-            }
-            let mut changed = Vec::new();
-            if !self.checked_name("bash") {
-                for dependent in ["jobs", "checks"] {
-                    if self.set_name(dependent, false) {
-                        changed.push(format!("-{dependent}"));
-                    }
-                }
-            }
-            if self.checked_name("checks") && self.set_name("jobs", true) {
-                changed.push("+jobs".into());
-            }
-            if (self.checked_name("checks") || self.checked_name("jobs"))
-                && self.set_name("bash", true)
-            {
-                changed.push("+bash".into());
-            }
-            if !changed.is_empty() {
-                let added = changed
-                    .iter()
-                    .filter(|change| change.starts_with('+'))
-                    .map(|change| change.trim_start_matches('+'))
-                    .collect::<Vec<_>>();
-                let cleared = changed
-                    .iter()
-                    .filter(|change| change.starts_with('-'))
-                    .map(|change| change.trim_start_matches('-'))
-                    .collect::<Vec<_>>();
-                let mut notes = Vec::new();
-                if !added.is_empty() {
-                    notes.push(format!("Added {} for tool dependencies.", added.join(", ")));
-                }
-                if !cleared.is_empty() {
-                    notes.push(format!(
-                        "Cleared {} because bash is off.",
-                        cleared.join(", ")
-                    ));
-                }
-                if !notes.is_empty() {
-                    self.note = notes.join(" ");
-                }
-            }
+            self.normalize_tools();
         }
         self.choices
             .iter()
@@ -823,18 +816,62 @@ fn editor_key(editor: &mut Editor, key: KeyEvent, digits_only: bool, limit: usiz
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-    match key.code {
-        KeyCode::Char('a') if ctrl && !alt => editor.home(),
-        KeyCode::Char('e') if ctrl && !alt => editor.end(),
-        KeyCode::Char('b') if ctrl && !alt => editor.left(),
-        KeyCode::Char('f') if ctrl && !alt => editor.right(),
-        KeyCode::Char('b') if alt && !ctrl => editor.word_left(),
-        KeyCode::Char('f') if alt && !ctrl => editor.word_right(),
-        KeyCode::Char('w') if ctrl && !alt => editor.kill_word_left(),
-        KeyCode::Char('d') if alt && !ctrl => editor.kill_word_right(),
-        KeyCode::Char('u') if ctrl && !alt => editor.kill_to_line_start(),
-        KeyCode::Char('k') if ctrl && !alt => editor.kill_to_line_end(),
-        KeyCode::Char('y') if ctrl && !alt => editor.yank(),
+    if let KeyCode::Char(c) = key.code
+        && !ctrl
+        && !alt
+    {
+        return insert_character(editor, c, digits_only, limit);
+    }
+    if ctrl && !alt && ctrl_edit(editor, key.code) {
+        return true;
+    }
+    if alt && !ctrl && alt_edit(editor, key.code) {
+        return true;
+    }
+    navigation_edit(editor, key.code, ctrl, alt, shift)
+}
+
+fn insert_character(editor: &mut Editor, c: char, digits_only: bool, limit: usize) -> bool {
+    if c.is_control() || (digits_only && !c.is_ascii_digit()) {
+        return false;
+    }
+    if limit > 0 && editor.text().chars().count() >= limit {
+        return false;
+    }
+    editor.insert(c);
+    true
+}
+
+/// Emacs-style Ctrl shortcuts. Returns false for an unbound key.
+fn ctrl_edit(editor: &mut Editor, code: KeyCode) -> bool {
+    match code {
+        KeyCode::Char('a') => editor.home(),
+        KeyCode::Char('e') => editor.end(),
+        KeyCode::Char('b') => editor.left(),
+        KeyCode::Char('f') => editor.right(),
+        KeyCode::Char('w') => editor.kill_word_left(),
+        KeyCode::Char('u') => editor.kill_to_line_start(),
+        KeyCode::Char('k') => editor.kill_to_line_end(),
+        KeyCode::Char('y') => editor.yank(),
+        _ => return false,
+    }
+    true
+}
+
+/// Alt word shortcuts. Returns false for an unbound key.
+fn alt_edit(editor: &mut Editor, code: KeyCode) -> bool {
+    match code {
+        KeyCode::Char('b') => editor.word_left(),
+        KeyCode::Char('f') => editor.word_right(),
+        KeyCode::Char('d') => editor.kill_word_right(),
+        _ => return false,
+    }
+    true
+}
+
+/// Arrow, home, end, delete, and undo keys with their modifiers.
+fn navigation_edit(editor: &mut Editor, code: KeyCode, ctrl: bool, alt: bool, shift: bool) -> bool {
+    match code {
         KeyCode::Char('z') | KeyCode::Char('Z') if ctrl => {
             if shift {
                 editor.redo();
@@ -856,15 +893,6 @@ fn editor_key(editor: &mut Editor, key: KeyEvent, digits_only: bool, limit: usiz
         KeyCode::Right => editor.right(),
         KeyCode::Backspace => editor.backspace(),
         KeyCode::Delete => editor.delete(),
-        KeyCode::Char(c) if !ctrl && !alt => {
-            if c.is_control() || (digits_only && !c.is_ascii_digit()) {
-                return false;
-            }
-            if limit > 0 && editor.text().chars().count() >= limit {
-                return false;
-            }
-            editor.insert(c);
-        }
         _ => return false,
     }
     true
