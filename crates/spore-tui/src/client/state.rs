@@ -227,6 +227,8 @@ pub struct ClientState {
     pub transcript_focused: bool,
     /// Wrapped help scroll offset while the local help panel is open.
     pub help_scroll: Option<u16>,
+    /// A successful goal resume opens a fresh live page on the next primary turn.
+    pub goal_resume_page: bool,
     pub help_max_scroll: std::cell::Cell<u16>,
     pub notes: VecDeque<String>,
     /// Latest slash-command result. Replaced by the next result, never queued
@@ -1393,6 +1395,10 @@ impl ClientState {
             return;
         }
         let primary = self.active_turn.is_none();
+        if primary && self.goal_resume_page {
+            self.goal_resume_page = false;
+            self.submitted("Continue your goal");
+        }
         self.busy = true;
         if primary {
             self.cancel_prompt = false;

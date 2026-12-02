@@ -1,0 +1,67 @@
+use serde_json::json;
+use spore_protocol::{Event, EventKind};
+use spore_tui::{ClientState, commands::Interaction};
+
+#[test]
+fn every_successful_resume_opens_a_fresh_live_page_on_turn_start() {
+    let mut state = ClientState::default();
+    let mut ui = Interaction::default();
+    for sequence in 1..=2 {
+        state.active_turn = None;
+        state.busy = false;
+        state
+            .pages
+            .load(
+                &json!({"index":0,"total":1,"text":"old page","offset":0}),
+                false,
+            )
+            .unwrap();
+        let action = ui.submit("/goal resume", &mut state).unwrap().unwrap();
+        ui.track("resume".into(), action.pending);
+        ui.receive(
+            &json!({"id":"resume","result":{"status":"active","objective":"work"}}),
+            &mut state,
+        );
+        assert!(state.goal_resume_page);
+        assert_eq!(state.pages.text.as_deref(), Some("old page"));
+        state
+            .apply(Event {
+                sequence,
+                turn_id: Some(format!("turn-{sequence}")),
+                kind: EventKind::TurnStarted,
+            })
+            .unwrap();
+        assert!(!state.goal_resume_page);
+        assert!(state.pages.follow_latest);
+        assert!(state.pages.text.is_none());
+        assert_eq!(state.entries[0].text, "Continue your goal");
+        assert!(!state.display().contains("old page"));
+    }
+}
+
+#[test]
+fn goal_status_and_failed_resume_do_not_open_pages() {
+    for (command, reply) in [
+        (
+            "/goal status",
+            json!({"result":{"status":"active","objective":"work"}}),
+        ),
+        (
+            "/goal resume",
+            json!({"error":{"code":-32000,"message":"no goal"}}),
+        ),
+        (
+            "/goal resume",
+            json!({"result":{"status":"completed","objective":"work"}}),
+        ),
+    ] {
+        let mut ui = Interaction::default();
+        let mut state = ClientState::default();
+        let action = ui.submit(command, &mut state).unwrap().unwrap();
+        ui.track("goal".into(), action.pending);
+        let mut reply = reply;
+        reply["id"] = json!("goal");
+        ui.receive(&reply, &mut state);
+        assert!(!state.goal_resume_page);
+    }
+}

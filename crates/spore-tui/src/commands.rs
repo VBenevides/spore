@@ -1769,6 +1769,7 @@ pub enum Pending {
     Compact,
     Goal {
         set: bool,
+        resume: bool,
     },
     Delegate,
     Steer,
@@ -4084,15 +4085,42 @@ impl Interaction {
 
     fn goal_command(spec: &CommandSpec, words: &[&str]) -> Result<(Command, Pending), String> {
         let result = match words {
-            [_] | [_, "status"] => (Command::GoalStatus, Pending::Goal { set: false }),
-            [_, "clear"] => (Command::GoalClear, Pending::Goal { set: false }),
-            [_, "resume"] => (Command::GoalResume, Pending::Goal { set: false }),
-            [_, "pause"] => (Command::GoalPause, Pending::Goal { set: false }),
+            [_] | [_, "status"] => (
+                Command::GoalStatus,
+                Pending::Goal {
+                    set: false,
+                    resume: false,
+                },
+            ),
+            [_, "clear"] => (
+                Command::GoalClear,
+                Pending::Goal {
+                    set: false,
+                    resume: false,
+                },
+            ),
+            [_, "resume"] => (
+                Command::GoalResume,
+                Pending::Goal {
+                    set: false,
+                    resume: true,
+                },
+            ),
+            [_, "pause"] => (
+                Command::GoalPause,
+                Pending::Goal {
+                    set: false,
+                    resume: false,
+                },
+            ),
             [_, "set", objective @ ..] if !objective.is_empty() => (
                 Command::GoalSet {
                     objective: objective.join(" "),
                 },
-                Pending::Goal { set: true },
+                Pending::Goal {
+                    set: true,
+                    resume: false,
+                },
             ),
             _ => return Err(format!("Usage: {}", spec.usage)),
         };
@@ -4977,7 +5005,12 @@ impl Interaction {
                     "API proxy stopped. Esc closes status.".into()
                 });
             }
-            Pending::Goal { set } => self.receive_goal(state, value, set),
+            Pending::Goal { set, resume } => {
+                self.receive_goal(state, value, set);
+                if resume && value["status"] == "active" {
+                    state.goal_resume_page = true;
+                }
+            }
             Pending::Branch | Pending::Rewind => {
                 self.history_requested = false;
                 let branch = &value["branch"];
