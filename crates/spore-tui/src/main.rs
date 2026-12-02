@@ -552,15 +552,12 @@ fn paste_clipboard_text(
     }
     false
 }
-async fn interactive(
-    connection: &mut Connection,
-    messages: &mut mpsc::Receiver<ServerMessage>,
+/// Ask the terminal for the modes the interactive UI needs. Unsupported
+/// sequences are ignored, so plain terminals keep working.
+fn setup_terminal(
     workspace: &std::path::Path,
-    startup: &mut Startup,
-) -> io::Result<()> {
-    let _restore = Restore;
-    let mut persistence = Persistence::load();
-    let mut terminal = ratatui::try_init()?;
+) -> io::Result<ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>> {
+    let terminal = ratatui::try_init()?;
     crossterm::execute!(std::io::stdout(), crossterm::event::EnableBracketedPaste)?;
     let _ = crossterm::execute!(
         std::io::stdout(),
@@ -577,6 +574,18 @@ async fn interactive(
             crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
         )
     );
+    Ok(terminal)
+}
+
+async fn interactive(
+    connection: &mut Connection,
+    messages: &mut mpsc::Receiver<ServerMessage>,
+    workspace: &std::path::Path,
+    startup: &mut Startup,
+) -> io::Result<()> {
+    let _restore = Restore;
+    let mut persistence = Persistence::load();
+    let mut terminal = setup_terminal(workspace)?;
     let mut keys = spore_tui::terminal_events::TerminalEvents::new(EventStream::new());
     let mut redraw = spore_tui::redraw::Redraw::default();
     let mut drawn_size = None;
