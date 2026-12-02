@@ -835,6 +835,24 @@ fn draw_queue(frame: &mut Frame, area: Rect, state: &ClientState, theme: crate::
     frame.render_widget(Paragraph::new(Text::from(lines)), area);
 }
 
+fn selection_columns(
+    row: usize,
+    (start_row, start_column): (usize, usize),
+    (end_row, end_column): (usize, usize),
+    width: usize,
+) -> std::ops::Range<usize> {
+    let from = if row == start_row { start_column } else { 0 };
+    let to = if row != end_row {
+        width
+    } else if end_column == 0 && row > start_row {
+        // A wrap point owns no cell on the next row.
+        0
+    } else {
+        end_column
+    };
+    from..to
+}
+
 /// Highlight the composer selection. Both ends use the same wrapper as the
 /// caret, so wrapped rows and the scroll offset line up with the rendered text.
 fn paint_composer_selection(
@@ -862,17 +880,12 @@ fn paint_composer_selection(
         if screen_row >= area.bottom() {
             break;
         }
-        let from = if row == start_row { start_column } else { 0 };
-        let to = if row != end_row {
-            inner_width
-        } else if end_column == 0 && row > start_row {
-            // A caret at column 0 of a later row ends the selection on the
-            // previous row; a wrap point owns no cell.
-            0
-        } else {
-            end_column
-        };
-        for column in from..to {
+        for column in selection_columns(
+            row,
+            (start_row, start_column),
+            (end_row, end_column),
+            inner_width,
+        ) {
             let x = area.x.saturating_add(column as u16);
             if x >= area.right() {
                 break;
