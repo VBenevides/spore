@@ -1045,50 +1045,52 @@ fn session_field(snapshot: &Value) -> Option<String> {
     (!id.is_empty()).then(|| id.to_owned())
 }
 
+fn mode_badge(snapshot: &Value, ascii: bool) -> Piece {
+    if read_only_host(snapshot) {
+        let label = if ascii {
+            "[READ-ONLY]"
+        } else {
+            "🔒 READ-ONLY"
+        };
+        return Piece::new(label.to_owned(), Token::Warning);
+    }
+    let mode = mode_field(snapshot);
+    let label = if ascii {
+        format!("[{mode}]")
+    } else if mode == "ACT" {
+        format!("🔧 {mode}")
+    } else {
+        format!("❓ {mode}")
+    };
+    let token = if mode == "ACT" {
+        Token::Emerald
+    } else {
+        Token::Warning
+    };
+    Piece::new(label, token)
+}
+
+fn policy_badge(snapshot: &Value, ascii: bool) -> Option<Piece> {
+    let policy = snapshot["approval_policy"].as_str()?;
+    let (label, token) = match (policy, ascii) {
+        ("off", true) => ("[approval off]", Token::Warning),
+        ("lax", true) => ("[approval lax]", Token::Emerald),
+        ("strict", true) => ("[approval strict]", Token::Cyan),
+        ("off", false) => ("🔓 approval off", Token::Warning),
+        ("lax", false) => ("🛡 approval lax", Token::Emerald),
+        ("strict", false) => ("🛡 approval strict", Token::Cyan),
+        _ => return None,
+    };
+    Some(Piece::new(label, token))
+}
+
 fn status_badges(state: &ClientState, ascii: bool) -> Vec<Piece> {
     let snapshot = &state.snapshot;
     let mut badges = Vec::new();
     if status_includes_mode(state) {
-        if read_only_host(snapshot) {
-            badges.push(Piece::new(
-                if ascii {
-                    "[READ-ONLY]".to_owned()
-                } else {
-                    "🔒 READ-ONLY".to_owned()
-                },
-                Token::Warning,
-            ));
-        } else {
-            let mode = mode_field(snapshot);
-            let label = if ascii {
-                format!("[{mode}]")
-            } else if mode == "ACT" {
-                format!("🔧 {mode}")
-            } else {
-                format!("❓ {mode}")
-            };
-            let token = if mode == "ACT" {
-                Token::Emerald
-            } else {
-                Token::Warning
-            };
-            badges.push(Piece::new(label, token));
-        }
+        badges.push(mode_badge(snapshot, ascii));
     }
-    if let Some(policy) = snapshot["approval_policy"].as_str() {
-        let badge = match (policy, ascii) {
-            ("off", true) => Some(("[approval off]", Token::Warning)),
-            ("lax", true) => Some(("[approval lax]", Token::Emerald)),
-            ("strict", true) => Some(("[approval strict]", Token::Cyan)),
-            ("off", false) => Some(("🔓 approval off", Token::Warning)),
-            ("lax", false) => Some(("🛡 approval lax", Token::Emerald)),
-            ("strict", false) => Some(("🛡 approval strict", Token::Cyan)),
-            _ => None,
-        };
-        if let Some((label, token)) = badge {
-            badges.push(Piece::new(label, token));
-        }
-    }
+    badges.extend(policy_badge(snapshot, ascii));
     if snapshot["adhd"].as_bool() == Some(true) {
         badges.push(Piece::new(
             if ascii { "[ADHD ON]" } else { "⚡ ADHD ON" },
@@ -1252,47 +1254,55 @@ pub fn styled_rows(state: &ClientState, width: usize, now: Instant) -> Vec<Line<
 /// Adaptive one-line hint for the row below the footer. Only the settings
 /// screen owns its own guidance; `/login` and `/model` also keep a settings
 /// window alive, so their login and picker hints must remain visible.
+fn question_hint(question: &crate::question::Form) -> String {
+    if question.is_pending() {
+        return "Waiting for answer confirmation".into();
+    }
+    if question.is_editing() {
+        return ["Enter answer", "↑↓ back", "Esc back"].join(SEPARATOR);
+    }
+    let mut controls = vec!["↑↓ select"];
+    if question.question.multiple {
+        controls.push("Space toggle");
+    }
+    controls.push("Enter answer");
+    if question.question.allow_custom {
+        controls.push("Tab/Enter custom");
+    }
+    controls.push("Esc cancel");
+    controls.join(SEPARATOR)
+}
+
+fn mode_hint(state: &ClientState, interaction: &Interaction) -> String {
+    match &interaction.mode {
+        Mode::Login { url: Some(_), .. } => "O open · X copy · Esc cancel".into(),
+        Mode::Login { .. } => "Input hidden · Enter submit · Esc cancel".into(),
+        Mode::Picker(_) => "↑↓ move · Enter select · Esc back".into(),
+        Mode::ModelInput { .. } => "Enter save · Esc back".into(),
+        Mode::Waiting(_) => "Esc cancel".into(),
+        Mode::Chat if state.transcript_scroll > 0 => {
+            "PgDn latest · typing resumes · Ctrl+O details".into()
+        }
+        Mode::Chat if state.busy => {
+            let send = match interaction.send_mode() {
+                SendMode::Steer => "send: steer",
+                SendMode::Queue => "send: queue",
+            };
+            format!("Esc cancel · {send} · Alt+Enter steer · Ctrl+O details")
+        }
+        Mode::Chat if !state.ready && !state.status.is_empty() => clean(&state.status),
+        Mode::Chat => "Enter send · Shift+Enter newline · / commands · Ctrl+O details".into(),
+    }
+}
+
 pub fn hint(state: &ClientState, interaction: &Interaction, width: usize) -> String {
     let settings_owns_ui = interaction.settings.is_some() && matches!(interaction.mode, Mode::Chat);
     let hint = if settings_owns_ui {
         String::new()
     } else if let Some(question) = &state.question {
-        if question.is_pending() {
-            "Waiting for answer confirmation".into()
-        } else if question.is_editing() {
-            ["Enter answer", "↑↓ back", "Esc back"].join(SEPARATOR)
-        } else {
-            let mut controls = vec!["↑↓ select"];
-            if question.question.multiple {
-                controls.push("Space toggle");
-            }
-            controls.push("Enter answer");
-            if question.question.allow_custom {
-                controls.push("Tab/Enter custom");
-            }
-            controls.push("Esc cancel");
-            controls.join(SEPARATOR)
-        }
+        question_hint(question)
     } else {
-        match &interaction.mode {
-            Mode::Login { url: Some(_), .. } => "O open · X copy · Esc cancel".into(),
-            Mode::Login { .. } => "Input hidden · Enter submit · Esc cancel".into(),
-            Mode::Picker(_) => "↑↓ move · Enter select · Esc back".into(),
-            Mode::ModelInput { .. } => "Enter save · Esc back".into(),
-            Mode::Waiting(_) => "Esc cancel".into(),
-            Mode::Chat if state.transcript_scroll > 0 => {
-                "PgDn latest · typing resumes · Ctrl+O details".into()
-            }
-            Mode::Chat if state.busy => {
-                let send = match interaction.send_mode() {
-                    SendMode::Steer => "send: steer",
-                    SendMode::Queue => "send: queue",
-                };
-                format!("Esc cancel · {send} · Alt+Enter steer · Ctrl+O details")
-            }
-            Mode::Chat if !state.ready && !state.status.is_empty() => clean(&state.status),
-            Mode::Chat => "Enter send · Shift+Enter newline · / commands · Ctrl+O details".into(),
-        }
+        mode_hint(state, interaction)
     };
     let hint = if matches!(interaction.mode, Mode::Chat)
         && !state.queued.is_empty()
@@ -1402,6 +1412,42 @@ fn ref_exists(git_dir: &Path, common: &Path, reference: &str) -> bool {
     })
 }
 
+/// What the dirty scan does with one directory entry.
+enum ScanEntry {
+    Skip,
+    Descend,
+    Changed,
+}
+
+fn scan_entry(entry: &fs::DirEntry, depth: usize, index_time: std::time::SystemTime) -> ScanEntry {
+    if matches!(
+        entry.file_name().to_str(),
+        Some(".git" | "target" | "node_modules" | ".agent-work")
+    ) {
+        return ScanEntry::Skip;
+    }
+    let Ok(file_type) = entry.file_type() else {
+        return ScanEntry::Skip;
+    };
+    if file_type.is_dir() {
+        return if depth < MAX_SCAN_DEPTH {
+            ScanEntry::Descend
+        } else {
+            ScanEntry::Skip
+        };
+    }
+    let newer = file_type.is_file()
+        && entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .is_ok_and(|modified| modified > index_time);
+    if newer {
+        ScanEntry::Changed
+    } else {
+        ScanEntry::Skip
+    }
+}
+
 fn dirty_scan(workspace: &Path, git_dir: &Path) -> Option<(usize, bool)> {
     let index = git_dir.join("index");
     let metadata = fs::symlink_metadata(&index).ok()?;
@@ -1423,31 +1469,13 @@ fn dirty_scan(workspace: &Path, git_dir: &Path) -> Option<(usize, bool)> {
             if visited > MAX_SCAN_ENTRIES || changes >= MAX_CHANGES {
                 break;
             }
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(_) => continue,
-            };
-            let name = entry.file_name();
-            if matches!(
-                name.to_str(),
-                Some(".git" | "target" | "node_modules" | ".agent-work")
-            ) {
+            let Ok(entry) = entry else {
                 continue;
-            }
-            let file_type = match entry.file_type() {
-                Ok(file_type) => file_type,
-                Err(_) => continue,
             };
-            if file_type.is_dir() {
-                if depth < MAX_SCAN_DEPTH {
-                    stack.push((entry.path(), depth + 1));
-                }
-            } else if file_type.is_file()
-                && let Ok(metadata) = entry.metadata()
-                && let Ok(modified) = metadata.modified()
-                && modified > index_time
-            {
-                changes += 1;
+            match scan_entry(&entry, depth, index_time) {
+                ScanEntry::Skip => {}
+                ScanEntry::Descend => stack.push((entry.path(), depth + 1)),
+                ScanEntry::Changed => changes += 1,
             }
         }
         if visited > MAX_SCAN_ENTRIES || changes >= MAX_CHANGES {
