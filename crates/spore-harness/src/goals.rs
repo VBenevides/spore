@@ -130,6 +130,21 @@ impl Goals {
             path: state_dir.join("goal.json"),
         }
     }
+    /// One durable goal per session. The session identity is part of the path,
+    /// so another session cannot read, pause, or complete this goal.
+    pub fn for_session(state_dir: PathBuf, session: &str) -> io::Result<Self> {
+        if session.is_empty()
+            || session.len() > 128
+            || !session.chars().all(|character| {
+                character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
+            })
+        {
+            return Err(invalid("goal session identity is invalid"));
+        }
+        Ok(Self {
+            path: state_dir.join("goals").join(format!("{session}.json")),
+        })
+    }
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -442,6 +457,21 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(custom.max_tokens, 100);
+    }
+
+    #[test]
+    fn separate_sessions_do_not_share_a_goal() {
+        let root = tempfile::tempdir().unwrap();
+        let first = Goals::for_session(root.path().to_path_buf(), "session-a").unwrap();
+        let second = Goals::for_session(root.path().to_path_buf(), "session-b").unwrap();
+
+        first.start("first", Budget::default(), None).unwrap();
+        assert_eq!(second.load().unwrap(), None);
+        second.start("second", Budget::default(), None).unwrap();
+
+        assert_eq!(first.load().unwrap().unwrap().objective, "first");
+        assert_eq!(second.load().unwrap().unwrap().objective, "second");
+        assert_ne!(first.path(), second.path());
     }
 
     #[test]

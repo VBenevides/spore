@@ -272,6 +272,7 @@ struct Cli {
     read_only_requested: bool,
     read_only_reason: Option<String>,
     resume: Option<String>,
+    session: Option<String>,
     tokens: Option<u64>,
     retries: Option<u32>,
     goal_command: Option<String>,
@@ -431,6 +432,7 @@ fn parse_operation_flag(flag: &str, value: &str, cli: &mut Cli) -> Result<bool, 
         "--tokens" => cli.tokens = Some(value.parse::<u64>()?),
         "--retries" => cli.retries = Some(value.parse::<u32>()?),
         "--resume" => cli.resume = Some(value.to_string()),
+        "--session" => cli.session = Some(value.to_string()),
         _ => return Ok(false),
     }
     Ok(true)
@@ -657,7 +659,11 @@ fn prepare_state_with_fallback(
 }
 
 fn run_goal(config: &Config, cli: &Cli, action: &str) -> Result<(), BoxError> {
-    let goals = spore_harness::goals::Goals::new(config.state_dir.clone());
+    let session = cli
+        .session
+        .as_deref()
+        .ok_or("goal commands need --session SESSION")?;
+    let goals = spore_harness::goals::Goals::for_session(config.state_dir.clone(), session)?;
     let defaults = spore_harness::goals::Budget::default();
     let budget = spore_harness::goals::Budget {
         max_tokens: cli.tokens.unwrap_or(defaults.max_tokens),

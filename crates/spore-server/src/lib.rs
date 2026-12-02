@@ -756,10 +756,25 @@ fn goal_notice(step: GoalStep) -> String {
     }
 }
 
+fn session_goals(
+    state_dir: &std::path::Path,
+    snapshot: &Value,
+) -> io::Result<spore_harness::goals::Goals> {
+    let session = snapshot["session"]
+        .as_str()
+        .filter(|session| !session.is_empty())
+        .ok_or_else(|| io::Error::other("the session identity is unavailable"))?;
+    spore_harness::goals::Goals::for_session(state_dir.to_path_buf(), session)
+}
+
 /// Notice for a turn that is retried automatically: it settles the goal only
 /// when it reports an outcome outright, because the work runs again.
 fn goal_reported_notice(app: &Application, text: &str) -> Option<String> {
-    let goals = spore_harness::goals::Goals::new(app.config.state_dir.clone());
+    let goals = spore_harness::goals::Goals::for_session(
+        app.config.state_dir.clone(),
+        app.session_id(),
+    )
+    .ok()?;
     match goal_reported_step(&goals, text) {
         Ok(Some(step)) => Some(goal_notice(step)),
         Ok(None) => None,
@@ -768,9 +783,12 @@ fn goal_reported_notice(app: &Application, text: &str) -> Option<String> {
 }
 
 /// Prompt that hands an unfinished goal back for its next turn.
-/// Prompt that hands an unfinished goal back for its next turn.
 fn idle_goal_prompt(app: &Application) -> Option<String> {
-    let goals = spore_harness::goals::Goals::new(app.config.state_dir.clone());
+    let goals = spore_harness::goals::Goals::for_session(
+        app.config.state_dir.clone(),
+        app.session_id(),
+    )
+    .ok()?;
     match goals.load() {
         Ok(Some(goal)) if goal.status == spore_harness::goals::Status::Active => {
             Some(continuation_prompt(&goal.objective))
@@ -811,7 +829,14 @@ fn goal_follow(
         .as_u64()
         .unwrap_or(0)
         .saturating_sub(previous["usage"]["output_tokens"].as_u64().unwrap_or(0));
-    let goals = spore_harness::goals::Goals::new(app.config.state_dir.clone());
+    let goals = spore_harness::goals::Goals::for_session(
+        app.config.state_dir.clone(),
+        app.session_id(),
+    )
+    .ok();
+    let Some(goals) = goals else {
+        return (Some("Goal not advanced: session identity is invalid".into()), None);
+    };
     match goal_step(&goals, text, status, tokens) {
         Ok(Some(GoalStep::Continue(prompt))) => (None, Some(prompt)),
         Ok(Some(step)) => (Some(goal_notice(step)), None),
@@ -2303,25 +2328,25 @@ where
                             send(&out_tx, match response { Ok(value)=>result(&request.id,value), Err(error)=>spore_protocol::error(Some(&request.id),-32000,&error.to_string()) }).await?;
                         }
                         Command::GoalStatus=>{
-                            let goals=spore_harness::goals::Goals::new(state_dir.clone());
+                            let goals=match session_goals(&state_dir,&snapshot){Ok(goals)=>goals,Err(error)=>{send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?;continue;}};
                             match goals.load(){Ok(goal)=>send(&out_tx,result(&request.id,json!(goal))).await?,Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?}
                             continue;
                         }
                         Command::GoalSet{objective}=>{
                             if host_is_read_only(state.application(),&snapshot){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"read-only host inspection does not allow goal writes")).await?;continue;}
-                            let goals=spore_harness::goals::Goals::new(state_dir.clone());
+                            let goals=match session_goals(&state_dir,&snapshot){Ok(goals)=>goals,Err(error)=>{send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?;continue;}};
                             match goals.start(&objective,spore_harness::goals::Budget::default(),None){Ok(goal)=>send(&out_tx,result(&request.id,json!(goal))).await?,Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?}
                             continue;
                         }
                         Command::GoalClear=>{
                             if host_is_read_only(state.application(),&snapshot){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"read-only host inspection does not allow goal writes")).await?;continue;}
-                            let goals=spore_harness::goals::Goals::new(state_dir.clone());
+                            let goals=match session_goals(&state_dir,&snapshot){Ok(goals)=>goals,Err(error)=>{send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?;continue;}};
                             match goals.clear(){Ok(()) => send(&out_tx,result(&request.id,json!({"cleared":true}))).await?,Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?}
                             continue;
                         }
                         Command::GoalPause=>{
                             if host_is_read_only(state.application(),&snapshot){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"read-only host inspection does not allow goal writes")).await?;continue;}
-                            let goals=spore_harness::goals::Goals::new(state_dir.clone());
+                            let goals=match session_goals(&state_dir,&snapshot){Ok(goals)=>goals,Err(error)=>{send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?;continue;}};
                             let paused=match goals.load(){
                                 Ok(Some(goal)) if goal.status==spore_harness::goals::Status::Active=>goals.pause(),
                                 Ok(Some(goal))=>Ok(goal),
@@ -2336,7 +2361,7 @@ where
                         }
                         Command::GoalResume=>{
                             if host_is_read_only(state.application(),&snapshot){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"read-only host inspection does not allow goal writes")).await?;continue;}
-                            let goals=spore_harness::goals::Goals::new(state_dir.clone());
+                            let goals=match session_goals(&state_dir,&snapshot){Ok(goals)=>goals,Err(error)=>{send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?;continue;}};
                             if state.application().is_none() && state.running().is_none(){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,LoopState::UNAVAILABLE)).await?;continue;}
                             let resumed=match goals.load(){
                                 Ok(Some(goal)) if goal.status==spore_harness::goals::Status::Active=>Ok(goal),

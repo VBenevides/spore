@@ -18,21 +18,21 @@ TUI commands:
 Server commands:
 
 ```text
-spore-server goal start "objective" [--tokens 50000000] [--retries 1]
-spore-server goal status
-spore-server goal complete docs/goals.md
-spore-server goal pause
-spore-server goal resume
-spore-server goal stop "reason"
+spore-server goal start "objective" --session SESSION [--tokens 50000000] [--retries 1]
+spore-server goal status --session SESSION
+spore-server goal complete docs/goals.md --session SESSION
+spore-server goal pause --session SESSION
+spore-server goal resume --session SESSION
+spore-server goal stop "reason" --session SESSION
 ```
 
-Every command prints one JSON object. `goal status` prints `null` when no goal is recorded. Every command needs `--state-dir DIR`, like the other server commands.
+Every command prints one JSON object. `goal status` prints `null` when no goal is recorded. Every command needs `--state-dir DIR` and `--session SESSION`, like the other server commands.
 
-Only one goal is open at a time. `goal start` is refused while a goal is active or paused. A completed or stopped goal can be replaced by a new one.
+Only one goal is open per session. Starting, pausing, resuming, completing, or clearing a goal in one session does not change another session's goal. `goal start` is refused while a goal is active or paused in that session. A completed or stopped goal can be replaced by a new one.
 
 ## Storage
 
-The record is `goal.json` in the private state directory. It has owner-only permissions and is written with an atomic rename. The file holds one goal with these fields:
+The record is `goals/<session>.json` in the private state directory. It has owner-only permissions and is written with an atomic rename. The file holds one goal with these fields:
 
 | Field | Meaning |
 | --- | --- |
