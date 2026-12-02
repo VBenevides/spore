@@ -48,7 +48,7 @@ fn empty_and_unconfirmed_pages_cannot_be_favorited() {
 }
 
 #[test]
-fn favorite_result_renders_as_a_single_command_notice() {
+fn favorite_result_renders_once_in_a_command_modal() {
     let mut state = ClientState::default();
     state.command_note("Favorite saved.");
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
@@ -72,7 +72,7 @@ fn favorite_result_renders_as_a_single_command_notice() {
         .collect::<Vec<_>>();
     let command = rows
         .iter()
-        .filter(|row| row.contains("[command] Favorite saved."))
+        .filter(|row| row.contains("Favorite saved."))
         .count();
     assert_eq!(command, 1);
     assert!(state.entries.is_empty());

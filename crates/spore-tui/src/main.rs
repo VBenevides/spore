@@ -268,6 +268,7 @@ impl Drop for Restore {
         let _ = crossterm::execute!(
             std::io::stdout(),
             crossterm::event::PopKeyboardEnhancementFlags,
+            crossterm::style::Print("\x1b[>4;0m"),
             crossterm::event::DisableBracketedPaste,
             crossterm::event::DisableMouseCapture
         );
@@ -570,8 +571,11 @@ fn setup_terminal(
     // ignore the sequence.
     let _ = crossterm::execute!(
         std::io::stdout(),
+        // tmux/xterm negotiate modified keys with modifyOtherKeys, not Kitty flags.
+        crossterm::style::Print("\x1b[>4;2m"),
         crossterm::event::PushKeyboardEnhancementFlags(
             crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                | crossterm::event::KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
         )
     );
     Ok(terminal)
@@ -941,10 +945,46 @@ async fn interactive(
                     trace_key(key);
                     if key.kind==KeyEventKind::Release{continue;}
                     state.composer_manual_scroll.set(None);
-                    if let Some(scroll) = state.help_scroll.as_mut() {
+                    if let Some(scroll) = state.help_scroll.as_mut().filter(|_| state.approval.is_none() && state.question.is_none()) {
                         let max = state.help_max_scroll.get();
                         *scroll = (*scroll).min(max);
-                        match key.code {
+                        if let Some(query) = state.help_search.as_mut() {
+                            match key.code {
+                                KeyCode::Esc => { state.help_search = None; state.help_match = None; state.help_match_row = None; }
+                                KeyCode::Enter => state.help_search = None,
+                                KeyCode::Backspace => { query.pop(); }
+                                KeyCode::Char(ch) => query.push(ch),
+                                _ => {}
+                            }
+                            if state.help_search.is_some() { state.help_match = state.help_search.clone(); }
+                            if let Some(query) = state.help_search.as_ref().filter(|q| !q.is_empty()) {
+                                let width = terminal.size()?.width.saturating_sub(3).max(1);
+                                let rows = spore_tui::components::wrap_lines(spore_tui::help::TEXT, usize::from(width));
+                                if let Some(index) = rows.iter().position(|row| row.to_lowercase().contains(&query.to_lowercase())) {
+                                    state.help_match_row = Some(index);
+                                    let middle = usize::from(terminal.size()?.height.saturating_sub(2)) / 2;
+                                    *scroll = (index.saturating_sub(middle).min(usize::from(u16::MAX)) as u16).min(max);
+                                }
+                            }
+                        } else { match key.code {
+                            KeyCode::Char('/') if state.command_panel.is_none() => state.help_search = Some(String::new()),
+                            KeyCode::Char(ch @ ('n' | 'N')) if state.help_match.is_some() => {
+                                let size = terminal.size()?;
+                                let rows = spore_tui::components::wrap_lines(spore_tui::help::TEXT, usize::from(size.width.saturating_sub(3).max(1)));
+                                let query = state.help_match.as_deref().unwrap_or_default().to_lowercase();
+                                let matches: Vec<usize> = rows.iter().enumerate().filter_map(|(i, row)| (!query.is_empty() && row.to_lowercase().contains(&query)).then_some(i)).collect();
+                                let current = state.help_match_row.unwrap_or(0);
+                                let next = if ch == 'N' {
+                                    matches.iter().rev().copied().find(|i| *i < current).or_else(|| matches.last().copied())
+                                } else {
+                                    matches.iter().copied().find(|i| *i > current).or_else(|| matches.first().copied())
+                                };
+                                if let Some(index) = next {
+                                    state.help_match_row = Some(index);
+                                    *scroll = (index.saturating_sub(usize::from(size.height.saturating_sub(2)) / 2).min(usize::from(u16::MAX)) as u16).min(max);
+                                }
+                            }
+                            KeyCode::Esc if state.help_match.is_some() => { state.help_match = None; state.help_match_row = None; }
                             KeyCode::Up => *scroll = scroll.saturating_sub(1),
                             KeyCode::Down => *scroll = scroll.saturating_add(1).min(max),
                             KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
@@ -953,7 +993,7 @@ async fn interactive(
                             KeyCode::End => *scroll = max,
                             KeyCode::Esc => state.help_scroll = None,
                             _ => {}
-                        }
+                        } }
                         cancel.reset();
                         quit.reset();
                         redraw.changed();
@@ -964,7 +1004,9 @@ async fn interactive(
                     let shift=key.modifiers.contains(KeyModifiers::SHIFT);
                     let copy_key = copy_shortcut(*key);
                     let ctrl_c=control && !shift && !alt && key.code==KeyCode::Char('c');
-                    if copy_key && state.transcript_selection.is_none() && state.selection.is_none() {
+                    if copy_key && (interaction.settings.is_some()
+                        || (!state.transcript_focused && editor.has_selection())
+                        || (state.transcript_selection.is_none() && state.selection.is_none())) {
                         let text = if let Some(window) = &interaction.settings {
                             if let Some((_, field)) = &window.editing {
                                 field.selected_text()
@@ -978,6 +1020,8 @@ async fn interactive(
                         };
                         if let Some(text) = text {
                             copy_transcript_text(&mut state, &text).await;
+                        } else {
+                            state.command_note = Some("Select text before copying.".into());
                         }
                         continue;
                     }
@@ -1623,6 +1667,15 @@ async fn interactive(
                     }
                 } else if let InputEvent::Mouse(mouse) = event {
                     pointer = (mouse.column, mouse.row);
+                    if let Some(scroll) = state.help_scroll.as_mut().filter(|_| state.approval.is_none() && state.question.is_none()) {
+                        match mouse.kind {
+                            MouseEventKind::ScrollUp => *scroll = scroll.saturating_sub(3),
+                            MouseEventKind::ScrollDown => *scroll = scroll.saturating_add(3).min(state.help_max_scroll.get()),
+                            _ => {}
+                        }
+                        redraw.changed();
+                        continue;
+                    }
                     if state.proxy_status.is_some() {
                         match mouse.kind {
                             MouseEventKind::Down(MouseButton::Left) => {
@@ -1927,8 +1980,10 @@ async fn interactive(
 }
 
 fn copy_shortcut(key: KeyEvent) -> bool {
-    key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT)
-        && matches!(key.code, KeyCode::Char('c' | 'C'))
+    key.modifiers.contains(KeyModifiers::CONTROL)
+        && !key.modifiers.contains(KeyModifiers::ALT)
+        && ((key.modifiers.contains(KeyModifiers::SHIFT) && key.code == KeyCode::Char('c'))
+            || key.code == KeyCode::Char('C'))
 }
 
 fn paste_shortcut(key: KeyEvent) -> bool {
@@ -2045,7 +2100,7 @@ async fn copy_region(
 async fn copy_transcript_text(state: &mut ClientState, text: &str) -> bool {
     match spore_tui::clipboard::copy_selection(text).await {
         Ok(sequence) => {
-            if let Some(sequence) = sequence {
+            if let Some(sequence) = &sequence {
                 let mut output = std::io::stdout().lock();
                 if let Err(error) = output.write_all(sequence.as_bytes()) {
                     state.note(error.to_string());
@@ -2056,7 +2111,11 @@ async fn copy_transcript_text(state: &mut ClientState, text: &str) -> bool {
                     return false;
                 }
             }
-            state.command_note("Copied to clipboard.");
+            state.command_note = Some(if sequence.is_some() {
+                "Clipboard request sent; the terminal must allow OSC 52 writes.".into()
+            } else {
+                "Copied to clipboard.".into()
+            });
             true
         }
         Err(error) => {
@@ -2219,6 +2278,7 @@ mod selection_tests {
         let control = KeyModifiers::CONTROL;
         let shifted = control | KeyModifiers::SHIFT;
         assert!(!copy_shortcut(KeyEvent::new(KeyCode::Char('c'), control)));
+        assert!(copy_shortcut(KeyEvent::new(KeyCode::Char('C'), control)));
         for letter in ['c', 'C'] {
             assert!(copy_shortcut(KeyEvent::new(KeyCode::Char(letter), shifted)));
         }

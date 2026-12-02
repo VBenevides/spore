@@ -260,6 +260,37 @@ fn interface_window() -> Window {
 }
 
 #[test]
+fn interface_keys_stay_in_general_with_a_conflicting_server_group() {
+    let mut window = Window::default();
+    let mut entry = interface_setting("interface.theme", "enum", json!("dark"), vec![]);
+    entry.group = "Tools & Skills".into();
+    window.load(Snapshot {
+        revision: 1,
+        entries: vec![entry],
+    });
+    window.group = 0;
+    window.select_section("Interface");
+    let text = render(&window, 120, 32);
+    assert!(text.contains("Theme"), "{text}");
+    assert!(text.contains("dark"), "{text}");
+    window.group = 2;
+    assert!(!render(&window, 120, 32).contains("Theme"));
+}
+
+#[test]
+fn interface_preview_follows_the_fields_without_a_large_blank_gap() {
+    let window = interface_window();
+    let text = render(&window, 120, 50);
+    let fields = text.find("Status line segments").unwrap();
+    let preview = text.find("Preview").unwrap();
+    let distance = text[fields..preview].chars().count();
+    assert!(
+        distance <= 240,
+        "preview should follow the last field: {text}"
+    );
+}
+
+#[test]
 fn interface_theme_and_preset_enums_render_and_change() {
     let mut window = interface_window();
     let text = render(&window, 120, 32);

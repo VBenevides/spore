@@ -463,7 +463,11 @@ fn draw_status_strip(
             strip[1],
         );
     }
-    if let Some(note) = &state.command_note {
+    if let Some(note) = state
+        .command_note
+        .as_ref()
+        .filter(|_| state.help_scroll.is_none())
+    {
         let text = format!("[command] {note}");
         let text = crate::components::ellipsize(&text, strip[2].width.max(1) as usize, theme.ascii);
         frame.render_widget(
@@ -723,7 +727,7 @@ fn render(
     let hint = footer_hint(state, interaction, hint_area.width as usize, theme.ascii);
     frame.render_widget(Paragraph::new(sanitize(&hint)).style(muted), hint_area);
     if let Some(window) = &interaction.settings {
-        crate::settings::draw(frame, window, state.preferences.colors);
+        crate::settings::draw_with_state(frame, window, state);
     }
     crate::components::draw(frame, interaction, editor, state);
     if matches!(interaction.mode, Mode::Login { .. }) {
@@ -731,34 +735,127 @@ fn render(
     }
     draw_session_panels(frame, state, composer_area, theme);
     draw_input_overlays(frame, state, completion, composer_rect, theme);
-    if let Some(scroll) = state.help_scroll {
-        use ratatui::widgets::{Block, Borders, Clear, Wrap};
-        let area = frame.area();
+    if let Some(scroll) = state
+        .help_scroll
+        .filter(|_| state.approval.is_none() && state.question.is_none())
+    {
+        use ratatui::widgets::{
+            Block, Borders, Clear, Scrollbar, ScrollbarOrientation, ScrollbarState,
+        };
+        let mut area = frame.area();
+        if state.command_panel.is_some() {
+            let width = area.width.min(100);
+            let rows = crate::components::wrap_lines(
+                state.command_panel.as_deref().unwrap_or_default(),
+                usize::from(width.saturating_sub(3).max(1)),
+            )
+            .len();
+            let height = area
+                .height
+                .min((rows.saturating_add(2).clamp(5, 18)) as u16);
+            area.x += (area.width - width) / 2;
+            area.y += (area.height - height) / 2;
+            area.width = width;
+            area.height = height;
+        }
+        let text = state.command_panel.as_deref().unwrap_or(crate::help::TEXT);
         frame.render_widget(Clear, area);
         let block = Block::default()
             .borders(Borders::ALL)
-            .title("Help · Up/Down scroll · PageUp/PageDown · Home/End · Esc close")
+            .title(
+                state
+                    .help_search
+                    .as_ref()
+                    .map(|query| format!("Help · /{query} · Enter finish · Esc cancel"))
+                    .unwrap_or_else(|| {
+                        if state.command_panel.is_some() {
+                            "Command result · Wheel/Up/Down scroll · Esc close".into()
+                        } else {
+                            "Help · / find · Wheel/Up/Down scroll · Esc close".into()
+                        }
+                    }),
+            )
             .style(theme.canvas());
-        let inner = block.inner(area);
-        let rows =
-            crate::components::wrap_lines(crate::help::TEXT, usize::from(inner.width.max(1)));
+        let mut inner = block.inner(area);
+        inner.width = inner.width.saturating_sub(1);
+        let rows = crate::components::wrap_lines(text, usize::from(inner.width.max(1)));
         let max = rows.len().saturating_sub(usize::from(inner.height));
         let max = max.min(usize::from(u16::MAX)) as u16;
         state.help_max_scroll.set(max);
         let offset = scroll.min(max);
         frame.render_widget(block, area);
-        frame.render_widget(
-            Paragraph::new(crate::help::TEXT)
-                .wrap(Wrap { trim: false })
-                .scroll((offset, 0)),
-            inner,
-        );
+        let query: Vec<char> = state
+            .help_search
+            .as_ref()
+            .or(state.help_match.as_ref())
+            .filter(|_| state.command_panel.is_none())
+            .map(|q| q.chars().collect())
+            .unwrap_or_default();
+        let lines: Vec<ratatui::text::Line> = rows
+            .iter()
+            .map(|row| {
+                let chars: Vec<char> = row.chars().collect();
+                let mut marked = vec![false; chars.len()];
+                if !query.is_empty() {
+                    for (start, chunk) in chars.windows(query.len()).enumerate() {
+                        if chunk
+                            .iter()
+                            .zip(&query)
+                            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+                        {
+                            marked[start..start + query.len()].fill(true);
+                        }
+                    }
+                }
+                ratatui::text::Line::from(
+                    chars
+                        .iter()
+                        .enumerate()
+                        .map(|(i, ch)| {
+                            let style = if marked[i] {
+                                ratatui::style::Style::default()
+                                    .fg(ratatui::style::Color::Black)
+                                    .bg(ratatui::style::Color::Yellow)
+                            } else {
+                                theme.canvas()
+                            };
+                            ratatui::text::Span::styled(ch.to_string(), style)
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(lines).scroll((offset, 0)), inner);
+        if max > 0 {
+            frame.render_stateful_widget(
+                Scrollbar::new(ScrollbarOrientation::VerticalRight),
+                area,
+                &mut ScrollbarState::new(rows.len())
+                    .position(usize::from(offset))
+                    .viewport_content_length(usize::from(inner.height)),
+            );
+        }
         image = None;
         attachments.clear();
     }
     // Convert RGB colors only after the selection overlay so ANSI/256-color
     // terminals receive the final selected foreground and background too.
-    theme.finish(frame.buffer_mut());
+    let preview = interaction
+        .settings
+        .as_ref()
+        .filter(|_| {
+            state.help_scroll.is_none()
+                && state.approval.is_none()
+                && state.question.is_none()
+                && matches!(interaction.mode, Mode::Chat)
+        })
+        .and_then(|window| {
+            window
+                .preview_area
+                .get()
+                .map(|area| (area, window.preview_preferences(&state.preferences).theme()))
+        });
+    theme.finish_with_override(frame.buffer_mut(), preview);
     Overlays {
         greeting: image,
         attachments,

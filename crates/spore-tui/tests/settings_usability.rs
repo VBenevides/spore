@@ -608,8 +608,9 @@ fn footer_details_toggle_and_interface_preview() {
     assert!(text.contains("Enter change · Tab sections · ←/→ tabs · Type to search · Esc close"));
     assert!(text.contains("a Save · r Default · d Details"));
     assert!(text.contains("Preview"));
-    assert!(text.contains("codex/gpt-5 · /work"));
-    assert!(text.contains("ctx 1.2k/200.0k"));
+    assert!(text.contains("codex/gpt-5"), "{text}");
+    assert!(text.contains("/work"), "{text}");
+    assert!(text.contains("ctx 1.2k/200k"), "{text}");
     assert!(!text.contains("Source:"), "details start collapsed");
     window.key(key(KeyCode::Char('d')));
     assert!(window.details);

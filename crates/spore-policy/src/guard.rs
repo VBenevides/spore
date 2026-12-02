@@ -361,6 +361,11 @@ impl Guard {
 
     fn check_command_with(&self, mode: ApprovalPolicyMode, command: &str) -> GuardDecision {
         if requires_download_approval(command) {
+            if mode == ApprovalPolicyMode::Off {
+                return GuardDecision::Deny(
+                    "download tools are blocked while approvals are off".into(),
+                );
+            }
             let mut collected = Collected::default();
             if let Err(reason) = self.collect(command, 0, &mut collected) {
                 return self.apply_approval_policy(
@@ -368,11 +373,7 @@ impl Guard {
                     GuardDecision::Deny(reason),
                 );
             }
-            collected.note(
-                Risk::High,
-                "download tool requires approval on every call",
-                None,
-            );
+            collected.note(Risk::High, "download tool requires approval", None);
             return collected.finish();
         }
         if mode == ApprovalPolicyMode::Off {
@@ -1727,7 +1728,7 @@ mod tests {
     }
 
     #[test]
-    fn download_tools_require_fresh_approval_in_every_mode() {
+    fn download_tools_are_blocked_off_and_require_approval_otherwise() {
         let fixture = fixture();
         for mode in [
             ApprovalPolicyMode::Off,
@@ -1752,7 +1753,11 @@ mod tests {
             ] {
                 let decision = fixture.guard.check_command(command);
                 assert!(
-                    matches!(decision, GuardDecision::Ask(_)),
+                    if mode == ApprovalPolicyMode::Off {
+                        matches!(decision, GuardDecision::Deny(_))
+                    } else {
+                        matches!(decision, GuardDecision::Ask(_))
+                    },
                     "{mode:?}: {command}: {decision:?}"
                 );
             }

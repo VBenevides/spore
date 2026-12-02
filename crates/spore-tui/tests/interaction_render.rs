@@ -553,7 +553,7 @@ fn agent_detail_replaces_chat_and_shows_sub_agent_header() {
 }
 
 #[test]
-fn command_results_render_once_in_the_bottom_strip_and_replace_each_other() {
+fn command_results_render_once_in_a_modal_and_replace_each_other() {
     let mut state = ClientState::default();
     let editor = Editor::default();
     let ui = Interaction::default();
@@ -615,7 +615,8 @@ fn command_results_do_not_replace_chat_login_or_picker_hints() {
     state.command_note("Favorite saved.");
     let text = render(100, 24, &state, &editor, &Interaction::default());
     assert!(text.contains("Enter send"), "{text}");
-    assert!(text.contains("[command] Favorite saved."), "{text}");
+    assert!(!text.contains("Command result"), "{text}");
+    assert!(text.contains("Favorite saved."), "{text}");
 
     let mut state = ClientState::default();
     let mut ui = Interaction::default();

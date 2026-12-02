@@ -232,6 +232,10 @@ pub struct ClientState {
     pub vim_mode: std::cell::Cell<crate::vim::Mode>,
     /// Wrapped help scroll offset while the local help panel is open.
     pub help_scroll: Option<u16>,
+    pub help_search: Option<String>,
+    pub help_match: Option<String>,
+    pub help_match_row: Option<usize>,
+    pub command_panel: Option<String>,
     /// A successful goal resume opens a fresh live page on the next primary turn.
     pub goal_resume_page: bool,
     pub help_max_scroll: std::cell::Cell<u16>,
@@ -798,6 +802,10 @@ impl ClientState {
         // A hard error or system notice supersedes a transient command result
         // so the bottom strip never hides the newer notice.
         self.command_note = None;
+        if self.command_panel.take().is_some() {
+            self.help_scroll = None;
+            self.help_search = None;
+        }
         self.notes.push_back(sanitize(&text.into()));
         while self.notes.len() > 20 {
             self.notes.pop_front();
@@ -825,6 +833,14 @@ impl ClientState {
     /// The previous result is discarded; command output is never a history.
     pub fn command_note(&mut self, text: impl Into<String>) {
         let text = sanitize(&text.into());
+        // Short acknowledgements stay inline; only long reports need a modal.
+        if text.lines().count() > 1 || text.chars().count() > 160 {
+            self.command_panel = Some(text.clone());
+            self.help_scroll = Some(0);
+            self.help_search = None;
+        } else if self.command_panel.take().is_some() {
+            self.help_scroll = None;
+        }
         let mut note = text.split_whitespace().collect::<Vec<_>>().join(" ");
         if note.chars().count() > MAX_COMMAND_NOTE_CHARS {
             note = note

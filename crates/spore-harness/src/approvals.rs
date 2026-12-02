@@ -146,13 +146,8 @@ impl Approvals {
         {
             return Err(denied("approval input exceeds bounds"));
         }
-        let download = call
-            .arguments
-            .get("command")
-            .and_then(Value::as_str)
-            .is_some_and(spore_policy::guard::requires_download_approval);
-        // A saved grant cannot replace fresh consent for a download tool.
-        let key = if download { None } else { Grants::key(call) };
+        // Explicit Always allow consent uses the same scoped grants as other tools.
+        let key = Grants::key(call);
         if let Some((tool, scope)) = &key {
             let state = self.0.lock().map_err(|_| denied("approval lock failed"))?;
             if state.grants.allows(tool, scope) {

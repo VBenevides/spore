@@ -341,6 +341,7 @@ fn pending_attachments_are_visible_above_the_composer() {
             .unwrap()
             .is_none()
     );
+    assert!(state.command_panel.is_none());
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
     terminal
         .draw(|frame| {
@@ -397,6 +398,7 @@ fn pending_attachments_use_native_graphics_and_keep_the_portable_fallback() {
                 .unwrap()
                 .is_none()
         );
+        assert!(state.command_panel.is_none());
         let editor = Editor::default();
         let completion = Completion::default();
         for native in [true, false] {
@@ -688,6 +690,7 @@ fn pending_session_attachments_preview_from_the_session_directory() {
             .unwrap()
             .is_none()
     );
+    assert!(state.command_panel.is_none());
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
     terminal
         .draw(|frame| {

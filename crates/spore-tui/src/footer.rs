@@ -958,10 +958,17 @@ impl LocationParts {
 }
 
 fn metric_render(state: &ClientState, width: usize, now: Instant, ascii: bool) -> RenderedRow {
-    let segments = active_segments(
-        state.preferences.status_preset,
-        &state.preferences.status_segments,
-    );
+    metric_render_with_preferences(state, &state.preferences, width, now, ascii)
+}
+
+fn metric_render_with_preferences(
+    state: &ClientState,
+    preferences: &crate::settings::Preferences,
+    width: usize,
+    now: Instant,
+    ascii: bool,
+) -> RenderedRow {
+    let segments = active_segments(preferences.status_preset, &preferences.status_segments);
     let quota = quota_field(state, ascii);
     let left_parts = status_left_parts(state, &segments, ascii, quota.as_deref());
     let left = piece_text(&left_parts);
@@ -1240,10 +1247,35 @@ fn styled_location_row(state: &ClientState, width: usize, theme: Theme) -> Line<
 /// the route, mode, ADHD, and sub-agent badges carry their own accents. Narrow
 /// widths keep the same drop order as `rows()`.
 pub fn styled_rows(state: &ClientState, width: usize, now: Instant) -> Vec<Line<'static>> {
-    let theme = Theme::current(state.preferences.colors);
+    styled_rows_with_preferences(
+        state,
+        &state.preferences,
+        Theme::current(state.preferences.colors),
+        width,
+        now,
+    )
+}
+
+/// The same footer renderer, with local draft preferences instead of saved ones.
+pub fn preview_rows(
+    state: &ClientState,
+    preferences: &crate::settings::Preferences,
+    width: usize,
+    now: Instant,
+) -> Vec<Line<'static>> {
+    styled_rows_with_preferences(state, preferences, preferences.theme(), width, now)
+}
+
+fn styled_rows_with_preferences(
+    state: &ClientState,
+    preferences: &crate::settings::Preferences,
+    theme: Theme,
+    width: usize,
+    now: Instant,
+) -> Vec<Line<'static>> {
     let mut out = vec![styled_location_row(state, width, theme)];
-    if state.preferences.footer_details {
-        let row = metric_render(state, width, now, theme.ascii);
+    if preferences.footer_details {
+        let row = metric_render_with_preferences(state, preferences, width, now, theme.ascii);
         out.push(styled_line(row.pieces, theme));
     }
     let status = status_render(state, width, theme.ascii);

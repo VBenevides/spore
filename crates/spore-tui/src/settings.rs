@@ -29,6 +29,7 @@ pub const TAB_INTERFACE: usize = 0;
 pub const TAB_AUTH: usize = 1;
 pub const TAB_MODEL: usize = 1;
 
+#[derive(Clone)]
 pub struct Preferences {
     /// Master color switch. The selected theme only chooses a palette.
     pub colors: bool,
@@ -65,6 +66,11 @@ impl Preferences {
                 continue;
             };
             self.read_entry(key, &entry["value"]);
+            if key == "interface.theme"
+                && entry["value"].as_str().and_then(ThemeName::parse).is_some()
+            {
+                crate::theme::set_active_theme(Some(self.theme));
+            }
         }
     }
 
@@ -108,7 +114,6 @@ impl Preferences {
             "interface.theme" => {
                 if let Some(theme) = value.as_str().and_then(ThemeName::parse) {
                     self.theme = theme;
-                    crate::theme::set_active_theme(Some(theme));
                 }
             }
             "interface.status_preset" => {
@@ -264,10 +269,11 @@ fn section(key: &str) -> &'static str {
         _ => "Other",
     }
 }
-/// Protocol tab for an entry. Trust the server group first and fall back to the
-/// protocol key mapping so older snapshots still land in a sensible tab.
+/// UI tab for an entry. Interface keys always belong to General; other entries
+/// use the server group, falling back to the protocol key mapping.
 fn tab_of(entry: &Setting) -> usize {
-    ui_group(&entry.group)
+    (entry.key.starts_with("interface.").then_some(TAB_INTERFACE))
+        .or_else(|| ui_group(&entry.group))
         .or_else(|| ui_group(spore_protocol::settings::group(&entry.key)))
         .unwrap_or(0)
 }
@@ -796,6 +802,7 @@ pub struct Window {
     pub tab_hits: std::cell::RefCell<Vec<(usize, Rect)>>,
     pub rail_hits: std::cell::RefCell<Vec<(usize, Rect)>>,
     pub field_hits: std::cell::RefCell<Vec<(usize, Rect)>>,
+    pub preview_area: std::cell::Cell<Option<Rect>>,
     pub check_hits: std::cell::RefCell<Vec<(usize, Rect)>>,
     pub choice_hits: std::cell::RefCell<Vec<(usize, Rect)>>,
     pub editing: Option<(String, Editor)>,
@@ -908,6 +915,24 @@ fn navigation_edit(editor: &mut Editor, code: KeyCode, ctrl: bool, alt: bool, sh
 }
 
 impl Window {
+    /// Resolve unsaved appearance choices without publishing them to the live UI.
+    pub fn preview_preferences(&self, saved: &Preferences) -> Preferences {
+        let mut preferences = saved.clone();
+        if let Some(snapshot) = &self.snapshot {
+            for entry in &snapshot.entries {
+                if entry.key.starts_with("interface.") {
+                    preferences.read_entry(&entry.key, self.value_of(entry));
+                }
+            }
+        }
+        for (key, value) in &self.drafts {
+            if key.starts_with("interface.") {
+                preferences.read_entry(key, value);
+            }
+        }
+        preferences
+    }
+
     fn limit(&self, key: &str) -> usize {
         self.snapshot
             .as_ref()
@@ -1987,20 +2012,16 @@ fn align_pair(left: &str, right: &str, width: usize) -> String {
     format!("{left}{}{right}", " ".repeat(gap))
 }
 
-fn format_tokens(value: u64) -> String {
-    if value >= 1_000_000 {
-        format!("{:.1}m", value as f64 / 1_000_000.0)
-    } else if value >= 1_000 {
-        format!("{:.1}k", value as f64 / 1_000.0)
-    } else {
-        value.to_string()
-    }
-}
-
-fn draw_settings_body(frame: &mut Frame, window: &Window, theme: Theme, body: Rect) {
+fn draw_settings_body(
+    frame: &mut Frame,
+    window: &Window,
+    state: &crate::ClientState,
+    theme: Theme,
+    body: Rect,
+) {
     let entries = window.entries();
     if window.search.is_some() {
-        draw_fields(frame, window, theme, body, &entries);
+        draw_fields(frame, window, state, theme, body, &entries);
         return;
     }
     let mut rail_width = (body.width / 4).clamp(20, 26);
@@ -2019,7 +2040,7 @@ fn draw_settings_body(frame: &mut Frame, window: &Window, theme: Theme, body: Re
         Paragraph::new(if theme.ascii { "|" } else { "│" }).style(theme.style(Token::Divider)),
         columns[1],
     );
-    draw_fields(frame, window, theme, columns[2], &entries);
+    draw_fields(frame, window, state, theme, columns[2], &entries);
 }
 
 fn draw_edit_state(frame: &mut Frame, window: &Window, theme: Theme, area: Rect) {
@@ -2039,7 +2060,22 @@ fn draw_edit_state(frame: &mut Frame, window: &Window, theme: Theme, area: Rect)
 }
 
 pub fn draw(frame: &mut Frame, window: &Window, colors: bool) {
-    let theme = Theme::current(colors);
+    let mut state = crate::ClientState::default();
+    state.preferences.colors = colors;
+    state.snapshot = serde_json::json!({"context_limit": window.context_limit});
+    state.context_tokens = window.context_used;
+    if let Some(snapshot) = &window.snapshot {
+        for entry in &snapshot.entries {
+            state.snapshot[&entry.key] = entry.value.clone();
+        }
+    }
+    draw_with_state(frame, window, &state);
+}
+
+/// Settings use the live session for the footer preview, never startup route defaults.
+pub fn draw_with_state(frame: &mut Frame, window: &Window, state: &crate::ClientState) {
+    let theme = Theme::current(state.preferences.colors);
+    window.preview_area.set(None);
     window.tab_hits.borrow_mut().clear();
     window.rail_hits.borrow_mut().clear();
     window.field_hits.borrow_mut().clear();
@@ -2090,7 +2126,7 @@ pub fn draw(frame: &mut Frame, window: &Window, colors: bool) {
         rows[1],
     );
     let selected = window.selected_setting();
-    draw_settings_body(frame, window, theme, rows[2]);
+    draw_settings_body(frame, window, state, theme, rows[2]);
     if detail_height > 0 {
         draw_details(frame, window, theme, rows[3]);
     }
@@ -2323,7 +2359,14 @@ fn draw_rail(frame: &mut Frame, window: &Window, theme: Theme, area: Rect) {
     frame.render_widget(Paragraph::new(lines), area);
 }
 
-fn draw_fields(frame: &mut Frame, window: &Window, theme: Theme, area: Rect, entries: &[&Setting]) {
+fn draw_fields(
+    frame: &mut Frame,
+    window: &Window,
+    state: &crate::ClientState,
+    theme: Theme,
+    area: Rect,
+    entries: &[&Setting],
+) {
     window.field_hits.borrow_mut().clear();
     if window.catalog_visible() {
         catalog::draw(frame, window, theme, area);
@@ -2345,13 +2388,20 @@ fn draw_fields(frame: &mut Frame, window: &Window, theme: Theme, area: Rect, ent
     let show_preview =
         !searching && window.group == TAB_INTERFACE && window.active_section() == Some("Interface");
     let parts = if show_preview {
-        Layout::vertical([Constraint::Min(1), Constraint::Length(3)]).split(area)
+        let fields =
+            (entries.len().min(usize::from(u16::MAX)) as u16).min(area.height.saturating_sub(4));
+        Layout::vertical([
+            Constraint::Length(fields),
+            Constraint::Length(4),
+            Constraint::Min(0),
+        ])
+        .split(area)
     } else {
         Layout::vertical([Constraint::Min(1)]).split(area)
     };
     draw_field_list(frame, window, theme, parts[0], entries);
     if show_preview && parts.len() > 1 {
-        draw_preview(frame, window, theme, parts[1]);
+        draw_preview(frame, window, state, parts[1]);
     }
 }
 
@@ -2483,40 +2533,19 @@ fn field_row(
     (left, right)
 }
 
-/// The bounded provider, model, workspace, and context preview.
-fn draw_preview(frame: &mut Frame, window: &Window, theme: Theme, area: Rect) {
-    let snapshot_value = |key: &str| {
-        window
-            .snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.entries.iter().find(|entry| entry.key == key))
-            .map(|entry| display_value(window.value_of(entry)))
-            .unwrap_or_else(|| "-".into())
-    };
-    let provider = snapshot_value("provider");
-    let model = snapshot_value("model");
-    let workspace = snapshot_value("workspace");
-    let ctx = if window.context_limit > 0 {
-        format!(
-            "ctx {}/{}",
-            format_tokens(window.context_used),
-            format_tokens(window.context_limit)
-        )
-    } else {
-        "ctx -/--".to_string()
-    };
-    let width = usize::from(area.width);
-    frame.render_widget(
-        Paragraph::new(vec![
-            Line::styled(truncate("Preview", width), theme.style(Token::Muted)),
-            Line::styled(
-                truncate(&format!("{provider}/{model} · {workspace}"), width),
-                theme.style(Token::Cyan),
-            ),
-            Line::styled(truncate(&ctx, width), theme.style(Token::Muted)),
-        ]),
-        area,
-    );
+/// Render the actual footer with draft appearance preferences and live session data.
+fn draw_preview(frame: &mut Frame, window: &Window, state: &crate::ClientState, area: Rect) {
+    window.preview_area.set(Some(area));
+    let preferences = window.preview_preferences(&state.preferences);
+    let theme = preferences.theme();
+    let mut lines = vec![Line::styled("Preview", theme.style(Token::Muted))];
+    lines.extend(crate::footer::preview_rows(
+        state,
+        &preferences,
+        usize::from(area.width),
+        std::time::Instant::now(),
+    ));
+    frame.render_widget(Paragraph::new(lines).style(theme.canvas()), area);
 }
 
 fn checks_menu_title(
