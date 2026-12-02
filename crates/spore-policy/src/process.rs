@@ -203,37 +203,38 @@ fn push_tail(tail: &mut Vec<u8>, bytes: &[u8], budget: usize) {
 /// Index after the escape sequence that starts at `start`. `None` means the
 /// input ends inside the introducer. Scanning is capped by `MAX_ESCAPE_BYTES`.
 fn skip_escape(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut index = start + 1;
+    let index = start + 1;
     let kind = bytes.get(index).copied()?;
-    match kind {
-        b'[' => {
-            index += 1;
-            while index < bytes.len() && index - start < MAX_ESCAPE_BYTES {
-                let byte = bytes[index];
-                index += 1;
-                if (0x40..=0x7e).contains(&byte) {
-                    break;
-                }
-            }
+    Some(match kind {
+        b'[' => skip_csi(bytes, start, index + 1),
+        b']' | b'P' | b'^' | b'_' => skip_string_escape(bytes, start, index + 1),
+        b'(' | b')' | b'*' | b'+' | b'#' => (index + 2).min(bytes.len()),
+        _ => index + 1,
+    })
+}
+
+fn skip_csi(bytes: &[u8], start: usize, mut index: usize) -> usize {
+    while index < bytes.len() && index - start < MAX_ESCAPE_BYTES {
+        let byte = bytes[index];
+        index += 1;
+        if (0x40..=0x7e).contains(&byte) {
+            break;
         }
-        b']' | b'P' | b'^' | b'_' => {
-            index += 1;
-            while index < bytes.len() && index - start < MAX_ESCAPE_BYTES {
-                if bytes[index] == 0x07 {
-                    index += 1;
-                    break;
-                }
-                if bytes[index] == 0x1b && bytes.get(index + 1) == Some(&b'\\') {
-                    index += 2;
-                    break;
-                }
-                index += 1;
-            }
-        }
-        b'(' | b')' | b'*' | b'+' | b'#' => index = (index + 2).min(bytes.len()),
-        _ => index += 1,
     }
-    Some(index)
+    index
+}
+
+fn skip_string_escape(bytes: &[u8], start: usize, mut index: usize) -> usize {
+    while index < bytes.len() && index - start < MAX_ESCAPE_BYTES {
+        if bytes[index] == 0x07 {
+            return index + 1;
+        }
+        if bytes[index] == 0x1b && bytes.get(index + 1) == Some(&b'\\') {
+            return index + 2;
+        }
+        index += 1;
+    }
+    index
 }
 
 /// Remove terminal coloring and carriage-return redraws from model-visible
