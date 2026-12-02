@@ -21,16 +21,10 @@ mod store;
 
 use editors::draw_editor;
 
-/// Short display labels for the protocol tabs, in protocol order.
-pub const TAB_LABELS: [&str; 5] = [
-    "General",
-    "Auth & Models",
-    "Tools & Skills",
-    "Interface",
-    "API Proxy",
-];
-/// Index of the Interface tab, which owns the live context preview.
-pub const TAB_INTERFACE: usize = 3;
+/// Display tabs are independent of the stable protocol groups.
+pub const TAB_LABELS: [&str; 4] = ["General", "Auth & Models", "Tools & Skills", "API Proxy"];
+/// General contains the Interface section and its live preview.
+pub const TAB_INTERFACE: usize = 0;
 /// The merged tab owns provider and usage sections and model shortcuts.
 pub const TAB_AUTH: usize = 1;
 pub const TAB_MODEL: usize = 1;
@@ -229,8 +223,9 @@ fn key_tab(key: &str) -> usize {
 fn ui_group(group: &str) -> Option<usize> {
     let index = GROUPS.iter().position(|candidate| *candidate == group)?;
     Some(match index {
+        3 => 0,
         4 => 2,
-        5 => 4,
+        5 => 3,
         other => other,
     })
 }
@@ -263,7 +258,7 @@ fn section(key: &str) -> &'static str {
 fn tab_of(entry: &Setting) -> usize {
     ui_group(&entry.group)
         .or_else(|| ui_group(spore_protocol::settings::group(&entry.key)))
-        .unwrap_or(3)
+        .unwrap_or(0)
 }
 fn display_value(value: &Value) -> String {
     spore_protocol::settings::display_value(value)
@@ -2336,7 +2331,8 @@ fn draw_fields(frame: &mut Frame, window: &Window, theme: Theme, area: Rect, ent
         return;
     }
     let searching = window.search.is_some();
-    let show_preview = !searching && window.group == TAB_INTERFACE;
+    let show_preview =
+        !searching && window.group == TAB_INTERFACE && window.active_section() == Some("Interface");
     let parts = if show_preview {
         Layout::vertical([Constraint::Min(1), Constraint::Length(3)]).split(area)
     } else {

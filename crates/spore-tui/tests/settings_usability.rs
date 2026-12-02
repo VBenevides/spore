@@ -119,12 +119,11 @@ fn tab_bar_uses_short_labels_and_left_right_switch_tabs() {
         "Auth & Models",
         "Auth & Models",
         "Tools & Skills",
-        "Interface",
         "API Proxy",
     ] {
         assert!(text.contains(label), "tab bar shows {label}");
     }
-    for (index, group) in [GROUPS[0], GROUPS[1], GROUPS[2], GROUPS[3], GROUPS[5]]
+    for (index, group) in [GROUPS[0], GROUPS[1], GROUPS[2], GROUPS[5]]
         .iter()
         .enumerate()
     {
@@ -134,7 +133,7 @@ fn tab_bar_uses_short_labels_and_left_right_switch_tabs() {
     }
     assert_eq!(window.group, 0, "Right wraps to the first tab");
     window.key(key(KeyCode::Left));
-    assert_eq!(window.group, 4, "Left wraps to the last UI tab");
+    assert_eq!(window.group, 3, "Left wraps to the last UI tab");
 }
 
 #[test]
@@ -290,7 +289,7 @@ fn execution_tab_groups_bubblewrap_controls_and_keeps_typed_editors() {
             json!("default"),
         ),
     ]);
-    window.group = 3;
+    window.group = 0;
     assert_eq!(
         window.sections(),
         vec!["Bubblewrap", "Tool execution limits"]
@@ -485,7 +484,7 @@ fn enum_opens_a_framed_choice_menu_with_filter_and_immediate_apply() {
         .collect();
     backend.confirmation = Some("Disabling isolation exposes host files.".into());
     let mut window = load_window(vec![backend]);
-    window.group = 3;
+    window.group = 0;
     assert!(matches!(window.key(key(KeyCode::Enter)), Effect::None));
     assert!(window.drafts.is_empty(), "Enter opens a menu, not a cycle");
     let text = render(&window, 80, 24);
@@ -578,7 +577,8 @@ fn footer_details_toggle_and_interface_preview() {
             json!(true),
         ),
     ]);
-    window.group = 3;
+    window.open_group(0);
+    window.select_section("Interface");
     window.context_used = 1_200;
     window.context_limit = 200_000;
     let text = render(&window, 120, 40);

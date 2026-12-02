@@ -390,7 +390,7 @@ fn scrolled_menus_register_rows_at_their_rendered_positions() {
         json!("choice-0"),
         many,
     )]);
-    window.group = 3;
+    window.group = 0;
     draw(&window);
     let index = entry_index(&window, "backend");
     let rect = hit(&window.field_hits, index);
