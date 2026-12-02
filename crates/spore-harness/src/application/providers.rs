@@ -1,7 +1,7 @@
 use crate::config::Config;
 use async_trait::async_trait;
 use spore_models::{
-    ModelError, ModelEvent, ModelInfo, Provider, Reply, Request,
+    ModelError, ModelEvent, ModelInfo, Provider, ReasoningPlan, Reply, Request,
     auth::{Credential, Secret, resolve_key},
     http::{HttpProvider, Kind},
 };
@@ -13,6 +13,11 @@ pub(super) struct ApiKeyProvider {
     config: Config,
     model: ModelInfo,
     supports_images: bool,
+    /// Discovery metadata resolved when this route was selected. Keep it for
+    /// the life of the provider so a cache refresh cannot revoke a selected
+    /// reasoning level between turns.
+    plan: Option<ReasoningPlan>,
+    limits: Option<(usize, usize)>,
 }
 impl ApiKeyProvider {
     pub fn new(config: Config) -> Result<Self, ModelError> {
@@ -25,16 +30,18 @@ impl ApiKeyProvider {
             config.endpoint.as_deref(),
             None,
         )?;
+        let mut plan = None;
+        let mut limits = None;
         if matches!(kind, Kind::OpenCode | Kind::OpenCodeGo) {
-            if let Some((context, output)) =
-                crate::model_discovery::limits(kind, &config.state_dir, config.model_id())
-            {
+            limits = crate::model_discovery::limits(kind, &config.state_dir, config.model_id());
+            if let Some((context, output)) = limits {
                 provider = provider.with_limits(context, output)?;
             }
-            if let Some(plan) =
+            if let Some(discovered) =
                 crate::model_discovery::reasoning_plan(&kind, &config.state_dir, config.model_id())
             {
-                provider = provider.with_reasoning_plan(Some(plan));
+                plan = Some(discovered.clone());
+                provider = provider.with_reasoning_plan(Some(discovered));
             }
         }
         let provider = provider.with_reasoning(config.reasoning_effort)?;
@@ -44,6 +51,8 @@ impl ApiKeyProvider {
             config,
             model,
             supports_images,
+            plan,
+            limits,
         })
     }
 }
@@ -229,19 +238,11 @@ impl ApiKeyProvider {
         )?
         .with_org_id(org_id)
         .with_reasoning_replay(self.config.reasoning_trace);
-        if matches!(kind, Kind::OpenCode | Kind::OpenCodeGo) {
-            if let Some((context, output)) =
-                crate::model_discovery::limits(kind, &self.config.state_dir, self.config.model_id())
-            {
-                provider = provider.with_limits(context, output)?;
-            }
-            if let Some(plan) = crate::model_discovery::reasoning_plan(
-                &kind,
-                &self.config.state_dir,
-                self.config.model_id(),
-            ) {
-                provider = provider.with_reasoning_plan(Some(plan));
-            }
+        if let Some((context, output)) = self.limits {
+            provider = provider.with_limits(context, output)?;
+        }
+        if let Some(plan) = &self.plan {
+            provider = provider.with_reasoning_plan(Some(plan.clone()));
         }
         provider
             .with_reasoning(self.config.reasoning_effort)?
@@ -426,6 +427,61 @@ mod tests {
         assert!(headers.contains("authorization: bearer oauth-access"));
         assert!(headers.contains("x-org-id: fixture-org"));
         assert!(!headers.contains("oauth-refresh"));
+    }
+
+    #[tokio::test]
+    async fn cached_reasoning_plan_survives_discovery_invalidation_between_turns() {
+        let _environment = Environment::clear();
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().to_path_buf();
+        let store = crate::state::credential_store(&state);
+        let account = store
+            .add_account(
+                Kind::OpenCodeGo.credential_id(),
+                Credential::api_key("fixture-key"),
+                None,
+            )
+            .unwrap();
+        store
+            .select(Kind::OpenCodeGo.credential_id(), Some(&account.id))
+            .unwrap();
+        std::fs::write(
+            state.join("model-discovery.json"),
+            serde_json::json!({
+                "version": 2,
+                "routes": {
+                    "opencode-go": {
+                        "fetched_at": now(),
+                        "models": [{
+                            "id": "hy4-flash",
+                            "created": null,
+                            "context_tokens": 1_000_000,
+                            "output_tokens": 65_536,
+                            "reasoning_efforts": ["none", "high"],
+                            "reasoning_field": "reasoning_content"
+                        }]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (endpoint, server) = chat_endpoint().await;
+        let config = Config {
+            provider: Some(Kind::OpenCodeGo),
+            model: Some("hy4-flash".into()),
+            reasoning_effort: Some(spore_models::ReasoningEffort::High),
+            endpoint: Some(endpoint),
+            state_dir: state.clone(),
+            ..Default::default()
+        };
+        let provider = ApiKeyProvider::new(config).unwrap();
+        // A completed Go turn invalidates the discovery cache. The selected
+        // provider must keep its resolved plan instead of rejecting `high`.
+        crate::model_discovery::invalidate(&state, Kind::OpenCodeGo).unwrap();
+        assert!(crate::model_discovery::load(&state).routes.is_empty());
+        let headers = exchange(&provider, server).await;
+        assert!(headers.contains("authorization: bearer fixture-key"));
     }
 
     /// Read one request and return the lowercase header block after it ends.
