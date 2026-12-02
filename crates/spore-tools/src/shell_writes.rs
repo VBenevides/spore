@@ -796,51 +796,43 @@ impl<'a> Lexer<'a> {
         }
         loop {
             let byte = *self.bytes.get(self.index)?;
-            match byte {
-                b' ' | b'\t' | b'\r' => self.index += 1,
-                b'#' => self.skip_comment(),
-                b'\n' => {
-                    self.index += 1;
-                    self.skip_heredoc_bodies();
-                    return Some(self.emit(Token::Separator));
-                }
-                b';' => {
-                    self.index += 1;
-                    return Some(self.emit(Token::Separator));
-                }
-                b'|' => return Some(self.pipe_token()),
-                b'&' => return Some(self.ampersand_token()),
-                b'>' => {
-                    if let Some(token) = self.output_token() {
-                        return Some(token);
-                    }
-                }
-                b'<' => {
-                    if let Some(token) = self.input_token() {
-                        return Some(token);
-                    }
-                }
-                b'(' => {
-                    if let Some(token) = self.open_token() {
-                        return Some(token);
-                    }
-                }
-                b')' => {
-                    self.index += 1;
-                    return Some(self.emit(Token::Close));
-                }
-                b'`' => {
-                    self.index += 1;
-                    self.skip_backtick();
-                    self.opaque = true;
-                }
-                _ => {
-                    if let Some(word) = self.read_word_token() {
-                        return Some(word);
-                    }
-                }
+            if let Some(token) = self.step(byte) {
+                return Some(token);
             }
         }
+    }
+
+    /// Consume input at `byte`. Returns a token, or `None` to keep scanning.
+    fn step(&mut self, byte: u8) -> Option<Token> {
+        match byte {
+            b' ' | b'\t' | b'\r' => self.index += 1,
+            b'#' => self.skip_comment(),
+            b'\n' => {
+                self.index += 1;
+                self.skip_heredoc_bodies();
+                return Some(self.emit(Token::Separator));
+            }
+            b';' => {
+                self.index += 1;
+                return Some(self.emit(Token::Separator));
+            }
+            b'|' => return Some(self.pipe_token()),
+            b'&' => return Some(self.ampersand_token()),
+            b'>' => return self.output_token(),
+            b'<' => return self.input_token(),
+            b'(' => return self.open_token(),
+            b')' => {
+                self.index += 1;
+                return Some(self.emit(Token::Close));
+            }
+            b'`' => {
+                self.index += 1;
+                self.skip_backtick();
+                self.opaque = true;
+            }
+            _ => return self.read_word_token(),
+        }
+        None
     }
 
     /// Count one token and return it.
