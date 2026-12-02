@@ -283,6 +283,89 @@ impl Resources {
         self.invoke(entry, "manual")
     }
 
+    /// Read one configured skill and apply the host catalog name and text.
+    fn configured_skill(&self, entry: &Entry) -> Result<Resolved, ExecutionError> {
+        let mut skill = self.read_skill(&entry.path, false, SkillTrust::Configured)?;
+        if let Some(name) = skill
+            .frontmatter
+            .as_ref()
+            .and_then(|frontmatter| frontmatter.name.as_ref())
+            && name != &entry.name
+        {
+            return Err(denied(
+                "skill frontmatter name must match the host catalog name",
+            ));
+        }
+        skill.name = entry.name.clone();
+        skill.description = entry.description.clone();
+        Ok(skill)
+    }
+
+    /// A global skill replaces a bundled workspace skill of the same name only
+    /// when no configuration owns that name.
+    fn replaces_bundled_workspace_skill(
+        &self,
+        skill: &Resolved,
+        configured_native_root: bool,
+        result: &[Resolved],
+    ) -> bool {
+        builtin_skills::SKILLS
+            .iter()
+            .any(|(name, _)| *name == skill.name)
+            && !configured_native_root
+            && !self
+                .config
+                .resources
+                .iter()
+                .any(|entry| entry.name == skill.name)
+            && result
+                .iter()
+                .any(|prior| prior.name == skill.name && prior.path.starts_with("skills"))
+    }
+
+    /// Add the bundled skills no other source owns.
+    fn add_builtin_skills(
+        &self,
+        result: &mut Vec<Resolved>,
+        reserved: &mut BTreeMap<String, (Kind, Option<String>)>,
+    ) -> Result<(), ExecutionError> {
+        for (name, source) in builtin_skills::SKILLS {
+            if reserved.contains_key(*name) {
+                continue;
+            }
+            // Scans skip symlinks. A local bundled override must still block
+            // fallback when it exists but is unsafe or has a mismatched name.
+            let local = self
+                .config
+                .state_dir
+                .join("skills")
+                .join(name)
+                .join("SKILL.md");
+            let linked_parent = local
+                .parent()
+                .and_then(|parent| fs::symlink_metadata(parent).ok())
+                .is_some_and(|metadata| metadata.file_type().is_symlink());
+            let local_exists = match fs::symlink_metadata(&local) {
+                Ok(_) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => linked_parent,
+                Err(error) => return Err(ExecutionError::Io(error)),
+            };
+            if local_exists {
+                let skill = self.discovered_skill(&local, SkillTrust::Global)?;
+                insert_skill(result, reserved, skill)?;
+                continue;
+            }
+            let skill = self.parse_skill(
+                Path::new(&format!("builtin/{name}/SKILL.md")),
+                source,
+                true,
+                format!("{:x}", Sha256::digest(source.as_bytes())),
+            )?;
+            insert_skill(result, reserved, skill)?;
+        }
+        Ok(())
+    }
+
     fn catalog(&self) -> Result<Vec<Resolved>, ExecutionError> {
         validate(&self.config.resources).map_err(|error| denied(&error))?;
         let mut reserved: BTreeMap<String, (Kind, Option<String>)> = self
@@ -309,22 +392,7 @@ impl Resources {
                         insert_skill(&mut result, &mut reserved, skill)?;
                     }
                 }
-                Kind::Skill => {
-                    let mut skill = self.read_skill(&entry.path, false, SkillTrust::Configured)?;
-                    if let Some(name) = skill
-                        .frontmatter
-                        .as_ref()
-                        .and_then(|frontmatter| frontmatter.name.as_ref())
-                        && name != &entry.name
-                    {
-                        return Err(denied(
-                            "skill frontmatter name must match the host catalog name",
-                        ));
-                    }
-                    skill.name = entry.name.clone();
-                    skill.description = entry.description.clone();
-                    result.push(skill);
-                }
+                Kind::Skill => result.push(self.configured_skill(entry)?),
                 Kind::Prompt | Kind::Resource => result.push(Resolved {
                     name: entry.name.clone(),
                     kind: entry.kind.clone(),
@@ -360,20 +428,7 @@ impl Resources {
             for relative in scan_candidates(&root)? {
                 let path = root.join(relative);
                 let skill = self.discovered_skill(&path, SkillTrust::Global)?;
-                let bundled = builtin_skills::SKILLS
-                    .iter()
-                    .any(|(name, _)| *name == skill.name);
-                if bundled
-                    && !configured_native_root
-                    && !self
-                        .config
-                        .resources
-                        .iter()
-                        .any(|entry| entry.name == skill.name)
-                    && result
-                        .iter()
-                        .any(|prior| prior.name == skill.name && prior.path.starts_with("skills"))
-                {
+                if self.replaces_bundled_workspace_skill(&skill, configured_native_root, &result) {
                     result.retain(|prior| prior.name != skill.name);
                     reserved.remove(&skill.name);
                 }
@@ -385,40 +440,7 @@ impl Resources {
                 "resolved resource and skill catalog exceeds 32 entries",
             ));
         }
-        for (name, source) in builtin_skills::SKILLS {
-            if reserved.contains_key(*name) {
-                continue;
-            }
-            // Scans skip symlinks. A local bundled override must still block
-            // fallback when it exists but is unsafe or has a mismatched name.
-            let local = self
-                .config
-                .state_dir
-                .join("skills")
-                .join(name)
-                .join("SKILL.md");
-            let linked_parent = local
-                .parent()
-                .and_then(|parent| fs::symlink_metadata(parent).ok())
-                .is_some_and(|metadata| metadata.file_type().is_symlink());
-            let local_exists = match fs::symlink_metadata(&local) {
-                Ok(_) => true,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => linked_parent,
-                Err(error) => return Err(ExecutionError::Io(error)),
-            };
-            if local_exists {
-                let skill = self.discovered_skill(&local, SkillTrust::Global)?;
-                insert_skill(&mut result, &mut reserved, skill)?;
-                continue;
-            }
-            let skill = self.parse_skill(
-                Path::new(&format!("builtin/{name}/SKILL.md")),
-                source,
-                true,
-                format!("{:x}", Sha256::digest(source.as_bytes())),
-            )?;
-            insert_skill(&mut result, &mut reserved, skill)?;
-        }
+        self.add_builtin_skills(&mut result, &mut reserved)?;
         // Preferences can restrict the catalog, never override frontmatter.
         for entry in &mut result {
             if entry.kind == Kind::Skill && self.skill_mode(&entry.name) != "agent" {
