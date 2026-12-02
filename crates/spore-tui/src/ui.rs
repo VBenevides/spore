@@ -316,7 +316,235 @@ pub fn draw_with_completion_native(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+fn draw_composer(
+    frame: &mut Frame,
+    state: &ClientState,
+    editor: &Editor,
+    composer: Rect,
+    theme: crate::theme::Theme,
+) {
+    frame.render_widget(
+        ratatui::widgets::Block::default().style(theme.surface()),
+        composer,
+    );
+    if composer.height > 0 {
+        let gutter = Rect {
+            x: composer.x,
+            width: 1,
+            ..composer
+        };
+        frame.render_widget(
+            Paragraph::new(
+                (0..composer.height)
+                    .map(|_| if theme.ascii { "|" } else { "▎" })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+            .style(theme.accent()),
+            gutter,
+        );
+    }
+    let (x, width) = if composer.width > 4 {
+        (
+            composer.x.saturating_add(2),
+            composer.width.saturating_sub(2),
+        )
+    } else {
+        (composer.x, composer.width)
+    };
+    let area = Rect {
+        x: x.min(composer.right()),
+        y: composer.y,
+        width,
+        height: composer.height,
+    };
+    let prefix = sanitize(&editor.before_cursor());
+    let inner_width = area.width.max(1) as usize;
+    let (cursor_row, cursor_column) = crate::components::caret_position(&prefix, inner_width);
+    let scroll = cursor_row
+        .saturating_sub(area.height.saturating_sub(1) as usize)
+        .min(u16::MAX as usize) as u16;
+    let input = sanitize(&editor.text());
+    frame.render_widget(
+        Paragraph::new(crate::components::wrap_lines(&input, inner_width).join("\n"))
+            .scroll((scroll, 0)),
+        area,
+    );
+    // Selection and caret use the same wrapper and scroll offset.
+    if let Some((start, end)) = editor.selection() {
+        paint_composer_selection(frame, area, &input, (start, end), scroll, theme);
+    }
+    if area.width > 0 && area.height > 0 && state.approval.is_none() {
+        frame.set_cursor_position((
+            area.x.saturating_add(cursor_column as u16),
+            area.y
+                + (cursor_row.saturating_sub(scroll as usize))
+                    .min(area.height.saturating_sub(1) as usize) as u16,
+        ));
+    }
+}
+
+fn draw_status_strip(
+    frame: &mut Frame,
+    state: &ClientState,
+    area: Rect,
+    theme: crate::theme::Theme,
+) {
+    use crate::theme::Token;
+    let strip = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .split(area);
+    if state.busy {
+        frame.render_widget(
+            Paragraph::new(theme.separator().repeat(strip[0].width as usize))
+                .style(theme.style(Token::Divider)),
+            strip[0],
+        );
+        frame.render_widget(
+            Paragraph::new(sanitize(&state.working_status(std::time::Instant::now())))
+                .style(theme.style(Token::Cyan)),
+            strip[1],
+        );
+    }
+    if let Some(note) = &state.command_note {
+        let text = format!("[command] {note}");
+        let text = crate::components::ellipsize(&text, strip[2].width.max(1) as usize, theme.ascii);
+        frame.render_widget(
+            Paragraph::new(text).style(theme.style(Token::Cyan)),
+            strip[2],
+        );
+    } else if let Some(note) = state.notes.back() {
+        frame.render_widget(crate::components::notification(note, theme), strip[2]);
+    }
+}
+
+fn draw_footer_rows(
+    frame: &mut Frame,
+    state: &ClientState,
+    area: Rect,
+    theme: crate::theme::Theme,
+) {
+    let rows = crate::footer::styled_rows(state, area.width as usize, std::time::Instant::now());
+    for (index, row) in rows.iter().enumerate() {
+        let Ok(offset) = u16::try_from(index) else {
+            break;
+        };
+        if offset >= area.height {
+            break;
+        }
+        let row_area = Rect {
+            y: area.y.saturating_add(offset),
+            height: 1,
+            ..area
+        };
+        frame.render_widget(
+            Paragraph::new(row.clone()).style(theme.style(crate::theme::Token::Muted)),
+            row_area,
+        );
+    }
+}
+
+fn footer_hint(
+    state: &ClientState,
+    interaction: &Interaction,
+    width: usize,
+    ascii: bool,
+) -> String {
+    let hint = if interaction.agent_view.as_ref().is_some_and(|view| view.job) {
+        "↑↓ scroll · End follows · Esc back to jobs".to_string()
+    } else if interaction.agent_view.is_some() {
+        "Ctrl+B main · ↑↓ scroll · Esc close".to_string()
+    } else if matches!(&interaction.mode, Mode::Picker(picker) if picker.kind == PickerKind::Usage)
+    {
+        "↑↓ scroll · Space details · Esc close".to_string()
+    } else {
+        crate::footer::hint(state, interaction, width)
+    };
+    if ascii {
+        hint.replace('·', "|")
+            .replace("↑↓", "arrows")
+            .replace('←', "Left")
+            .replace('→', "Right")
+    } else {
+        hint
+    }
+}
+
+fn draw_pane_focus(
+    frame: &mut Frame,
+    state: &ClientState,
+    composer: Option<Rect>,
+    theme: crate::theme::Theme,
+) {
+    if state.transcript_focused
+        && let Some(body) = state.transcript_area.get()
+    {
+        let buffer = frame.buffer_mut();
+        if let Some((x, y)) = state
+            .transcript_caret
+            .and_then(|cell| state.transcript_screen(cell))
+            && x < body.right()
+            && let Some(cell) = buffer.cell_mut((x, y))
+        {
+            cell.set_style(theme.selection());
+        }
+        highlight_focus_edge(buffer, body, theme.accent());
+    } else if let Some(composer) = composer {
+        highlight_focus_edge(frame.buffer_mut(), composer, theme.accent());
+    }
+}
+
+fn draw_session_panels(
+    frame: &mut Frame,
+    state: &ClientState,
+    composer_area: Rect,
+    theme: crate::theme::Theme,
+) {
+    if state.show_tasks
+        && let Some(board) = &state.tasks
+    {
+        crate::task_panel::draw(frame, board, state.task_scroll, theme);
+    }
+    if state.show_agents {
+        crate::task_panel::draw_agents(frame, &state.agents, state.agent_scroll, theme);
+    }
+    if let Some(question) = &state.question {
+        state.question_area.set(Some(composer_area));
+        crate::question::draw(frame, question, theme, composer_area);
+    }
+    if let Some(approval) = &state.approval {
+        let rect = crate::components::draw_approval(frame, approval, state.approval_cursor, theme);
+        state.approval_area.set(Some(rect));
+    }
+}
+
+fn draw_input_overlays(
+    frame: &mut Frame,
+    state: &ClientState,
+    completion: Option<&Completion>,
+    composer: Option<Rect>,
+    theme: crate::theme::Theme,
+) {
+    if let Some(c) = completion
+        && c.is_open()
+        && let Some(composer) = composer
+    {
+        let area = completion::popup_rect(frame.area(), composer, c.popup_height());
+        completion::draw(frame, c, area, state.preferences.colors);
+    }
+    if let Some(selection) = state.selection {
+        paint_screen_selection(frame, selection, theme);
+    }
+    // Convert content cells to screen cells without changing the selection.
+    if let Some(selection) = state.transcript_selection {
+        paint_transcript_selection(frame, state, selection, theme);
+    }
+    draw_pane_focus(frame, state, composer, theme);
+}
+
 fn render(
     frame: &mut Frame,
     state: &ClientState,
@@ -349,7 +577,6 @@ fn render(
         frame.area(),
     );
     let muted = theme.style(Token::Muted);
-    let input = sanitize(&editor.text());
     if let Some(area) = preview_area {
         // Native placements must disappear while a modal or alternate view
         // covers the preview. The portable lines stay as the base layer.
@@ -429,36 +656,7 @@ fn render(
         ratatui::widgets::Block::default().style(theme.surface()),
         composer_area,
     );
-    let strip = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-    ])
-    .split(status_area);
-    if state.busy {
-        frame.render_widget(
-            Paragraph::new(theme.separator().repeat(strip[0].width as usize))
-                .style(theme.style(Token::Divider)),
-            strip[0],
-        );
-        frame.render_widget(
-            Paragraph::new(sanitize(&state.working_status(std::time::Instant::now())))
-                .style(theme.style(Token::Cyan)),
-            strip[1],
-        );
-    }
-    if let Some(note) = &state.command_note {
-        // Command output is transient and single-line: the latest result is
-        // clipped to the strip instead of becoming a transcript row.
-        let text = format!("[command] {note}");
-        let text = crate::components::ellipsize(&text, strip[2].width.max(1) as usize, theme.ascii);
-        frame.render_widget(
-            Paragraph::new(text).style(theme.style(Token::Cyan)),
-            strip[2],
-        );
-    } else if let Some(note) = state.notes.back() {
-        frame.render_widget(crate::components::notification(note, theme), strip[2]);
-    }
+    draw_status_strip(frame, state, status_area, theme);
 
     if state.question.is_none()
         && !interaction.mode_panel_visible()
@@ -467,101 +665,10 @@ fn render(
     {
         let composer = crate::theme::composer(composer_area);
         composer_rect = Some(composer);
-        frame.render_widget(
-            ratatui::widgets::Block::default().style(theme.surface()),
-            composer,
-        );
-        if composer.height > 0 {
-            let gutter = Rect {
-                x: composer.x,
-                width: 1,
-                ..composer
-            };
-            frame.render_widget(
-                Paragraph::new(
-                    (0..composer.height)
-                        .map(|_| if theme.ascii { "|" } else { "▎" })
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                )
-                .style(theme.accent()),
-                gutter,
-            );
-        }
-        let (x, width) = if composer.width > 4 {
-            (
-                composer.x.saturating_add(2),
-                composer.width.saturating_sub(2),
-            )
-        } else {
-            (composer.x, composer.width)
-        };
-        let area = Rect {
-            x: x.min(composer.right()),
-            y: composer.y,
-            width,
-            height: composer.height,
-        };
-        let prefix = sanitize(&editor.before_cursor());
-        let inner_width = area.width.max(1) as usize;
-        let (cursor_row, cursor_column) = crate::components::caret_position(&prefix, inner_width);
-        let scroll = cursor_row
-            .saturating_sub(area.height.saturating_sub(1) as usize)
-            .min(u16::MAX as usize) as u16;
-        frame.render_widget(
-            Paragraph::new(crate::components::wrap_lines(&input, inner_width).join("\n"))
-                .scroll((scroll, 0)),
-            area,
-        );
-        // Selection overlay. Both ends use the same wrapper as the caret, so
-        // wrapped rows and the scroll offset line up with the rendered text.
-        if let Some((start, end)) = editor.selection() {
-            let text = sanitize(&editor.text());
-            paint_composer_selection(frame, area, &text, (start, end), scroll, theme);
-        }
-        if area.width > 0 && area.height > 0 && state.approval.is_none() {
-            frame.set_cursor_position((
-                area.x.saturating_add(cursor_column as u16),
-                area.y
-                    + (cursor_row.saturating_sub(scroll as usize))
-                        .min(area.height.saturating_sub(1) as usize) as u16,
-            ));
-        }
+        draw_composer(frame, state, editor, composer, theme);
     }
-    let footer_rows =
-        crate::footer::styled_rows(state, footer_area.width as usize, std::time::Instant::now());
-    for (index, row) in footer_rows.iter().enumerate() {
-        let Ok(offset) = u16::try_from(index) else {
-            break;
-        };
-        if offset >= footer_area.height {
-            break;
-        }
-        let area = Rect {
-            y: footer_area.y.saturating_add(offset),
-            height: 1,
-            ..footer_area
-        };
-        frame.render_widget(Paragraph::new(row.clone()).style(muted), area);
-    }
-    let hint = if interaction.agent_view.as_ref().is_some_and(|view| view.job) {
-        "↑↓ scroll · End follows · Esc back to jobs".to_string()
-    } else if interaction.agent_view.is_some() {
-        "Ctrl+B main · ↑↓ scroll · Esc close".to_string()
-    } else if matches!(&interaction.mode, Mode::Picker(picker) if picker.kind == PickerKind::Usage)
-    {
-        "↑↓ scroll · Space details · Esc close".to_string()
-    } else {
-        crate::footer::hint(state, interaction, hint_area.width as usize)
-    };
-    let hint = if theme.ascii {
-        hint.replace('·', "|")
-            .replace("↑↓", "arrows")
-            .replace('←', "Left")
-            .replace('→', "Right")
-    } else {
-        hint
-    };
+    draw_footer_rows(frame, state, footer_area, theme);
+    let hint = footer_hint(state, interaction, hint_area.width as usize, theme.ascii);
     frame.render_widget(Paragraph::new(sanitize(&hint)).style(muted), hint_area);
     if let Some(window) = &interaction.settings {
         crate::settings::draw(frame, window, state.preferences.colors);
@@ -570,54 +677,8 @@ fn render(
     if matches!(interaction.mode, Mode::Login { .. }) {
         interaction.add_login_hits(crate::components::login_hint_hits(hint_area, &hint));
     }
-    if state.show_tasks
-        && let Some(board) = &state.tasks
-    {
-        crate::task_panel::draw(frame, board, state.task_scroll, theme);
-    }
-    if state.show_agents {
-        crate::task_panel::draw_agents(frame, &state.agents, state.agent_scroll, theme);
-    }
-    if let Some(question) = &state.question {
-        state.question_area.set(Some(composer_area));
-        crate::question::draw(frame, question, theme, composer_area);
-    }
-    if let Some(approval) = &state.approval {
-        let rect = crate::components::draw_approval(frame, approval, state.approval_cursor, theme);
-        state.approval_area.set(Some(rect));
-    }
-    if let Some(c) = completion
-        && c.is_open()
-        && let Some(composer) = composer_rect
-    {
-        let area = completion::popup_rect(frame.area(), composer, c.popup_height());
-        completion::draw(frame, c, area, state.preferences.colors);
-    }
-    if let Some(selection) = state.selection {
-        paint_screen_selection(frame, selection, theme);
-    }
-    // The transcript selection is stored in content cells, so it is converted
-    // back to screen cells here. Scrolling only changes that conversion: the
-    // same text stays highlighted, and rows outside the body are not painted.
-    if let Some(selection) = state.transcript_selection {
-        paint_transcript_selection(frame, state, selection, theme);
-    }
-    if state.transcript_focused
-        && let Some(body) = state.transcript_area.get()
-    {
-        let buffer = frame.buffer_mut();
-        if let Some((x, y)) = state
-            .transcript_caret
-            .and_then(|cell| state.transcript_screen(cell))
-            && x < body.right()
-            && let Some(cell) = buffer.cell_mut((x, y))
-        {
-            cell.set_style(theme.selection());
-        }
-        highlight_focus_edge(buffer, body, theme.accent());
-    } else if let Some(composer) = composer_rect {
-        highlight_focus_edge(frame.buffer_mut(), composer, theme.accent());
-    }
+    draw_session_panels(frame, state, composer_area, theme);
+    draw_input_overlays(frame, state, completion, composer_rect, theme);
     // Convert RGB colors only after the selection overlay so ANSI/256-color
     // terminals receive the final selected foreground and background too.
     theme.finish(frame.buffer_mut());
