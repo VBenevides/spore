@@ -4756,30 +4756,7 @@ impl Interaction {
             | Pending::Agents
             | Pending::JobOutput
             | Pending::AgentDetail => {}
-            Pending::Storage => {
-                let count = |key: &str| value[key].as_u64().unwrap_or(0);
-                let (sessions, scratch, tools) = (
-                    count("sessions_deleted"),
-                    count("shell_entries_deleted"),
-                    count("tools_pruned"),
-                );
-                if sessions == 0 && scratch == 0 && tools == 0 {
-                    state.command_note("Storage clean: nothing to remove.");
-                } else {
-                    let mut line = format!(
-                        "Storage clean: {} freed · {sessions} session(s) · {scratch} scratch dir(s) · {tools} archived output(s)",
-                        crate::proxy_panel::human_bytes(count("bytes_freed")),
-                    );
-                    let live = count("live_skipped");
-                    if live > 0 {
-                        line.push_str(&format!(" · kept {live} live"));
-                    }
-                    if count("errors") > 0 {
-                        line.push_str(&format!(" · {} failed", count("errors")));
-                    }
-                    state.command_note(line);
-                }
-            }
+            Pending::Storage => report_storage(state, value),
             Pending::ApiProxy => {
                 state.proxy_status = Some(value.clone());
                 state.proxy_scroll = 0;
@@ -4791,31 +4768,7 @@ impl Interaction {
                     "API proxy stopped. Esc closes status.".into()
                 });
             }
-            Pending::Goal { set } => {
-                if value.get("cleared").and_then(Value::as_bool) == Some(true) {
-                    state.goal = None;
-                    state.command_note("Goal cleared.");
-                } else if value.is_null() {
-                    state.goal = None;
-                    state.command_note("No goal is recorded.");
-                } else if let Some(status) = value["status"].as_str() {
-                    let objective = value["objective"].as_str().unwrap_or("");
-                    let turns = value["turns"].as_u64().unwrap_or(0);
-                    let tokens = value["tokens"].as_u64().unwrap_or(0);
-                    let max_tokens = value["budget"]["max_tokens"].as_u64().unwrap_or(0);
-                    state.goal = Some(value.clone());
-                    state.command_note(format!(
-                        "Goal {status} · {turns} turns · {tokens}/{max_tokens} tokens · {objective}"
-                    ));
-                    if set && status == "active" {
-                        self.deferred_prompt = Some(format!(
-                            "{objective}\n\n<goal-controller>\nContinue working autonomously until the objective is complete or a real blocker prevents progress. Do not ask for confirmation between steps and do not end the turn after one item. When the objective is complete, end your final response with exactly `GOAL_COMPLETE: <durable output>`. If a real blocker prevents progress, end with exactly `GOAL_BLOCKED: <short reason>`.\n</goal-controller>"
-                        ));
-                    }
-                } else {
-                    state.command_note("Invalid goal response.");
-                }
-            }
+            Pending::Goal { set } => self.receive_goal(state, value, set),
             Pending::Branch | Pending::Rewind => {
                 self.history_requested = false;
                 let branch = &value["branch"];
@@ -4874,241 +4827,8 @@ impl Interaction {
                         .unwrap_or("Signed in. Use /model to select a route."),
                 );
             }
-            Pending::Challenge => {
-                let Some(provider) = value["provider"]
-                    .as_str()
-                    .filter(|provider| spore_protocol::providers::is_known(provider))
-                else {
-                    state.note("Invalid login provider.");
-                    return;
-                };
-                let mut user_code = None;
-                let mut expires_in = None;
-                let url = match value["method"].as_str() {
-                    Some("api_key") => None,
-                    Some("device") => {
-                        let Some(url) = ["url", "verification_url"]
-                            .into_iter()
-                            .filter_map(|field| value[field].as_str())
-                            .find(|url| {
-                                url.len() <= 4096
-                                    && !url.chars().any(char::is_control)
-                                    && (url.starts_with("https://") || url.starts_with("http://"))
-                            })
-                        else {
-                            state.note("Invalid device login URL.");
-                            return;
-                        };
-                        let Some(code) = value["user_code"].as_str().filter(|code| {
-                            !code.is_empty()
-                                && code.len() <= 256
-                                && !code.chars().any(char::is_control)
-                        }) else {
-                            state.note("Invalid device login code.");
-                            return;
-                        };
-                        let Some(expires) =
-                            value["expires_in"].as_u64().filter(|seconds| *seconds > 0)
-                        else {
-                            state.note("Invalid device login expiry.");
-                            return;
-                        };
-                        user_code = Some(code.into());
-                        expires_in = Some(expires);
-                        Some(url.into())
-                    }
-                    Some("oauth") => match value["url"].as_str().filter(|url| {
-                        url.len() <= 4096
-                            && !url.chars().any(char::is_control)
-                            && (url.starts_with("https://auth.openai.com/oauth/authorize?")
-                                || url.starts_with("https://claude.ai/oauth/authorize?"))
-                    }) {
-                        Some(url) => Some(url.into()),
-                        None => {
-                            state.note("Invalid login URL.");
-                            return;
-                        }
-                    },
-                    _ => {
-                        state.note("Invalid login method.");
-                        return;
-                    }
-                };
-                self.login_attempt = message["id"]
-                    .as_str()
-                    .filter(|_| url.is_some() || user_code.is_some())
-                    .map(str::to_owned);
-                if let Some(notice) = value["notice"].as_str() {
-                    state.note(notice);
-                }
-                self.mode = Mode::Login {
-                    provider: provider.into(),
-                    url,
-                    automatic: value["automatic"].as_bool().unwrap_or(false),
-                    user_code,
-                    expires_in,
-                };
-            }
-            Pending::Sessions | Pending::Models => {
-                let sessions = matches!(pending, Pending::Sessions);
-                let Some(values) = value[if sessions { "sessions" } else { "models" }].as_array()
-                else {
-                    state.note("Invalid menu response.");
-                    return;
-                };
-                let mut items: Vec<_> = values
-                    .iter()
-                    .take(if sessions { 128 } else { 2048 })
-                    .filter_map(|item| {
-                        let id = item["id"].as_str()?;
-                        let (label, command, model) = if sessions {
-                            let workspace = safe_text(item["workspace"].as_str().unwrap_or(""), 80);
-                            let path = safe_text(item["path"].as_str().unwrap_or(""), 80);
-                            let location = workspace
-                                .or(path)
-                                .or_else(|| safe_text(id, 80))
-                                .unwrap_or_default();
-                            let preview = safe_text(item["preview"].as_str().unwrap_or(""), 80);
-                            let label = safe_text(item["label"].as_str().unwrap_or(""), 80);
-                            let description = preview
-                                .or(label)
-                                .or_else(|| safe_text(id, 80))
-                                .unwrap_or_default();
-                            let messages = item["messages"].as_u64().unwrap_or(0);
-                            let current = if item["current"] == true {
-                                " · current"
-                            } else {
-                                ""
-                            };
-                            (
-                                format!(
-                                    "{location} · {} · {description} · {messages} msgs{current}",
-                                    safe_text(id, 80).unwrap_or_default()
-                                ),
-                                Command::Resume { session: id.into() },
-                                None,
-                            )
-                        } else {
-                            let provider = item["provider"].as_str()?;
-                            let mut label = item["label"].as_str().unwrap_or(id).to_owned();
-                            if state.snapshot["fallback"].as_str()
-                                == Some(format!("{provider}/{id}").as_str())
-                            {
-                                label.push_str(
-                                    if crate::theme::Theme::current(state.preferences.colors).ascii
-                                    {
-                                        " · [F] fallback"
-                                    } else {
-                                        " · ⚡ fallback"
-                                    },
-                                );
-                            }
-                            (
-                                label,
-                                Command::SelectModel {
-                                    provider: provider.into(),
-                                    model: id.into(),
-                                },
-                                Some(ModelMeta::parse(item, provider, id)),
-                            )
-                        };
-                        Some(Choice {
-                            label: sanitize(&label),
-                            model,
-                            action: ChoiceAction::Send(
-                                command,
-                                if sessions {
-                                    Pending::Resume
-                                } else {
-                                    Pending::Model
-                                },
-                            ),
-                        })
-                    })
-                    .collect();
-                if items.is_empty() {
-                    state.note("No entries available.");
-                    return;
-                }
-                let focus = if sessions {
-                    None
-                } else {
-                    self.model_focus.take()
-                };
-                let matches_pair = |choice: &Choice, provider: &Value, id: &Value| {
-                    choice.model.as_ref().is_some_and(|model| {
-                        provider.as_str() == Some(model.provider.as_str())
-                            && id.as_str() == Some(model.model_id.as_str())
-                    })
-                };
-                let mut selected = if sessions {
-                    values
-                        .iter()
-                        .take(items.len())
-                        .position(|v| v["current"] != true)
-                        .unwrap_or(0)
-                } else {
-                    items
-                        .iter()
-                        .position(|choice| {
-                            matches_pair(choice, &value["added"]["provider"], &value["added"]["id"])
-                        })
-                        .or_else(|| {
-                            items.iter().position(|choice| {
-                                focus.as_ref().is_some_and(|(provider, id)| {
-                                    choice.model.as_ref().is_some_and(|model| {
-                                        &model.provider == provider && &model.model_id == id
-                                    })
-                                })
-                            })
-                        })
-                        .or_else(|| {
-                            items.iter().position(|choice| {
-                                choice.model.as_ref().is_some_and(|model| model.current)
-                            })
-                        })
-                        .unwrap_or(0)
-                };
-                // The proxy route can follow whatever the session runs, which
-                // no model row represents.
-                let following = !sessions
-                    && self.default_model_key.as_deref() == Some("api_proxy.provider_model");
-                if following {
-                    selected += 1;
-                    items.insert(
-                        0,
-                        Choice {
-                            label: "current (follow the session model)".into(),
-                            model: None,
-                            action: ChoiceAction::DefaultModel(
-                                "api_proxy.provider_model".into(),
-                                Value::String("current".into()),
-                            ),
-                        },
-                    );
-                }
-                self.return_picker = None;
-                self.mode = Mode::Picker(Picker {
-                    title: if sessions {
-                        "Resume session"
-                    } else {
-                        "Select model · API routes use API billing"
-                    }
-                    .into(),
-                    items,
-                    selected,
-                    kind: if sessions {
-                        PickerKind::Sessions
-                    } else {
-                        PickerKind::Models
-                    },
-                    filter: String::new(),
-                    searching: false,
-                    rail: Rail::default(),
-                    focus: RailFocus::Models,
-                    usage: None,
-                });
-            }
+            Pending::Challenge => self.receive_challenge(message, state, value),
+            Pending::Sessions | Pending::Models => self.receive_menu(state, value, pending),
         }
         if show_result
             && let Some(window) = &mut self.settings
@@ -5116,6 +4836,136 @@ impl Interaction {
         {
             window.message = note.clone();
         }
+    }
+    fn receive_goal(&mut self, state: &mut ClientState, value: &Value, set: bool) {
+        if value.get("cleared").and_then(Value::as_bool) == Some(true) {
+            state.goal = None;
+            state.command_note("Goal cleared.");
+            return;
+        }
+        if value.is_null() {
+            state.goal = None;
+            state.command_note("No goal is recorded.");
+            return;
+        }
+        let Some(status) = value["status"].as_str() else {
+            state.command_note("Invalid goal response.");
+            return;
+        };
+        let objective = value["objective"].as_str().unwrap_or("");
+        let turns = value["turns"].as_u64().unwrap_or(0);
+        let tokens = value["tokens"].as_u64().unwrap_or(0);
+        let max_tokens = value["budget"]["max_tokens"].as_u64().unwrap_or(0);
+        state.goal = Some(value.clone());
+        state.command_note(format!(
+            "Goal {status} · {turns} turns · {tokens}/{max_tokens} tokens · {objective}"
+        ));
+        if set && status == "active" {
+            self.deferred_prompt = Some(format!(
+                "{objective}\n\n<goal-controller>\nContinue working autonomously until the objective is complete or a real blocker prevents progress. Do not ask for confirmation between steps and do not end the turn after one item. When the objective is complete, end your final response with exactly `GOAL_COMPLETE: <durable output>`. If a real blocker prevents progress, end with exactly `GOAL_BLOCKED: <short reason>`.\n</goal-controller>"
+            ));
+        }
+    }
+    /// Validate a login challenge and open the matching login mode.
+    fn receive_challenge(&mut self, message: &Value, state: &mut ClientState, value: &Value) {
+        let Some(provider) = value["provider"]
+            .as_str()
+            .filter(|provider| spore_protocol::providers::is_known(provider))
+        else {
+            state.note("Invalid login provider.");
+            return;
+        };
+        let (url, user_code, expires_in) = match challenge_target(value) {
+            Ok(target) => target,
+            Err(reason) => {
+                state.note(reason);
+                return;
+            }
+        };
+        self.login_attempt = message["id"]
+            .as_str()
+            .filter(|_| url.is_some() || user_code.is_some())
+            .map(str::to_owned);
+        if let Some(notice) = value["notice"].as_str() {
+            state.note(notice);
+        }
+        self.mode = Mode::Login {
+            provider: provider.into(),
+            url,
+            automatic: value["automatic"].as_bool().unwrap_or(false),
+            user_code,
+            expires_in,
+        };
+    }
+    /// Build the session or model picker from a menu reply.
+    fn receive_menu(&mut self, state: &mut ClientState, value: &Value, pending: Pending) {
+        let sessions = matches!(pending, Pending::Sessions);
+        let Some(values) = value[if sessions { "sessions" } else { "models" }].as_array() else {
+            state.note("Invalid menu response.");
+            return;
+        };
+        let mut items: Vec<_> = values
+            .iter()
+            .take(if sessions { 128 } else { 2048 })
+            .filter_map(|item| menu_choice(item, sessions, state))
+            .collect();
+        if items.is_empty() {
+            state.note("No entries available.");
+            return;
+        }
+        let focus = if sessions {
+            None
+        } else {
+            self.model_focus.take()
+        };
+        let mut selected = if sessions {
+            values
+                .iter()
+                .take(items.len())
+                .position(|v| v["current"] != true)
+                .unwrap_or(0)
+        } else {
+            model_selection(&items, value, focus.as_ref())
+        };
+        // The proxy route can follow whatever the session runs, which no model
+        // row represents.
+        let following =
+            !sessions && self.default_model_key.as_deref() == Some("api_proxy.provider_model");
+        if following {
+            selected += 1;
+            items.insert(
+                0,
+                Choice {
+                    label: "current (follow the session model)".into(),
+                    model: None,
+                    action: ChoiceAction::DefaultModel(
+                        "api_proxy.provider_model".into(),
+                        Value::String("current".into()),
+                    ),
+                },
+            );
+        }
+        self.return_picker = None;
+        self.mode = Mode::Picker(Picker {
+            title: if sessions {
+                "Resume session"
+            } else {
+                "Select model · API routes use API billing"
+            }
+            .into(),
+            items,
+            selected,
+            kind: if sessions {
+                PickerKind::Sessions
+            } else {
+                PickerKind::Models
+            },
+            filter: String::new(),
+            searching: false,
+            rail: Rail::default(),
+            focus: RailFocus::Models,
+            usage: None,
+        });
     }
     /// Public instructions only; never include entered codes or API keys.
     pub fn instructions(&self) -> Vec<String> {
@@ -5167,6 +5017,172 @@ impl Interaction {
             ],
         }
     }
+}
+
+/// Report the result of a storage clean pass in one command note.
+fn report_storage(state: &mut ClientState, value: &Value) {
+    let count = |key: &str| value[key].as_u64().unwrap_or(0);
+    let (sessions, scratch, tools) = (
+        count("sessions_deleted"),
+        count("shell_entries_deleted"),
+        count("tools_pruned"),
+    );
+    if sessions == 0 && scratch == 0 && tools == 0 {
+        state.command_note("Storage clean: nothing to remove.");
+        return;
+    }
+    let mut line = format!(
+        "Storage clean: {} freed · {sessions} session(s) · {scratch} scratch dir(s) · {tools} archived output(s)",
+        crate::proxy_panel::human_bytes(count("bytes_freed")),
+    );
+    let live = count("live_skipped");
+    if live > 0 {
+        line.push_str(&format!(" · kept {live} live"));
+    }
+    if count("errors") > 0 {
+        line.push_str(&format!(" · {} failed", count("errors")));
+    }
+    state.command_note(line);
+}
+
+type ChallengeTarget = (Option<String>, Option<String>, Option<u64>);
+
+/// The login URL, device code, and expiry of a challenge reply. The error is
+/// the note to show when the reply is not valid.
+fn challenge_target(value: &Value) -> Result<ChallengeTarget, &'static str> {
+    match value["method"].as_str() {
+        Some("api_key") => Ok((None, None, None)),
+        Some("device") => {
+            let url = ["url", "verification_url"]
+                .into_iter()
+                .filter_map(|field| value[field].as_str())
+                .find(|url| {
+                    url.len() <= 4096
+                        && !url.chars().any(char::is_control)
+                        && (url.starts_with("https://") || url.starts_with("http://"))
+                })
+                .ok_or("Invalid device login URL.")?;
+            let code = value["user_code"]
+                .as_str()
+                .filter(|code| {
+                    !code.is_empty() && code.len() <= 256 && !code.chars().any(char::is_control)
+                })
+                .ok_or("Invalid device login code.")?;
+            let expires = value["expires_in"]
+                .as_u64()
+                .filter(|seconds| *seconds > 0)
+                .ok_or("Invalid device login expiry.")?;
+            Ok((Some(url.into()), Some(code.into()), Some(expires)))
+        }
+        Some("oauth") => {
+            let url = value["url"]
+                .as_str()
+                .filter(|url| {
+                    url.len() <= 4096
+                        && !url.chars().any(char::is_control)
+                        && (url.starts_with("https://auth.openai.com/oauth/authorize?")
+                            || url.starts_with("https://claude.ai/oauth/authorize?"))
+                })
+                .ok_or("Invalid login URL.")?;
+            Ok((Some(url.into()), None, None))
+        }
+        _ => Err("Invalid login method."),
+    }
+}
+
+/// One row of the session or model picker, or `None` for an unusable entry.
+fn menu_choice(item: &Value, sessions: bool, state: &ClientState) -> Option<Choice> {
+    let id = item["id"].as_str()?;
+    let (label, command, model) = if sessions {
+        let workspace = safe_text(item["workspace"].as_str().unwrap_or(""), 80);
+        let path = safe_text(item["path"].as_str().unwrap_or(""), 80);
+        let location = workspace
+            .or(path)
+            .or_else(|| safe_text(id, 80))
+            .unwrap_or_default();
+        let preview = safe_text(item["preview"].as_str().unwrap_or(""), 80);
+        let label = safe_text(item["label"].as_str().unwrap_or(""), 80);
+        let description = preview
+            .or(label)
+            .or_else(|| safe_text(id, 80))
+            .unwrap_or_default();
+        let messages = item["messages"].as_u64().unwrap_or(0);
+        let current = if item["current"] == true {
+            " · current"
+        } else {
+            ""
+        };
+        (
+            format!(
+                "{location} · {} · {description} · {messages} msgs{current}",
+                safe_text(id, 80).unwrap_or_default()
+            ),
+            Command::Resume { session: id.into() },
+            None,
+        )
+    } else {
+        let provider = item["provider"].as_str()?;
+        let mut label = item["label"].as_str().unwrap_or(id).to_owned();
+        if state.snapshot["fallback"].as_str() == Some(format!("{provider}/{id}").as_str()) {
+            label.push_str(
+                if crate::theme::Theme::current(state.preferences.colors).ascii {
+                    " · [F] fallback"
+                } else {
+                    " · ⚡ fallback"
+                },
+            );
+        }
+        (
+            label,
+            Command::SelectModel {
+                provider: provider.into(),
+                model: id.into(),
+            },
+            Some(ModelMeta::parse(item, provider, id)),
+        )
+    };
+    Some(Choice {
+        label: sanitize(&label),
+        model,
+        action: ChoiceAction::Send(
+            command,
+            if sessions {
+                Pending::Resume
+            } else {
+                Pending::Model
+            },
+        ),
+    })
+}
+
+/// Which model row to select first: the one just added, the one the user was
+/// on, or the current route.
+fn model_selection(items: &[Choice], value: &Value, focus: Option<&(String, String)>) -> usize {
+    let matches_pair = |choice: &Choice, provider: &Value, id: &Value| {
+        choice.model.as_ref().is_some_and(|model| {
+            provider.as_str() == Some(model.provider.as_str())
+                && id.as_str() == Some(model.model_id.as_str())
+        })
+    };
+    items
+        .iter()
+        .position(|choice| matches_pair(choice, &value["added"]["provider"], &value["added"]["id"]))
+        .or_else(|| {
+            items.iter().position(|choice| {
+                focus.is_some_and(|(provider, id)| {
+                    choice
+                        .model
+                        .as_ref()
+                        .is_some_and(|model| &model.provider == provider && &model.model_id == id)
+                })
+            })
+        })
+        .or_else(|| {
+            items
+                .iter()
+                .position(|choice| choice.model.as_ref().is_some_and(|model| model.current))
+        })
+        .unwrap_or(0)
 }
 
 /// One compact line for the stored command profile. The file keeps the full
