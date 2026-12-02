@@ -969,25 +969,8 @@ impl Agent {
             let (reply, reply_early) = self
                 .stream_reply(attempt, events, cancel, purpose, store)
                 .await?;
-            if self.reasoning_trace.load(Ordering::Relaxed) && !reply.reasoning.is_empty() {
-                store.append(json!({
-                    "type":"reasoning",
-                    "purpose":purpose,
-                    "text":reply.reasoning,
-                }))?;
-            }
-            if reply.text.len() > MAX_REPLY_BYTES || reply.tool_calls.len() > 16 {
-                return Err(AgentError::Stopped(
-                    "provider response limits exceeded".into(),
-                ));
-            }
-            add_usage(&mut accumulated.usage, &reply.usage);
-            accumulated.stop_reason = reply.stop_reason.clone();
-            store.append(json!({"type":"usage","usage":reply.usage}))?;
-            emit(events, AgentEvent::Usage(reply.usage.clone())).await?;
-            if let Some(context) = &self.context {
-                context.observe(&reply.usage);
-            }
+            self.record_reply(&reply, &mut accumulated, purpose, store, events)
+                .await?;
             let has_tools = !reply.tool_calls.is_empty();
             if has_tools || !reply.truncated {
                 // A turn with tool calls is never continued automatically.
@@ -1022,6 +1005,36 @@ impl Agent {
         }
         accumulated.truncated = exhausted || accumulated.truncated;
         Ok((accumulated, exhausted, early))
+    }
+    /// Validate one streamed reply, then record its reasoning and usage.
+    async fn record_reply(
+        &self,
+        reply: &spore_models::Reply,
+        accumulated: &mut spore_models::Reply,
+        purpose: &str,
+        store: &mut dyn SessionStore,
+        events: &mpsc::Sender<AgentEvent>,
+    ) -> Result<(), AgentError> {
+        if self.reasoning_trace.load(Ordering::Relaxed) && !reply.reasoning.is_empty() {
+            store.append(json!({
+                "type":"reasoning",
+                "purpose":purpose,
+                "text":reply.reasoning,
+            }))?;
+        }
+        if reply.text.len() > MAX_REPLY_BYTES || reply.tool_calls.len() > 16 {
+            return Err(AgentError::Stopped(
+                "provider response limits exceeded".into(),
+            ));
+        }
+        add_usage(&mut accumulated.usage, &reply.usage);
+        accumulated.stop_reason = reply.stop_reason.clone();
+        store.append(json!({"type":"usage","usage":reply.usage}))?;
+        emit(events, AgentEvent::Usage(reply.usage.clone())).await?;
+        if let Some(context) = &self.context {
+            context.observe(&reply.usage);
+        }
+        Ok(())
     }
     /// Persist a context transition and expose it once. Threshold compaction and
     /// forced recovery both use this path, so a checkpoint cannot be skipped or
@@ -1825,12 +1838,7 @@ impl Agent {
                     model_requests.saturating_sub(check_request) >= COMPLETION_REMINDER_AFTER
                 })
             {
-                view.messages.push(Message::user(COMPLETION_REMINDER));
-                if view.check_budget(&info).is_ok() {
-                    reminder_sent = true;
-                } else {
-                    view.messages.pop();
-                }
+                reminder_sent = add_completion_reminder(&mut view, &info);
             }
             view.check_budget(&info)?;
             let (reply, exhausted, mut early) = self
@@ -1876,12 +1884,7 @@ impl Agent {
             let calls = reply.tool_calls;
             let mut start = 0usize;
             while start < calls.len() {
-                let mut end = start + 1;
-                if can_run_concurrently(&tools, &calls[start]) {
-                    while end < calls.len() && can_run_concurrently(&tools, &calls[end]) {
-                        end += 1;
-                    }
-                }
+                let end = tool_group_end(&tools, &calls, start);
                 let tool_messages = turn.history.len();
                 self.execute_tool_group(
                     &calls[start..end],
@@ -1905,6 +1908,33 @@ impl Agent {
             }
         }
     }
+}
+
+/// Append the completion reminder when it fits the budget. Returns whether
+/// the reminder was kept.
+fn add_completion_reminder(view: &mut Request, info: &spore_models::ModelInfo) -> bool {
+    view.messages.push(Message::user(COMPLETION_REMINDER));
+    if view.check_budget(info).is_ok() {
+        return true;
+    }
+    view.messages.pop();
+    false
+}
+
+/// End index of the group that starts at `start`. Consecutive concurrent-safe
+/// calls share a group; any other call runs alone.
+fn tool_group_end(
+    tools: &BTreeMap<String, Arc<dyn Tool>>,
+    calls: &[ToolCall],
+    start: usize,
+) -> usize {
+    let mut end = start + 1;
+    if can_run_concurrently(tools, &calls[start]) {
+        while end < calls.len() && can_run_concurrently(tools, &calls[end]) {
+            end += 1;
+        }
+    }
+    end
 }
 
 fn prompt_saved(records: &[Value]) -> AgentEvent {
