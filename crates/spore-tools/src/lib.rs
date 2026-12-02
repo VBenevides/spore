@@ -1113,28 +1113,22 @@ impl Tool for Builtin {
             Ok(output) => output,
             Err(error) => {
                 edit.restore(&self.1, &receipt_path);
-                return Err(if self.0 == "edit" {
-                    edit_failure(&path, &edit.receipts, error)
-                } else {
-                    error
-                });
+                return Err(self.failure_error(&path, &edit, error));
             }
         };
         if output.exit_code == 0 {
-            if self.0 == "read" {
-                self.record_read_output(&receipt_path, &output.stdout, read_event)?;
-            }
-            if self.0 == "edit" && edit.explicit {
-                self.carry_receipts_forward(environment, &path, &receipt_path, &edit, &cancel)
-                    .await;
-            }
+            self.record_success(
+                environment,
+                &path,
+                &receipt_path,
+                &edit,
+                (&output.stdout, read_event),
+                &cancel,
+            )
+            .await?;
         }
-        if let Some(profile) = reduction
-            && let Err(error) = reduction::reduce(profile, &mut output)
-        {
-            output.stderr.push_str(&format!(
-                "\nOutput reduction failed. Raw output is unchanged: {error}"
-            ));
+        if let Some(profile) = reduction {
+            note_reduction_failure(profile, &mut output);
         }
         let rendered = self
             .render_result(
@@ -1153,6 +1147,46 @@ impl Tool for Builtin {
             return Ok(output.stdout);
         }
         Ok(rendered.text)
+    }
+}
+
+/// Append a note when the output reduction fails. The raw output stays unchanged.
+fn note_reduction_failure(profile: reduction::Profile, output: &mut spore_policy::ExecutionOutput) {
+    if let Err(error) = reduction::reduce(profile, output) {
+        output.stderr.push_str(&format!(
+            "\nOutput reduction failed. Raw output is unchanged: {error}"
+        ));
+    }
+}
+
+impl Builtin {
+    /// Name the failed edit path in an edit error.
+    fn failure_error(&self, path: &str, edit: &EditState, error: ExecutionError) -> ExecutionError {
+        if self.0 == "edit" {
+            edit_failure(path, &edit.receipts, error)
+        } else {
+            error
+        }
+    }
+
+    /// Record receipts after a call that exited with zero.
+    async fn record_success(
+        &self,
+        environment: &dyn ExecutionEnvironment,
+        path: &str,
+        receipt_path: &str,
+        edit: &EditState,
+        read: (&str, u64),
+        cancel: &CancellationToken,
+    ) -> Result<(), ExecutionError> {
+        if self.0 == "read" {
+            self.record_read_output(receipt_path, read.0, read.1)?;
+        }
+        if self.0 == "edit" && edit.explicit {
+            self.carry_receipts_forward(environment, path, receipt_path, edit, cancel)
+                .await;
+        }
+        Ok(())
     }
 }
 
