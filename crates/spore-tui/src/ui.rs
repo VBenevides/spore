@@ -333,20 +333,16 @@ fn render(
     let mut attachments = Vec::new();
     let mut composer_rect = None;
     let theme = crate::theme::Theme::current(state.preferences.colors);
-    // The delegated-agent detail is an alternate full view rather than an
-    // overlay; it replaces the chat base and owns the transcript area. Every
-    // other mode keeps the conversation or greeting as the base layer.
-    let alternate_view = interaction.agent_view.is_some();
-    // Native attachments stay suppressed while a panel is open: unlike the
-    // greeting, their placement would need its own overlap check. The base
-    // chat layer itself, including the page header, always renders.
-    let overlay_active = !interaction.is_chat()
-        || state.question.is_some()
-        || state.approval.is_some()
-        || state.show_tasks
-        || state.show_agents
-        || state.proxy_status.is_some();
-    let native_attachments = native && !overlay_active;
+    let plan = layout_plan(state, interaction, completion, editor, frame.area());
+    let preview_area = plan.preview_area;
+    let queue_area = plan.queue_area;
+    let transcript_area = plan.transcript_area;
+    let status_area = plan.status_area;
+    let composer_area = plan.composer_area;
+    let footer_area = plan.footer_area;
+    let hint_area = plan.hint_area;
+    let native_attachments = native && !plan.overlay_active;
+    let alternate_view = plan.alternate_view;
     use crate::theme::Token;
     frame.render_widget(
         ratatui::widgets::Block::default().style(theme.canvas()),
@@ -354,97 +350,6 @@ fn render(
     );
     let muted = theme.style(Token::Muted);
     let input = sanitize(&editor.text());
-    let width = usize::from(frame.area().width.saturating_sub(2).max(1));
-    let input_rows = crate::components::caret_position(&input, width)
-        .0
-        .saturating_add(1);
-    let composer_height = if let Some(question) = &state.question {
-        let rows = 3u16
-            .saturating_add(question.question.options.len() as u16)
-            .saturating_add(u16::from(question.question.allow_custom));
-        rows.clamp(4, 13)
-    } else {
-        input_rows.clamp(1, 8) as u16
-    };
-    let pending_attachments = !interaction.pending_attachments().is_empty();
-    let queue_active =
-        interaction.is_chat() && state.question.is_none() && !state.queued.is_empty();
-    let queue_height = if queue_active {
-        1u16.saturating_add(state.queued.len().min(3) as u16)
-    } else {
-        0
-    };
-    // The pending preview is part of the fixed chrome. On short terminals it
-    // shrinks so the header, composer, footer, and at least one transcript row
-    // still fit; a zero budget hides it instead of pushing the composer away.
-    let fixed_rows = 1u16
-        .saturating_add(3)
-        .saturating_add(queue_height)
-        .saturating_add(composer_height)
-        .saturating_add(crate::footer::data_rows_at(state, frame.area().height))
-        .saturating_add(1);
-    let preview_budget = frame
-        .area()
-        .height
-        .saturating_sub(fixed_rows)
-        .saturating_sub(1);
-    let preview_height = if pending_attachments {
-        preview_budget.min(12)
-    } else {
-        0
-    };
-    // The completion popup is drawn from the composer upward, where it would
-    // cover the bottom rows of the preview band. Reserve the rows it needs
-    // above the status strip, so the order stays preview, popup, composer.
-    let composer_top = frame
-        .area()
-        .bottom()
-        .saturating_sub(1)
-        .saturating_sub(crate::footer::data_rows_at(state, frame.area().height))
-        .saturating_sub(composer_height);
-    let popup_height = completion
-        .filter(|completion| completion.is_open())
-        .map_or(0, |completion| completion.popup_height());
-    let popup_spacer = if preview_height > 0 && composer_top >= popup_height {
-        let transcript_room = frame
-            .area()
-            .height
-            .saturating_sub(fixed_rows)
-            .saturating_sub(preview_height);
-        popup_height
-            .saturating_sub(3 + queue_height)
-            .min(transcript_room.saturating_sub(1))
-    } else {
-        0
-    };
-    let mut constraints = vec![Constraint::Length(1), Constraint::Min(0)];
-    if preview_height > 0 {
-        constraints.push(Constraint::Length(preview_height));
-    }
-    if popup_spacer > 0 {
-        constraints.push(Constraint::Length(popup_spacer));
-    }
-    if queue_height > 0 {
-        constraints.push(Constraint::Length(queue_height));
-    }
-    constraints.extend([
-        Constraint::Length(3),
-        Constraint::Length(composer_height),
-        Constraint::Length(0),
-        Constraint::Length(crate::footer::data_rows_at(state, frame.area().height)),
-        Constraint::Length(1),
-    ]);
-    let areas = Layout::vertical(constraints).split(frame.area());
-    let offset = usize::from(preview_height > 0);
-    let spacer = usize::from(popup_spacer > 0);
-    let base = 2 + offset + spacer + usize::from(queue_height > 0);
-    let transcript_area = areas[1];
-    let preview_area = (preview_height > 0).then(|| areas[2]);
-    let queue_area = (queue_height > 0).then(|| areas[2 + offset + spacer]);
-    let status_area = areas[base];
-    let composer_area = areas[base + 1];
-    let footer_area = areas[base + 3];
-    let hint_area = areas[base + 4];
     if let Some(area) = preview_area {
         // Native placements must disappear while a modal or alternate view
         // covers the preview. The portable lines stay as the base layer.
@@ -468,7 +373,7 @@ fn render(
                 .style(Token::Text)
                 .bg(theme.color(Token::SurfaceRaised)),
         ),
-        areas[0],
+        plan.header_area,
     );
 
     // The base layer is chosen from chat content only. Menus are overlays and
@@ -719,6 +624,131 @@ fn render(
     Overlays {
         greeting: image,
         attachments,
+    }
+}
+
+/// The fixed rows of the terminal reserved for chrome and the optional popup.
+#[derive(Clone, Copy)]
+struct LayoutPlan {
+    alternate_view: bool,
+    overlay_active: bool,
+    header_area: Rect,
+    transcript_area: Rect,
+    preview_area: Option<Rect>,
+    queue_area: Option<Rect>,
+    status_area: Rect,
+    composer_area: Rect,
+    footer_area: Rect,
+    hint_area: Rect,
+}
+
+/// Compute the rows of the terminal UI. Native attachments stay suppressed
+/// while a panel is open: unlike the greeting, their placement would need its
+/// own overlap check. The base chat layer, including the page header, always
+/// renders. The completion popup is drawn from the composer upward, so the
+/// order of bands is preview, popup, composer.
+fn layout_plan(
+    state: &ClientState,
+    interaction: &Interaction,
+    completion: Option<&Completion>,
+    editor: &Editor,
+    area: Rect,
+) -> LayoutPlan {
+    let alternate_view = interaction.agent_view.is_some();
+    let overlay_active = !interaction.is_chat()
+        || state.question.is_some()
+        || state.approval.is_some()
+        || state.show_tasks
+        || state.show_agents
+        || state.proxy_status.is_some();
+    let input = sanitize(&editor.text());
+    let width = usize::from(area.width.saturating_sub(2).max(1));
+    let input_rows = crate::components::caret_position(&input, width)
+        .0
+        .saturating_add(1);
+    let composer_height = if let Some(question) = &state.question {
+        let rows = 3u16
+            .saturating_add(question.question.options.len() as u16)
+            .saturating_add(u16::from(question.question.allow_custom));
+        rows.clamp(4, 13)
+    } else {
+        input_rows.clamp(1, 8) as u16
+    };
+    let queue_height =
+        if interaction.is_chat() && state.question.is_none() && !state.queued.is_empty() {
+            1u16.saturating_add(state.queued.len().min(3) as u16)
+        } else {
+            0
+        };
+    // The pending preview is part of the fixed chrome. On short terminals it
+    // shrinks so the header, composer, footer, and at least one transcript row
+    // still fit; a zero budget hides it instead of pushing the composer away.
+    let footer_rows = crate::footer::data_rows_at(state, area.height);
+    let fixed_rows = 1u16
+        .saturating_add(3)
+        .saturating_add(queue_height)
+        .saturating_add(composer_height)
+        .saturating_add(footer_rows)
+        .saturating_add(1);
+    let preview_height = if interaction.pending_attachments().is_empty() {
+        0
+    } else {
+        area.height
+            .saturating_sub(fixed_rows)
+            .saturating_sub(1)
+            .min(12)
+    };
+    let popup_height = completion
+        .filter(|completion| completion.is_open())
+        .map_or(0, |completion| completion.popup_height());
+    let composer_top = area
+        .bottom()
+        .saturating_sub(1)
+        .saturating_sub(footer_rows)
+        .saturating_sub(composer_height);
+    let popup_spacer = if preview_height == 0 || composer_top < popup_height {
+        0
+    } else {
+        let transcript_room = area
+            .height
+            .saturating_sub(fixed_rows)
+            .saturating_sub(preview_height);
+        popup_height
+            .saturating_sub(3 + queue_height)
+            .min(transcript_room.saturating_sub(1))
+    };
+    let mut constraints = vec![Constraint::Length(1), Constraint::Min(0)];
+    if preview_height > 0 {
+        constraints.push(Constraint::Length(preview_height));
+    }
+    if popup_spacer > 0 {
+        constraints.push(Constraint::Length(popup_spacer));
+    }
+    if queue_height > 0 {
+        constraints.push(Constraint::Length(queue_height));
+    }
+    constraints.extend([
+        Constraint::Length(3),
+        Constraint::Length(composer_height),
+        Constraint::Length(0),
+        Constraint::Length(footer_rows),
+        Constraint::Length(1),
+    ]);
+    let areas = Layout::vertical(constraints).split(area);
+    let offset = usize::from(preview_height > 0);
+    let spacer = usize::from(popup_spacer > 0);
+    let base = 2 + offset + spacer + usize::from(queue_height > 0);
+    LayoutPlan {
+        alternate_view,
+        overlay_active,
+        header_area: areas[0],
+        transcript_area: areas[1],
+        preview_area: (preview_height > 0).then(|| areas[2]),
+        queue_area: (queue_height > 0).then(|| areas[2 + offset + spacer]),
+        status_area: areas[base],
+        composer_area: areas[base + 1],
+        footer_area: areas[base + 3],
+        hint_area: areas[base + 4],
     }
 }
 
