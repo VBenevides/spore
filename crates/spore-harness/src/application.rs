@@ -1008,6 +1008,19 @@ impl Application {
         tools
     }
 
+    fn open_guard(
+        config: &Config,
+        approval_policy: spore_policy::approval_policy::Mode,
+    ) -> Result<Option<Arc<Guard>>, AppError> {
+        let guard = Guard::new(config.guard_policy()).map_err(AppError::Config)?;
+        guard.set_approval_policy(if config.read_only_host {
+            spore_policy::approval_policy::Mode::Strict
+        } else {
+            approval_policy
+        });
+        Ok(Some(Arc::new(guard)))
+    }
+
     pub async fn open(
         mut config: Config,
         worker: PathBuf,
@@ -1029,16 +1042,7 @@ impl Application {
         let approval_policy = Self::launch_approval_mode(&config);
         // Build the guard after state preparation so relative workspace and
         // read-only roots are checked against their canonical paths.
-        let guard = Some(Arc::new(
-            Guard::new(config.guard_policy()).map_err(AppError::Config)?,
-        ));
-        if let Some(guard) = &guard {
-            guard.set_approval_policy(if config.read_only_host {
-                spore_policy::approval_policy::Mode::Strict
-            } else {
-                approval_policy
-            });
-        }
+        let guard = Self::open_guard(&config, approval_policy)?;
         let _ = crate::attachments::prune_session_images(&config.sessions_dir());
         mark("State and guard preparation");
         let (primary_provider, primary_model, primary_endpoint) = Self::select_route(&mut config);

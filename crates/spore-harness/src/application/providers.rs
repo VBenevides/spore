@@ -428,6 +428,67 @@ mod tests {
         assert!(!headers.contains("oauth-refresh"));
     }
 
+    /// Read one request and return the lowercase header block after it ends.
+    async fn read_account_request(socket: &mut tokio::net::TcpStream) -> String {
+        let mut bytes = Vec::new();
+        let mut buffer = [0; 8192];
+        loop {
+            if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&bytes[..end]).to_lowercase();
+                let length: usize = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("content-length:")
+                            .and_then(|value| value.trim().parse().ok())
+                    })
+                    .unwrap_or(0);
+                if bytes.len() >= end + 4 + length {
+                    return headers;
+                }
+            }
+            let count = tokio::time::timeout(SERVER_TIMEOUT, socket.read(&mut buffer))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(count > 0 && bytes.len() < 256 * 1024);
+            bytes.extend_from_slice(&buffer[..count]);
+        }
+    }
+
+    /// Serve one account at a time. The first account and every account of an
+    /// exhausted pool answer with a quota error.
+    fn serve_accounts(listener: TcpListener, exhausted: bool) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            for (index, key) in ["fixture-first", "fixture-second"].into_iter().enumerate() {
+                let (mut socket, _) = tokio::time::timeout(SERVER_TIMEOUT, listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let headers = read_account_request(&mut socket).await;
+                // Check fixture credentials without printing headers or payloads.
+                assert!(headers.contains(&format!("authorization: bearer {key}")));
+                let (status, content_type, body) = if index == 0 || exhausted {
+                    (
+                        "429 Too Many Requests",
+                        "application/json",
+                        "{\"error\":{\"code\":\"insufficient_quota\"}}",
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        "text/event-stream",
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                    )
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        })
+    }
+
     #[tokio::test]
     async fn explicit_defaults_try_every_account_before_reporting_provider_quota() {
         let _environment = Environment::clear();
@@ -446,58 +507,7 @@ mod tests {
                 "http://{}/v1/chat/completions",
                 listener.local_addr().unwrap()
             );
-            let mut server = tokio::spawn(async move {
-                for (index, key) in ["fixture-first", "fixture-second"].into_iter().enumerate() {
-                    let (mut socket, _) = tokio::time::timeout(SERVER_TIMEOUT, listener.accept())
-                        .await
-                        .unwrap()
-                        .unwrap();
-                    let mut bytes = Vec::new();
-                    let mut buffer = [0; 8192];
-                    loop {
-                        if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n")
-                        {
-                            let headers = String::from_utf8_lossy(&bytes[..end]).to_lowercase();
-                            let length: usize = headers
-                                .lines()
-                                .find_map(|line| {
-                                    line.strip_prefix("content-length:")
-                                        .and_then(|value| value.trim().parse().ok())
-                                })
-                                .unwrap_or(0);
-                            if bytes.len() >= end + 4 + length {
-                                // Check fixture credentials without printing headers or payloads.
-                                assert!(headers.contains(&format!("authorization: bearer {key}")));
-                                break;
-                            }
-                        }
-                        let count = tokio::time::timeout(SERVER_TIMEOUT, socket.read(&mut buffer))
-                            .await
-                            .unwrap()
-                            .unwrap();
-                        assert!(count > 0 && bytes.len() < 256 * 1024);
-                        bytes.extend_from_slice(&buffer[..count]);
-                    }
-                    let (status, content_type, body) = if index == 0 || exhausted {
-                        (
-                            "429 Too Many Requests",
-                            "application/json",
-                            "{\"error\":{\"code\":\"insufficient_quota\"}}",
-                        )
-                    } else {
-                        (
-                            "200 OK",
-                            "text/event-stream",
-                            "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
-                        )
-                    };
-                    let response = format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    socket.write_all(response.as_bytes()).await.unwrap();
-                }
-            });
+            let mut server = serve_accounts(listener, exhausted);
             let config = Config {
                 state_dir: root.path().into(),
                 provider: Some(Kind::OpenCodeGo),
