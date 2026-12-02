@@ -3558,6 +3558,114 @@ impl Interaction {
         }
         self.submit_a(spec, words, trimmed, state)
     }
+    fn exec_command(
+        spec: &CommandSpec,
+        trimmed: &str,
+        state: &ClientState,
+    ) -> Result<(Command, Pending), String> {
+        if !state.supports("exec") {
+            return Err("This server does not support /exec.".into());
+        }
+        let command = trimmed.strip_prefix(spec.name).unwrap_or_default().trim();
+        if command.is_empty() || command.len() > 16_384 || command.contains('\0') {
+            return Err("Enter a command after /exec or ! (at most 16 KiB, without NUL).".into());
+        }
+        Ok((
+            Command::Exec {
+                command: command.into(),
+            },
+            Pending::Exec,
+        ))
+    }
+
+    fn request_command(
+        spec: &CommandSpec,
+        trimmed: &str,
+        state: &ClientState,
+    ) -> Result<(Command, Pending), String> {
+        let text = trimmed.strip_prefix(spec.name).unwrap_or_default().trim();
+        if state.busy {
+            return Err("Cancel or finish the active turn before using /request.".into());
+        }
+        if text.is_empty() {
+            return Err("Enter a message after /request.".into());
+        }
+        Ok((Command::Request { text: text.into() }, Pending::Turn))
+    }
+
+    fn thinking_command(words: &[&str], state: &ClientState) -> Result<(Command, Pending), String> {
+        let effort = match words {
+            [_] => {
+                let levels = state.snapshot["reasoning_efforts"]
+                    .as_array()
+                    .filter(|levels| !levels.is_empty())
+                    .ok_or("This model has no selectable thinking levels.")?;
+                let current = &state.snapshot["reasoning_effort"];
+                let next = levels
+                    .iter()
+                    .position(|level| level == current)
+                    .map_or(0, |index| (index + 1) % levels.len());
+                Some(
+                    levels[next]
+                        .as_str()
+                        .ok_or("Invalid thinking levels.")?
+                        .to_owned(),
+                )
+            }
+            [_, "default"] => None,
+            [_, level] => Some(if *level == "off" { "none" } else { level }.to_string()),
+            _ => return Err("Usage: /thinking [level|default]".into()),
+        };
+        Ok((Command::SetThinking { effort }, Pending::Thinking))
+    }
+
+    fn model_command(
+        &mut self,
+        spec: &CommandSpec,
+        words: &[&str],
+    ) -> Result<(Command, Pending), String> {
+        match words {
+            [_] => {
+                self.default_model_key = self.settings.as_ref().and_then(|window| {
+                    window
+                        .entries()
+                        .get(window.selected)
+                        .filter(|entry| {
+                            spore_protocol::settings::DEFAULT_MODEL_KEYS
+                                .contains(&entry.key.as_str())
+                                || matches!(
+                                    entry.key.as_str(),
+                                    "api_proxy.provider_model" | "pinned_model"
+                                )
+                        })
+                        .map(|entry| entry.key.clone())
+                });
+                Ok((Command::ListModels, Pending::Models))
+            }
+            [_, provider, model] => Ok((
+                Command::SelectModel {
+                    provider: (*provider).into(),
+                    model: (*model).into(),
+                },
+                Pending::Model,
+            )),
+            _ => Err(format!("Usage: {}", spec.usage)),
+        }
+    }
+
+    fn proxy_command(&mut self, words: &[&str]) -> Result<(Command, Pending), String> {
+        // Configuration opens the window instead of reaching the listener parser.
+        if words.len() == 2 && words[1] == "configure" {
+            self.settings = Some(crate::settings::Window::default());
+            self.settings_section = None;
+            self.settings_section_name = None;
+            self.settings_tab = Some(crate::settings::api_proxy_tab());
+            return Ok((Command::GetSettings, Pending::Settings));
+        }
+        let action = spore_protocol::api_proxy::parse(&words[1..]).map_err(str::to_string)?;
+        Ok((Command::ApiProxy(action), Pending::ApiProxy))
+    }
+
     fn submit_a(
         &mut self,
         spec: &'static CommandSpec,
@@ -3566,23 +3674,7 @@ impl Interaction {
         state: &mut ClientState,
     ) -> Result<Option<Action>, String> {
         let (command, pending) = match spec.kind {
-            CommandKind::Exec => {
-                if !state.supports("exec") {
-                    return Err("This server does not support /exec.".into());
-                }
-                let command = trimmed.strip_prefix(spec.name).unwrap_or_default().trim();
-                if command.is_empty() || command.len() > 16_384 || command.contains('\0') {
-                    return Err(
-                        "Enter a command after /exec or ! (at most 16 KiB, without NUL).".into(),
-                    );
-                }
-                (
-                    Command::Exec {
-                        command: command.into(),
-                    },
-                    Pending::Exec,
-                )
-            }
+            CommandKind::Exec => Self::exec_command(spec, trimmed, state)?,
             CommandKind::Btw => {
                 // A side question is accepted during a turn: the server starts it
                 // as soon as the active turn finishes, because one application
@@ -3603,16 +3695,7 @@ impl Interaction {
                     Pending::Turn,
                 )
             }
-            CommandKind::Request => {
-                let text = trimmed.strip_prefix(spec.name).unwrap_or_default().trim();
-                if state.busy {
-                    return Err("Cancel or finish the active turn before using /request.".into());
-                }
-                if text.is_empty() {
-                    return Err("Enter a message after /request.".into());
-                }
-                (Command::Request { text: text.into() }, Pending::Turn)
-            }
+            CommandKind::Request => Self::request_command(spec, trimmed, state)?,
             CommandKind::New => {
                 if words.len() != 1 {
                     return Err(format!("Usage: {}", spec.usage));
@@ -3629,58 +3712,8 @@ impl Interaction {
                 ),
                 _ => return Err(format!("Usage: {}", spec.usage)),
             },
-            CommandKind::Thinking => {
-                let effort = match words.as_slice() {
-                    [_] => {
-                        let levels = state.snapshot["reasoning_efforts"]
-                            .as_array()
-                            .filter(|levels| !levels.is_empty())
-                            .ok_or("This model has no selectable thinking levels.")?;
-                        let current = &state.snapshot["reasoning_effort"];
-                        let next = levels
-                            .iter()
-                            .position(|level| level == current)
-                            .map_or(0, |index| (index + 1) % levels.len());
-                        Some(
-                            levels[next]
-                                .as_str()
-                                .ok_or("Invalid thinking levels.")?
-                                .to_owned(),
-                        )
-                    }
-                    [_, "default"] => None,
-                    [_, level] => Some(if *level == "off" { "none" } else { level }.to_string()),
-                    _ => return Err("Usage: /thinking [level|default]".into()),
-                };
-                (Command::SetThinking { effort }, Pending::Thinking)
-            }
-            CommandKind::Model => match words.as_slice() {
-                [_] => {
-                    self.default_model_key = self.settings.as_ref().and_then(|window| {
-                        window
-                            .entries()
-                            .get(window.selected)
-                            .filter(|entry| {
-                                spore_protocol::settings::DEFAULT_MODEL_KEYS
-                                    .contains(&entry.key.as_str())
-                                    || matches!(
-                                        entry.key.as_str(),
-                                        "api_proxy.provider_model" | "pinned_model"
-                                    )
-                            })
-                            .map(|entry| entry.key.clone())
-                    });
-                    (Command::ListModels, Pending::Models)
-                }
-                [_, provider, model] => (
-                    Command::SelectModel {
-                        provider: (*provider).into(),
-                        model: (*model).into(),
-                    },
-                    Pending::Model,
-                ),
-                _ => return Err(format!("Usage: {}", spec.usage)),
-            },
+            CommandKind::Thinking => Self::thinking_command(&words, state)?,
+            CommandKind::Model => self.model_command(spec, &words)?,
             CommandKind::Login => match words.as_slice() {
                 [_] => {
                     self.mode = Mode::Picker(Picker {
@@ -3704,21 +3737,7 @@ impl Interaction {
                 ),
                 _ => return Err(format!("Usage: {}", spec.usage)),
             },
-            CommandKind::ApiProxy => {
-                // `configure` belongs to the window, not to the listener, so it
-                // never reaches the protocol parser.
-                if words.len() == 2 && words[1] == "configure" {
-                    self.settings = Some(crate::settings::Window::default());
-                    self.settings_section = None;
-                    self.settings_section_name = None;
-                    self.settings_tab = Some(crate::settings::api_proxy_tab());
-                    (Command::GetSettings, Pending::Settings)
-                } else {
-                    let action =
-                        spore_protocol::api_proxy::parse(&words[1..]).map_err(str::to_string)?;
-                    (Command::ApiProxy(action), Pending::ApiProxy)
-                }
-            }
+            CommandKind::ApiProxy => self.proxy_command(&words)?,
             CommandKind::Settings => {
                 if words.len() != 1 {
                     return Err(format!("Usage: {}", spec.usage));
@@ -3744,6 +3763,33 @@ impl Interaction {
         };
         self.finish_command(spec, command, pending, state)
     }
+    fn attach_path(&mut self, path: &str, state: &mut ClientState) -> Result<(), String> {
+        if path.is_empty() {
+            let cleared = std::mem::take(&mut self.attachments).len();
+            state.command_note(format!("Cleared {cleared} pending attachment(s)."));
+            return Ok(());
+        }
+        if path.len() > 512 || path.contains(['\0', '\n']) {
+            return Err("Attachment path is invalid.".into());
+        }
+        if self.attachments.len() >= MAX_ATTACHMENTS {
+            return Err(format!(
+                "At most {MAX_ATTACHMENTS} attachments are allowed for one message."
+            ));
+        }
+        if self.attachments.iter().any(|pending| pending == path) {
+            state.command_note("Attachment is already pending.");
+            return Ok(());
+        }
+        self.attachments.push(path.into());
+        self.composer_insert = Some(format!("[Image {}] ", self.attachments.len()));
+        state.command_note(format!(
+            "Attachment pending: {path} ({} of {MAX_ATTACHMENTS}).",
+            self.attachments.len()
+        ));
+        Ok(())
+    }
+
     fn submit_b(
         &mut self,
         spec: &'static CommandSpec,
@@ -3751,23 +3797,25 @@ impl Interaction {
         trimmed: &str,
         state: &mut ClientState,
     ) -> Result<Option<Action>, String> {
+        if matches!(
+            spec.kind,
+            CommandKind::Jobs
+                | CommandKind::Agents
+                | CommandKind::Clear
+                | CommandKind::Profiling
+                | CommandKind::Help
+                | CommandKind::Hotkeys
+                | CommandKind::Session
+                | CommandKind::Usage
+                | CommandKind::Compact
+        ) && words.len() != 1
+        {
+            return Err(format!("Usage: {}", spec.usage));
+        }
         let (command, pending) = match spec.kind {
-            CommandKind::Jobs => {
-                if words.len() != 1 {
-                    return Err(format!("Usage: {}", spec.usage));
-                }
-                (Command::ListJobs { session: None }, Pending::Jobs)
-            }
-            CommandKind::Agents => {
-                if words.len() != 1 {
-                    return Err(format!("Usage: {}", spec.usage));
-                }
-                (Command::ListAgents { session: None }, Pending::Agents)
-            }
+            CommandKind::Jobs => (Command::ListJobs { session: None }, Pending::Jobs),
+            CommandKind::Agents => (Command::ListAgents { session: None }, Pending::Agents),
             CommandKind::Clear => {
-                if words.len() != 1 {
-                    return Err(format!("Usage: {}", spec.usage));
-                }
                 self.clear_composer = true;
                 return Ok(None);
             }
@@ -3782,35 +3830,10 @@ impl Interaction {
             }
             CommandKind::Attach => {
                 let path = trimmed.strip_prefix(spec.name).unwrap_or_default().trim();
-                if path.is_empty() {
-                    let cleared = std::mem::take(&mut self.attachments).len();
-                    state.command_note(format!("Cleared {cleared} pending attachment(s)."));
-                    return Ok(None);
-                }
-                if path.len() > 512 || path.contains(['\0', '\n']) {
-                    return Err("Attachment path is invalid.".into());
-                }
-                if self.attachments.len() >= MAX_ATTACHMENTS {
-                    return Err(format!(
-                        "At most {MAX_ATTACHMENTS} attachments are allowed for one message."
-                    ));
-                }
-                if self.attachments.iter().any(|pending| pending == path) {
-                    state.command_note("Attachment is already pending.");
-                    return Ok(None);
-                }
-                self.attachments.push(path.into());
-                self.composer_insert = Some(format!("[Image {}] ", self.attachments.len()));
-                state.command_note(format!(
-                    "Attachment pending: {path} ({} of {MAX_ATTACHMENTS}).",
-                    self.attachments.len()
-                ));
+                self.attach_path(path, state)?;
                 return Ok(None);
             }
             CommandKind::Profiling => {
-                if words.len() != 1 {
-                    return Err(format!("Usage: {}", spec.usage));
-                }
                 let mut profiles = crate::persistence::StateSearch::from_environment()
                     .resolve()
                     .map(|directory| crate::profiling::load(&directory))
@@ -3841,16 +3864,10 @@ impl Interaction {
                 return Ok(None);
             }
             CommandKind::Help => {
-                if words.len() != 1 {
-                    return Err(format!("Usage: {}", spec.usage));
-                }
                 state.command_note(help(CommandContext::Chat));
                 return Ok(None);
             }
             CommandKind::Hotkeys => {
-                if words.len() != 1 {
-                    return Err(format!("Usage: {}", spec.usage));
-                }
                 state.command_note(hotkeys());
                 return Ok(None);
             }
@@ -3882,28 +3899,17 @@ impl Interaction {
                 _ => return Err(format!("Usage: {}", spec.usage)),
             },
             CommandKind::Session => {
-                if words.len() != 1 {
-                    return Err(format!("Usage: {}", spec.usage));
-                }
                 let summary = session_summary(state);
                 state.command_note(summary);
                 return Ok(None);
             }
             CommandKind::Usage => {
-                if words.len() != 1 {
-                    return Err(format!("Usage: {}", spec.usage));
-                }
                 self.settings = Some(crate::settings::Window::default());
                 self.settings_tab = Some(crate::settings::TAB_AUTH);
                 self.settings_section = Some("Usage");
                 (Command::GetSettings, Pending::Settings)
             }
-            CommandKind::Compact => {
-                if words.len() != 1 {
-                    return Err(format!("Usage: {}", spec.usage));
-                }
-                (Command::Compact, Pending::Compact)
-            }
+            CommandKind::Compact => (Command::Compact, Pending::Compact),
             _ => return self.submit_c(spec, words, trimmed, state),
         };
         self.finish_command(spec, command, pending, state)

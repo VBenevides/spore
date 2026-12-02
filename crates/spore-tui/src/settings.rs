@@ -1831,6 +1831,15 @@ impl Window {
         Some(self.apply())
     }
 
+    fn close_or_discard(&mut self) -> Effect {
+        if self.drafts.is_empty() {
+            return Effect::Close;
+        }
+        self.confirm_discard = true;
+        self.exit_choice = 2;
+        Effect::None
+    }
+
     fn browse_key(&mut self, key: KeyEvent) -> Effect {
         if let Some(effect) = self.catalog_key(key) {
             return effect;
@@ -1840,14 +1849,7 @@ impl Window {
             return self.usage_effect();
         }
         match key.code {
-            KeyCode::Esc => {
-                if self.drafts.is_empty() {
-                    return Effect::Close;
-                }
-                self.confirm_discard = true;
-                self.exit_choice = 2;
-                return Effect::None;
-            }
+            KeyCode::Esc => return self.close_or_discard(),
             KeyCode::Char('m') if self.group == TAB_MODEL && key.modifiers.is_empty() => {
                 return Effect::Models;
             }

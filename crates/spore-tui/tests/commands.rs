@@ -49,6 +49,35 @@ fn a_setting_saved_during_a_turn_does_not_change_the_displayed_value() {
 }
 
 #[test]
+fn no_argument_commands_reject_extra_words_without_local_effects() {
+    for name in [
+        "/jobs",
+        "/agents",
+        "/clear",
+        "/profiling",
+        "/help",
+        "/hotkeys",
+        "/session",
+        "/usage",
+        "/compact",
+    ] {
+        let mut ui = Interaction::default();
+        let mut state = ClientState::default();
+        state.snapshot = json!({"session":"s1"});
+        let spec = command_spec(name).unwrap();
+        let error = ui
+            .submit(&format!("{name} extra"), &mut state)
+            .err()
+            .expect("extra arguments must fail");
+        assert_eq!(error, format!("Usage: {}", spec.usage), "{name}");
+        assert!(!ui.take_clear_composer(), "{name}");
+        assert!(ui.settings.is_none(), "{name}");
+        assert!(matches!(ui.mode, Mode::Chat), "{name}");
+        assert!(state.command_note.is_none(), "{name}");
+    }
+}
+
+#[test]
 fn prompts_preserve_leading_spaces_and_tabs() {
     for text in ["  indented", "\tindented", " \tindented"] {
         let mut ui = Interaction::default();
