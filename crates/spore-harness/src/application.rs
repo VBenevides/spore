@@ -401,6 +401,8 @@ pub(crate) fn context_manager(provider: Arc<dyn Provider>, config: &Config) -> A
             .with_compact_threshold_percent(config.compact_threshold_percent)
             .with_compact_after_tokens(config.compact_after_tokens)
             .with_compact_background(config.compact_background)
+            .with_compact_keep_recent_tokens(config.compact_keep_recent_tokens)
+            .with_compact_summary_tokens(config.compact_summary_tokens)
             .with_stale_tool_chars(config.stale_tool_chars),
     )
 }
@@ -757,14 +759,15 @@ struct CompactionValues {
     after: usize,
     background: bool,
     keep_recent: usize,
+    summary_tokens: usize,
 }
 
 impl CompactionValues {
     /// Apply one change. Other keys and values of the wrong type are ignored.
     fn apply(&mut self, key: &str, value: &serde_json::Value) {
         use crate::config::{
-            MAX_COMPACT_AFTER_TOKENS, MAX_COMPACT_RESERVE_TOKENS, MAX_COMPACT_THRESHOLD_PERCENT,
-            MIN_COMPACT_THRESHOLD_PERCENT,
+            MAX_COMPACT_AFTER_TOKENS, MAX_COMPACT_RESERVE_TOKENS, MAX_COMPACT_SUMMARY_TOKENS,
+            MAX_COMPACT_THRESHOLD_PERCENT, MIN_COMPACT_THRESHOLD_PERCENT,
         };
         match key {
             "compact_reserve_tokens" => {
@@ -793,6 +796,11 @@ impl CompactionValues {
             "compact_keep_recent_tokens" => {
                 if let Some(tokens) = value.as_u64() {
                     self.keep_recent = tokens.min(MAX_COMPACT_AFTER_TOKENS as u64) as usize;
+                }
+            }
+            "compact_summary_tokens" => {
+                if let Some(tokens) = value.as_u64() {
+                    self.summary_tokens = tokens.min(MAX_COMPACT_SUMMARY_TOKENS as u64) as usize;
                 }
             }
             _ => {}
@@ -1915,6 +1923,7 @@ impl Application {
             after: self.config.compact_after_tokens,
             background: self.config.compact_background,
             keep_recent: self.context.recent_budget(),
+            summary_tokens: self.context.summary_tokens(),
         };
         for (key, value) in changes {
             let value = if value.is_null() {
@@ -1930,13 +1939,17 @@ impl Application {
             after,
             background,
             keep_recent,
+            summary_tokens,
         } = settings;
         self.config.compact_reserve_tokens = reserve;
         self.config.compact_threshold_percent = percent;
         self.config.compact_after_tokens = after;
         self.config.compact_background = background;
+        self.config.compact_keep_recent_tokens = keep_recent;
+        self.config.compact_summary_tokens = summary_tokens;
         self.context
             .update_compaction(reserve, percent, after, background, keep_recent);
+        self.context.update_summary_tokens(summary_tokens);
     }
     /// Apply saved storage bounds in this process, so an explicit cleanup uses
     /// them without waiting for the next start.

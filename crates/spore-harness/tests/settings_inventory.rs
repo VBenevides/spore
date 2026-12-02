@@ -48,11 +48,13 @@ fn inventory_covers_every_config_field_and_six_groups() {
             .iter()
             .all(|key| group(key) == GROUPS[5])
     );
-    assert_eq!(CONFIG_KEYS.len(), 52);
+    assert_eq!(CONFIG_KEYS.len(), 54);
     for key in [
         "compact_reserve_tokens",
         "compact_threshold_percent",
         "compact_after_tokens",
+        "compact_keep_recent_tokens",
+        "compact_summary_tokens",
         "compact_background",
     ] {
         assert_eq!(group(key), GROUPS[4], "{key}");
@@ -206,6 +208,8 @@ fn compaction_thresholds_have_typed_metadata_and_defaults() {
         "compact_reserve_tokens",
         "compact_threshold_percent",
         "compact_after_tokens",
+        "compact_keep_recent_tokens",
+        "compact_summary_tokens",
         "compact_background",
     ] {
         assert!(description(key).len() > 20, "{key} needs a description");

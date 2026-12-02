@@ -92,7 +92,7 @@ pub const GROUPS: [&str; 6] = [
     "Compaction",
     "API Proxy",
 ];
-pub const RESETTABLE: [&str; 43] = [
+pub const RESETTABLE: [&str; 45] = [
     "interface.composer_mode",
     "interface.composer_line_numbers",
     "pinned_model",
@@ -130,6 +130,8 @@ pub const RESETTABLE: [&str; 43] = [
     "auto_continue_on_quota",
     "compact_threshold_percent",
     "compact_after_tokens",
+    "compact_keep_recent_tokens",
+    "compact_summary_tokens",
     "compact_background",
     "sandbox_network",
     "sandbox_read_only_home",
@@ -161,7 +163,7 @@ pub const DEFAULT_MODEL_KEYS: [&str; 7] = [
     "default_models.septenary",
 ];
 
-pub const CONFIG_KEYS: [&str; 52] = [
+pub const CONFIG_KEYS: [&str; 54] = [
     "pinned_model",
     "workspace",
     "backend",
@@ -185,6 +187,8 @@ pub const CONFIG_KEYS: [&str; 52] = [
     "compact_reserve_tokens",
     "compact_threshold_percent",
     "compact_after_tokens",
+    "compact_keep_recent_tokens",
+    "compact_summary_tokens",
     "compact_background",
     "context_prune",
     "stale_tool_chars",
@@ -408,6 +412,8 @@ impl Update {
                     value.as_u64().is_some_and(|v| (1..=100).contains(&v))
                 }
                 "compact_after_tokens" => value.as_u64().is_some_and(|v| v <= 1_000_000),
+                "compact_keep_recent_tokens" => value.as_u64().is_some_and(|v| v <= 1_000_000),
+                "compact_summary_tokens" => value.as_u64().is_some_and(|v| v <= 32_768),
                 "compact_background" => value.is_boolean(),
                 "tools" => valid_tools(value),
                 "modules" => valid_modules(value),
@@ -625,7 +631,9 @@ pub fn kind(key: &str) -> &'static str {
         "max_agents"
         | "compact_reserve_tokens"
         | "compact_threshold_percent"
-        | "compact_after_tokens" => "number",
+        | "compact_after_tokens"
+        | "compact_keep_recent_tokens"
+        | "compact_summary_tokens" => "number",
         "delegation_enabled"
         | "auto_resume"
         | "adhd"
@@ -708,6 +716,12 @@ pub fn description(key: &str) -> &'static str {
         }
         "compact_after_tokens" => {
             "Compact at this absolute prompt-token threshold, independent of the model window. Zero disables the absolute trigger."
+        }
+        "compact_keep_recent_tokens" => {
+            "Recent agent and tool context kept after a checkpoint. This is a separate budget from the total post-compaction size."
+        }
+        "compact_summary_tokens" => {
+            "Maximum output tokens for one historical summary. Split interactions use at most 8000."
         }
         "compact_background" => {
             "Run manual compaction in a spawned background task while prompts wait. Automatic compaction still runs inline."
@@ -802,6 +816,8 @@ pub fn title(key: &str) -> String {
         "compact_reserve_tokens" => Some("Compaction reserve tokens"),
         "compact_threshold_percent" => Some("Compaction threshold percent"),
         "compact_after_tokens" => Some("Compaction after tokens"),
+        "compact_keep_recent_tokens" => Some("Recent context tokens"),
+        "compact_summary_tokens" => Some("Summary output tokens"),
         "compact_background" => Some("Background compaction"),
         "context_prune" => Some("Context pruning"),
         "profile" => Some("Launch profile"),
@@ -904,6 +920,8 @@ pub fn default_value(key: &str) -> Value {
         "compact_reserve_tokens" => Value::from(16_384),
         "compact_threshold_percent" => Value::from(80),
         "compact_after_tokens" => Value::from(0),
+        "compact_keep_recent_tokens" => Value::from(20_000),
+        "compact_summary_tokens" => Value::from(16_384),
         "context_prune" => serde_json::json!({"enabled": true, "max_chars": 4_096}),
         "mode" => Value::String("act".into()),
         "backend" => Value::String("bubblewrap".into()),
@@ -981,6 +999,8 @@ pub fn group(key: &str) -> &'static str {
         "compact_reserve_tokens"
         | "compact_threshold_percent"
         | "compact_after_tokens"
+        | "compact_keep_recent_tokens"
+        | "compact_summary_tokens"
         | "compact_background" => GROUPS[4],
         "adhd"
         | "interface.colors"

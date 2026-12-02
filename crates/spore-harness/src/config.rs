@@ -35,6 +35,9 @@ pub const DEFAULT_COMPACT_THRESHOLD_PERCENT: usize = 80;
 pub const DEFAULT_COMPACT_AFTER_TOKENS: usize = 128_000;
 /// Default recent agent and tool context retained after a checkpoint.
 pub const DEFAULT_KEEP_RECENT_TOKENS: usize = 20_000;
+/// Default output ceiling for one historical summary.
+pub const DEFAULT_COMPACT_SUMMARY_TOKENS: usize = 16_384;
+pub const MAX_COMPACT_SUMMARY_TOKENS: usize = 32_768;
 pub const DEFAULT_PRUNE_MAX_CHARS: usize = 4_096;
 pub const MAX_COMPACT_RESERVE_TOKENS: usize = 1_000_000;
 pub const MAX_COMPACT_AFTER_TOKENS: usize = 1_000_000;
@@ -378,6 +381,10 @@ pub struct Config {
     pub compact_threshold_percent: usize,
     /// Compact at this absolute estimated token count. Zero disables it.
     pub compact_after_tokens: usize,
+    /// Recent agent and tool context retained after a checkpoint.
+    pub compact_keep_recent_tokens: usize,
+    /// Output ceiling for one historical summary.
+    pub compact_summary_tokens: usize,
     /// Prepare compaction in a spawned task instead of blocking the command.
     pub compact_background: bool,
     /// Default model-free pruning of old successful tool-result text.
@@ -486,6 +493,8 @@ impl Default for Config {
             compact_reserve_tokens: DEFAULT_COMPACT_RESERVE_TOKENS,
             compact_threshold_percent: DEFAULT_COMPACT_THRESHOLD_PERCENT,
             compact_after_tokens: DEFAULT_COMPACT_AFTER_TOKENS,
+            compact_keep_recent_tokens: DEFAULT_KEEP_RECENT_TOKENS,
+            compact_summary_tokens: DEFAULT_COMPACT_SUMMARY_TOKENS,
             compact_background: false,
             context_prune: ContextPruneConfig::default(),
             stale_tool_chars: None,
@@ -858,6 +867,12 @@ impl Config {
             .contains(&self.compact_threshold_percent)
         {
             return Err("compaction threshold percent must be between 1 and 100".into());
+        }
+        if self.compact_keep_recent_tokens > MAX_COMPACT_AFTER_TOKENS {
+            return Err("recent context budget must be between 0 and 1000000 tokens".into());
+        }
+        if self.compact_summary_tokens > MAX_COMPACT_SUMMARY_TOKENS {
+            return Err("summary output budget must be between 0 and 32768 tokens".into());
         }
         if self.compact_after_tokens > MAX_COMPACT_AFTER_TOKENS {
             return Err(
