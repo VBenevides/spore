@@ -2135,6 +2135,42 @@ impl Application {
         );
     }
 
+    async fn retry_prompt_route(
+        &mut self,
+        history: &[Message],
+        system: &mut String,
+        events: &mpsc::Sender<AgentEvent>,
+    ) -> bool {
+        let current = self
+            .config
+            .provider
+            .unwrap_or(spore_models::http::Kind::Codex);
+        let previous = format!(
+            "{}/{}",
+            interaction::route_name(current),
+            self.config.model_id()
+        );
+        if !self.switch_to_fallback() {
+            return false;
+        }
+        self.history = history.to_vec();
+        if let Ok(next) = crate::prompt::system_with_snapshot(&self.config, &self.project_snapshot)
+        {
+            *system = next;
+        }
+        let message = format!(
+            "Route {previous} cannot serve this request; retried with {}/{}. Set auto_continue_on_quota to false to stop automatic route changes.",
+            interaction::route_name(
+                self.config
+                    .provider
+                    .unwrap_or(spore_models::http::Kind::Codex)
+            ),
+            self.config.model_id(),
+        );
+        let _ = events.send(AgentEvent::Notice { message }).await;
+        true
+    }
+
     pub async fn prompt(
         &mut self,
         text: &str,
@@ -2214,36 +2250,12 @@ impl Application {
                 && self.config.auto_continue_on_quota
                 && outcome.as_ref().is_err_and(route_unavailable)
                 && !cancel.is_cancelled()
+                && self
+                    .retry_prompt_route(&prepared_history, &mut system, &notice_events)
+                    .await
             {
-                let current = self
-                    .config
-                    .provider
-                    .unwrap_or(spore_models::http::Kind::Codex);
-                let previous = format!(
-                    "{}/{}",
-                    interaction::route_name(current),
-                    self.config.model_id()
-                );
-                if self.switch_to_fallback() {
-                    retried = true;
-                    self.history = prepared_history.clone();
-                    if let Ok(next) =
-                        crate::prompt::system_with_snapshot(&self.config, &self.project_snapshot)
-                    {
-                        system = next;
-                    }
-                    let message = format!(
-                        "Route {previous} cannot serve this request; retried with {}/{}. Set auto_continue_on_quota to false to stop automatic route changes.",
-                        interaction::route_name(
-                            self.config
-                                .provider
-                                .unwrap_or(spore_models::http::Kind::Codex)
-                        ),
-                        self.config.model_id()
-                    );
-                    let _ = notice_events.send(AgentEvent::Notice { message }).await;
-                    continue;
-                }
+                retried = true;
+                continue;
             }
             break outcome;
         };
