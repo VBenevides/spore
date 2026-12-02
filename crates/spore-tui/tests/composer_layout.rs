@@ -25,38 +25,24 @@ fn composer_gutter_and_text_share_fixed_left_origin() {
         let theme = Theme::current(state.preferences.colors);
         let accent = theme.color(Token::Emerald);
         let surface = theme.color(Token::Surface);
-        let gutters: Vec<(u16, u16)> = (0..height)
-            .flat_map(|y| (0..width).map(move |x| (x, y)))
-            .filter(|&(x, y)| buffer[(x, y)].symbol() == "▎" && buffer[(x, y)].fg == accent)
-            .collect();
-        assert!(!gutters.is_empty(), "no composer gutter at width {width}");
-
-        let gutter_x = gutters[0].0;
-        assert!(
-            gutters.iter().all(|&(x, _)| x == gutter_x),
-            "gutter x moved at width {width}: {gutters:?}"
-        );
+        // The composer is the bottom-most box: its left border column is the
+        // fixed origin, and the text starts one cell inside it.
+        let row = (0..height)
+            .find(|&y| buffer[(0, y)].symbol() == "│" && buffer[(1, y)].symbol() == "d")
+            .unwrap_or_else(|| panic!("no composer row at width {width}"));
+        let gutter_x = 0;
         assert_eq!(
-            *fixed_gutter.get_or_insert(gutter_x),
-            gutter_x,
-            "gutter origin changed at width {width}"
+            buffer[(gutter_x, row)].fg,
+            accent,
+            "the focused composer border is not accented at width {width}"
         );
-        assert_eq!(gutter_x, 0, "gutter is not at the terminal origin");
-
-        let row = gutters[0].1;
+        assert_eq!(*fixed_gutter.get_or_insert(gutter_x), gutter_x);
         assert_eq!(
-            buffer[(gutter_x, row)].bg,
+            buffer[(gutter_x + 1, row)].bg,
             surface,
-            "composer background does not start at gutter origin at width {width}"
+            "composer background does not start inside the border at width {width}"
         );
-        let text_x = (gutter_x + 1..width)
-            .find(|&x| buffer[(x, row)].symbol() == "d")
-            .unwrap_or_else(|| panic!("no input text at width {width}"));
-        assert_eq!(
-            text_x,
-            gutter_x + 2,
-            "input text is not two columns right of the gutter at width {width}"
-        );
+        let text_x = gutter_x + 1;
         let rendered: String = (text_x..text_x + 13)
             .map(|x| buffer[(x, row)].symbol())
             .collect();
@@ -147,12 +133,14 @@ fn wrapped_composer_caret_sits_after_the_last_character() {
         let buffer = terminal.backend().buffer();
 
         let (row, column) = spore_tui::components::caret_position(text, usize::from(width - 2));
-        let origin_row = (0..height)
-            .find(|&y| buffer[(2, y)].symbol() == "w")
-            .unwrap_or_else(|| panic!("no composer text at width {width}"));
+        let origin_row = 1
+            + (0..height)
+                .rev()
+                .find(|&y| buffer[(0, y)].symbol() == "\u{256d}")
+                .unwrap_or_else(|| panic!("no composer border at width {width}"));
         assert_eq!(
             (cursor.x, cursor.y),
-            (2 + column as u16, origin_row + row as u16),
+            (1 + column as u16, origin_row + row as u16),
             "caret is not at the wrapped end of the text at width {width}"
         );
 
@@ -211,8 +199,9 @@ fn an_open_popup_and_a_pending_attachment_never_share_a_row() {
         .find(|&y| row_text(y).contains("[Image 1]"))
         .unwrap_or_else(|| panic!("no attachment caption: {:?}", rows()));
     let composer = (0..height)
-        .find(|&y| row_text(y).contains('▎'))
-        .unwrap_or_else(|| panic!("no composer gutter: {:?}", rows()));
+        .rev()
+        .find(|&y| row_text(y).starts_with('╭'))
+        .unwrap_or_else(|| panic!("no composer border: {:?}", rows()));
     let popup = popup_rect(
         buffer.area,
         Rect::new(0, composer, width, 1),
@@ -228,4 +217,52 @@ fn an_open_popup_and_a_pending_attachment_never_share_a_row() {
         popup.bottom() <= composer,
         "the popup does not end above the composer: popup {popup:?}, composer {composer}"
     );
+}
+
+fn border_colors(state: &ClientState) -> (ratatui::style::Color, ratatui::style::Color) {
+    let editor = Editor::default();
+    let mut terminal = Terminal::new(TestBackend::new(60, 24)).unwrap();
+    terminal
+        .draw(|frame| spore_tui::ui::draw(frame, state, &editor, 0))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let top = (0..24u16)
+        .find(|&y| buffer[(0, y)].symbol() == "\u{256d}")
+        .expect("transcript border");
+    let bottom = (0..24u16)
+        .rev()
+        .find(|&y| buffer[(0, y)].symbol() == "\u{256d}")
+        .expect("composer border");
+    (buffer[(0, top)].fg, buffer[(0, bottom)].fg)
+}
+
+#[test]
+fn the_focused_pane_has_the_accent_border() {
+    let mut state = ClientState::default();
+    let theme = Theme::current(state.preferences.colors);
+    let accent = theme.color(Token::Emerald);
+    let (output, composer) = border_colors(&state);
+    assert_eq!(composer, accent, "the composer is focused by default");
+    assert_ne!(output, accent);
+    state.transcript_focused = true;
+    let (output, composer) = border_colors(&state);
+    assert_eq!(output, accent, "the output border takes the accent");
+    assert_ne!(composer, accent);
+}
+
+#[test]
+fn clicking_the_output_focuses_it_and_clicking_elsewhere_returns() {
+    let mut state = ClientState::default();
+    state.submitted("hello");
+    let editor = Editor::default();
+    let mut terminal = Terminal::new(TestBackend::new(60, 24)).unwrap();
+    terminal
+        .draw(|frame| spore_tui::ui::draw(frame, &state, &editor, 0))
+        .unwrap();
+    assert!(!state.transcript_focused);
+    assert_eq!(state.focus_transcript_at(5, 5), Some((4, 3)));
+    assert!(state.transcript_focused);
+    assert_eq!(state.transcript_caret, Some((4, 3)));
+    assert_eq!(state.focus_transcript_at(5, 22), None);
+    assert!(!state.transcript_focused);
 }

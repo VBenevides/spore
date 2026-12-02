@@ -61,7 +61,9 @@ fn one_source_blank_line_is_one_visual_blank_row() {
         "one blank row between content and B: {rows:#?}"
     );
     assert!(
-        rows[a + 1].chars().all(|c| c == ' ' || c == '█'),
+        rows[a + 1]
+            .chars()
+            .all(|c| c == ' ' || c == '█' || c == '\u{2502}'),
         "the spacer row has only the gutter: {:?}",
         rows[a + 1]
     );
@@ -104,7 +106,11 @@ fn block_background_is_painted_behind_the_full_content_width() {
     let theme = Theme::current(true);
     let cell = &buffer.content[blank * 100 + 60];
     assert_eq!(cell.bg, theme.color(Token::SkillBlock), "row {blank}");
-    assert!(rows[blank].chars().all(|c| c == ' ' || c == '█'));
+    assert!(
+        rows[blank]
+            .chars()
+            .all(|c| c == ' ' || c == '█' || c == '\u{2502}')
+    );
 }
 
 #[test]
@@ -145,7 +151,7 @@ fn clicking_the_colored_gutter_toggles_the_whole_block() {
         .hits()
         .into_iter()
         .find(|hit| {
-            hit.rect.x == 0
+            hit.rect.x == 1
                 && hit.rect.height > 1
                 && body_row >= hit.rect.y
                 && body_row < hit.rect.y + hit.rect.height
@@ -153,7 +159,7 @@ fn clicking_the_colored_gutter_toggles_the_whole_block() {
         .expect("the colored gutter has a full-block hit target");
     let id = hit.id;
     assert!(state.blocks.expanded(&id, true));
-    let toggled = state.toggle_block_at(0, body_row);
+    let toggled = state.toggle_block_at(1, body_row);
     assert_eq!(toggled, Some(false));
     assert!(!state.blocks.expanded(&id, true));
 }
@@ -276,7 +282,9 @@ fn adjacent_same_color_blocks_keep_the_separator_unpainted() {
         );
         let separator = first + 3;
         assert!(
-            rows[separator].trim().is_empty(),
+            rows[separator]
+                .trim_matches(|c: char| c == ' ' || c == '\u{2502}')
+                .is_empty(),
             "separator row has no text (expanded={expanded}): {:?}",
             rows[separator]
         );
@@ -509,7 +517,10 @@ fn sent_workspace_image_uses_a_native_placement_and_keeps_the_portable_preview()
             );
             assert_eq!(image.area.width, 40);
             assert_eq!(image.area.height, 10);
-            assert_eq!(image.area.x, 2, "the placement starts after the gutter");
+            assert_eq!(
+                image.area.x, 3,
+                "the placement starts after the border and gutter"
+            );
             assert!(image.area.right() <= 100, "{:?}", image.area);
             assert!(image.area.bottom() <= 30, "{:?}", image.area);
             assert_eq!((image.width, image.height), (320, 160));
@@ -616,7 +627,7 @@ fn settings_over_empty_chat_keeps_the_native_greeting_and_page_header() {
     let state = ClientState::default();
     let mut settings = Interaction::default();
     settings.settings = Some(Window::default());
-    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(100, 50)).unwrap();
     let mut overlays = None;
     terminal
         .draw(|frame| {

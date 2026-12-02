@@ -316,6 +316,10 @@ KEYS
     Page Up, Page Down
         Scroll the transcript by ten rows.
 
+    Ctrl+Alt+Up, Ctrl+Alt+Down
+        Focus the output pane, or return to the composer. A click on the output
+        also focuses it. The focused pane has the accent border.
+
     Esc
         Close a menu, picker, panel, or editor. While a turn is active, the
         first Esc arms cancellation and a second Esc within 2 seconds cancels.

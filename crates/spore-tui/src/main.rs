@@ -1752,12 +1752,8 @@ async fn interactive(
                         }
                         match mouse.kind {
                             MouseEventKind::Down(MouseButton::Left) => {
-                                let cell =
-                                    state.transcript_cell(mouse.column, mouse.row);
+                                let cell = state.focus_transcript_at(mouse.column, mouse.row);
                                 transcript_anchor = cell;
-                                if let Some(point) = cell {
-                                    state.transcript_caret = Some(point);
-                                }
                                 state.transcript_selection = cell.map(|point| (point, point));
                                 redraw.changed();
                             }
@@ -1835,14 +1831,14 @@ async fn interactive(
 }
 
 async fn handle_transcript_key(key: KeyEvent, state: &mut ClientState) -> bool {
-    if key.modifiers == KeyModifiers::ALT {
+    if key.modifiers == KeyModifiers::CONTROL | KeyModifiers::ALT {
         match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
+            KeyCode::Up => {
                 state.transcript_focused = true;
                 state.move_transcript_caret(0, 0);
                 return true;
             }
-            KeyCode::Down | KeyCode::Char('j') if state.transcript_focused => {
+            KeyCode::Down if state.transcript_focused => {
                 state.transcript_focused = false;
                 state.transcript_selection = None;
                 return true;
@@ -2115,9 +2111,8 @@ mod selection_tests {
     async fn transcript_keys_extend_selection_and_return_typing_to_composer() {
         let mut state = ClientState::default();
         state.transcript_area.set(Some(Rect::new(0, 0, 20, 4)));
-        assert!(
-            handle_transcript_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT), &mut state).await
-        );
+        let focus = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        assert!(handle_transcript_key(KeyEvent::new(KeyCode::Up, focus), &mut state).await);
         for key in [KeyCode::Char('v'), KeyCode::Right, KeyCode::Char('j')] {
             assert!(
                 handle_transcript_key(KeyEvent::new(key, KeyModifiers::NONE), &mut state).await
@@ -2134,6 +2129,22 @@ mod selection_tests {
         assert!(!state.transcript_focused);
         assert_eq!(state.transcript_caret, Some((1, 1)));
         assert_eq!(state.transcript_selection, None);
+    }
+
+    #[tokio::test]
+    async fn alt_up_and_down_are_left_to_the_composer() {
+        let mut state = ClientState::default();
+        state.transcript_area.set(Some(Rect::new(0, 0, 20, 4)));
+        for code in [KeyCode::Up, KeyCode::Down] {
+            let key = KeyEvent::new(code, KeyModifiers::ALT);
+            assert!(!handle_transcript_key(key, &mut state).await);
+            assert!(!state.transcript_focused);
+        }
+        let focus = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        assert!(handle_transcript_key(KeyEvent::new(KeyCode::Up, focus), &mut state).await);
+        assert!(state.transcript_focused);
+        assert!(handle_transcript_key(KeyEvent::new(KeyCode::Down, focus), &mut state).await);
+        assert!(!state.transcript_focused);
     }
 
     #[test]

@@ -454,6 +454,17 @@ impl ClientState {
         }
     }
 
+    /// A click on the output focuses it and puts the caret under the pointer.
+    /// A click anywhere else returns focus to the composer.
+    pub fn focus_transcript_at(&mut self, column: u16, row: u16) -> Option<(u16, usize)> {
+        let cell = self.transcript_cell(column, row);
+        self.transcript_focused = cell.is_some();
+        if let Some(point) = cell {
+            self.transcript_caret = Some(point);
+        }
+        cell
+    }
+
     /// Convert a screen cell inside the transcript body to a content cell.
     pub fn transcript_cell(&self, column: u16, row: u16) -> Option<(u16, usize)> {
         let area = self.transcript_area.get()?;

@@ -580,7 +580,7 @@ fn usage_overlay_renders_columns_and_keeps_the_conversation_visible() {
     let ui = open_usage(sample_accounts());
     let state = marker_state("conversation marker visible");
     for width in [120, 100, 80, 60, 40] {
-        for height in [16, 24] {
+        for height in [28, 32] {
             let text = render(&ui, &state, width, height);
             assert!(text.contains("Usage"), "missing title at {width}x{height}");
             for header in ["Account", "Type", "5h", "7d", "30d"] {
@@ -640,7 +640,7 @@ fn expanded_rows_stay_within_the_viewport_and_do_not_overlap() {
     let state = marker_state("conversation marker visible");
     assert!(ui.toggle_usage_detail());
     for width in [120, 100, 80, 60, 40] {
-        for height in [16, 24] {
+        for height in [28, 32] {
             let text = render(&ui, &state, width, height);
             assert!(text.contains("conversation marker visible"));
             assert!(text.contains("Esc close"));

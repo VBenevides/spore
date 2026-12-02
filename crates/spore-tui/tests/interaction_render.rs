@@ -73,14 +73,14 @@ fn render_rows(
         .collect()
 }
 #[test]
-fn layout_has_no_boxes_and_only_the_requested_commands() {
+fn layout_has_rounded_panes_and_only_the_requested_commands() {
     let mut state = ClientState::default();
     state.ready = true;
     let text = render(120, 24, &state, &Editor::default(), &Interaction::default());
     for command in ["/new", "/resume", "/model", "/login", "/settings"] {
         assert!(text.contains(command));
     }
-    for removed in ["/help", "/state", "/compact", "/quit", "┌", "┐", "│"] {
+    for removed in ["/help", "/state", "/compact", "/quit", "┌", "┐"] {
         assert!(!text.contains(removed));
     }
 }

@@ -316,6 +316,40 @@ pub fn draw_with_completion_native(
     )
 }
 
+const ASCII_BORDER: ratatui::symbols::border::Set = ratatui::symbols::border::Set {
+    top_left: "+",
+    top_right: "+",
+    bottom_left: "+",
+    bottom_right: "+",
+    vertical_left: "|",
+    vertical_right: "|",
+    horizontal_top: "-",
+    horizontal_bottom: "-",
+};
+
+/// Draw a one-cell box around a pane and return the area inside it. The focused
+/// pane uses the accent color. A pane too small for a box is left unframed.
+fn pane_border(frame: &mut Frame, outer: Rect, focused: bool, theme: crate::theme::Theme) -> Rect {
+    use ratatui::widgets::{Block, BorderType, Borders};
+    if outer.width < 3 || outer.height < 3 {
+        return outer;
+    }
+    let style = if focused {
+        theme.accent()
+    } else {
+        theme.style(crate::theme::Token::Muted)
+    };
+    let block = Block::default().borders(Borders::ALL).border_style(style);
+    let block = if theme.ascii {
+        block.border_set(ASCII_BORDER)
+    } else {
+        block.border_type(BorderType::Rounded)
+    };
+    let inner = block.inner(outer);
+    frame.render_widget(block, outer);
+    inner
+}
+
 fn draw_composer(
     frame: &mut Frame,
     state: &ClientState,
@@ -327,37 +361,7 @@ fn draw_composer(
         ratatui::widgets::Block::default().style(theme.surface()),
         composer,
     );
-    if composer.height > 0 {
-        let gutter = Rect {
-            x: composer.x,
-            width: 1,
-            ..composer
-        };
-        frame.render_widget(
-            Paragraph::new(
-                (0..composer.height)
-                    .map(|_| if theme.ascii { "|" } else { "▎" })
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            )
-            .style(theme.accent()),
-            gutter,
-        );
-    }
-    let (x, width) = if composer.width > 4 {
-        (
-            composer.x.saturating_add(2),
-            composer.width.saturating_sub(2),
-        )
-    } else {
-        (composer.x, composer.width)
-    };
-    let area = Rect {
-        x: x.min(composer.right()),
-        y: composer.y,
-        width,
-        height: composer.height,
-    };
+    let area = pane_border(frame, composer, !state.transcript_focused, theme);
     let prefix = sanitize(&editor.before_cursor());
     let inner_width = area.width.max(1) as usize;
     let (cursor_row, cursor_column) = crate::components::caret_position(&prefix, inner_width);
@@ -473,12 +477,7 @@ fn footer_hint(
     }
 }
 
-fn draw_pane_focus(
-    frame: &mut Frame,
-    state: &ClientState,
-    composer: Option<Rect>,
-    theme: crate::theme::Theme,
-) {
+fn draw_pane_focus(frame: &mut Frame, state: &ClientState, theme: crate::theme::Theme) {
     if state.transcript_focused
         && let Some(body) = state.transcript_area.get()
     {
@@ -491,9 +490,6 @@ fn draw_pane_focus(
         {
             cell.set_style(theme.selection());
         }
-        highlight_focus_edge(buffer, body, theme.accent());
-    } else if let Some(composer) = composer {
-        highlight_focus_edge(frame.buffer_mut(), composer, theme.accent());
     }
 }
 
@@ -542,7 +538,7 @@ fn draw_input_overlays(
     if let Some(selection) = state.transcript_selection {
         paint_transcript_selection(frame, state, selection, theme);
     }
-    draw_pane_focus(frame, state, composer, theme);
+    draw_pane_focus(frame, state, theme);
 }
 
 fn render(
@@ -564,7 +560,7 @@ fn render(
     let plan = layout_plan(state, interaction, completion, editor, frame.area());
     let preview_area = plan.preview_area;
     let queue_area = plan.queue_area;
-    let transcript_area = plan.transcript_area;
+    let transcript_frame = plan.transcript_area;
     let status_area = plan.status_area;
     let composer_area = plan.composer_area;
     let footer_area = plan.footer_area;
@@ -576,6 +572,7 @@ fn render(
         ratatui::widgets::Block::default().style(theme.canvas()),
         frame.area(),
     );
+    let transcript_area = pane_border(frame, transcript_frame, state.transcript_focused, theme);
     let muted = theme.style(Token::Muted);
     if let Some(area) = preview_area {
         // Native placements must disappear while a modal or alternate view
@@ -733,7 +730,7 @@ fn layout_plan(
             .saturating_add(u16::from(question.question.allow_custom));
         rows.clamp(4, 13)
     } else {
-        input_rows.clamp(1, 8) as u16
+        input_rows.clamp(1, 8) as u16 + 2
     };
     let queue_height =
         if interaction.is_chat() && state.question.is_none() && !state.queued.is_empty() {
@@ -955,30 +952,6 @@ fn paint_transcript_selection(
         for x in first..=last.min(frame_area.right().saturating_sub(1)) {
             if x >= body.x && x < body.right() && y >= body.y && y < body.bottom() {
                 buffer[(x, y)].set_style(theme.selection());
-            }
-        }
-    }
-}
-
-fn highlight_focus_edge(
-    buffer: &mut ratatui::buffer::Buffer,
-    area: Rect,
-    style: ratatui::style::Style,
-) {
-    if area.is_empty() {
-        return;
-    }
-    for x in area.x..area.right() {
-        for y in [area.y, area.bottom() - 1] {
-            if let Some(cell) = buffer.cell_mut((x, y)) {
-                cell.set_style(style);
-            }
-        }
-    }
-    for y in area.y..area.bottom() {
-        for x in [area.x, area.right() - 1] {
-            if let Some(cell) = buffer.cell_mut((x, y)) {
-                cell.set_style(style);
             }
         }
     }

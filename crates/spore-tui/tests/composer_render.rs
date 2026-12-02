@@ -29,15 +29,24 @@ fn typed(text: &str) -> Editor {
     editor
 }
 
-/// Composer payload rows, one entry per rendered row, with the gutter removed.
+/// Composer payload rows, one entry per rendered row, with the border removed.
+/// The composer is the bottom-most box on the screen.
 fn composer_rows(screen: &[String]) -> Vec<String> {
-    screen
+    let bottom = screen
         .iter()
-        .filter(|row| row.contains('▎'))
+        .rposition(|row| row.starts_with('╰'))
+        .expect("composer bottom border");
+    let top = screen[..bottom]
+        .iter()
+        .rposition(|row| row.starts_with('╭'))
+        .expect("composer top border");
+    screen[top + 1..bottom]
+        .iter()
         .map(|row| {
-            row.split_once('▎')
-                .map(|(_, text)| text.trim_start().to_string())
-                .unwrap_or_default()
+            row.trim_start_matches('│')
+                .trim_end_matches('│')
+                .trim_end()
+                .to_string()
         })
         .collect()
 }
@@ -87,7 +96,7 @@ fn a_wrapped_composer_line_renders_each_character_once() {
     let payload = composer_payload(&screen);
     assert_eq!(payload, text, "wrapped rows must concatenate to the input");
     assert_eq!(
-        screen.iter().filter(|row| row.contains('▎')).count(),
+        composer_rows(&screen).len(),
         2,
         "38 columns of payload need two rows: {screen:?}"
     );
@@ -121,7 +130,7 @@ fn selected_composer_text_renders_with_a_selection_background() {
         .unwrap();
     let buffer = terminal.backend().buffer();
     let row = (0..20)
-        .find(|row| (0..60).any(|column| buffer[(column, *row)].symbol() == "▎"))
+        .find(|row| buffer[(0, *row)].symbol() == "│" && buffer[(1, *row)].symbol() == "h")
         .expect("composer row");
     let start = (0..60)
         .find(|column| buffer[(*column, row)].symbol() == "h")
@@ -156,7 +165,7 @@ fn a_tall_wrapped_composer_keeps_the_tail_visible() {
         "the visible rows must be the tail of the input: {screen:?}"
     );
     assert_eq!(
-        screen.iter().filter(|row| row.contains('▎')).count(),
+        composer_rows(&screen).len(),
         8,
         "the composer clamps to eight rows: {screen:?}"
     );
