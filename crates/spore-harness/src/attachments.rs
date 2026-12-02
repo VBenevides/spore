@@ -380,41 +380,55 @@ fn remove_empty(images: &Path) {
 /// image files directly below `sessions/*/images/` are considered. Symbolic
 /// links are never followed, other files are kept, and per-file failures are
 /// ignored.
+type ImageFile = (std::path::PathBuf, u64, Option<std::time::SystemTime>);
+
+/// Whether a file is older than the retention window.
+fn expired(modified: Option<std::time::SystemTime>, now: std::time::SystemTime) -> bool {
+    modified.is_some_and(|modified| {
+        matches!(now.duration_since(modified), Ok(age) if age >= SESSION_IMAGE_RETENTION)
+    })
+}
+
+/// Remove the oldest files until the total fits the byte budget.
+fn trim_to_budget(mut retained: Vec<ImageFile>) -> usize {
+    let mut total = retained.iter().map(|(_, len, _)| *len).sum::<u64>();
+    if total <= MAX_SESSION_IMAGE_BYTES {
+        return 0;
+    }
+    retained.sort_by_key(|(_, _, modified)| modified.unwrap_or(std::time::UNIX_EPOCH));
+    let mut removed = 0;
+    for (path, len, _) in retained {
+        if total <= MAX_SESSION_IMAGE_BYTES {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+            removed += 1;
+        }
+    }
+    removed
+}
+
 pub fn prune_session_images(sessions: &Path) -> usize {
     let now = std::time::SystemTime::now();
     let directories = image_directories(sessions);
     let mut removed = 0usize;
     let mut retained = Vec::new();
     for images in &directories {
-        for (path, len, modified) in image_files(images) {
-            let old = modified.is_some_and(|modified| {
-                matches!(now.duration_since(modified), Ok(age) if age >= SESSION_IMAGE_RETENTION)
-            });
-            if old {
-                if std::fs::remove_file(&path).is_ok() {
-                    removed += 1;
-                }
-            } else {
-                retained.push((path, len, modified));
+        for file in image_files(images) {
+            if !expired(file.2, now) {
+                retained.push(file);
+            } else if std::fs::remove_file(&file.0).is_ok() {
+                removed += 1;
             }
         }
         remove_empty(images);
     }
-    let mut total = retained.iter().map(|(_, len, _)| *len).sum::<u64>();
-    if total > MAX_SESSION_IMAGE_BYTES {
-        retained.sort_by_key(|(_, _, modified)| modified.unwrap_or(std::time::UNIX_EPOCH));
-        for (path, len, _) in retained {
-            if total <= MAX_SESSION_IMAGE_BYTES {
-                break;
-            }
-            if std::fs::remove_file(&path).is_ok() {
-                total = total.saturating_sub(len);
-                removed += 1;
-            }
-        }
+    let trimmed = trim_to_budget(retained);
+    if trimmed > 0 {
         for images in &directories {
             remove_empty(images);
         }
     }
-    removed
+    removed + trimmed
 }

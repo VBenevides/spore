@@ -1152,25 +1152,42 @@ fn split_frontmatter(source: &str) -> Result<(Option<&str>, &str), &'static str>
     Err("frontmatter is not terminated")
 }
 
+fn parse_flag(value: &str) -> Result<bool, &'static str> {
+    match value.to_ascii_lowercase().as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err("disable-model-invocation must be true or false"),
+    }
+}
+
+/// The next frontmatter field of a line. `None` skips blanks, comments, and
+/// nested YAML, which is never interpreted as authority.
+fn field_of(line: &str) -> Result<Option<(&str, &str)>, &'static str> {
+    if line.is_empty()
+        || line.trim_start().starts_with('#')
+        || line.starts_with(' ')
+        || line.starts_with('\t')
+    {
+        return Ok(None);
+    }
+    let (key, value) = line
+        .split_once(':')
+        .ok_or("frontmatter fields must use key: value")?;
+    let key = key.trim();
+    if key.is_empty() || key.chars().any(char::is_whitespace) {
+        return Err("invalid frontmatter key");
+    }
+    Ok(Some((key, value)))
+}
+
 fn parse_frontmatter(source: &str) -> Result<Frontmatter, &'static str> {
     let mut frontmatter = Frontmatter::default();
     let mut seen = BTreeSet::new();
     for line in source.lines() {
         let line = line.strip_suffix('\r').unwrap_or(line);
-        if line.is_empty() || line.trim_start().starts_with('#') {
+        let Some((key, value)) = field_of(line)? else {
             continue;
-        }
-        // Nested YAML is ignored, never interpreted as authority.
-        if line.starts_with(' ') || line.starts_with('\t') {
-            continue;
-        }
-        let (key, value) = line
-            .split_once(':')
-            .ok_or("frontmatter fields must use key: value")?;
-        let key = key.trim();
-        if key.is_empty() || key.chars().any(char::is_whitespace) {
-            return Err("invalid frontmatter key");
-        }
+        };
         if !matches!(key, "name" | "description" | "disable-model-invocation") {
             continue;
         }
@@ -1181,14 +1198,7 @@ fn parse_frontmatter(source: &str) -> Result<Frontmatter, &'static str> {
         match key {
             "name" => frontmatter.name = Some(value.into()),
             "description" => frontmatter.description = Some(value.into()),
-            "disable-model-invocation" => {
-                frontmatter.disable_model_invocation = match value.to_ascii_lowercase().as_str() {
-                    "true" => true,
-                    "false" => false,
-                    _ => return Err("disable-model-invocation must be true or false"),
-                };
-            }
-            _ => unreachable!(),
+            _ => frontmatter.disable_model_invocation = parse_flag(value)?,
         }
     }
     Ok(frontmatter)

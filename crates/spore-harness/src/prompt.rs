@@ -868,43 +868,44 @@ fn word_at(text: &str, index: usize, word: &str) -> bool {
     before && (after == text.len() || !is_key_byte(text.as_bytes()[after]))
 }
 
+const KEY_MARKER: &str = "[REDACTED PRIVATE KEY]";
+
+/// Whether a line opens or closes a PEM private key block.
+fn key_block_edges(line: &str) -> (bool, bool) {
+    let lower = line.to_ascii_lowercase();
+    let key = lower.contains("private key-----");
+    (
+        key && lower.contains("-----begin "),
+        key && lower.contains("-----end "),
+    )
+}
+
 fn redact_private_key_blocks(text: &str) -> String {
     let mut output = String::with_capacity(text.len());
     let mut in_block = false;
     let mut marker_written = false;
     for segment in text.split_inclusive('\n') {
-        let (line, newline) = match segment.strip_suffix('\n') {
-            Some(line) => (line, "\n"),
-            None => (segment, ""),
-        };
-        let lower = line.to_ascii_lowercase();
-        let begins = lower.contains("-----begin ") && lower.contains("private key-----");
-        let ends = lower.contains("-----end ") && lower.contains("private key-----");
+        let newline = if segment.ends_with('\n') { "\n" } else { "" };
+        let (begins, ends) = key_block_edges(segment.strip_suffix('\n').unwrap_or(segment));
         if in_block {
-            if ends {
-                in_block = false;
-            }
+            in_block = !ends;
             if !marker_written {
-                output.push_str("[REDACTED PRIVATE KEY]");
+                output.push_str(KEY_MARKER);
                 output.push_str(newline);
                 marker_written = true;
             }
-            continue;
+        } else if begins && ends {
+            output.push_str(KEY_MARKER);
+            output.push_str(newline);
+        } else if begins {
+            in_block = true;
+            marker_written = false;
+        } else {
+            output.push_str(segment);
         }
-        if begins {
-            if ends {
-                output.push_str("[REDACTED PRIVATE KEY]");
-                output.push_str(newline);
-            } else {
-                in_block = true;
-                marker_written = false;
-            }
-            continue;
-        }
-        output.push_str(segment);
     }
     if in_block && !marker_written {
-        output.push_str("[REDACTED PRIVATE KEY]");
+        output.push_str(KEY_MARKER);
     }
     output
 }
