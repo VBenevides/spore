@@ -1493,53 +1493,7 @@ pub fn render_with_images(
         };
         edit_preview =
             matches!(section.kind, Kind::Tool | Kind::Error) && caption.starts_with("edit ");
-        let header_line = if matches!(section.kind, Kind::Tool | Kind::Error)
-            && let Some(command) = caption.strip_prefix("$ ")
-        {
-            // Keep the block accent on the prompt marker, but render the
-            // command itself as quiet, unbolded text. The block color and rail
-            // still identify the tool.
-            let mut spans = Vec::new();
-            if !label.is_empty() {
-                spans.push(Span::styled(
-                    format!("{label} "),
-                    theme.style(token).add_modifier(Modifier::BOLD),
-                ));
-            }
-            spans.push(Span::styled(
-                "$ ",
-                theme.style(token).add_modifier(Modifier::BOLD),
-            ));
-            spans.push(Span::styled(command.to_owned(), theme.style(Token::Grey)));
-            Line::from(spans)
-        } else if matches!(section.kind, Kind::Tool | Kind::Error) {
-            // Non-shell captions lead with the tool name in the block accent
-            // and keep the path or arguments quiet, so the header does not read
-            // as one uniform accent block.
-            let mut spans = Vec::new();
-            if !label.is_empty() {
-                spans.push(Span::styled(
-                    format!("{label} "),
-                    theme.style(token).add_modifier(Modifier::BOLD),
-                ));
-            }
-            let (name, rest) = caption.split_once(' ').unwrap_or((caption.as_str(), ""));
-            spans.push(Span::styled(
-                name.to_owned(),
-                theme.style(token).add_modifier(Modifier::BOLD),
-            ));
-            if !rest.is_empty() {
-                spans.push(Span::styled(format!(" {rest}"), theme.style(Token::Grey)));
-            }
-            Line::from(spans).style(theme.style(token))
-        } else {
-            let text = if label.is_empty() {
-                caption
-            } else {
-                format!("{label} {caption}")
-            };
-            Line::styled(text, theme.style(token).add_modifier(Modifier::BOLD))
-        };
+        let header_line = header_line(section.kind, label, token, caption, theme);
         let mut wrapped = wrap_line(header_line, content_width);
         header_rows = wrapped.len();
         if folded && header_rows > COLLAPSED_HEADER_ROWS {
@@ -1605,18 +1559,8 @@ pub fn render_with_images(
             }
             continue;
         }
-        let mut body = String::new();
-        let mut columns = 0usize;
-        let limit = content_width.saturating_mul(rows);
-        for c in line.chars() {
-            let next = columns.saturating_add(c.width().unwrap_or(0));
-            if next > limit {
-                truncated = true;
-                break;
-            }
-            columns = next;
-            body.push(c);
-        }
+        let (body, columns, clipped) = clip_to_columns(&line, content_width, rows);
+        truncated |= clipped;
         let consumed = columns.max(1).div_ceil(content_width).min(rows);
         rows = rows.saturating_sub(consumed);
         shown = shown.saturating_add(1);
@@ -1631,19 +1575,7 @@ pub fn render_with_images(
             // Write previews are plain file content: a leading `+` or `-` is
             // text, not a diff marker. Edits get diff colors in both their
             // running and failed forms; other tool/error bodies stay plain.
-            let body_token = if diff_body && body.starts_with('+') && !body.starts_with("+++") {
-                Token::Mint
-            } else if diff_body && body.starts_with('-') && !body.starts_with("---") {
-                Token::Error
-            } else if diff_body && body.starts_with("@@") {
-                Token::Cyan
-            } else {
-                match section.kind {
-                    Kind::Thinking => Token::Grey,
-                    Kind::Assistant => Token::TextBright,
-                    _ => Token::Text,
-                }
-            };
+            let body_token = plain_body_token(section.kind, diff_body, &body);
             if section.kind == Kind::Thinking {
                 inline_line(
                     &body,
@@ -1669,17 +1601,7 @@ pub fn render_with_images(
         let hidden = header_hidden.saturating_add(body_total.saturating_sub(shown));
         if hidden > 0 || truncated {
             let count = hidden.max(usize::from(truncated));
-            let text = if count == 1 {
-                if ascii {
-                    "... (1 more line, ctrl+o to expand)".to_string()
-                } else {
-                    "… (1 more line, Ctrl+O to expand)".to_string()
-                }
-            } else if ascii {
-                format!("... ({count} more lines, ctrl+o to expand)")
-            } else {
-                format!("… ({count} more lines, Ctrl+O to expand)")
-            };
+            let text = fold_hint(count, ascii);
             for part in wrap_line(Line::styled(text, theme.style(Token::Muted)), content_width) {
                 out.push(gutter_line(part, gutter, background, theme, width));
             }
@@ -1709,6 +1631,102 @@ pub fn render_with_images(
         attachments,
         links,
         header_rows,
+    }
+}
+
+/// The block header: the label and caption in the block accent. A shell
+/// command and a tool's arguments render quietly after the accented prefix.
+fn header_line(
+    kind: Kind,
+    label: &str,
+    token: Token,
+    caption: String,
+    theme: Theme,
+) -> Line<'static> {
+    let tool = matches!(kind, Kind::Tool | Kind::Error);
+    if !tool {
+        let text = if label.is_empty() {
+            caption
+        } else {
+            format!("{label} {caption}")
+        };
+        return Line::styled(text, theme.style(token).add_modifier(Modifier::BOLD));
+    }
+    let mut spans = Vec::new();
+    if !label.is_empty() {
+        spans.push(Span::styled(
+            format!("{label} "),
+            theme.style(token).add_modifier(Modifier::BOLD),
+        ));
+    }
+    if let Some(command) = caption.strip_prefix("$ ") {
+        // Keep the block accent on the prompt marker, but render the command
+        // itself as quiet, unbolded text. The block color and rail still
+        // identify the tool.
+        spans.push(Span::styled(
+            "$ ",
+            theme.style(token).add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(command.to_owned(), theme.style(Token::Grey)));
+        return Line::from(spans);
+    }
+    // Non-shell captions lead with the tool name in the block accent and keep
+    // the path or arguments quiet, so the header does not read as one uniform
+    // accent block.
+    let (name, rest) = caption.split_once(' ').unwrap_or((caption.as_str(), ""));
+    spans.push(Span::styled(
+        name.to_owned(),
+        theme.style(token).add_modifier(Modifier::BOLD),
+    ));
+    if !rest.is_empty() {
+        spans.push(Span::styled(format!(" {rest}"), theme.style(Token::Grey)));
+    }
+    Line::from(spans).style(theme.style(token))
+}
+
+/// Cut `line` to the columns that `rows` wrapped rows can hold. Returns the
+/// kept text, its width, and whether anything was cut.
+fn clip_to_columns(line: &str, content_width: usize, rows: usize) -> (String, usize, bool) {
+    let mut body = String::new();
+    let mut columns = 0usize;
+    let limit = content_width.saturating_mul(rows);
+    for c in line.chars() {
+        let next = columns.saturating_add(c.width().unwrap_or(0));
+        if next > limit {
+            return (body, columns, true);
+        }
+        columns = next;
+        body.push(c);
+    }
+    (body, columns, false)
+}
+
+/// Write previews are plain file content: a leading `+` or `-` is text, not a
+/// diff marker. Edits get diff colors in both their running and failed forms;
+/// other tool and error bodies stay plain.
+fn plain_body_token(kind: Kind, diff_body: bool, body: &str) -> Token {
+    if diff_body && body.starts_with('+') && !body.starts_with("+++") {
+        Token::Mint
+    } else if diff_body && body.starts_with('-') && !body.starts_with("---") {
+        Token::Error
+    } else if diff_body && body.starts_with("@@") {
+        Token::Cyan
+    } else {
+        match kind {
+            Kind::Thinking => Token::Grey,
+            Kind::Assistant => Token::TextBright,
+            _ => Token::Text,
+        }
+    }
+}
+
+/// The line that tells how much of a folded block is hidden.
+fn fold_hint(count: usize, ascii: bool) -> String {
+    match (count == 1, ascii) {
+        (true, true) => "... (1 more line, ctrl+o to expand)".to_string(),
+        (true, false) => "… (1 more line, Ctrl+O to expand)".to_string(),
+        (false, true) => format!("... ({count} more lines, ctrl+o to expand)"),
+        (false, false) => format!("… ({count} more lines, Ctrl+O to expand)"),
     }
 }
 
