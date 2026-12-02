@@ -1165,6 +1165,53 @@ async fn settle_task<T>(
     }
 }
 
+/// Forward decoded input frames until the stream ends or fails.
+async fn read_frames<R: AsyncRead + Unpin>(
+    input: R,
+    input_tx: mpsc::Sender<io::Result<Option<Vec<u8>>>>,
+) {
+    let mut input = BufReader::new(input);
+    loop {
+        let frame = read_frame(&mut input).await;
+        let done = matches!(&frame, Ok(None) | Err(_));
+        if input_tx.send(frame).await.is_err() || done {
+            break;
+        }
+    }
+}
+
+/// Start storage cleanup beside the request loop. It only touches journals no
+/// process holds open, and a slow state directory must not delay the greeting.
+fn spawn_storage_cleanup(app: &Application, state_dir: PathBuf) {
+    let policy = spore_harness::storage::Policy::from_config(&app.config);
+    let current = app.session_id().to_owned();
+    tokio::task::spawn_blocking(move || {
+        let report = spore_harness::storage::clean(&state_dir, &policy, Some(&current));
+        let changed = report.sessions_deleted > 0
+            || report.shell_entries_deleted > 0
+            || report.tools_pruned > 0;
+        if changed {
+            eprintln!("spore: {}", spore_harness::storage::summary(&report));
+        }
+    });
+}
+
+/// Build the first state snapshot with the startup timings and accounts.
+fn initial_snapshot(app: &Application) -> Value {
+    let started = std::time::Instant::now();
+    let mut snapshot = app.snapshot();
+    let mut steps = app.startup_steps.clone();
+    steps.push((
+        "Initial server snapshot",
+        started.elapsed().as_millis() as u64,
+    ));
+    snapshot["startup_steps"] = json!(steps);
+    if let Ok(accounts) = app.list_accounts(None) {
+        snapshot["accounts"] = json!(accounts);
+    }
+    snapshot
+}
+
 /// Serve one client until it stops or the session ends. The returned session
 /// name asks the caller to replace its process image so settings that are only
 /// read at launch take effect; the client stays connected across the restart.
@@ -1182,16 +1229,7 @@ where
     let (out_tx, out_rx) = mpsc::channel::<Frame>(EVENT_QUEUE_CAPACITY);
     let mut writer = tokio::spawn(write_frames(output, out_rx, stop.clone()));
     let (input_tx, mut input_rx) = mpsc::channel(8);
-    let reader = tokio::spawn(async move {
-        let mut input = BufReader::new(input);
-        loop {
-            let frame = read_frame(&mut input).await;
-            let done = matches!(&frame, Ok(None) | Err(_));
-            if input_tx.send(frame).await.is_err() || done {
-                break;
-            }
-        }
-    });
+    let reader = tokio::spawn(read_frames(input, input_tx));
     let exec_agent = application.exec_agent();
     let exec_cancel = stop.child_token();
     let mut exec_tasks = tokio::task::JoinSet::new();
@@ -1214,22 +1252,7 @@ where
         .config
         .state_dir
         .clone();
-    let startup_snapshot = std::time::Instant::now();
-    let app = state.application().expect("application");
-    let mut snapshot = app.snapshot();
-    let mut steps = app.startup_steps.clone();
-    steps.push((
-        "Initial server snapshot",
-        startup_snapshot.elapsed().as_millis() as u64,
-    ));
-    snapshot["startup_steps"] = json!(steps);
-    if let Ok(accounts) = state
-        .application()
-        .expect("application")
-        .list_accounts(None)
-    {
-        snapshot["accounts"] = json!(accounts);
-    }
+    let mut snapshot = initial_snapshot(state.application().expect("application"));
     let settings_store = spore_harness::settings_store::Store::new(
         state
             .application()
@@ -1245,29 +1268,7 @@ where
         .map_err(io::Error::other)?;
     let mut history_cache =
         HistoryCache::new(state.application().expect("application").display_records());
-    // Storage cleanup runs beside the request loop: it only touches journals no
-    // process holds open, and a slow state directory must not delay the greeting.
-    {
-        let state_dir = state_dir.clone();
-        let policy = {
-            let config = &state.application().expect("application").config;
-            spore_harness::storage::Policy::from_config(config)
-        };
-        let current = state
-            .application()
-            .expect("application")
-            .session_id()
-            .to_owned();
-        tokio::task::spawn_blocking(move || {
-            let report = spore_harness::storage::clean(&state_dir, &policy, Some(&current));
-            if report.sessions_deleted > 0
-                || report.shell_entries_deleted > 0
-                || report.tools_pruned > 0
-            {
-                eprintln!("spore: {}", spore_harness::storage::summary(&report));
-            }
-        });
-    }
+    spawn_storage_cleanup(state.application().expect("application"), state_dir.clone());
     let mut initialized = false;
     let mut ids = RequestIds::new(100_000);
     let mut sequence = 0;
