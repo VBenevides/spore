@@ -1690,6 +1690,33 @@ impl Window {
         if let Some(menu) = self.menu.take() {
             return self.menu_key(menu, key);
         }
+        if self.editing.is_some() {
+            return self.editing_key(key);
+        }
+        self.browse_key(key)
+    }
+
+    fn save_edited_value(&mut self, name: String, value: Value) -> Effect {
+        let mut changes = BTreeMap::from([(name.clone(), value.clone())]);
+        self.merge_quota_changes(&mut changes);
+        if (Update {
+            revision: 0,
+            changes,
+        })
+        .validate()
+        .is_err()
+        {
+            self.message = "Invalid value. Check allowed choices, tokens, and bounds.".into();
+            return Effect::None;
+        }
+        self.drafts.insert(name, value);
+        self.editing = None;
+        self.path_suggestions.clear();
+        self.path_suggestion = 0;
+        self.apply()
+    }
+
+    fn editing_key(&mut self, key: KeyEvent) -> Effect {
         let edit_limit = self
             .editing
             .as_ref()
@@ -1711,74 +1738,41 @@ impl Window {
             return Effect::None;
         }
         let mut refresh_paths = false;
-        let was_editing = self.editing.is_some();
-        if let Some((name, editor)) = &mut self.editing {
-            match key.code {
-                KeyCode::Esc => {
-                    self.editing = None;
-                    self.path_suggestions.clear();
-                    self.path_suggestion = 0;
-                }
-                KeyCode::Enter => {
-                    let value = parse_edited_value(name, &edit_kind, editor);
-                    let name = name.clone();
-                    let mut changes = BTreeMap::from([(name.clone(), value.clone())]);
-                    self.merge_quota_changes(&mut changes);
-                    if (Update {
-                        revision: 0,
-                        changes,
-                    })
-                    .validate()
-                    .is_ok()
-                    {
-                        self.drafts.insert(name, value);
-                        self.editing = None;
-                        self.path_suggestions.clear();
-                        self.path_suggestion = 0;
-                        return self.apply();
-                    } else {
-                        self.message =
-                            "Invalid value. Check allowed choices, tokens, and bounds.".into();
-                    }
-                }
-                _ => {
-                    if editor_key(
-                        editor,
-                        key,
-                        matches!(edit_kind.as_str(), "number" | "quota-number")
-                            && name != "compact_after_tokens",
-                        edit_limit,
-                    ) && name == "read_only_roots"
-                    {
-                        refresh_paths = true;
-                    }
+        let Some((name, editor)) = &mut self.editing else {
+            return Effect::None;
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.editing = None;
+                self.path_suggestions.clear();
+                self.path_suggestion = 0;
+            }
+            KeyCode::Enter => {
+                let value = parse_edited_value(name, &edit_kind, editor);
+                let name = name.clone();
+                return self.save_edited_value(name, value);
+            }
+            _ => {
+                if editor_key(
+                    editor,
+                    key,
+                    matches!(edit_kind.as_str(), "number" | "quota-number")
+                        && name != "compact_after_tokens",
+                    edit_limit,
+                ) && name == "read_only_roots"
+                {
+                    refresh_paths = true;
                 }
             }
         }
         if refresh_paths {
             self.refresh_path_suggestions();
         }
-        if was_editing {
-            return Effect::None;
-        }
-        if let Some(effect) = self.catalog_key(key) {
-            return effect;
-        }
+        Effect::None
+    }
+
+    fn navigation_key(&mut self, key: KeyEvent) -> bool {
         match key.code {
-            KeyCode::Esc => {
-                if self.drafts.is_empty() {
-                    return Effect::Close;
-                }
-                self.confirm_discard = true;
-                self.exit_choice = 2;
-                return Effect::None;
-            }
-            KeyCode::Char('m') if self.group == TAB_MODEL && key.modifiers.is_empty() => {
-                return Effect::Models;
-            }
-            KeyCode::Char('l') if self.group == TAB_MODEL && key.modifiers.is_empty() => {
-                return Effect::Login;
-            }
             KeyCode::Tab | KeyCode::BackTab => {
                 self.focus = match self.focus {
                     Focus::Sections => Focus::Fields,
@@ -1809,6 +1803,57 @@ impl Window {
                 self.focus = Focus::Fields;
                 self.selected = 0;
             }
+            _ => return false,
+        }
+        true
+    }
+
+    fn restore_selected_default(&mut self) {
+        if let Some(entry) = self.entries().get(self.selected).copied().cloned()
+            && entry.restriction.is_none()
+        {
+            self.drafts.insert(entry.key, Value::Null);
+            self.message = "Restore default ready. Press a to save it.".into();
+        }
+    }
+
+    fn clear_selected_model(&mut self) -> Option<Effect> {
+        let entry = self.entries().get(self.selected).copied().cloned()?;
+        if entry.restriction.is_some() {
+            return None;
+        }
+        if entry.key != "pinned_model"
+            && !spore_protocol::settings::DEFAULT_MODEL_KEYS.contains(&entry.key.as_str())
+        {
+            return None;
+        }
+        self.drafts.insert(entry.key, Value::Null);
+        Some(self.apply())
+    }
+
+    fn browse_key(&mut self, key: KeyEvent) -> Effect {
+        if let Some(effect) = self.catalog_key(key) {
+            return effect;
+        }
+        if self.navigation_key(key) {
+            self.confirm_discard = false;
+            return self.usage_effect();
+        }
+        match key.code {
+            KeyCode::Esc => {
+                if self.drafts.is_empty() {
+                    return Effect::Close;
+                }
+                self.confirm_discard = true;
+                self.exit_choice = 2;
+                return Effect::None;
+            }
+            KeyCode::Char('m') if self.group == TAB_MODEL && key.modifiers.is_empty() => {
+                return Effect::Models;
+            }
+            KeyCode::Char('l') if self.group == TAB_MODEL && key.modifiers.is_empty() => {
+                return Effect::Login;
+            }
             KeyCode::Char('d') if key.modifiers.is_empty() => {
                 self.details = !self.details;
                 self.detail_scroll = 0;
@@ -1822,23 +1867,10 @@ impl Window {
                     usage.toggle_expanded(self.selected);
                 }
             }
-            KeyCode::Char('r') if key.modifiers.is_empty() => {
-                if let Some(entry) = self.entries().get(self.selected).copied().cloned()
-                    && entry.restriction.is_none()
-                {
-                    self.drafts.insert(entry.key, Value::Null);
-                    self.message = "Restore default ready. Press a to save it.".into();
-                }
-            }
+            KeyCode::Char('r') if key.modifiers.is_empty() => self.restore_selected_default(),
             KeyCode::Char('x') if key.modifiers.is_empty() && self.focus == Focus::Fields => {
-                if let Some(entry) = self.entries().get(self.selected).copied().cloned()
-                    && (entry.key == "pinned_model"
-                        || spore_protocol::settings::DEFAULT_MODEL_KEYS
-                            .contains(&entry.key.as_str()))
-                    && entry.restriction.is_none()
-                {
-                    self.drafts.insert(entry.key, Value::Null);
-                    return self.apply();
+                if let Some(effect) = self.clear_selected_model() {
+                    return effect;
                 }
             }
             KeyCode::Char('a') if key.modifiers.is_empty() => return self.apply(),
@@ -1958,6 +1990,47 @@ fn format_tokens(value: u64) -> String {
     }
 }
 
+fn draw_settings_body(frame: &mut Frame, window: &Window, theme: Theme, body: Rect) {
+    let entries = window.entries();
+    if window.search.is_some() {
+        draw_fields(frame, window, theme, body, &entries);
+        return;
+    }
+    let mut rail_width = (body.width / 4).clamp(20, 26);
+    rail_width = rail_width.min(body.width.saturating_sub(24));
+    if rail_width < 14 {
+        rail_width = body.width.saturating_sub(1).min(14);
+    }
+    let columns = Layout::horizontal([
+        Constraint::Length(rail_width),
+        Constraint::Length(1),
+        Constraint::Min(1),
+    ])
+    .split(body);
+    draw_rail(frame, window, theme, columns[0]);
+    frame.render_widget(
+        Paragraph::new(if theme.ascii { "|" } else { "│" }).style(theme.style(Token::Divider)),
+        columns[1],
+    );
+    draw_fields(frame, window, theme, columns[2], &entries);
+}
+
+fn draw_edit_state(frame: &mut Frame, window: &Window, theme: Theme, area: Rect) {
+    if let Some((name, editor)) = &window.editing {
+        draw_editor(frame, window, theme, area, name, editor);
+        return;
+    }
+    let message = if window.saving {
+        "Saving..."
+    } else {
+        &window.message
+    };
+    frame.render_widget(
+        Paragraph::new(sanitize(message)).style(theme.style(Token::Muted)),
+        area,
+    );
+}
+
 pub fn draw(frame: &mut Frame, window: &Window, colors: bool) {
     let theme = Theme::current(colors);
     window.tab_hits.borrow_mut().clear();
@@ -2009,46 +2082,12 @@ pub fn draw(frame: &mut Frame, window: &Window, colors: bool) {
         Paragraph::new(divider).style(theme.style(Token::Divider)),
         rows[1],
     );
-    let entries = window.entries();
     let selected = window.selected_setting();
-    let body = rows[2];
-    if window.search.is_some() {
-        draw_fields(frame, window, theme, body, &entries);
-    } else {
-        let mut rail_width = (body.width / 4).clamp(20, 26);
-        rail_width = rail_width.min(body.width.saturating_sub(24));
-        if rail_width < 14 {
-            rail_width = body.width.saturating_sub(1).min(14);
-        }
-        let columns = Layout::horizontal([
-            Constraint::Length(rail_width),
-            Constraint::Length(1),
-            Constraint::Min(1),
-        ])
-        .split(body);
-        draw_rail(frame, window, theme, columns[0]);
-        frame.render_widget(
-            Paragraph::new(if theme.ascii { "|" } else { "│" }).style(theme.style(Token::Divider)),
-            columns[1],
-        );
-        draw_fields(frame, window, theme, columns[2], &entries);
-    }
+    draw_settings_body(frame, window, theme, rows[2]);
     if detail_height > 0 {
         draw_details(frame, window, theme, rows[3]);
     }
-    if let Some((name, editor)) = &window.editing {
-        draw_editor(frame, window, theme, rows[4], name, editor);
-    } else {
-        let message = if window.saving {
-            "Saving...".into()
-        } else {
-            window.message.clone()
-        };
-        frame.render_widget(
-            Paragraph::new(sanitize(&message)).style(theme.style(Token::Muted)),
-            rows[4],
-        );
-    }
+    draw_edit_state(frame, window, theme, rows[4]);
     frame.render_widget(
         Paragraph::new(sanitize(&setting_description(window, selected)))
             .wrap(Wrap { trim: false })
@@ -2302,7 +2341,48 @@ fn draw_fields(frame: &mut Frame, window: &Window, theme: Theme, area: Rect, ent
     } else {
         Layout::vertical([Constraint::Min(1)]).split(area)
     };
-    let list_area = parts[0];
+    draw_field_list(frame, window, theme, parts[0], entries);
+    if show_preview && parts.len() > 1 {
+        draw_preview(frame, window, theme, parts[1]);
+    }
+}
+
+fn empty_field_message(window: &Window) -> String {
+    if window.snapshot.is_none() {
+        "Loading settings...".to_string()
+    } else if let Some(query) = &window.search {
+        format!("No settings match \"{query}\". Esc clears search.")
+    } else {
+        "No editable controls in this section.".to_string()
+    }
+}
+
+fn styled_field_row(
+    window: &Window,
+    entry: &Setting,
+    selected: bool,
+    theme: Theme,
+    width: u16,
+) -> Line<'static> {
+    let line = field_row(window, entry, window.search.is_some(), selected, theme);
+    let style = if selected {
+        theme.selected()
+    } else if entry.restriction.is_some() {
+        theme.style(Token::Disabled)
+    } else {
+        theme.style(Token::Text)
+    };
+    Line::styled(align_pair(&line.0, &line.1, usize::from(width)), style)
+}
+
+fn draw_field_list(
+    frame: &mut Frame,
+    window: &Window,
+    theme: Theme,
+    list_area: Rect,
+    entries: &[&Setting],
+) {
+    let searching = window.search.is_some();
     let capacity = usize::from(list_area.height.max(1));
     let selected_index = window.selected.min(entries.len().saturating_sub(1));
     let headings = auth_headings(entries, searching);
@@ -2326,18 +2406,12 @@ fn draw_fields(frame: &mut Frame, window: &Window, theme: Theme, area: Rect, ent
                 break;
             }
         }
-        let selected = index == selected_index;
-        let line = field_row(window, entry, searching, selected, theme);
-        let style = if selected {
-            theme.selected()
-        } else if entry.restriction.is_some() {
-            theme.style(Token::Disabled)
-        } else {
-            theme.style(Token::Text)
-        };
-        lines.push(Line::styled(
-            align_pair(&line.0, &line.1, usize::from(list_area.width)),
-            style,
+        lines.push(styled_field_row(
+            window,
+            entry,
+            index == selected_index,
+            theme,
+            list_area.width,
         ));
         if list_area.width > 0 {
             window.field_hits.borrow_mut().push((
@@ -2352,19 +2426,12 @@ fn draw_fields(frame: &mut Frame, window: &Window, theme: Theme, area: Rect, ent
         }
     }
     if entries.is_empty() {
-        let empty = if window.snapshot.is_none() {
-            "Loading settings...".to_string()
-        } else if let Some(query) = &window.search {
-            format!("No settings match \"{query}\". Esc clears search.")
-        } else {
-            "No editable controls in this section.".to_string()
-        };
-        lines.push(Line::styled(empty, theme.style(Token::Muted)));
+        lines.push(Line::styled(
+            empty_field_message(window),
+            theme.style(Token::Muted),
+        ));
     }
     frame.render_widget(Paragraph::new(lines), list_area);
-    if show_preview && parts.len() > 1 {
-        draw_preview(frame, window, theme, parts[1]);
-    }
 }
 
 /// The label and value columns of one settings row.
