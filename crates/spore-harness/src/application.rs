@@ -932,6 +932,82 @@ impl Application {
         Ok(Box::new(backend))
     }
 
+    fn has_tool(config: &Config, name: &str) -> bool {
+        config.tools.iter().any(|tool| tool == name)
+    }
+
+    fn launch_approval_mode(config: &Config) -> spore_policy::approval_policy::Mode {
+        let preferred = if config.read_only_host {
+            config.approval_policy
+        } else {
+            config.launch_approval_policy()
+        };
+        preferred.unwrap_or_else(|| crate::approval_policy::load(&config.state_dir))
+    }
+
+    fn initialize_session(config: Config, session: &mut Session) -> Result<Config, AppError> {
+        if !session.records().is_empty() {
+            let mut config = interaction::session_config(&config, session.records())?;
+            config.resolve_reasoning();
+            return Ok(config);
+        }
+        session.append(
+            json!({"type":"session","workspace":config.workspace,"page_context_version":1}),
+        )?;
+        if config.script.is_none() && config.provider.is_some() {
+            session.append(json!({"type":"model","provider":config.provider,"model":config.model_id(),"thinking":config.reasoning_effort,"pinned":config.pinned_model.is_some()}))?;
+        }
+        Ok(config)
+    }
+
+    fn configured_tools(
+        config: &Config,
+        tasks: &Option<crate::tasks::Tasks>,
+        questions: &crate::questions::Questions,
+        workers: &Option<Arc<crate::workers::Workers>>,
+    ) -> Vec<Arc<dyn spore_agent::Tool>> {
+        let mut tools: Vec<_> = spore_tools::builtins()
+            .into_iter()
+            .filter(|tool| config.tools.contains(&tool.definition().name))
+            .collect();
+        if config.read_only_host {
+            tools.push(spore_tools::inspect());
+        }
+        if let Some(tasks) = tasks {
+            tools.push(Arc::new(tasks.clone()));
+        }
+        if Self::has_tool(config, "ask_user_question") {
+            tools.push(Arc::new(questions.clone()));
+        }
+        if Self::has_tool(config, "debugger") {
+            tools.push(Arc::new(crate::debugger::Debugger::new(config.clone())));
+        }
+        if Self::has_tool(config, "browser") {
+            tools.push(Arc::new(crate::browser::Browser::new(config.clone())));
+        }
+        if let Some(workers) = workers {
+            tools.push(Arc::new(crate::workers::CodeWorker::new(workers.clone())));
+        }
+        if Self::has_tool(config, "lsp") {
+            tools.push(Arc::new(crate::lsp::Lsp::new(config.clone())));
+        }
+        if Self::has_tool(config, "mcp") {
+            tools.push(Arc::new(crate::mcp::Mcp::new(config.clone())));
+        }
+        if Self::has_tool(config, "resources") {
+            tools.push(Arc::new(crate::resources::Resources::new(config.clone())));
+        }
+        for (name, search) in [("web_search", true), ("url_context", false)] {
+            if Self::has_tool(config, name) {
+                tools.push(Arc::new(crate::web::Web {
+                    search,
+                    enabled: config.web_network,
+                }));
+            }
+        }
+        tools
+    }
+
     pub async fn open(
         mut config: Config,
         worker: PathBuf,
@@ -950,15 +1026,7 @@ impl Application {
         config.prepare_state()?;
         // User approval preferences are independent of forced read-only tools.
         // The read-only guard retains strict enforcement below.
-        let approval_policy = if config.read_only_host {
-            config
-                .approval_policy
-                .unwrap_or_else(|| crate::approval_policy::load(&config.state_dir))
-        } else {
-            config
-                .launch_approval_policy()
-                .unwrap_or_else(|| crate::approval_policy::load(&config.state_dir))
-        };
+        let approval_policy = Self::launch_approval_mode(&config);
         // Build the guard after state preparation so relative workspace and
         // read-only roots are checked against their canonical paths.
         let guard = Some(Arc::new(
@@ -985,17 +1053,7 @@ impl Application {
         let profile = execution_profile(&config, Some(&id));
         let environment = backend.create(profile.clone()).await?;
         mark("Execution environment");
-        if session.records().is_empty() {
-            session.append(
-                json!({"type":"session","workspace":config.workspace,"page_context_version":1}),
-            )?;
-            if config.script.is_none() && config.provider.is_some() {
-                session.append(json!({"type":"model","provider":config.provider,"model":config.model_id(),"thinking":config.reasoning_effort,"pinned":config.pinned_model.is_some()}))?;
-            }
-        } else {
-            config = interaction::session_config(&config, session.records())?;
-            config.resolve_reasoning();
-        }
+        config = Self::initialize_session(config, &mut session)?;
         config.resolve_reasoning();
         let (provider, fallback_used, fallback_routes) = provider(&config)?;
         if session.records()[0]["workspace"] != json!(config.workspace) {
@@ -1006,7 +1064,7 @@ impl Application {
         mark("Provider setup");
         let history = session.history()?;
         mark("History load");
-        let jobs = if config.tools.iter().any(|name| name == "jobs") {
+        let jobs = if Self::has_tool(&config, "jobs") {
             Some(crate::jobs::Manager::open(
                 config.state_dir.clone(),
                 &id,
@@ -1015,56 +1073,15 @@ impl Application {
         } else {
             None
         };
-        let tasks = if config.tools.iter().any(|name| name == "todo") {
+        let tasks = if Self::has_tool(&config, "todo") {
             Some(crate::tasks::Tasks::open(config.state_dir.clone(), &id)?)
         } else {
             None
         };
         let questions = crate::questions::Questions::new(&id);
-        let mut tools: Vec<_> = spore_tools::builtins()
-            .into_iter()
-            .filter(|tool| config.tools.contains(&tool.definition().name))
-            .collect();
-        if config.read_only_host {
-            tools.push(spore_tools::inspect());
-        }
-        if let Some(tasks) = &tasks {
-            tools.push(Arc::new(tasks.clone()));
-        }
-        if config.tools.iter().any(|name| name == "ask_user_question") {
-            tools.push(Arc::new(questions.clone()));
-        }
-        if config.tools.iter().any(|name| name == "debugger") {
-            tools.push(Arc::new(crate::debugger::Debugger::new(config.clone())));
-        }
-        if config.tools.iter().any(|name| name == "browser") {
-            tools.push(Arc::new(crate::browser::Browser::new(config.clone())));
-        }
-        let workers = config
-            .tools
-            .iter()
-            .any(|name| name == "code_worker")
+        let workers = Self::has_tool(&config, "code_worker")
             .then(|| Arc::new(crate::workers::Workers::new(environment.clone())));
-        if let Some(workers) = &workers {
-            tools.push(Arc::new(crate::workers::CodeWorker::new(workers.clone())));
-        }
-        if config.tools.iter().any(|name| name == "lsp") {
-            tools.push(Arc::new(crate::lsp::Lsp::new(config.clone())));
-        }
-        if config.tools.iter().any(|name| name == "mcp") {
-            tools.push(Arc::new(crate::mcp::Mcp::new(config.clone())));
-        }
-        if config.tools.iter().any(|name| name == "resources") {
-            tools.push(Arc::new(crate::resources::Resources::new(config.clone())));
-        }
-        for (name, search) in [("web_search", true), ("url_context", false)] {
-            if config.tools.iter().any(|tool| tool == name) {
-                tools.push(Arc::new(crate::web::Web {
-                    search,
-                    enabled: config.web_network,
-                }));
-            }
-        }
+        let mut tools = Self::configured_tools(&config, &tasks, &questions, &workers);
         if let Some(jobs) = &jobs {
             tools.push(Arc::new(crate::jobs::JobTool::new(
                 jobs.handle(),
@@ -1085,7 +1102,7 @@ impl Application {
         };
         let mut tools = crate::diagnostics::wrap(&config, tools);
         if let Some(jobs) = &jobs
-            && config.tools.iter().any(|tool| tool == "checks")
+            && Self::has_tool(&config, "checks")
         {
             let checks = crate::checks::Checks::new(config.clone(), jobs.handle());
             tools = crate::checks::wrap(&checks, tools);
