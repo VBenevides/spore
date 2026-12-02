@@ -715,22 +715,30 @@ fn extract_results(
                 }
             }
         }
-        Value::Object(object) => {
-            for key in ["results", "search_results", "sources", "citations", "data"] {
-                if let Some(value) = object.get(key) {
-                    extract_results(value, hosted, secret, results, depth + 1);
-                    if results.len() >= MAX_RESULTS {
-                        return;
-                    }
-                }
-            }
-            push_object_result(object, hosted, secret, results);
-        }
+        Value::Object(object) => extract_object_results(object, hosted, secret, results, depth),
         Value::String(text) if !text.trim().is_empty() => {
             results.push(entry(None, None, Some(text), hosted, secret))
         }
         _ => {}
     }
+}
+
+fn extract_object_results(
+    object: &serde_json::Map<String, Value>,
+    hosted: Hosted,
+    secret: Option<&Secret>,
+    results: &mut Vec<Value>,
+    depth: usize,
+) {
+    for key in ["results", "search_results", "sources", "citations", "data"] {
+        if let Some(value) = object.get(key) {
+            extract_results(value, hosted, secret, results, depth + 1);
+            if results.len() >= MAX_RESULTS {
+                return;
+            }
+        }
+    }
+    push_object_result(object, hosted, secret, results);
 }
 
 fn text_value(object: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<String> {
