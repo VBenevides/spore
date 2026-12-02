@@ -1078,41 +1078,12 @@ impl Tool for Builtin {
             .unwrap_or("")
             .to_owned();
         let receipt_path = receipt_key(environment, &path);
-        let mut edit_receipt: Vec<Receipt> = Vec::new();
-        let mut edit_receipt_explicit = false;
-        let mut edit_event = 0u64;
+        let mut edit = EditState::default();
         let mut read_event = 0u64;
-        let mut edit_batch = false;
         if self.0 == "edit" {
-            edit_batch = validate_edit_arguments(&map)?;
-            let (receipts, event) = self
-                .1
-                .lock()
-                .map_err(|_| ExecutionError::Denied("read receipt lock failed".into()))?
-                .begin_mutation(&receipt_path);
-            let receipts = if receipts.is_empty() {
-                vec![internal_read_receipt(environment, &path, cancel.clone()).await?]
-            } else {
-                edit_receipt_explicit = true;
-                receipts
-            };
-            let first = receipts
-                .first()
-                .ok_or_else(|| ExecutionError::Denied("edit has no read range".into()))?;
-            map.insert("expected_sha256".into(), json!(first.version.clone()));
-            map.insert("read_start".into(), json!(first.start));
-            map.insert("read_end".into(), json!(first.end));
-            map.insert(
-                "read_ranges".into(),
-                json!(
-                    receipts
-                        .iter()
-                        .map(|receipt| json!({"start":receipt.start,"end":receipt.end}))
-                        .collect::<Vec<_>>()
-                ),
-            );
-            edit_event = event;
-            edit_receipt = receipts;
+            edit = self
+                .begin_edit(&mut map, environment, &path, &receipt_path, &cancel)
+                .await?;
         } else if self.0 == "read" {
             read_event = self
                 .1
@@ -1151,7 +1122,7 @@ impl Tool for Builtin {
             "operation".into(),
             json!(match self.0 {
                 "bash" => "shell",
-                "edit" if edit_batch => "verified_edit_batch",
+                "edit" if edit.batch => "verified_edit_batch",
                 "edit" => "verified_edit",
                 name => name,
             }),
@@ -1159,13 +1130,7 @@ impl Tool for Builtin {
         let operation: Operation = match serde_json::from_value(Value::Object(map)) {
             Ok(operation) => operation,
             Err(error) => {
-                restore_edit_receipt(
-                    &self.1,
-                    &receipt_path,
-                    &edit_receipt,
-                    edit_receipt_explicit,
-                    edit_event,
-                );
+                edit.restore(&self.1, &receipt_path);
                 return Err(ExecutionError::Denied(format!(
                     "arguments do not match the tool schema: {error}"
                 )));
@@ -1176,25 +1141,7 @@ impl Tool for Builtin {
             timeout_ms,
         } = operation
         {
-            if command.is_empty() {
-                return Err(ExecutionError::Denied(
-                    "shell command must not be empty".into(),
-                ));
-            }
-            if command.len() > 65_536 {
-                return Err(ExecutionError::Denied(format!(
-                    "shell command is {} bytes; the maximum is 65536",
-                    command.len()
-                )));
-            }
-            if sleep_polling_denied(command) {
-                return Err(ExecutionError::Denied(SLEEP_POLLING_MESSAGE.into()));
-            }
-            if !(1..=MAX_COMMAND_TIMEOUT_MS).contains(&timeout_ms) {
-                return Err(ExecutionError::Denied(format!(
-                    "shell timeout_ms must be between 1 and {MAX_COMMAND_TIMEOUT_MS}; got {timeout_ms}. Use jobs for commands that need longer than {MAX_COMMAND_TIMEOUT_MS} ms."
-                )));
-            }
+            validate_shell_request(command, timeout_ms)?;
         }
         // Shell reads of files the `read` tool can access either become edit
         // receipts when the output is complete, or are redirected to `read`
@@ -1228,15 +1175,9 @@ impl Tool for Builtin {
         let mut output = match environment.execute(operation, cancel.clone()).await {
             Ok(output) => output,
             Err(error) => {
-                restore_edit_receipt(
-                    &self.1,
-                    &receipt_path,
-                    &edit_receipt,
-                    edit_receipt_explicit,
-                    edit_event,
-                );
+                edit.restore(&self.1, &receipt_path);
                 return Err(if self.0 == "edit" {
-                    edit_failure(&path, &edit_receipt, error)
+                    edit_failure(&path, &edit.receipts, error)
                 } else {
                     error
                 });
@@ -1252,41 +1193,9 @@ impl Tool for Builtin {
                 .map_err(|_| ExecutionError::Denied("read receipt lock failed".into()))?;
             book.record_read(&receipt_path, receipt, read_event);
         }
-        if self.0 == "edit" && output.exit_code == 0 && edit_receipt_explicit {
-            // A successful edit changes the version but leaves the previously
-            // read, unedited ranges meaningful. Carry those ranges forward so a
-            // separate follow-up edit does not need a redundant reread.
-            if let Ok(fingerprint) = environment
-                .execute(
-                    Operation::Fingerprint { path: path.clone() },
-                    cancel.clone(),
-                )
-                .await
-                && fingerprint.exit_code == 0
-            {
-                let version = fingerprint.stdout.trim().to_owned();
-                if version.len() == 64
-                    && version
-                        .bytes()
-                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-                    && let Ok(mut book) = self.1.lock()
-                {
-                    for receipt in &edit_receipt {
-                        if receipt.start == 1 && receipt.end == 0 {
-                            continue;
-                        }
-                        book.record_read(
-                            &receipt_path,
-                            Receipt {
-                                version: version.clone(),
-                                start: receipt.start,
-                                end: receipt.end,
-                            },
-                            edit_event,
-                        );
-                    }
-                }
-            }
+        if self.0 == "edit" && output.exit_code == 0 && edit.explicit {
+            self.carry_receipts_forward(environment, &path, &receipt_path, &edit, &cancel)
+                .await;
         }
         if let Some(profile) = reduction
             && let Err(error) = reduction::reduce(profile, &mut output)
@@ -1307,65 +1216,24 @@ impl Tool for Builtin {
             }
             receipt_notes = record_shell_read_receipts(environment, &self.1, reads, &cancel).await;
         }
-        let mut rendered = String::with_capacity(
-            64 + output.stderr.len().min(12_000) + output.stdout.len().min(48_000),
-        );
         let status = shell_command
             .as_deref()
             .map(|command| shell_status(command, output.exit_code));
-        if let (Some(command), Some(status)) = (shell_command.as_deref(), status) {
-            push_shell_status(
-                &mut rendered,
-                command,
-                status,
-                output.exit_code,
-                &output.stdout,
-                &output.stderr,
-            );
-            if matches!(status, ShellStatus::Ok) && test_command(command) {
-                rendered.push_str(
-                    "note: check passed. Stop when the requested behavior is implemented; report optional tests, changelogs, or adjacent changes as follow-ups.\n",
-                );
-            }
-            if shell_reads.is_none() && file_read_command(command) {
-                rendered.push_str(
-                    "note: shell file reads do not create edit receipts; use `read` for files you intend to edit\n",
-                );
-            }
-        }
-        for note in &receipt_notes {
-            rendered.push_str(note);
-        }
-        writeln!(rendered, "exit_code: {}", output.exit_code)
-            .expect("writing to a String cannot fail");
-        if truncated {
-            rendered.push_str("truncated: true\n");
-        }
-        let has_stderr = !output.stderr.trim().is_empty();
-        if has_stderr {
-            rendered.push_str("stderr:\n");
-            push_preview(&mut rendered, &output.stderr, 12_000);
-        }
-        if !output.stdout.trim().is_empty() {
-            if has_stderr && !rendered.ends_with('\n') {
-                rendered.push('\n');
-            }
-            rendered.push_str("stdout:\n");
-            push_preview(&mut rendered, &output.stdout, 48_000);
-        }
+        let rendered = render_output(
+            shell_command.as_deref(),
+            status,
+            shell_reads.is_none(),
+            &receipt_notes,
+            &output,
+            truncated,
+        );
         let failed = match status {
             Some(ShellStatus::Ok | ShellStatus::NoMatch | ShellStatus::SigPipe) => false,
             Some(ShellStatus::Failed) => true,
             None => output.exit_code != 0,
         };
         if failed {
-            restore_edit_receipt(
-                &self.1,
-                &receipt_path,
-                &edit_receipt,
-                edit_receipt_explicit,
-                edit_event,
-            );
+            edit.restore(&self.1, &receipt_path);
             return Err(ExecutionError::Failed(rendered));
         }
         if matches!(self.0, "search" | "ast_search") {
@@ -1373,6 +1241,196 @@ impl Tool for Builtin {
         }
         Ok(rendered)
     }
+}
+
+/// The read receipts consumed by one edit call and how to give them back.
+#[derive(Default)]
+struct EditState {
+    receipts: Vec<Receipt>,
+    explicit: bool,
+    event: u64,
+    batch: bool,
+}
+
+impl EditState {
+    fn restore(&self, book: &Receipts, path: &str) {
+        restore_edit_receipt(book, path, &self.receipts, self.explicit, self.event);
+    }
+}
+
+impl Builtin {
+    /// Take the read receipts for an edit and add them to the arguments.
+    async fn begin_edit(
+        &self,
+        map: &mut serde_json::Map<String, Value>,
+        environment: &dyn ExecutionEnvironment,
+        path: &str,
+        receipt_path: &str,
+        cancel: &CancellationToken,
+    ) -> Result<EditState, ExecutionError> {
+        let batch = validate_edit_arguments(map)?;
+        let (receipts, event) = self
+            .1
+            .lock()
+            .map_err(|_| ExecutionError::Denied("read receipt lock failed".into()))?
+            .begin_mutation(receipt_path);
+        let explicit = !receipts.is_empty();
+        let receipts = if explicit {
+            receipts
+        } else {
+            vec![internal_read_receipt(environment, path, cancel.clone()).await?]
+        };
+        let first = receipts
+            .first()
+            .ok_or_else(|| ExecutionError::Denied("edit has no read range".into()))?;
+        map.insert("expected_sha256".into(), json!(first.version.clone()));
+        map.insert("read_start".into(), json!(first.start));
+        map.insert("read_end".into(), json!(first.end));
+        map.insert(
+            "read_ranges".into(),
+            json!(
+                receipts
+                    .iter()
+                    .map(|receipt| json!({"start":receipt.start,"end":receipt.end}))
+                    .collect::<Vec<_>>()
+            ),
+        );
+        Ok(EditState {
+            receipts,
+            explicit,
+            event,
+            batch,
+        })
+    }
+
+    /// A successful edit changes the version but leaves the previously read,
+    /// unedited ranges meaningful. Carry those ranges forward so a separate
+    /// follow-up edit does not need a redundant reread.
+    async fn carry_receipts_forward(
+        &self,
+        environment: &dyn ExecutionEnvironment,
+        path: &str,
+        receipt_path: &str,
+        edit: &EditState,
+        cancel: &CancellationToken,
+    ) {
+        let Ok(fingerprint) = environment
+            .execute(
+                Operation::Fingerprint {
+                    path: path.to_owned(),
+                },
+                cancel.clone(),
+            )
+            .await
+        else {
+            return;
+        };
+        if fingerprint.exit_code != 0 {
+            return;
+        }
+        let version = fingerprint.stdout.trim().to_owned();
+        if version.len() != 64
+            || !version
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return;
+        }
+        let Ok(mut book) = self.1.lock() else {
+            return;
+        };
+        for receipt in &edit.receipts {
+            if receipt.start == 1 && receipt.end == 0 {
+                continue;
+            }
+            book.record_read(
+                receipt_path,
+                Receipt {
+                    version: version.clone(),
+                    start: receipt.start,
+                    end: receipt.end,
+                },
+                edit.event,
+            );
+        }
+    }
+}
+
+fn validate_shell_request(command: &str, timeout_ms: u64) -> Result<(), ExecutionError> {
+    if command.is_empty() {
+        return Err(ExecutionError::Denied(
+            "shell command must not be empty".into(),
+        ));
+    }
+    if command.len() > 65_536 {
+        return Err(ExecutionError::Denied(format!(
+            "shell command is {} bytes; the maximum is 65536",
+            command.len()
+        )));
+    }
+    if sleep_polling_denied(command) {
+        return Err(ExecutionError::Denied(SLEEP_POLLING_MESSAGE.into()));
+    }
+    if !(1..=MAX_COMMAND_TIMEOUT_MS).contains(&timeout_ms) {
+        return Err(ExecutionError::Denied(format!(
+            "shell timeout_ms must be between 1 and {MAX_COMMAND_TIMEOUT_MS}; got {timeout_ms}. Use jobs for commands that need longer than {MAX_COMMAND_TIMEOUT_MS} ms."
+        )));
+    }
+    Ok(())
+}
+
+/// Render the model-visible text of one tool result.
+fn render_output(
+    shell_command: Option<&str>,
+    status: Option<ShellStatus>,
+    plain_read: bool,
+    receipt_notes: &[String],
+    output: &spore_policy::ExecutionOutput,
+    truncated: bool,
+) -> String {
+    let mut rendered = String::with_capacity(
+        64 + output.stderr.len().min(12_000) + output.stdout.len().min(48_000),
+    );
+    if let (Some(command), Some(status)) = (shell_command, status) {
+        push_shell_status(
+            &mut rendered,
+            command,
+            status,
+            output.exit_code,
+            &output.stdout,
+            &output.stderr,
+        );
+        if matches!(status, ShellStatus::Ok) && test_command(command) {
+            rendered.push_str(
+                "note: check passed. Stop when the requested behavior is implemented; report optional tests, changelogs, or adjacent changes as follow-ups.\n",
+            );
+        }
+        if plain_read && file_read_command(command) {
+            rendered.push_str(
+                "note: shell file reads do not create edit receipts; use `read` for files you intend to edit\n",
+            );
+        }
+    }
+    for note in receipt_notes {
+        rendered.push_str(note);
+    }
+    writeln!(rendered, "exit_code: {}", output.exit_code).expect("writing to a String cannot fail");
+    if truncated {
+        rendered.push_str("truncated: true\n");
+    }
+    let has_stderr = !output.stderr.trim().is_empty();
+    if has_stderr {
+        rendered.push_str("stderr:\n");
+        push_preview(&mut rendered, &output.stderr, 12_000);
+    }
+    if !output.stdout.trim().is_empty() {
+        if has_stderr && !rendered.ends_with('\n') {
+            rendered.push('\n');
+        }
+        rendered.push_str("stdout:\n");
+        push_preview(&mut rendered, &output.stdout, 48_000);
+    }
+    rendered
 }
 
 const INSPECT_OPERATIONS: [&str; 10] = [
