@@ -704,6 +704,93 @@ fn save_draft_when_due(
     }
 }
 
+struct FramePainter<'a> {
+    terminal: &'a mut ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
+    graphics: &'a mut spore_tui::graphics::Graphics,
+    attachments: &'a mut spore_tui::attachment_graphics::AttachmentGraphics,
+    drawn_size: &'a mut Option<(u16, u16)>,
+    selection_buffer: &'a mut Option<ratatui::buffer::Buffer>,
+    redraw: &'a mut spore_tui::redraw::Redraw,
+}
+
+impl FramePainter<'_> {
+    fn draw(
+        &mut self,
+        state: &mut ClientState,
+        interaction: &Interaction,
+        editor: &Editor,
+        completion: &mut Completion,
+        anchor: Option<(u16, usize)>,
+        pointer: (u16, u16),
+    ) -> io::Result<()> {
+        if !interaction.is_chat() {
+            self.graphics.hide(&mut io::stdout())?;
+        }
+        if !interaction.is_chat() || state.question.is_some() {
+            self.attachments.clear(&mut io::stdout())?;
+        }
+        let allowed = matches!(interaction.mode, Mode::Chat)
+            && interaction.settings.is_none()
+            && state.question.is_none()
+            && !matches!(interaction.mode, Mode::Picker(_))
+            && !matches!(interaction.mode, Mode::Login { .. });
+        let workspace = state.snapshot["workspace"]
+            .as_str()
+            .map(std::path::Path::new);
+        completion.refresh_with_workspace(editor, allowed, &state.skills, workspace);
+        let size = self.terminal.size()?;
+        if spore_tui::redraw::resized(self.drawn_size, (size.width, size.height)) {
+            self.graphics.invalidate(&mut io::stdout())?;
+            self.attachments.invalidate(&mut io::stdout())?;
+            self.terminal.clear()?;
+        }
+        let mut overlays = spore_tui::ui::Overlays::default();
+        let mut result = Ok(());
+        self.terminal.draw(|frame| {
+            overlays = spore_tui::ui::draw_with_completion_native(
+                frame,
+                state,
+                editor,
+                0,
+                interaction,
+                completion,
+                self.graphics.enabled(),
+            );
+            // tmux placeholders remain part of the Ratatui diff.
+            result = self
+                .graphics
+                .prepare_frame(&mut io::stdout(), frame.buffer_mut(), overlays.greeting)
+                .and_then(|()| {
+                    self.attachments.prepare_frame(
+                        &mut io::stdout(),
+                        frame.buffer_mut(),
+                        &overlays.attachments,
+                    )
+                });
+            if state.selection.is_some() {
+                *self.selection_buffer = Some(frame.buffer_mut().clone());
+            }
+        })?;
+        result?;
+        state.hold_transcript_position();
+        if let Some(start) = anchor
+            && let Some(end) = state.transcript_cell_clamped(pointer.0, pointer.1)
+            && state.transcript_selection != Some((start, end))
+        {
+            state.transcript_selection = Some((start, end));
+            self.redraw.changed();
+        }
+        self.graphics.show(&mut io::stdout(), overlays.greeting)?;
+        self.attachments
+            .show(&mut io::stdout(), &overlays.attachments)?;
+        self.redraw.drawn(std::time::Instant::now());
+        if self.terminal.size()? != size {
+            self.redraw.changed();
+        }
+        Ok(())
+    }
+}
+
 async fn interactive(
     connection: &mut Connection,
     messages: &mut mpsc::Receiver<ServerMessage>,
@@ -776,86 +863,22 @@ async fn interactive(
         let active =
             state.busy && interaction.settings.is_none() && matches!(interaction.mode, Mode::Chat);
         if redraw.ready(now, active) {
-            // Overlays paint above the text layer; hide the native image only
-            // when leaving chat. Chat repaints keep the same placement, which
-            // avoids a delete/re-place flash on every keystroke.
-            if !interaction.is_chat() {
-                graphics.hide(&mut io::stdout())?;
+            FramePainter {
+                terminal: &mut terminal,
+                graphics: &mut graphics,
+                attachments: &mut attachment_graphics,
+                drawn_size: &mut drawn_size,
+                selection_buffer: &mut selection_buffer,
+                redraw: &mut redraw,
             }
-            if !interaction.is_chat() || state.question.is_some() {
-                attachment_graphics.clear(&mut io::stdout())?;
-            }
-            let mut overlays = spore_tui::ui::Overlays::default();
-            let completion_allowed = matches!(interaction.mode, Mode::Chat)
-                && interaction.settings.is_none()
-                && state.question.is_none()
-                && !matches!(interaction.mode, Mode::Picker(_))
-                && !matches!(interaction.mode, Mode::Login { .. });
-            let workspace = state.snapshot["workspace"]
-                .as_str()
-                .map(std::path::Path::new);
-            completion.refresh_with_workspace(
+            .draw(
+                &mut state,
+                &interaction,
                 &editor,
-                completion_allowed,
-                &state.skills,
-                workspace,
-            );
-            // A resize can land after the frame area was sampled. Repaint from
-            // scratch whenever the size differs so old wrapping and stray cells
-            // cannot survive next to the new layout.
-            let size = terminal.size()?;
-            if spore_tui::redraw::resized(&mut drawn_size, (size.width, size.height)) {
-                graphics.invalidate(&mut io::stdout())?;
-                attachment_graphics.invalidate(&mut io::stdout())?;
-                terminal.clear()?;
-            }
-            let mut graphics_result = Ok(());
-            terminal.draw(|frame| {
-                overlays = spore_tui::ui::draw_with_completion_native(
-                    frame,
-                    &state,
-                    &editor,
-                    0,
-                    &interaction,
-                    &completion,
-                    graphics.enabled(),
-                );
-                // tmux receives virtual images through passthrough, but their
-                // placeholder text must be part of the normal Ratatui diff.
-                graphics_result = graphics
-                    .prepare_frame(&mut io::stdout(), frame.buffer_mut(), overlays.greeting)
-                    .and_then(|()| {
-                        attachment_graphics.prepare_frame(
-                            &mut io::stdout(),
-                            frame.buffer_mut(),
-                            &overlays.attachments,
-                        )
-                    });
-                if state.selection.is_some() {
-                    selection_buffer = Some(frame.buffer_mut().clone());
-                }
-            })?;
-            graphics_result?;
-            // Commit the offset using the geometry just rendered. The viewport
-            // applies its growth compensation while painting this same frame.
-            state.hold_transcript_position();
-            // A held drag follows the text under the pointer. The frame that
-            // just settled the offset also settled the view, so a scroll shows
-            // the new end cell on the next repaint.
-            if let Some(start) = transcript_anchor
-                && let Some(end) = state.transcript_cell_clamped(pointer.0, pointer.1)
-                && state.transcript_selection != Some((start, end))
-            {
-                state.transcript_selection = Some((start, end));
-                redraw.changed();
-            }
-            graphics.show(&mut io::stdout(), overlays.greeting)?;
-            attachment_graphics.show(&mut io::stdout(), &overlays.attachments)?;
-            redraw.drawn(std::time::Instant::now());
-            // Resizing again during the draw leaves the frame one size behind.
-            if terminal.size()? != size {
-                redraw.changed();
-            }
+                &mut completion,
+                transcript_anchor,
+                pointer,
+            )?;
         }
         // Coalesce draft writes so disk syncs do not run on every keystroke.
         // Save after drawing, and never persist secret or modal input.
