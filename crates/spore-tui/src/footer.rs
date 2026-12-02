@@ -381,9 +381,14 @@ fn context_fields(state: &ClientState, snapshot: &Value) -> Vec<String> {
         .map(|limit| format!(" ({})", compact(limit)))
         .unwrap_or_default();
     let mut fields = Vec::new();
+    let prefix = if snapshot["context_estimated"].as_bool().unwrap_or(false) {
+        "ctx ~"
+    } else {
+        "ctx "
+    };
     if let (Some(used), Some(limit)) = (used, limit) {
         fields.push(format!(
-            "ctx {}/{}{} {} {}",
+            "{prefix}{}/{}{} {} {}",
             compact(used),
             compact(limit),
             compact_hint,
@@ -391,14 +396,14 @@ fn context_fields(state: &ClientState, snapshot: &Value) -> Vec<String> {
             percent(value)
         ));
         fields.push(format!(
-            "ctx {}/{}{} {}",
+            "{prefix}{}/{}{} {}",
             compact(used),
             compact(limit),
             compact_hint,
             percent(value)
         ));
     }
-    fields.push(format!("ctx {}", percent(value)));
+    fields.push(format!("{prefix}{}", percent(value)));
     fields
 }
 

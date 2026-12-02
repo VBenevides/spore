@@ -339,8 +339,28 @@ fn usage_totals(records: &[Value]) -> (u64, u64, u64, u64) {
             )
         })
 }
-/// The latest regular provider request is the measured conversation context.
-/// Compaction and speculation records are auxiliary and never replace it.
+/// A checkpoint invalidates the previous request's measurement. Its local
+/// estimate applies until the next regular provider request reports usage.
+pub(crate) fn last_context_size(records: &[Value]) -> Option<(u64, bool)> {
+    for record in records.iter().rev() {
+        if record["type"] == "context_checkpoint" {
+            return record["context_tokens"]
+                .as_u64()
+                .map(|tokens| (tokens, true));
+        }
+        if regular_usage(record)
+            && let Some((input, _, read, write)) = usage_values(record)
+        {
+            let tokens = input.saturating_add(read).saturating_add(write);
+            if tokens > 0 {
+                return Some((tokens, false));
+            }
+        }
+    }
+    None
+}
+
+/// Latest measured regular prompt, used by historical page token deltas.
 pub(crate) fn last_prompt_tokens(records: &[Value]) -> Option<u64> {
     records
         .iter()
@@ -1835,7 +1855,7 @@ impl Application {
         let context_limit =
             (self.model.context_tokens > 0).then_some(self.model.context_tokens as u64);
         let compact_limit = self.context.compaction_limit();
-        let context_used = last_prompt_tokens(self.session.records());
+        let context_used = last_context_size(self.session.records());
         let history_bytes = serde_json::to_vec(&self.history).map_or(0, |bytes| bytes.len());
         let pages = crate::pages::index(self.session.records());
         let inspection_tools = if self.read_only_host {
@@ -1865,8 +1885,9 @@ impl Application {
         if compact_limit > 0 && compact_limit != usize::MAX {
             snapshot["compact_limit"] = json!(compact_limit);
         }
-        if let Some(used) = context_used {
+        if let Some((used, estimated)) = context_used {
             snapshot["context_used"] = json!(used);
+            snapshot["context_estimated"] = json!(estimated);
             if let Some(limit) = context_limit {
                 snapshot["context_percent"] = json!(used as f64 * 100.0 / limit as f64);
             }
@@ -1984,6 +2005,7 @@ impl Application {
             "through":checkpoint.through,
             "active_from":checkpoint.active_from,
             "summary":checkpoint.summary,
+            "context_tokens":prepared.estimated_tokens(),
         }))?;
         self.history = self.session.history()?;
         Ok(CompactionOutcome::Compacted {
@@ -2867,14 +2889,36 @@ mod usage_totals_tests {
             json!({"type":"usage","usage":{"input_tokens":7,"output_tokens":1,"cache_read_tokens":2,"cache_write_tokens":1}}),
         ];
         assert_eq!(usage_totals(&records), (17, 3, 5, 5));
-        assert_eq!(last_prompt_tokens(&records), Some(10));
+        assert_eq!(last_context_size(&records), Some((10, false)));
+    }
+
+    #[test]
+    fn committed_context_replaces_stale_usage_until_a_regular_request_is_measured() {
+        let mut records = vec![
+            json!({"type":"usage","usage":{"input_tokens":300_000}}),
+            json!({"type":"usage","source":"compaction","usage":{"input_tokens":350_000}}),
+            json!({"type":"context_checkpoint","context_tokens":3_000}),
+        ];
+        assert_eq!(last_context_size(&records), Some((3_000, true)));
+        records
+            .push(json!({"type":"usage","source":"speculation","usage":{"input_tokens":400_000}}));
+        assert_eq!(last_context_size(&records), Some((3_000, true)));
+        records
+            .push(json!({"type":"usage","usage":{"input_tokens":4_000,"cache_read_tokens":200}}));
+        assert_eq!(last_context_size(&records), Some((4_200, false)));
+        records.push(json!({"type":"context_checkpoint"}));
+        assert_eq!(
+            last_context_size(&records),
+            None,
+            "old checkpoints must not revive stale measurements"
+        );
     }
 
     #[test]
     fn absent_usage_has_no_invented_context_measurement() {
         let records = vec![json!({"type":"session"})];
         assert_eq!(usage_totals(&records), (0, 0, 0, 0));
-        assert_eq!(last_prompt_tokens(&records), None);
+        assert_eq!(last_context_size(&records), None);
     }
 }
 

@@ -333,6 +333,8 @@ pub struct ClientState {
     pub(crate) transcript_window: usize,
     /// When the newest notice stops showing. Notices are transient by design.
     pub(crate) notice_deadline: Option<std::time::Instant>,
+    /// Summary activity has its own clock, including manual compaction without a turn.
+    pub(crate) compaction_started: Option<std::time::Instant>,
     pub(crate) sequence: u64,
     /// Prompts submitted by this client. A page response captured before a
     /// later submission describes output the new turn already replaced.
@@ -695,11 +697,18 @@ impl ClientState {
         .to_owned()
     }
 
+    pub fn is_compacting(&self) -> bool {
+        self.compaction_started.is_some()
+    }
+
     pub fn working_status(&self, now: std::time::Instant) -> String {
         // The clock may not have started yet (turn start not received, or a
         // reattached turn); the phase still shows with a zero clock.
-        if self.busy {
-            let elapsed = self.activity.elapsed(now);
+        if self.busy || self.is_compacting() {
+            let elapsed = self.compaction_started.map_or_else(
+                || self.activity.elapsed(now),
+                |started| now.saturating_duration_since(started),
+            );
             let theme = crate::theme::Theme::current(self.preferences.colors);
             let frames = if theme.ascii {
                 ["|", "/", "-", "\\"]
@@ -724,8 +733,11 @@ impl ClientState {
             ]
             .iter()
             .any(|name| phase.starts_with(name));
+            let spinner = frames[((elapsed_or_wall(now, elapsed) / 250) % 4) as usize];
             let elapsed = crate::activity::format_elapsed(elapsed);
-            let status = if active && self.activity.started() {
+            let status = if phase == "Compacting Context" && self.is_compacting() {
+                format!("Compacting Context - {elapsed}")
+            } else if active && self.activity.started() {
                 format!("Working - {elapsed} - {phase}")
             } else if active {
                 format!("Working - {phase}")
@@ -734,10 +746,7 @@ impl ClientState {
             } else {
                 phase
             };
-            format!(
-                "{} {status}{hint}",
-                frames[((elapsed_or_wall(now, self.activity.elapsed(now)) / 250) % 4) as usize],
-            )
+            format!("{spinner} {status}{hint}")
         } else {
             self.status.clone()
         }
@@ -760,6 +769,7 @@ impl ClientState {
         self.status = "Cancellation requested".into();
     }
     pub fn disconnected(&mut self) {
+        self.compaction_started = None;
         self.activity.finish(std::time::Instant::now());
         self.busy = false;
         self.cancel_prompt = false;
@@ -964,6 +974,7 @@ impl ClientState {
             ));
         }
         if self.snapshot["session"] != snapshot["session"] {
+            self.compaction_started = None;
             self.context_tokens = 0;
             self.interaction_context_start = 0;
             self.cache_route.clear();
@@ -990,9 +1001,7 @@ impl ClientState {
         self.cache_write_tokens = snapshot["usage"]["cache_write_tokens"]
             .as_u64()
             .unwrap_or(0);
-        if let Some(used) = snapshot["context_used"].as_u64() {
-            self.context_tokens = used;
-        }
+        self.context_tokens = snapshot["context_used"].as_u64().unwrap_or(0);
         self.agents = snapshot["delegation"]["agents"]
             .as_array()
             .into_iter()
@@ -1021,6 +1030,11 @@ impl ClientState {
         }
         self.accept_snapshot_pages(&snapshot);
         self.snapshot = snapshot;
+        if let Some(active) = self.snapshot["compacting"].as_bool()
+            && (active || self.is_compacting())
+        {
+            self.on_context_compaction("", active);
+        }
         self.track_cache_route();
     }
     /// Restart the cache-hit rate when the active provider or model changes.
@@ -1117,6 +1131,7 @@ impl ClientState {
             return Some((text, status));
         }
         self.approval = None;
+        self.compaction_started = None;
         self.busy = false;
         // A durable page fetched while the turn ran stops at the output it
         // already had. Keep the live entries, which own the answer, until a
@@ -1466,6 +1481,12 @@ impl ClientState {
         if !turn.is_empty() && self.active_turn.as_deref() != Some(turn) {
             return;
         }
+        if active {
+            self.compaction_started
+                .get_or_insert_with(std::time::Instant::now);
+        } else {
+            self.compaction_started = None;
+        }
         self.status = if active {
             "Compacting context"
         } else if self.busy {
@@ -1556,6 +1577,7 @@ impl ClientState {
         let prompt = input.saturating_add(cache_read).saturating_add(cache_write);
         if prompt > 0 {
             self.context_tokens = prompt;
+            self.snapshot["context_estimated"] = json!(false);
         }
     }
 
@@ -1596,6 +1618,13 @@ impl ClientState {
             }
             EventKind::RequestActivity { activity } => self.on_request_activity(&turn, activity),
             EventKind::ContextCompaction { active } => self.on_context_compaction(&turn, active),
+            EventKind::ContextSize { tokens, estimated } => {
+                if turn.is_empty() || self.active_turn.as_deref() == Some(turn.as_str()) {
+                    self.context_tokens = tokens;
+                    self.snapshot["context_used"] = json!(tokens);
+                    self.snapshot["context_estimated"] = json!(estimated);
+                }
+            }
             EventKind::Route {
                 provider,
                 model,

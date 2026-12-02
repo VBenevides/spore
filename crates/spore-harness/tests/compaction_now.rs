@@ -182,7 +182,9 @@ async fn two_interactions_compact_immediately() {
     assert_eq!(after["usage"]["cache_read_tokens"], 3);
     assert_eq!(after["usage"]["cache_write_tokens"], 4);
     assert_eq!(after["usage"]["prompt_tokens"], 17);
-    assert_eq!(after["context_used"], 17);
+    assert_eq!(after["context_estimated"], true);
+    assert_eq!(after["context_used"], checkpoints[0]["context_tokens"]);
+    assert!(after["context_used"].as_u64().unwrap() > 0);
     app.shutdown().await.unwrap();
 }
 

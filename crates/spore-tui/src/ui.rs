@@ -498,7 +498,7 @@ fn draw_status_strip(
         Constraint::Length(1),
     ])
     .split(area);
-    if state.busy {
+    if state.busy || state.is_compacting() {
         frame.render_widget(
             Paragraph::new(theme.separator().repeat(strip[0].width as usize))
                 .style(theme.style(Token::Divider)),

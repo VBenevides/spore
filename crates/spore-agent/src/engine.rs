@@ -77,6 +77,10 @@ pub enum AgentEvent {
     ContextCompaction {
         active: bool,
     },
+    /// Estimated model-facing size after a committed context replacement.
+    ContextSize {
+        tokens: u64,
+    },
     SteeringApplied {
         id: String,
         text: String,
@@ -1086,11 +1090,13 @@ impl Agent {
         else {
             return Ok(());
         };
+        let context_tokens = request.estimated_tokens() as u64;
         turn.store.append(json!({
             "type":"context_checkpoint",
             "through":checkpoint.through,
             "active_from":checkpoint.active_from,
             "summary":checkpoint.summary,
+            "context_tokens":context_tokens,
         }))?;
         *turn.history = request.messages.clone();
         emit(
@@ -1099,6 +1105,13 @@ impl Agent {
                 through: checkpoint.through,
                 active_from: checkpoint.active_from,
                 summary: checkpoint.summary,
+            },
+        )
+        .await?;
+        emit(
+            events,
+            AgentEvent::ContextSize {
+                tokens: context_tokens,
             },
         )
         .await

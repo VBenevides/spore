@@ -149,6 +149,49 @@ async fn launch_pin_is_honored_but_a_new_session_uses_default_routes() {
 }
 
 #[tokio::test]
+async fn settings_pin_switches_the_live_provider_and_survives_resume() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    let credentials = state::credential_store(&config.state_dir);
+    for provider in [Kind::OpenAi, Kind::OpenCodeGo] {
+        credentials
+            .add_account(
+                provider.credential_id(),
+                Credential::api_key("fixture-key"),
+                None,
+            )
+            .unwrap();
+    }
+    let mut app = Application::open(config, std::env::current_exe().unwrap(), None)
+        .await
+        .unwrap();
+    let session = app.snapshot()["session"].as_str().unwrap().to_owned();
+    let defaults = app.config.default_models.clone();
+    let target = RoleRoute::parse("opencode-go/hy4-flash").unwrap();
+    app.set_session_pin(Some(target.clone())).unwrap();
+    assert_eq!(app.config.pinned_model, Some(target.clone()));
+    assert_eq!(app.config.provider, Some(Kind::OpenCodeGo));
+    assert_eq!(app.config.model_id(), "hy4-flash");
+    assert_eq!(app.snapshot()["provider"], "opencode-go");
+    assert_eq!(app.snapshot()["model"], "hy4-flash");
+    assert_eq!(app.config.default_models, defaults);
+    let last_model = app
+        .display_records()
+        .iter()
+        .rev()
+        .find(|record| record["type"] == "model")
+        .unwrap();
+    assert_eq!(last_model["provider"], "opencode-go");
+    assert_eq!(last_model["model"], "hy4-flash");
+    assert_eq!(last_model["pinned"], true);
+    app.switch_session(None).await.unwrap();
+    app.switch_session(Some(&session)).await.unwrap();
+    assert_eq!(app.config.pinned_model, Some(target));
+    assert_eq!(app.snapshot()["model"], "hy4-flash");
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn clearing_the_pin_keeps_the_resumed_session_unpinned() {
     let root = tempfile::tempdir().unwrap();
     let config = config(root.path());

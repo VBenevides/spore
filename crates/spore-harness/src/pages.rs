@@ -199,6 +199,8 @@ struct CheckpointRecord {
     through: u64,
     active_from: u64,
     summary: String,
+    #[serde(default, rename = "context_tokens")]
+    _context_tokens: Option<u64>,
 }
 struct Checkpoint {
     through: u64,

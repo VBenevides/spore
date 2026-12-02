@@ -836,6 +836,7 @@ fn session_scoped(event: &AgentEvent) -> bool {
         event,
         AgentEvent::PromptSaved { .. }
             | AgentEvent::ContextCommitted { .. }
+            | AgentEvent::ContextSize { .. }
             | AgentEvent::SteeringApplied { .. }
             | AgentEvent::SteeringRejected { .. }
     )
@@ -928,6 +929,10 @@ async fn forward(
             activity: protocol_activity(activity),
         },
         AgentEvent::ContextCompaction { active } => EventKind::ContextCompaction { active },
+        AgentEvent::ContextSize { tokens } => EventKind::ContextSize {
+            tokens,
+            estimated: true,
+        },
         AgentEvent::Elapsed { elapsed_ms } => EventKind::TurnElapsed { elapsed_ms },
         AgentEvent::SteeringApplied {
             id,
@@ -1271,8 +1276,8 @@ async fn apply_pending_toggles(
     Ok(())
 }
 
-/// Apply a saved unpin that waited for the application to become idle.
-async fn apply_pending_unpin(
+/// Journal a saved pin change before a restart can restore the old session route.
+async fn apply_pending_pin(
     state: &mut LoopState,
     pending_settings: &mut Option<spore_protocol::settings::Update>,
     context: (
@@ -1287,8 +1292,11 @@ async fn apply_pending_unpin(
         return Ok(());
     };
     let update = pending_settings.as_mut().expect("pending settings");
-    let changes = std::collections::BTreeMap::from([("pinned_model".into(), Value::Null)]);
-    update.changes.remove("pinned_model");
+    let value = update
+        .changes
+        .remove("pinned_model")
+        .expect("pending pin change");
+    let changes = std::collections::BTreeMap::from([("pinned_model".into(), value)]);
     if update.changes.is_empty() {
         *pending_settings = None;
     }
@@ -1301,7 +1309,7 @@ async fn apply_pending_unpin(
             notify(out_tx, sequence, kind).await
         }
         Err(reason) => {
-            let message = format!("The saved unpin could not apply: {reason}");
+            let message = format!("The saved pinned-model change could not apply: {reason}");
             notify(out_tx, sequence, EventKind::Notice { message }).await
         }
     }
@@ -1598,6 +1606,10 @@ fn track_agent_event(
             history_cache.push(json!({"type":"context_checkpoint","through":through,"active_from":active_from,"summary":summary}));
             snapshot["archived_through"] = json!(through);
         }
+        AgentEvent::ContextSize { tokens } => {
+            snapshot["context_used"] = json!(tokens);
+            snapshot["context_estimated"] = json!(true);
+        }
         _ => {}
     }
 }
@@ -1775,6 +1787,9 @@ where
             if !pending_toggles.is_empty() {
                 apply_pending_toggles(&mut state,&mut pending_toggles,&mut snapshot,&out_tx,&mut sequence).await?;
             }
+            if pending_settings.as_ref().is_some_and(|update| update.changes.contains_key("pinned_model")) {
+                apply_pending_pin(&mut state,&mut pending_settings,(&mut api_proxy,&settings_store),&mut snapshot,&out_tx,&mut sequence).await?;
+            }
             // A saved settings change that needs a fresh process waits until no
             // turn owns the application. The client keeps its streams across
             // the replacement, so this never interrupts a running interaction.
@@ -1788,11 +1803,6 @@ where
                 send_flushed(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::Restarting{keys}})).await?;
                 restart=Some(session.to_owned());
                 break;
-            }
-            if pending_restart.is_none()
-                && pending_settings.as_ref().is_some_and(|update| update.changes.get("pinned_model").is_some_and(Value::is_null))
-            {
-                apply_pending_unpin(&mut state,&mut pending_settings,(&mut api_proxy,&settings_store),&mut snapshot,&out_tx,&mut sequence).await?;
             }
             // A durable goal that is still active must never leave the server
             // idle. The Finished branch starts the next turn in the normal
@@ -2886,6 +2896,75 @@ mod deferred_selection_tests {
     use super::*;
 
     #[tokio::test]
+    async fn saved_pin_is_applied_and_journaled_before_the_deferred_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("work");
+        std::fs::create_dir(&workspace).unwrap();
+        let app = Application::open(
+            spore_harness::config::Config {
+                workspace,
+                state_dir: root.path().join("state"),
+                backend: "none".into(),
+                delegation_enabled: false,
+                ..Default::default()
+            },
+            std::env::current_exe().unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        let mut control = api_proxy::control::Control::new(&app.config);
+        let store =
+            spore_harness::settings_store::Store::new(app.config.state_dir.join("settings.json"));
+        let mut snapshot = app.snapshot();
+        let update = spore_protocol::settings::Update {
+            revision: 0,
+            changes: std::collections::BTreeMap::from([(
+                "pinned_model".into(),
+                json!("opencode-go/hy4-flash"),
+            )]),
+        };
+        store.apply(&update).unwrap();
+        let mut pending = None;
+        let mut restart = None;
+        defer_saved_settings(&mut pending, &mut restart, &update);
+        assert!(
+            restart
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|key| key == "pinned_model")
+        );
+        let mut state = LoopState::new(app);
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut sequence = 0;
+        apply_pending_pin(
+            &mut state,
+            &mut pending,
+            (&mut control, &store),
+            &mut snapshot,
+            &tx,
+            &mut sequence,
+        )
+        .await
+        .unwrap();
+        assert!(pending.is_none());
+        assert_eq!(snapshot["provider"], "opencode-go");
+        assert_eq!(snapshot["model"], "hy4-flash");
+        assert_eq!(rx.recv().await.unwrap().value["params"]["event"], "state");
+        let app = state.application_mut().unwrap();
+        let record = app
+            .display_records()
+            .iter()
+            .rev()
+            .find(|record| record["type"] == "model")
+            .unwrap();
+        assert_eq!(record["model"], "hy4-flash");
+        assert_eq!(record["pinned"], true);
+        app.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn pending_model_selection_changes_and_persists_only_when_applied() {
         let root = tempfile::tempdir().unwrap();
         let workspace = root.path().join("work");
@@ -2985,6 +3064,20 @@ mod usage_mapping_tests {
             assert_eq!(value["params"]["data"]["active"], active);
         }
         assert_eq!(sequence, 2);
+    }
+
+    #[tokio::test]
+    async fn compacted_context_size_is_forwarded_as_a_session_scoped_estimate() {
+        let event = AgentEvent::ContextSize { tokens: 3_000 };
+        assert!(session_scoped(&event));
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut sequence = 0;
+        forward(&tx, event, "main", &mut sequence).await.unwrap();
+        let value = rx.recv().await.unwrap().value;
+        assert_eq!(value["params"]["event"], "context_size");
+        assert_eq!(value["params"]["turn_id"], "main");
+        assert_eq!(value["params"]["data"]["tokens"], 3_000);
+        assert_eq!(value["params"]["data"]["estimated"], true);
     }
 
     #[tokio::test]

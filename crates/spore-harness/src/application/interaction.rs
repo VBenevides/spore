@@ -901,17 +901,24 @@ impl Application {
         )
     }
 
-    /// Apply a pinned-model change from settings to this session.
-    /// The journal record keeps the current route and drops the pin, so a
-    /// resume does not restore the route that settings just cleared.
+    /// Apply a settings pin through the same provider switch as model selection.
+    /// Clearing a pin keeps the current route until default routing refreshes it.
     pub fn set_session_pin(
         &mut self,
         pinned: Option<crate::roles::RoleRoute>,
     ) -> Result<(), AppError> {
-        if self.config.pinned_model == pinned {
+        if self.config.pinned_model == pinned
+            && pinned.as_ref().is_none_or(|route| {
+                self.config.provider == Some(route.provider)
+                    && self.config.model_id() == route.model
+            })
+        {
             return Ok(());
         }
-        self.config.pinned_model = pinned;
+        if let Some(route) = pinned {
+            return self.select_model(route_name(route.provider), &route.model);
+        }
+        self.config.pinned_model = None;
         self.session.append(json!({
             "type": "model",
             "provider": self.config.provider,

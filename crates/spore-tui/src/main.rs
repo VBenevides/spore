@@ -872,8 +872,9 @@ async fn interactive(
         if state.expire_notices(now) || pending_window_revealed {
             redraw.changed();
         }
-        let active =
-            state.busy && interaction.settings.is_none() && matches!(interaction.mode, Mode::Chat);
+        let active = (state.busy || state.is_compacting())
+            && interaction.settings.is_none()
+            && matches!(interaction.mode, Mode::Chat);
         if redraw.ready(now, active) {
             FramePainter {
                 terminal: &mut terminal,

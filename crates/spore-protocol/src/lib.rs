@@ -940,6 +940,11 @@ pub enum EventKind {
     ContextCompaction {
         active: bool,
     },
+    /// Current context size. Estimates are replaced by regular provider usage.
+    ContextSize {
+        tokens: u64,
+        estimated: bool,
+    },
     TurnElapsed {
         elapsed_ms: u64,
     },

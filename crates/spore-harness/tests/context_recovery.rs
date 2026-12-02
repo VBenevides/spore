@@ -726,6 +726,22 @@ async fn context_limit_forces_one_compaction_and_retries_exactly_once() {
             .count(),
         1
     );
+    let context_update = events
+        .iter()
+        .position(|event| matches!(event, AgentEvent::ContextSize { .. }))
+        .expect("committed recovery publishes the compacted size");
+    let commit = events
+        .iter()
+        .position(|event| matches!(event, AgentEvent::ContextCommitted { .. }))
+        .unwrap();
+    assert!(context_update > commit);
+    let estimated = store.records()[checkpoint_index]["context_tokens"]
+        .as_u64()
+        .unwrap();
+    assert!(estimated > 0);
+    assert!(
+        matches!(events[context_update], AgentEvent::ContextSize { tokens } if tokens == estimated)
+    );
     for notice in [
         "Model context limit reached; compacting older conversation.",
         "Context compacted; continuing the interrupted work.",
