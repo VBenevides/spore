@@ -1873,8 +1873,15 @@ async fn copy_transcript_text(state: &mut ClientState, text: &str) -> bool {
     }
 }
 
-fn selection_row_text(buffer: &ratatui::buffer::Buffer, y: u16, first: u16, last: u16) -> String {
+fn selection_row_text(
+    buffer: &ratatui::buffer::Buffer,
+    y: u16,
+    start: (u16, u16),
+    end: (u16, u16),
+) -> String {
     let area = buffer.area;
+    let first = if y == start.1 { start.0 } else { area.x };
+    let last = if y == end.1 { end.0 } else { area.right() - 1 };
     let mut line = String::new();
     for x in first.max(area.x)..=last.min(area.right() - 1) {
         let symbol = buffer[(x, y)].symbol();
@@ -1904,9 +1911,7 @@ fn selection_text(buffer: &ratatui::buffer::Buffer, start: (u16, u16), end: (u16
     }
     let mut out = String::new();
     for y in start.1.max(area.y)..=end.1.min(area.bottom() - 1) {
-        let first = if y == start.1 { start.0 } else { area.x };
-        let last = if y == end.1 { end.0 } else { area.right() - 1 };
-        let line = selection_row_text(buffer, y, first, last);
+        let line = selection_row_text(buffer, y, start, end);
         if line.is_empty() && out.is_empty() {
             continue;
         }
