@@ -791,6 +791,20 @@ impl FramePainter<'_> {
     }
 }
 
+fn update_mouse_capture(interaction: &Interaction, captured: &mut bool) -> io::Result<()> {
+    let wanted = interaction.captures_mouse() || interaction.is_chat();
+    if wanted == *captured {
+        return Ok(());
+    }
+    if wanted {
+        crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture)?;
+    } else {
+        crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture)?;
+    }
+    *captured = wanted;
+    Ok(())
+}
+
 async fn interactive(
     connection: &mut Connection,
     messages: &mut mpsc::Receiver<ServerMessage>,
@@ -841,15 +855,7 @@ async fn interactive(
         // Chat needs wheel scrolling and tool-header clicks. Capture reports
         // motion events too, but those are filtered below so inline graphics
         // never flicker from pointer movement alone.
-        let want_mouse = interaction.captures_mouse() || interaction.is_chat();
-        if want_mouse != mouse_captured {
-            if want_mouse {
-                crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture)?;
-            } else {
-                crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture)?;
-            }
-            mouse_captured = want_mouse;
-        }
+        update_mouse_capture(&interaction, &mut mouse_captured)?;
         refresh_requests(&mut state, &mut interaction, connection).await?;
         let now = std::time::Instant::now();
         if startup.warn(now) {
