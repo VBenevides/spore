@@ -949,6 +949,29 @@ impl Agent {
             accumulated.truncated = reply.truncated;
         }
     }
+    /// Keep one truncated segment. Returns true when the loop must stop.
+    fn keep_segment(
+        accumulated: &mut spore_models::Reply,
+        segments: &mut Vec<String>,
+        segment: String,
+        continuations: &mut usize,
+        cancel: &CancellationToken,
+    ) -> Result<bool, AgentError> {
+        if segment_stalls(&segment, segments, accumulated.text.len()) {
+            // Empty, repeated, or oversized output ends the loop.
+            return Ok(true);
+        }
+        accumulated.text.push_str(&segment);
+        segments.push(segment);
+        if *continuations >= MAX_CONTINUATIONS {
+            return Ok(true);
+        }
+        if cancel.is_cancelled() {
+            return Err(AgentError::Stopped("cancelled".into()));
+        }
+        *continuations += 1;
+        Ok(false)
+    }
     /// Consume one model completion. A text-only length stop is retried with an
     /// ephemeral continuation instruction, bounded by [`MAX_CONTINUATIONS`].
     /// Intermediate prompts are never persisted in the visible history.
@@ -998,21 +1021,16 @@ impl Agent {
                 break;
             }
             let segment = reply.text;
-            if segment_stalls(&segment, &segments, accumulated.text.len()) {
-                // Empty, repeated, or oversized output ends the loop.
-                exhausted = true;
+            exhausted = Self::keep_segment(
+                &mut accumulated,
+                &mut segments,
+                segment,
+                continuations,
+                cancel,
+            )?;
+            if exhausted {
                 break;
             }
-            accumulated.text.push_str(&segment);
-            segments.push(segment);
-            if *continuations >= MAX_CONTINUATIONS {
-                exhausted = true;
-                break;
-            }
-            if cancel.is_cancelled() {
-                return Err(AgentError::Stopped("cancelled".into()));
-            }
-            *continuations += 1;
         }
         accumulated.truncated = exhausted || accumulated.truncated;
         Ok((accumulated, exhausted, early))
@@ -1820,12 +1838,12 @@ impl Agent {
         }
         Ok(())
     }
-    async fn run_inner(
+    /// Validate and store the user prompt. Returns its prompt identifier.
+    async fn admit_prompt(
         &self,
         turn: &mut Turn<'_>,
         events: &mpsc::Sender<AgentEvent>,
-        cancel: &CancellationToken,
-    ) -> Result<String, AgentError> {
+    ) -> Result<u64, AgentError> {
         if turn.prompt.is_empty() || turn.prompt.len() > 262_144 {
             return Err(AgentError::Stopped(
                 "prompt must contain 1..262144 bytes".into(),
@@ -1839,15 +1857,63 @@ impl Agent {
         turn.history.push(user);
         let current_prompt_id = turn.store.records().len() as u64;
         emit(events, prompt_saved(turn.store.records())).await?;
-        let mut seen: HashSet<String> = turn
-            .history
-            .iter()
-            .flat_map(|m| m.tool_calls.iter().map(|c| c.id.clone()))
-            .collect();
+        Ok(current_prompt_id)
+    }
+    /// Run every tool call of one reply in groups and track mutations.
+    async fn run_tool_calls(
+        &self,
+        calls: &[ToolCall],
+        context: &ToolRun<'_>,
+        turn: &mut Turn<'_>,
+        events: &mpsc::Sender<AgentEvent>,
+        cancel: &CancellationToken,
+        progress: &mut ToolProgress,
+    ) -> Result<(), AgentError> {
+        let mut start = 0usize;
+        while start < calls.len() {
+            let end = tool_group_end(context.tools, calls, start);
+            let tool_messages = turn.history.len();
+            self.execute_tool_group(
+                &calls[start..end],
+                context.tools,
+                context.policy,
+                &mut progress.seen,
+                turn,
+                events,
+                cancel,
+                &mut progress.early,
+            )
+            .await?;
+            track_mutations(
+                &calls[start..end],
+                &turn.history[tool_messages..],
+                context.model_requests,
+                &mut progress.has_mutation,
+                &mut progress.successful_check,
+            );
+            start = end;
+        }
+        Ok(())
+    }
+    async fn run_inner(
+        &self,
+        turn: &mut Turn<'_>,
+        events: &mpsc::Sender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> Result<String, AgentError> {
+        let current_prompt_id = self.admit_prompt(turn, events).await?;
+        let mut progress = ToolProgress {
+            seen: turn
+                .history
+                .iter()
+                .flat_map(|m| m.tool_calls.iter().map(|c| c.id.clone()))
+                .collect(),
+            early: EarlyStarts::new(),
+            has_mutation: false,
+            successful_check: None,
+        };
         let mut continuations = 0usize;
         let mut model_requests = 0usize;
-        let mut successful_check = None;
-        let mut has_mutation = false;
         let mut reminder_sent = false;
         let tools = self.tools.read().expect("tools").clone();
         loop {
@@ -1868,14 +1934,14 @@ impl Agent {
                 None => request.clone(),
             };
             if !reminder_sent
-                && successful_check.is_some_and(|check_request| {
+                && progress.successful_check.is_some_and(|check_request| {
                     model_requests.saturating_sub(check_request) >= COMPLETION_REMINDER_AFTER
                 })
             {
                 reminder_sent = add_completion_reminder(&mut view, &info);
             }
             view.check_budget(&info)?;
-            let (reply, exhausted, mut early) = self
+            let (reply, exhausted, early) = self
                 .complete_with_recovery(
                     request,
                     view,
@@ -1906,33 +1972,38 @@ impl Agent {
                     .await?;
                 return Ok(reply.text);
             }
-            let calls = reply.tool_calls;
-            let mut start = 0usize;
-            while start < calls.len() {
-                let end = tool_group_end(&tools, &calls, start);
-                let tool_messages = turn.history.len();
-                self.execute_tool_group(
-                    &calls[start..end],
-                    &tools,
-                    &policy,
-                    &mut seen,
-                    turn,
-                    events,
-                    cancel,
-                    &mut early,
-                )
-                .await?;
-                track_mutations(
-                    &calls[start..end],
-                    &turn.history[tool_messages..],
-                    model_requests,
-                    &mut has_mutation,
-                    &mut successful_check,
-                );
-                start = end;
-            }
+            progress.early = early;
+            let context = ToolRun {
+                tools: &tools,
+                policy: &policy,
+                model_requests,
+            };
+            self.run_tool_calls(
+                &reply.tool_calls,
+                &context,
+                turn,
+                events,
+                cancel,
+                &mut progress,
+            )
+            .await?;
         }
     }
+}
+
+/// The tools and policy that run the calls of one reply.
+struct ToolRun<'a> {
+    tools: &'a BTreeMap<String, Arc<dyn Tool>>,
+    policy: &'a ToolPolicy,
+    model_requests: usize,
+}
+
+/// State that persists across the tool calls of one interaction.
+struct ToolProgress {
+    seen: HashSet<String>,
+    early: EarlyStarts,
+    has_mutation: bool,
+    successful_check: Option<usize>,
 }
 
 /// Append the completion reminder when it fits the budget. Returns whether
