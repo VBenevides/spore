@@ -296,6 +296,44 @@ fn inline_line(text: &str, base: Style, code: Style, theme: Theme) -> Line<'stat
     inline_line_with_links(text, base, code, theme, &mut InlineContext::default(), 0)
 }
 
+/// The earliest inline delimiter in the text. At the same position the longer
+/// delimiter wins.
+fn next_delimiter(rest: &str) -> Option<(usize, &'static str)> {
+    let mut found: Option<(usize, &'static str)> = None;
+    for delimiter in ["**", "__", "~~", "<u>", "`", "*", "_", "["] {
+        let index = match delimiter {
+            "__" | "_" => find_underscore_plain(rest, delimiter, 0, true),
+            _ => rest.find(delimiter),
+        };
+        let Some(index) = index else {
+            continue;
+        };
+        let better = found.is_none_or(|(current, current_delimiter)| {
+            index < current || (index == current && delimiter.len() > current_delimiter.len())
+        });
+        if better {
+            found = Some((index, delimiter));
+        }
+    }
+    found
+}
+
+/// Where the text after an opening delimiter closes: the offset, the closing
+/// text, and the length of any link target.
+fn closing_delimiter(delimiter: &str, after: &str) -> Option<(usize, &'static str, usize)> {
+    match delimiter {
+        "`" => after.find('`').map(|end| (end, "`", 0)),
+        "**" => after.find(delimiter).map(|end| (end, "**", 0)),
+        "__" => find_underscore_plain(after, delimiter, 0, false).map(|end| (end, "__", 0)),
+        "~~" => after.find("~~").map(|end| (end, "~~", 0)),
+        "*" => after.find(delimiter).map(|end| (end, "*", 0)),
+        "_" => find_underscore_plain(after, delimiter, 0, false).map(|end| (end, "_", 0)),
+        "<u>" => after.find("</u>").map(|end| (end, "</u>", 0)),
+        "[" => crate::links::bounds(after).map(|(end, url_end)| (end, ")", url_end)),
+        _ => None,
+    }
+}
+
 fn inline_line_with_links(
     text: &str,
     base: Style,
@@ -311,22 +349,7 @@ fn inline_line_with_links(
     let mut spans = Vec::new();
     let mut rest = text;
     while !rest.is_empty() {
-        let mut found: Option<(usize, &'static str)> = None;
-        for delimiter in ["**", "__", "~~", "<u>", "`", "*", "_", "["] {
-            let index = match delimiter {
-                "__" => find_underscore_plain(rest, delimiter, 0, true),
-                "_" => find_underscore_plain(rest, delimiter, 0, true),
-                _ => rest.find(delimiter),
-            };
-            if let Some(index) = index
-                && found.is_none_or(|(current, current_delimiter)| {
-                    index < current
-                        || (index == current && delimiter.len() > current_delimiter.len())
-                })
-            {
-                found = Some((index, delimiter));
-            }
-        }
+        let found = next_delimiter(rest);
         let Some((index, delimiter)) = found else {
             spans.push(Span::styled(rest.to_owned(), base));
             break;
@@ -335,19 +358,7 @@ fn inline_line_with_links(
             spans.push(Span::styled(rest[..index].to_owned(), base));
         }
         let after = &rest[index + delimiter.len()..];
-        let close = match delimiter {
-            "`" => after.find('`').map(|end| (end, "`", 0)),
-            "**" => after.find(delimiter).map(|end| (end, delimiter, 0)),
-            "__" => {
-                find_underscore_plain(after, delimiter, 0, false).map(|end| (end, delimiter, 0))
-            }
-            "~~" => after.find("~~").map(|end| (end, "~~", 0)),
-            "*" => after.find(delimiter).map(|end| (end, delimiter, 0)),
-            "_" => find_underscore_plain(after, delimiter, 0, false).map(|end| (end, delimiter, 0)),
-            "<u>" => after.find("</u>").map(|end| (end, "</u>", 0)),
-            "[" => crate::links::bounds(after).map(|(end, url_end)| (end, ")", url_end)),
-            _ => None,
-        };
+        let close = closing_delimiter(delimiter, after);
         let Some((end, closer, url_end)) = close else {
             spans.push(Span::styled(delimiter.to_owned(), base));
             rest = after;

@@ -230,6 +230,29 @@ fn push_text(lines: &mut Vec<Line<'static>>, text: &str, style: Style, limit: us
 }
 
 /// Delegated-agent detail rendered in the conversation viewport.
+/// Output of a job, then its stderr, one bounded block each.
+fn push_job_body(lines: &mut Vec<Line<'static>>, view: &AgentView, theme: Theme) {
+    if view.summary.output_truncated {
+        lines.push(Line::styled(
+            "(output truncated)",
+            theme.style(Token::Muted),
+        ));
+    }
+    let body = |lines: &mut Vec<Line<'static>>, text: &str, style: Style| {
+        for line in sanitize(text).lines().take(4000) {
+            lines.push(Line::styled(
+                line.chars().take(8000).collect::<String>(),
+                style,
+            ));
+        }
+    };
+    body(lines, &view.summary.output, theme.style(Token::Text));
+    if let Some(error) = &view.summary.error {
+        lines.push(Line::styled("stderr", theme.style(Token::Cyan)));
+        body(lines, error, theme.style(Token::Error));
+    }
+}
+
 pub fn draw_agent_view(frame: &mut Frame, area: Rect, view: &AgentView, theme: Theme) {
     let now = unix_now();
     let elapsed = ops_elapsed(view.summary.started_at, view.summary.finished_at, now);
@@ -249,25 +272,7 @@ pub fn draw_agent_view(frame: &mut Frame, area: Rect, view: &AgentView, theme: T
         4000,
     );
     if view.job {
-        if view.summary.output_truncated {
-            lines.push(Line::styled(
-                "(output truncated)",
-                theme.style(Token::Muted),
-            ));
-        }
-        let body = |lines: &mut Vec<Line<'static>>, text: &str, style: Style| {
-            for line in sanitize(text).lines().take(4000) {
-                lines.push(Line::styled(
-                    line.chars().take(8000).collect::<String>(),
-                    style,
-                ));
-            }
-        };
-        body(&mut lines, &view.summary.output, theme.style(Token::Text));
-        if let Some(error) = &view.summary.error {
-            lines.push(Line::styled("stderr", theme.style(Token::Cyan)));
-            body(&mut lines, error, theme.style(Token::Error));
-        }
+        push_job_body(&mut lines, view, theme);
     } else if let Some(error) = &view.summary.error {
         push_text(&mut lines, error, theme.style(Token::Error), 4000);
     } else {
