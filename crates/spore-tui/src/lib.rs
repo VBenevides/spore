@@ -496,6 +496,26 @@ impl Editor {
         self.anchor = (!self.buffer.is_empty()).then_some(0);
         self.cursor = self.buffer.len();
     }
+    /// Place the caret at the closest character on a rendered composer row.
+    pub fn place_caret(&mut self, row: usize, column: usize, width: usize) {
+        let mut prefix = String::new();
+        let mut best = (usize::MAX, 0);
+        for index in 0..=self.buffer.len() {
+            let (y, x) = components::caret_position(&sanitize(&prefix), width.max(1));
+            let distance = y
+                .abs_diff(row)
+                .saturating_mul(width.max(1) + 1)
+                .saturating_add(x.abs_diff(column));
+            if distance < best.0 {
+                best = (distance, index);
+            }
+            if let Some(character) = self.buffer.get(index) {
+                prefix.push(*character);
+            }
+        }
+        self.move_to(best.1, false);
+    }
+
     fn move_to(&mut self, index: usize, extend: bool) {
         let index = index.min(self.buffer.len());
         if extend {

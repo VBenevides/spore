@@ -368,6 +368,8 @@ fn draw_composer(
     let scroll = cursor_row
         .saturating_sub(area.height.saturating_sub(1) as usize)
         .min(u16::MAX as usize) as u16;
+    state.composer_area.set(Some(area));
+    state.composer_scroll.set(usize::from(scroll));
     let input = sanitize(&editor.text());
     frame.render_widget(
         Paragraph::new(crate::components::wrap_lines(&input, inner_width).join("\n"))

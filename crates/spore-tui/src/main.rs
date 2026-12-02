@@ -1784,6 +1784,21 @@ async fn interactive(
                         }
                         match mouse.kind {
                             MouseEventKind::Down(MouseButton::Left) => {
+                                if let Some(area) = state.composer_area.get()
+                                    && mouse.column >= area.x && mouse.column < area.right()
+                                    && mouse.row >= area.y && mouse.row < area.bottom()
+                                {
+                                    editor.place_caret(
+                                        state.composer_scroll.get() + usize::from(mouse.row - area.y),
+                                        usize::from(mouse.column - area.x),
+                                        usize::from(area.width),
+                                    );
+                                    state.transcript_focused = false;
+                                    state.clear_selection();
+                                    transcript_anchor = None;
+                                    redraw.changed();
+                                    continue;
+                                }
                                 let cell = state.focus_transcript_at(mouse.column, mouse.row);
                                 transcript_anchor = cell;
                                 state.transcript_selection = cell.map(|point| (point, point));
