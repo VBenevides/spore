@@ -41,6 +41,40 @@ fn header_has_only_confirmed_page_labels_and_optional_markers() {
     );
 }
 #[test]
+fn navigation_hints_fit_without_displacing_page_markers() {
+    let page = Pager {
+        favorite: true,
+        archived: Some(true),
+        ..Default::default()
+    };
+    for ascii in [false, true] {
+        for mode in [ColorMode::TrueColor, ColorMode::None] {
+            let theme = Theme::new(mode, ascii);
+            let wide = header::line_at(&page, theme, 200).to_string();
+            for label in [
+                "FAVORITE",
+                "ARCHIVED",
+                "Alt+End",
+                "Ctrl+Alt+",
+                "Ctrl+Home/End",
+                "/h/l",
+            ] {
+                assert!(wide.contains(label), "{wide}");
+            }
+            if ascii {
+                assert!(wide.contains("Alt+Left/Right/h/l"));
+                assert!(!wide.contains('←'));
+            }
+            for width in [40, 60, 80] {
+                let narrow = header::line_at(&page, theme, width);
+                assert_eq!(narrow.to_string(), header::line(&page, theme).to_string());
+                assert!(narrow.width() <= usize::from(width));
+            }
+        }
+    }
+}
+
+#[test]
 fn header_names_only_the_page_the_reader_holds() {
     let theme = Theme::new(ColorMode::TrueColor, false);
     let p = Pager {

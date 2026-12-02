@@ -592,7 +592,12 @@ fn render(
     // Page chrome is part of the base chat layer. Overlays paint after this
     // row, so they still cover it where they actually overlap.
     frame.render_widget(
-        Paragraph::new(crate::header::line(&state.pages, theme)).style(
+        Paragraph::new(crate::header::line_at(
+            &state.pages,
+            theme,
+            plan.header_area.width,
+        ))
+        .style(
             theme
                 .style(Token::Text)
                 .bg(theme.color(Token::SurfaceRaised)),
