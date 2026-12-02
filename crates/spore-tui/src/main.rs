@@ -938,6 +938,24 @@ async fn interactive(
                 if let InputEvent::Key(key) = &event {
                     trace_key(key);
                     if key.kind==KeyEventKind::Release{continue;}
+                    if let Some(scroll) = state.help_scroll.as_mut() {
+                        let max = state.help_max_scroll.get();
+                        *scroll = (*scroll).min(max);
+                        match key.code {
+                            KeyCode::Up => *scroll = scroll.saturating_sub(1),
+                            KeyCode::Down => *scroll = scroll.saturating_add(1).min(max),
+                            KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
+                            KeyCode::PageDown => *scroll = scroll.saturating_add(10).min(max),
+                            KeyCode::Home => *scroll = 0,
+                            KeyCode::End => *scroll = max,
+                            KeyCode::Esc => state.help_scroll = None,
+                            _ => {}
+                        }
+                        cancel.reset();
+                        quit.reset();
+                        redraw.changed();
+                        continue;
+                    }
                     let control=key.modifiers.contains(KeyModifiers::CONTROL);
                     let alt=key.modifiers.contains(KeyModifiers::ALT);
                     let shift=key.modifiers.contains(KeyModifiers::SHIFT);

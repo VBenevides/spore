@@ -932,12 +932,7 @@ fn all_advertised_aliases_resolve_and_dispatch() {
     let mut ui = Interaction::default();
     let mut state = ClientState::default();
     ui.submit("/?", &mut state).unwrap();
-    assert!(
-        state
-            .command_note
-            .as_deref()
-            .is_some_and(|note| note.starts_with("Commands:"))
-    );
+    assert_eq!(state.help_scroll, Some(0), "the help alias opens the panel");
     ui.submit("/keys", &mut state).unwrap();
     assert!(
         state
@@ -956,15 +951,13 @@ fn all_advertised_aliases_resolve_and_dispatch() {
 }
 
 #[test]
-fn help_dispatches_a_bounded_single_line_summary() {
+fn help_opens_a_scrollable_local_panel() {
     let mut ui = Interaction::default();
     let mut state = ClientState::default();
     assert!(ui.submit("/help", &mut state).unwrap().is_none());
-    let text = state.command_note.as_deref().expect("help command result");
+    assert_eq!(state.help_scroll, Some(0));
+    assert!(state.command_note.is_none());
     assert!(state.notes.is_empty());
-    assert!(text.starts_with("Commands: /new"));
-    assert!(!text.contains('\n'));
-    assert!(text.chars().count() <= 512);
     let full = help(CommandContext::Chat);
     for spec in &COMMAND_SPECS {
         assert!(full.contains(spec.name), "{} missing from /help", spec.name);

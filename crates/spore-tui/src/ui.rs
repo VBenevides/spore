@@ -681,6 +681,31 @@ fn render(
     }
     draw_session_panels(frame, state, composer_area, theme);
     draw_input_overlays(frame, state, completion, composer_rect, theme);
+    if let Some(scroll) = state.help_scroll {
+        use ratatui::widgets::{Block, Borders, Clear, Wrap};
+        let area = frame.area();
+        frame.render_widget(Clear, area);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title("Help · Up/Down scroll · PageUp/PageDown · Home/End · Esc close")
+            .style(theme.canvas());
+        let inner = block.inner(area);
+        let rows =
+            crate::components::wrap_lines(crate::help::TEXT, usize::from(inner.width.max(1)));
+        let max = rows.len().saturating_sub(usize::from(inner.height));
+        let max = max.min(usize::from(u16::MAX)) as u16;
+        state.help_max_scroll.set(max);
+        let offset = scroll.min(max);
+        frame.render_widget(block, area);
+        frame.render_widget(
+            Paragraph::new(crate::help::TEXT)
+                .wrap(Wrap { trim: false })
+                .scroll((offset, 0)),
+            inner,
+        );
+        image = None;
+        attachments.clear();
+    }
     // Convert RGB colors only after the selection overlay so ANSI/256-color
     // terminals receive the final selected foreground and background too.
     theme.finish(frame.buffer_mut());

@@ -14,6 +14,7 @@ pub mod footer;
 pub mod graphics;
 pub mod greeting;
 pub mod header;
+pub mod help;
 pub mod links;
 pub mod navigation;
 pub mod pages;

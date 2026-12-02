@@ -3917,7 +3917,7 @@ impl Interaction {
                 return Ok(None);
             }
             CommandKind::Help => {
-                state.command_note(help(CommandContext::Chat));
+                state.help_scroll = Some(0);
                 return Ok(None);
             }
             CommandKind::Hotkeys => {

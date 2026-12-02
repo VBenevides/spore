@@ -225,6 +225,9 @@ pub struct ClientState {
     pub transcript_selection: Option<((u16, usize), (u16, usize))>,
     pub transcript_caret: Option<(u16, usize)>,
     pub transcript_focused: bool,
+    /// Wrapped help scroll offset while the local help panel is open.
+    pub help_scroll: Option<u16>,
+    pub help_max_scroll: std::cell::Cell<u16>,
     pub notes: VecDeque<String>,
     /// Latest slash-command result. Replaced by the next result, never queued
     /// and never appended to the conversation.
