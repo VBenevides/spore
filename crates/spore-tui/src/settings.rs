@@ -1716,36 +1716,7 @@ impl Window {
                     self.path_suggestion = 0;
                 }
                 KeyCode::Enter => {
-                    let value = match edit_kind.as_str() {
-                        "list" if name == "interface.status_segments" => Value::Array(
-                            crate::footer::sanitize_segment_names(
-                                editor.text().split(',').map(str::trim),
-                            )
-                            .into_iter()
-                            .map(|segment| Value::String(segment.as_str().into()))
-                            .collect(),
-                        ),
-                        "list" => Value::Array(
-                            editor
-                                .text()
-                                .split(',')
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(|s| Value::String(s.into()))
-                                .collect(),
-                        ),
-                        "number" if name == "compact_after_tokens" => {
-                            parse_compaction_tokens(&editor.text())
-                                .map(Value::from)
-                                .unwrap_or_else(|| Value::String(editor.text()))
-                        }
-                        "quota-number" if editor.text().trim().is_empty() => Value::Null,
-                        "number" | "quota-number" => match editor.text().trim().parse::<u64>() {
-                            Ok(number) => Value::from(number),
-                            Err(_) => Value::String(editor.text()),
-                        },
-                        _ => Value::String(editor.text()),
-                    };
+                    let value = parse_edited_value(name, &edit_kind, editor);
                     let name = name.clone();
                     let mut changes = BTreeMap::from([(name.clone(), value.clone())]);
                     self.merge_quota_changes(&mut changes);
@@ -1881,6 +1852,38 @@ impl Window {
         }
         self.confirm_discard = false;
         self.usage_effect()
+    }
+}
+
+/// Parse the text of a field editor into its setting value.
+fn parse_edited_value(name: &str, edit_kind: &str, editor: &Editor) -> Value {
+    match edit_kind {
+        "list" if name == "interface.status_segments" => Value::Array(
+            crate::footer::sanitize_segment_names(editor.text().split(',').map(str::trim))
+                .into_iter()
+                .map(|segment| Value::String(segment.as_str().into()))
+                .collect(),
+        ),
+        "list" => Value::Array(
+            editor
+                .text()
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| Value::String(s.into()))
+                .collect(),
+        ),
+        "number" if name == "compact_after_tokens" => parse_compaction_tokens(&editor.text())
+            .map(Value::from)
+            .unwrap_or_else(|| Value::String(editor.text())),
+        "quota-number" if editor.text().trim().is_empty() => Value::Null,
+        "number" | "quota-number" => editor
+            .text()
+            .trim()
+            .parse::<u64>()
+            .map(Value::from)
+            .unwrap_or_else(|_| Value::String(editor.text())),
+        _ => Value::String(editor.text()),
     }
 }
 
