@@ -112,7 +112,7 @@ fn all_groups() -> Vec<Setting> {
 fn clicking_each_tab_switches_group_and_resets_the_pane_state() {
     let mut window = load_window(all_groups());
     draw(&window);
-    for index in 0..GROUPS.len() {
+    for index in 0..spore_tui::settings::TAB_LABELS.len() {
         let rect = hit(&window.tab_hits, index);
         assert!(matches!(window.click(rect.x, rect.y), Effect::None));
         assert_eq!(window.group, index, "tab {index} click switches group");

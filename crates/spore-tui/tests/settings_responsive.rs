@@ -166,11 +166,12 @@ fn switch_tabs_from_any_pane_and_keep_the_section_selection() {
     use spore_tui::settings::{TAB_INTERFACE, TAB_LABELS};
     assert_eq!(TAB_INTERFACE, 3, "Interface follows the merged tab");
     assert_eq!(TAB_LABELS[TAB_INTERFACE], "Interface");
-    assert_eq!(GROUPS.len(), TAB_LABELS.len());
+    assert_eq!(GROUPS.len(), 6, "protocol groups stay unchanged");
+    assert_eq!(TAB_LABELS.len(), 5);
     assert_eq!(GROUPS[4], "Compaction");
-    assert_eq!(TAB_LABELS[4], "Compaction");
+    assert!(!TAB_LABELS.contains(&"Compaction"));
     assert_eq!(GROUPS[5], "API Proxy");
-    assert_eq!(TAB_LABELS[5], "API Proxy");
+    assert_eq!(TAB_LABELS[4], "API Proxy");
     let mut w = window();
     w.group = TAB_INTERFACE;
     w.section = 0;

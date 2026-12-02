@@ -22,12 +22,11 @@ mod store;
 use editors::draw_editor;
 
 /// Short display labels for the protocol tabs, in protocol order.
-pub const TAB_LABELS: [&str; 6] = [
+pub const TAB_LABELS: [&str; 5] = [
     "General",
     "Auth & Models",
     "Tools & Skills",
     "Interface",
-    "Compaction",
     "API Proxy",
 ];
 /// Index of the Interface tab, which owns the live context preview.
@@ -223,11 +222,17 @@ pub fn api_proxy_tab() -> usize {
 }
 
 fn key_tab(key: &str) -> usize {
-    let group = spore_protocol::settings::group(key);
-    GROUPS
-        .iter()
-        .position(|candidate| *candidate == group)
-        .unwrap_or(0)
+    ui_group(spore_protocol::settings::group(key)).unwrap_or(0)
+}
+
+/// Keep protocol groups stable while combining their UI presentation.
+fn ui_group(group: &str) -> Option<usize> {
+    let index = GROUPS.iter().position(|candidate| *candidate == group)?;
+    Some(match index {
+        4 => 2,
+        5 => 4,
+        other => other,
+    })
 }
 
 fn section(key: &str) -> &'static str {
@@ -256,14 +261,8 @@ fn section(key: &str) -> &'static str {
 /// Protocol tab for an entry. Trust the server group first and fall back to the
 /// protocol key mapping so older snapshots still land in a sensible tab.
 fn tab_of(entry: &Setting) -> usize {
-    GROUPS
-        .iter()
-        .position(|group| *group == entry.group)
-        .or_else(|| {
-            GROUPS
-                .iter()
-                .position(|group| *group == spore_protocol::settings::group(&entry.key))
-        })
+    ui_group(&entry.group)
+        .or_else(|| ui_group(spore_protocol::settings::group(&entry.key)))
         .unwrap_or(3)
 }
 fn display_value(value: &Value) -> String {
@@ -1060,9 +1059,9 @@ impl Window {
     }
     fn switch_group(&mut self, forward: bool) {
         self.group = if forward {
-            (self.group + 1) % GROUPS.len()
+            (self.group + 1) % TAB_LABELS.len()
         } else {
-            (self.group + GROUPS.len() - 1) % GROUPS.len()
+            (self.group + TAB_LABELS.len() - 1) % TAB_LABELS.len()
         };
         self.section = 0;
         self.selected = 0;
@@ -1395,7 +1394,7 @@ impl Window {
     }
 
     fn select_group(&mut self, index: usize) {
-        if index >= GROUPS.len() {
+        if index >= TAB_LABELS.len() {
             return;
         }
         self.group = index;
@@ -1410,7 +1409,7 @@ impl Window {
     }
     /// Open one top-level tab with the first field selected.
     pub fn open_group(&mut self, group: usize) {
-        self.group = group.min(GROUPS.len() - 1);
+        self.group = group.min(TAB_LABELS.len() - 1);
         self.section = 0;
         self.selected = 0;
         self.focus = Focus::Fields;

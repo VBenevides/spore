@@ -93,7 +93,7 @@ fn full_screen_sheet_renders_tab_bar_section_rail_and_value_pane() {
         "Auth & Models",
         "Tools & Skills",
         "Interface",
-        "Compaction",
+        "API Proxy",
     ] {
         assert!(text.contains(tab), "tab bar shows {tab}");
     }

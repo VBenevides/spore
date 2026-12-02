@@ -120,23 +120,25 @@ fn tab_bar_uses_short_labels_and_left_right_switch_tabs() {
         "Auth & Models",
         "Tools & Skills",
         "Interface",
-        "Compaction",
         "API Proxy",
     ] {
         assert!(text.contains(label), "tab bar shows {label}");
     }
-    for (index, group) in GROUPS.iter().enumerate() {
+    for (index, group) in [GROUPS[0], GROUPS[1], GROUPS[2], GROUPS[3], GROUPS[5]]
+        .iter()
+        .enumerate()
+    {
         assert_eq!(window.group, index);
         assert_eq!(window.entries()[0].group, *group);
         window.key(key(KeyCode::Right));
     }
     assert_eq!(window.group, 0, "Right wraps to the first tab");
     window.key(key(KeyCode::Left));
-    assert_eq!(window.group, GROUPS.len() - 1, "Left wraps to the last tab");
+    assert_eq!(window.group, 4, "Left wraps to the last UI tab");
 }
 
 #[test]
-fn compaction_tab_lists_thresholds_and_edits_apply_typed_updates() {
+fn tools_tab_lists_compaction_thresholds_and_edits_apply_typed_updates() {
     let mut window = load_window(vec![
         setting(
             "compact_reserve_tokens",
@@ -167,10 +169,9 @@ fn compaction_tab_lists_thresholds_and_edits_apply_typed_updates() {
             json!(false),
         ),
     ]);
-    window.key(key(KeyCode::Left));
-    assert_eq!(window.group, 5, "Left wraps to the API Proxy tab");
-    window.key(key(KeyCode::Left));
-    assert_eq!(window.group, 4, "Left reaches the Compaction tab");
+    window.open_group(2);
+    window.select_section("Compaction");
+    assert_eq!(window.group, 2, "Compaction belongs to Tools & Skills");
     assert_eq!(window.sections(), vec!["Compaction"]);
     assert_eq!(window.entries().len(), 4);
     let text = render(&window, 110, 32);
@@ -203,6 +204,9 @@ fn compaction_tab_lists_thresholds_and_edits_apply_typed_updates() {
 
     select(&mut window, "compact_after_tokens");
     assert!(matches!(window.key(key(KeyCode::Enter)), Effect::None));
+    // The threshold opens a preset menu. Custom opens its numeric editor.
+    window.key(key(KeyCode::End));
+    window.key(key(KeyCode::Enter));
     window.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
     for c in "12000".chars() {
         window.key(key(KeyCode::Char(c)));

@@ -60,7 +60,7 @@ fn window(restriction: Option<&str>) -> Window {
             ),
         ],
     });
-    window.group = 5;
+    window.group = spore_tui::settings::api_proxy_tab();
     window.section = 0;
     window.selected = 0;
     select(&mut window, "api_proxy.port");
