@@ -1183,6 +1183,50 @@ fn normalize_result(
     Ok((value, false))
 }
 
+/// Normalize a server result into the bounded tool output.
+fn lsp_output(
+    action: LspAction,
+    result: &Value,
+    workspace: &Path,
+    query: &str,
+) -> Result<ExecutionOutput, ExecutionError> {
+    let (result, truncated) = normalize_result(action, result, workspace)?;
+    // A truncated symbol list is already bounded by MAX_WORKSPACE_SYMBOLS,
+    // so the output budget below is its remaining guard. Untruncated results
+    // keep the smaller payload budget so a wide request is refused early.
+    if !truncated {
+        bounded_payload(&result)?;
+    }
+    let mut value = json!({
+        "backend":"lsp",
+        "action":action,
+        "document_version":1,
+        "position_encoding":"utf-16",
+        "result":result,
+    });
+    if action == LspAction::WorkspaceSymbols {
+        value["query"] = json!(query);
+        if truncated {
+            value["truncated"] = json!(true);
+        }
+    }
+    if action == LspAction::Rename {
+        value["preview"] = json!(true);
+    }
+    let stdout = value.to_string();
+    if stdout.len() > MAX_OUTPUT_BYTES {
+        return Err(failed(format!(
+            "LSP result exceeds {MAX_OUTPUT_BYTES} bytes; narrow the request"
+        )));
+    }
+    Ok(ExecutionOutput {
+        stdout,
+        stderr: String::new(),
+        exit_code: 0,
+        truncated: false,
+    })
+}
+
 pub(crate) async fn run(
     profile: &ExecutionProfile,
     operation: Operation,
@@ -1296,41 +1340,7 @@ pub(crate) async fn run(
                 "LSP source changed during the request; result is stale",
             ));
         }
-        let (result, truncated) = normalize_result(action, &result, &workspace)?;
-        // A truncated symbol list is already bounded by MAX_WORKSPACE_SYMBOLS,
-        // so the output budget below is its remaining guard. Untruncated results
-        // keep the smaller payload budget so a wide request is refused early.
-        if !truncated {
-            bounded_payload(&result)?;
-        }
-        let mut value = json!({
-            "backend":"lsp",
-            "action":action,
-            "document_version":1,
-            "position_encoding":"utf-16",
-            "result":result,
-        });
-        if action == LspAction::WorkspaceSymbols {
-            value["query"] = json!(query);
-            if truncated {
-                value["truncated"] = json!(true);
-            }
-        }
-        if action == LspAction::Rename {
-            value["preview"] = json!(true);
-        }
-        let stdout = value.to_string();
-        if stdout.len() > MAX_OUTPUT_BYTES {
-            return Err(failed(format!(
-                "LSP result exceeds {MAX_OUTPUT_BYTES} bytes; narrow the request"
-            )));
-        }
-        Ok(ExecutionOutput {
-            stdout,
-            stderr: String::new(),
-            exit_code: 0,
-            truncated: false,
-        })
+        lsp_output(action, &result, &workspace, &query)
     };
     let result = tokio::select! {
         result = session => result,
