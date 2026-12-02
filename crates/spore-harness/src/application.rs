@@ -2057,6 +2057,84 @@ impl Application {
         self.maybe_switch_to_fallback(events).await;
     }
 
+    async fn report_admission_failure(events: &mpsc::Sender<AgentEvent>, text: String) {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            events.send(AgentEvent::Started).await?;
+            events
+                .send(AgentEvent::Finished {
+                    text,
+                    status: "failed".into(),
+                    prompt_id: None,
+                    elapsed_ms: None,
+                })
+                .await
+        })
+        .await;
+    }
+
+    async fn handle_quota_ending(
+        &mut self,
+        result: &Result<String, AgentError>,
+        events: &mpsc::Sender<AgentEvent>,
+    ) {
+        if !result.as_ref().is_err_and(quota_ended) {
+            if result.is_err() {
+                reset_quota_fallback(&self.fallback_used);
+            }
+            return;
+        }
+        let ended = format!(
+            "{}/{}",
+            interaction::route_name(
+                self.config
+                    .provider
+                    .unwrap_or(spore_models::http::Kind::Codex)
+            ),
+            self.config.model_id()
+        );
+        let message = if self.switch_to_fallback() {
+            format!(
+                "Quota ended for {ended}. Switched to {}/{} for the next turn and the rest of this session.",
+                interaction::route_name(
+                    self.config
+                        .provider
+                        .unwrap_or(spore_models::http::Kind::Codex)
+                ),
+                self.config.model_id(),
+            )
+        } else {
+            reset_quota_fallback(&self.fallback_used);
+            format!("Quota ended for {ended}. No other listed model has quota.")
+        };
+        let _ = events.send(AgentEvent::Notice { message }).await;
+    }
+
+    fn record_turn_usage(&self, before: (u64, u64, u64, u64)) {
+        let after = usage_totals(self.session.records());
+        let input = after.0.saturating_sub(before.0);
+        let output = after.1.saturating_sub(before.1);
+        if input == 0 && output == 0 {
+            return;
+        }
+        let provider = self
+            .config
+            .provider
+            .unwrap_or(spore_models::http::Kind::Codex)
+            .credential_id();
+        let account = crate::state::credential_store(&self.config.state_dir)
+            .active(provider, spore_models::auth::now())
+            .ok()
+            .flatten()
+            .map(|account| account.id);
+        let _ = crate::usage_history::UsageHistory::new(&self.config.state_dir).record(
+            spore_models::auth::now(),
+            provider,
+            account.as_deref(),
+            input,
+            output,
+        );
+    }
+
     pub async fn prompt(
         &mut self,
         text: &str,
@@ -2064,18 +2142,7 @@ impl Application {
         cancel: CancellationToken,
     ) -> Result<String, AppError> {
         if self.no_model_selected() {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), async {
-                events.send(AgentEvent::Started).await?;
-                events
-                    .send(AgentEvent::Finished {
-                        text: NO_MODEL_SELECTED.into(),
-                        status: "failed".into(),
-                        prompt_id: None,
-                        elapsed_ms: None,
-                    })
-                    .await
-            })
-            .await;
+            Self::report_admission_failure(&events, NO_MODEL_SELECTED.into()).await;
             return Err(AppError::Config(NO_MODEL_SELECTED.into()));
         }
         // Manual `/skill:<name>` mentions are expanded once into envelopes. The
@@ -2089,18 +2156,7 @@ impl Application {
             Ok(prepared) => prepared,
             Err(error) => {
                 // Even admission failures must release the client's active turn.
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(3), async {
-                    events.send(AgentEvent::Started).await?;
-                    events
-                        .send(AgentEvent::Finished {
-                            text: error.to_string(),
-                            status: "failed".into(),
-                            prompt_id: None,
-                            elapsed_ms: None,
-                        })
-                        .await
-                })
-                .await;
+                Self::report_admission_failure(&events, error.to_string()).await;
                 return Err(error.into());
             }
         };
@@ -2191,59 +2247,11 @@ impl Application {
             }
             break outcome;
         };
-        if result.as_ref().is_err_and(quota_ended) {
-            let ended = format!(
-                "{}/{}",
-                interaction::route_name(
-                    self.config
-                        .provider
-                        .unwrap_or(spore_models::http::Kind::Codex)
-                ),
-                self.config.model_id()
-            );
-            let message = if self.switch_to_fallback() {
-                format!(
-                    "Quota ended for {ended}. Switched to {}/{} for the next turn and the rest of this session.",
-                    interaction::route_name(
-                        self.config
-                            .provider
-                            .unwrap_or(spore_models::http::Kind::Codex)
-                    ),
-                    self.config.model_id()
-                )
-            } else {
-                reset_quota_fallback(&self.fallback_used);
-                format!("Quota ended for {ended}. No other listed model has quota.")
-            };
-            let _ = notice_events.send(AgentEvent::Notice { message }).await;
-        } else if result.is_err() {
-            reset_quota_fallback(&self.fallback_used);
-        }
+        self.handle_quota_ending(&result, &notice_events).await;
         // Record one bounded local-dashboard interaction for the tokens this
         // turn actually billed. Attribution uses the route/account selected at
         // turn start; a failed history write never fails the turn.
-        let after = usage_totals(self.session.records());
-        let input = after.0.saturating_sub(before.0);
-        let output = after.1.saturating_sub(before.1);
-        if input > 0 || output > 0 {
-            let provider = self
-                .config
-                .provider
-                .unwrap_or(spore_models::http::Kind::Codex)
-                .credential_id();
-            let account = crate::state::credential_store(&self.config.state_dir)
-                .active(provider, spore_models::auth::now())
-                .ok()
-                .flatten()
-                .map(|account| account.id);
-            let _ = crate::usage_history::UsageHistory::new(&self.config.state_dir).record(
-                spore_models::auth::now(),
-                provider,
-                account.as_deref(),
-                input,
-                output,
-            );
-        }
+        self.record_turn_usage(before);
         if result.is_ok() && self.config.provider == Some(spore_models::http::Kind::OpenCodeGo) {
             // A completed Go turn is evidence that the account is active; make
             // the next /model listing reconcile the discovered catalog.
