@@ -834,6 +834,85 @@ fn draw_branch_confirmation(frame: &mut Frame, prompt: &str, theme: Theme) {
     );
 }
 
+fn draw_mode_body(
+    frame: &mut Frame,
+    interaction: &Interaction,
+    editor: &Editor,
+    rows: &[Rect],
+    theme: Theme,
+) -> (String, &'static str) {
+    match &interaction.mode {
+        Mode::Picker(p) => draw_picker_body(frame, rows, p, theme),
+        Mode::Waiting(message) => {
+            frame.render_widget(
+                Paragraph::new(sanitize(message)).wrap(Wrap { trim: false }),
+                rows[0],
+            );
+            (
+                "Request pending. No selection has been confirmed.".into(),
+                "Esc back",
+            )
+        }
+        Mode::Login { url, .. } => {
+            let instructions = interaction.instructions();
+            frame.render_widget(
+                Paragraph::new(login_instruction_lines(&instructions, rows[0].width, theme)),
+                rows[0],
+            );
+            interaction.add_login_hits(login_instruction_hits(rows[0], &instructions));
+            let hint = if url.is_some() {
+                "O open · X copy · Esc cancel"
+            } else {
+                "Enter submits · Esc cancel"
+            };
+            interaction.add_login_hits(login_hint_hits(rows[3], hint));
+            (
+                format!("> {}", "*".repeat(editor.text().chars().count().min(128))),
+                hint,
+            )
+        }
+        _ => {
+            frame.render_widget(
+                Paragraph::new(
+                    interaction
+                        .instructions()
+                        .into_iter()
+                        .map(|s| Line::from(sanitize(&s)))
+                        .collect::<Vec<_>>(),
+                )
+                .wrap(Wrap { trim: false }),
+                rows[0],
+            );
+            let input = if interaction.masked() {
+                "*".repeat(editor.text().chars().count().min(128))
+            } else {
+                sanitize(&editor.text())
+            };
+            (format!("> {input}"), "Esc back | Enter submits")
+        }
+    }
+}
+
+fn draw_mode_cursor(frame: &mut Frame, interaction: &Interaction, editor: &Editor, area: Rect) {
+    use unicode_width::UnicodeWidthStr;
+    let cursor = match &interaction.mode {
+        Mode::Picker(p) if p.searching => Some(8 + p.filter.width()),
+        Mode::Login { .. } => Some(2 + editor.before_cursor().chars().count().min(128)),
+        Mode::ModelInput { .. } => Some(2 + editor.before_cursor().width()),
+        _ => None,
+    };
+    if let Some(columns) = cursor
+        && area.width > 0
+        && area.height > 0
+    {
+        let width = usize::from(area.width);
+        frame.set_cursor_position((
+            area.x + (columns % width) as u16,
+            area.y + (columns / width).min(usize::from(area.height - 1)) as u16,
+        ));
+    }
+}
+
 pub fn draw(frame: &mut Frame, interaction: &Interaction, editor: &Editor, state: &ClientState) {
     interaction.clear_login_hits();
     interaction.clear_ops_hits();
@@ -901,81 +980,11 @@ pub fn draw(frame: &mut Frame, interaction: &Interaction, editor: &Editor, state
         Constraint::Length(1),
     ])
     .split(inner);
-    let (input, hint) = match &interaction.mode {
-        Mode::Picker(p) => draw_picker_body(frame, &rows, p, theme),
-        Mode::Waiting(message) => {
-            frame.render_widget(
-                Paragraph::new(sanitize(message)).wrap(Wrap { trim: false }),
-                rows[0],
-            );
-            (
-                "Request pending. No selection has been confirmed.".into(),
-                "Esc back",
-            )
-        }
-        Mode::Login { url, .. } => {
-            let instructions = interaction.instructions();
-            frame.render_widget(
-                Paragraph::new(login_instruction_lines(&instructions, rows[0].width, theme)),
-                rows[0],
-            );
-            interaction.add_login_hits(login_instruction_hits(rows[0], &instructions));
-            let hint = if url.is_some() {
-                "O open · X copy · Esc cancel"
-            } else {
-                "Enter submits · Esc cancel"
-            };
-            interaction.add_login_hits(login_hint_hits(rows[3], hint));
-            (
-                format!("> {}", "*".repeat(editor.text().chars().count().min(128))),
-                hint,
-            )
-        }
-        _ => {
-            frame.render_widget(
-                Paragraph::new(
-                    interaction
-                        .instructions()
-                        .into_iter()
-                        .map(|s| Line::from(sanitize(&s)))
-                        .collect::<Vec<_>>(),
-                )
-                .wrap(Wrap { trim: false }),
-                rows[0],
-            );
-            (
-                format!(
-                    "> {}",
-                    if interaction.masked() {
-                        "*".repeat(editor.text().chars().count().min(128))
-                    } else {
-                        sanitize(&editor.text())
-                    }
-                ),
-                "Esc back | Enter submits",
-            )
-        }
-    };
+    let (input, hint) = draw_mode_body(frame, interaction, editor, &rows, theme);
     if let Some(note) = state.notes.back() {
         frame.render_widget(notification(note, theme), rows[1]);
     }
-    use unicode_width::UnicodeWidthStr;
-    let cursor = match &interaction.mode {
-        Mode::Picker(p) if p.searching => Some(8 + p.filter.width()),
-        Mode::Login { .. } => Some(2 + editor.before_cursor().chars().count().min(128)),
-        Mode::ModelInput { .. } => Some(2 + editor.before_cursor().width()),
-        _ => None,
-    };
-    if let Some(columns) = cursor
-        && rows[2].width > 0
-        && rows[2].height > 0
-    {
-        let width = usize::from(rows[2].width);
-        frame.set_cursor_position((
-            rows[2].x + (columns % width) as u16,
-            rows[2].y + (columns / width).min(usize::from(rows[2].height - 1)) as u16,
-        ));
-    }
+    draw_mode_cursor(frame, interaction, editor, rows[2]);
     frame.render_widget(
         Paragraph::new(input)
             .style(theme.selected())

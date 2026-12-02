@@ -1873,6 +1873,25 @@ async fn copy_transcript_text(state: &mut ClientState, text: &str) -> bool {
     }
 }
 
+fn selection_row_text(buffer: &ratatui::buffer::Buffer, y: u16, first: u16, last: u16) -> String {
+    let area = buffer.area;
+    let mut line = String::new();
+    for x in first.max(area.x)..=last.min(area.right() - 1) {
+        let symbol = buffer[(x, y)].symbol();
+        if !symbol.is_empty() {
+            line.push_str(symbol);
+        }
+    }
+    line.trim_end()
+        .trim_start_matches("▎ ")
+        .trim_start_matches("| ")
+        .trim_start_matches("█ ")
+        .trim_start_matches('│')
+        .trim_end_matches('│')
+        .trim()
+        .to_owned()
+}
+
 fn selection_text(buffer: &ratatui::buffer::Buffer, start: (u16, u16), end: (u16, u16)) -> String {
     let (start, end) = if (start.1, start.0) <= (end.1, end.0) {
         (start, end)
@@ -1887,27 +1906,14 @@ fn selection_text(buffer: &ratatui::buffer::Buffer, start: (u16, u16), end: (u16
     for y in start.1.max(area.y)..=end.1.min(area.bottom() - 1) {
         let first = if y == start.1 { start.0 } else { area.x };
         let last = if y == end.1 { end.0 } else { area.right() - 1 };
-        let mut line = String::new();
-        for x in first.max(area.x)..=last.min(area.right() - 1) {
-            let symbol = buffer[(x, y)].symbol();
-            if !symbol.is_empty() {
-                line.push_str(symbol);
-            }
+        let line = selection_row_text(buffer, y, first, last);
+        if line.is_empty() && out.is_empty() {
+            continue;
         }
-        let line = line
-            .trim_end()
-            .trim_start_matches("▎ ")
-            .trim_start_matches("| ")
-            .trim_start_matches("█ ")
-            .trim_start_matches('│')
-            .trim_end_matches('│')
-            .trim();
-        if !line.is_empty() || !out.is_empty() {
-            if !out.is_empty() {
-                out.push('\n');
-            }
-            out.push_str(line);
+        if !out.is_empty() {
+            out.push('\n');
         }
+        out.push_str(&line);
         if out.len() > 256 * 1024 {
             break;
         }
