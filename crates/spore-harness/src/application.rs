@@ -712,6 +712,68 @@ fn execution_profile(config: &Config, session: Option<&str>) -> ExecutionProfile
     }
 }
 
+/// Workspace-relative attachment labels. Absolute host paths, control
+/// characters, and parent traversal are never shown.
+fn visible_image_labels(message: &Message) -> Vec<&str> {
+    message
+        .images
+        .iter()
+        .filter_map(|image| image.source.as_deref())
+        .filter(|source| {
+            !source.is_empty()
+                && source.len() <= 1024
+                && !source.chars().any(char::is_control)
+                && !source.starts_with('/')
+                && !source.split('/').any(|part| part == "..")
+        })
+        .take(spore_models::MAX_IMAGES_PER_MESSAGE)
+        .collect()
+}
+
+/// Compaction settings while a batch of changes is applied.
+struct CompactionValues {
+    reserve: usize,
+    percent: usize,
+    after: usize,
+    background: bool,
+}
+
+impl CompactionValues {
+    /// Apply one change. Other keys and values of the wrong type are ignored.
+    fn apply(&mut self, key: &str, value: &serde_json::Value) {
+        use crate::config::{
+            MAX_COMPACT_AFTER_TOKENS, MAX_COMPACT_RESERVE_TOKENS, MAX_COMPACT_THRESHOLD_PERCENT,
+            MIN_COMPACT_THRESHOLD_PERCENT,
+        };
+        match key {
+            "compact_reserve_tokens" => {
+                if let Some(tokens) = value.as_u64() {
+                    self.reserve = tokens.min(MAX_COMPACT_RESERVE_TOKENS as u64) as usize;
+                }
+            }
+            "compact_threshold_percent" => {
+                if let Some(value) = value.as_u64() {
+                    self.percent = value.clamp(
+                        MIN_COMPACT_THRESHOLD_PERCENT as u64,
+                        MAX_COMPACT_THRESHOLD_PERCENT as u64,
+                    ) as usize;
+                }
+            }
+            "compact_after_tokens" => {
+                if let Some(tokens) = value.as_u64() {
+                    self.after = tokens.min(MAX_COMPACT_AFTER_TOKENS as u64) as usize;
+                }
+            }
+            "compact_background" => {
+                if let Some(enabled) = value.as_bool() {
+                    self.background = enabled;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Application {
     /// Path of the worker program this application was opened with.
     pub fn worker(&self) -> &std::path::Path {
@@ -1634,12 +1696,9 @@ impl Application {
             .map(|account| account.id)
     }
 
-    pub fn snapshot(&self) -> Value {
-        // The snapshot has to stay inside one protocol frame, so it cannot
-        // carry the whole transcript. It must still start at the prompt that
-        // opened the current interaction: without it, jumping to the first
-        // line of a reopened session stops in tool output and the question the
-        // user asked is not in the client at all.
+    /// Indexes of the history messages that fit one protocol frame, oldest
+    /// first. The newest messages and the open interaction are kept.
+    fn snapshot_indexes(&self) -> Vec<usize> {
         let end = self.history.len();
         let prompt = self
             .history
@@ -1671,7 +1730,11 @@ impl Application {
             chosen.push(prompt);
         }
         chosen.reverse();
-        let truncated = chosen.len() < end;
+        chosen
+    }
+
+    /// Render the chosen messages with their skill envelopes and image labels.
+    fn snapshot_messages(&self, chosen: Vec<usize>) -> Vec<Value> {
         let mut messages = Vec::new();
         let mut skill_budget = 128 * 1024usize;
         for index in chosen {
@@ -1690,21 +1753,22 @@ impl Application {
                     skills.push(json!({"name":name,"text":body}));
                 }
             }
-            let images: Vec<&str> = message
-                .images
-                .iter()
-                .filter_map(|image| image.source.as_deref())
-                .filter(|source| {
-                    !source.is_empty()
-                        && source.len() <= 1024
-                        && !source.chars().any(char::is_control)
-                        && !source.starts_with('/')
-                        && !source.split('/').any(|part| part == "..")
-                })
-                .take(spore_models::MAX_IMAGES_PER_MESSAGE)
-                .collect();
+            let images = visible_image_labels(message);
             messages.push(json!({"role":message.role,"text":text.chars().take(Self::SNAPSHOT_MESSAGE_CHARS).collect::<String>(),"is_error":message.is_error,"skills":skills,"images":images}));
         }
+        messages
+    }
+
+    pub fn snapshot(&self) -> Value {
+        // The snapshot has to stay inside one protocol frame, so it cannot
+        // carry the whole transcript. It must still start at the prompt that
+        // opened the current interaction: without it, jumping to the first
+        // line of a reopened session stops in tool output and the question the
+        // user asked is not in the client at all.
+        let end = self.history.len();
+        let chosen = self.snapshot_indexes();
+        let truncated = chosen.len() < end;
+        let messages = self.snapshot_messages(chosen);
         let (input_tokens, output_tokens, cache_read_tokens, cache_write_tokens) =
             usage_totals(self.session.records());
         let prompt_tokens = input_tokens
@@ -1759,53 +1823,26 @@ impl Application {
         &mut self,
         changes: &std::collections::BTreeMap<String, serde_json::Value>,
     ) {
-        let mut reserve = self.config.compact_reserve_tokens;
-        let mut percent = self.config.compact_threshold_percent;
-        let mut after = self.config.compact_after_tokens;
-        let mut background = self.config.compact_background;
+        let mut settings = CompactionValues {
+            reserve: self.config.compact_reserve_tokens,
+            percent: self.config.compact_threshold_percent,
+            after: self.config.compact_after_tokens,
+            background: self.config.compact_background,
+        };
         for (key, value) in changes {
-            if !matches!(
-                key.as_str(),
-                "compact_reserve_tokens"
-                    | "compact_threshold_percent"
-                    | "compact_after_tokens"
-                    | "compact_background"
-            ) {
-                continue;
-            }
             let value = if value.is_null() {
                 spore_protocol::settings::default_value(key)
             } else {
                 value.clone()
             };
-            match key.as_str() {
-                "compact_reserve_tokens" => {
-                    if let Some(tokens) = value.as_u64() {
-                        reserve =
-                            tokens.min(crate::config::MAX_COMPACT_RESERVE_TOKENS as u64) as usize;
-                    }
-                }
-                "compact_threshold_percent" => {
-                    if let Some(value) = value.as_u64() {
-                        percent = value.clamp(
-                            crate::config::MIN_COMPACT_THRESHOLD_PERCENT as u64,
-                            crate::config::MAX_COMPACT_THRESHOLD_PERCENT as u64,
-                        ) as usize;
-                    }
-                }
-                "compact_after_tokens" => {
-                    if let Some(tokens) = value.as_u64() {
-                        after = tokens.min(crate::config::MAX_COMPACT_AFTER_TOKENS as u64) as usize;
-                    }
-                }
-                "compact_background" => {
-                    if let Some(enabled) = value.as_bool() {
-                        background = enabled;
-                    }
-                }
-                _ => unreachable!("compaction key was filtered"),
-            }
+            settings.apply(key, &value);
         }
+        let CompactionValues {
+            reserve,
+            percent,
+            after,
+            background,
+        } = settings;
         self.config.compact_reserve_tokens = reserve;
         self.config.compact_threshold_percent = percent;
         self.config.compact_after_tokens = after;
