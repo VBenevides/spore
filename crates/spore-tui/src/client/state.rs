@@ -38,6 +38,25 @@ struct DetachedFileIn {
     pages: Vec<Value>,
 }
 
+/// Close the running preview of an edit or write call with its outcome.
+fn finish_diff_entry(entry: &mut Entry, is_edit: bool, is_error: bool, output: &str) {
+    entry.text = entry.text.replacen(
+        " · running",
+        if is_error {
+            " · failed"
+        } else {
+            " · completed"
+        },
+        1,
+    );
+    if is_error {
+        spore_protocol::preview::append_error_output(&mut entry.text, output);
+        entry.role = "error".into();
+    } else if is_edit && let Some(ranges) = spore_protocol::preview::match_ranges(output) {
+        entry.text = spore_protocol::preview::number_preview(&entry.text, &ranges);
+    }
+}
+
 /// Restore only entries that still describe a readable side page. A malformed
 /// entry is skipped instead of discarding the rest of the registry.
 fn restored_detached_page(value: Value) -> Option<pages::DetachedPage> {
@@ -967,6 +986,237 @@ impl ClientState {
         }
         self.cache_route = route;
     }
+    /// Move the turn's answer row to the end of the transcript.
+    fn move_answer_last(&mut self, turn: &str) {
+        if let Some(index) = self.entries.iter().position(|entry| {
+            entry.turn.as_deref() == Some(turn)
+                && matches!(entry.role.as_str(), "assistant" | "error")
+        }) && index + 1 < self.entries.len()
+        {
+            let answer = self.entries.remove(index);
+            self.entries.push(answer);
+        }
+    }
+    fn on_text_delta(&mut self, turn: &str, text: &str) {
+        if self.side_turn.as_deref() == Some(turn) {
+            return;
+        }
+        self.status = "Receiving model output".into();
+        self.transcript.delta(turn, text);
+        // Move the turn-start answer placeholder when text arrives, rather than
+        // waiting until completion to put it below tools.
+        self.move_answer_last(turn);
+    }
+    fn on_reasoning_delta(&mut self, turn: String, text: String) {
+        if self.side_turn.as_deref() == Some(turn.as_str()) {
+            return;
+        }
+        self.status = "Thinking".into();
+        // Thinking belongs to the current phase. A tool call ends the phase, so
+        // later reasoning starts a fresh block after that tool instead of
+        // mutating the block above it.
+        if let Some(entry) = self.entries.last_mut().filter(|entry| {
+            entry.role == "thinking" && entry.turn.as_deref() == Some(turn.as_str())
+        }) {
+            entry.text.push_str(&text);
+        } else {
+            self.entries.push(Entry {
+                role: "thinking".into(),
+                text,
+                turn: Some(turn),
+                tool_id: None,
+                images: Vec::new(),
+            });
+        }
+    }
+    /// End a turn. Returns the final text and status for the caller.
+    fn on_turn_finished(
+        &mut self,
+        turn: String,
+        text: String,
+        status: String,
+        prompt_id: Option<u64>,
+        elapsed_ms: Option<u64>,
+    ) -> Option<(String, String)> {
+        if self.detached_turn.as_deref() == Some(turn.as_str()) {
+            self.detached_turn = None;
+        }
+        if self.side_turn.as_deref() == Some(turn.as_str()) {
+            // The detached answer now lives on its own page; nothing of it
+            // belongs in the live view of the primary turn. A failure has no
+            // page, so its reason has to surface here.
+            self.side_turn = None;
+            self.entries
+                .retain(|entry| entry.turn.as_deref() != Some(turn.as_str()));
+            if status != "completed" && !text.is_empty() {
+                self.note(format!("Side question failed: {text}"));
+            }
+            return Some((text, status));
+        }
+        self.transcript.finish(&turn, &text);
+        if self.active_turn.is_some() && self.active_turn.as_deref() != Some(turn.as_str()) {
+            // A detached side answer ended; the turn the composer reports is
+            // still running, so keep its busy state and status.
+            return Some((text, status));
+        }
+        self.approval = None;
+        self.busy = false;
+        // A durable page fetched while the turn ran stops at the output it
+        // already had. Keep the live entries, which own the answer, until a
+        // later page load refreshes the durable view.
+        if self.pages.follow_latest {
+            self.pages.text = None;
+            self.pages.sections.clear();
+        }
+        self.cancel_prompt = false;
+        self.cancellation_requested = false;
+        self.active_turn = None;
+        self.activity.finish(std::time::Instant::now());
+        self.status = status.clone();
+        if status == "failed" {
+            self.show_failure(&turn, &text);
+        }
+        if let Some(index) = self.entries.iter().position(|e| {
+            e.turn.as_ref() == Some(&turn) && matches!(e.role.as_str(), "assistant" | "error")
+        }) {
+            let answer = self.entries.remove(index);
+            self.entries.push(answer);
+        }
+        if let (Some(prompt_id), Some(elapsed_ms)) = (prompt_id, elapsed_ms)
+            && (status == "failed" || self.snapshot["page"]["prompt_id"] == prompt_id)
+        {
+            self.push_timer(elapsed_ms);
+        }
+        Some((text, status))
+    }
+    /// A failed turn names its reason in its finish event, and the durable page
+    /// shows that reason in place of the streamed text. The live row must carry
+    /// the same text, or the view stops silently and only a page reload shows
+    /// why.
+    fn show_failure(&mut self, turn: &str, text: &str) {
+        let entry = self.entries.iter_mut().find(|entry| {
+            entry.turn.as_deref() == Some(turn)
+                && matches!(entry.role.as_str(), "assistant" | "error")
+        });
+        match entry {
+            Some(entry) => {
+                entry.role = "error".into();
+                if !text.trim().is_empty() {
+                    entry.text = text.to_owned();
+                }
+            }
+            None if !text.trim().is_empty() => self.entries.push(Entry {
+                role: "error".into(),
+                text: text.to_owned(),
+                turn: Some(turn.to_owned()),
+                tool_id: None,
+                images: Vec::new(),
+            }),
+            None => {}
+        }
+    }
+    fn push_timer(&mut self, elapsed_ms: u64) {
+        self.entries.push(Entry {
+            role: "timer".into(),
+            text: spore_protocol::timer::body(
+                elapsed_ms,
+                spore_protocol::timer::TimerTokens {
+                    output_tokens: self
+                        .output_tokens
+                        .saturating_sub(self.interaction_output_start),
+                    context_delta: self.context_tokens as i64
+                        - self.interaction_context_start as i64,
+                },
+            ),
+            turn: None,
+            tool_id: None,
+            images: Vec::new(),
+        });
+    }
+    fn on_tool_started(&mut self, id: String, name: String, arguments: &Value) {
+        self.status = format!("Running {name}");
+        self.track_tool(&id, &name);
+        let text = spore_protocol::preview::tool_preview(&name, arguments).unwrap_or_else(|| {
+            format!(
+                "{name}{} · running",
+                arguments["command"]
+                    .as_str()
+                    .map(|s| format!(" $ {s}"))
+                    .or_else(|| arguments["path"].as_str().map(|s| format!(" {s}")))
+                    .unwrap_or_default()
+            )
+        });
+        self.entries.push(Entry {
+            role: if name == "exec" { "exec" } else { "tool" }.into(),
+            text,
+            turn: None,
+            tool_id: Some(id),
+            images: Vec::new(),
+        });
+    }
+    fn on_tool_finished(&mut self, id: String, is_error: bool, output: String) {
+        let tracked = self.tool_names.remove(&id);
+        // A missing ToolStarted still recognizes a verified skill body, but a
+        // tracked non-resources tool never does.
+        let skill = if is_error || tracked.as_deref().is_some_and(|name| name != "resources") {
+            None
+        } else {
+            loaded_skill(&output)
+        };
+        if let Some((name, text)) = skill {
+            self.show_loaded_skill(id, format!("{name}\n{text}"));
+            return;
+        }
+        self.status = if is_error {
+            "Tool failed"
+        } else {
+            "Tool completed"
+        }
+        .into();
+        let diff_tool = matches!(tracked.as_deref(), Some("edit" | "write"));
+        let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.tool_id.as_ref() == Some(&id))
+        else {
+            return;
+        };
+        if diff_tool {
+            finish_diff_entry(entry, tracked.as_deref() == Some("edit"), is_error, &output);
+        } else {
+            let name = entry
+                .text
+                .strip_suffix(" · running")
+                .unwrap_or(&entry.text)
+                .to_owned();
+            entry.text = format!(
+                "{name} · {}\n{output}",
+                if is_error { "failed" } else { "completed" }
+            );
+            if is_error && entry.role != "exec" {
+                entry.role = "error".into();
+            }
+        }
+    }
+    fn show_loaded_skill(&mut self, id: String, content: String) {
+        self.status = "Skill loaded".into();
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.tool_id.as_ref() == Some(&id))
+        {
+            entry.role = "skill".into();
+            entry.text = content;
+        } else {
+            self.entries.push(Entry {
+                role: "skill".into(),
+                text: content,
+                turn: None,
+                tool_id: Some(id),
+                images: Vec::new(),
+            });
+        }
+    }
     pub fn apply(&mut self, event: Event) -> Result<Option<(String, String)>, String> {
         if event.sequence <= self.sequence {
             return Ok(None);
@@ -1218,141 +1468,15 @@ impl ClientState {
                     images: Vec::new(),
                 });
             }
-            EventKind::TextDelta { text } => {
-                if self.side_turn.as_deref() == Some(turn.as_str()) {
-                    return Ok(None);
-                }
-                self.status = "Receiving model output".into();
-                self.transcript.delta(&turn, &text);
-                // Move the turn-start answer placeholder when text arrives,
-                // rather than waiting until completion to put it below tools.
-                if let Some(index) = self.entries.iter().position(|entry| {
-                    entry.turn.as_ref() == Some(&turn)
-                        && matches!(entry.role.as_str(), "assistant" | "error")
-                }) && index + 1 < self.entries.len()
-                {
-                    let answer = self.entries.remove(index);
-                    self.entries.push(answer);
-                }
-            }
-            EventKind::ReasoningDelta { text } => {
-                if self.side_turn.as_deref() == Some(turn.as_str()) {
-                    return Ok(None);
-                }
-                self.status = "Thinking".into();
-                // Thinking belongs to the current phase. A tool call ends the
-                // phase, so later reasoning starts a fresh block after that
-                // tool instead of mutating the block above it.
-                if let Some(entry) = self.entries.last_mut().filter(|entry| {
-                    entry.role == "thinking" && entry.turn.as_deref() == Some(turn.as_str())
-                }) {
-                    entry.text.push_str(&text);
-                } else {
-                    self.entries.push(Entry {
-                        role: "thinking".into(),
-                        text,
-                        turn: Some(turn),
-                        tool_id: None,
-                        images: Vec::new(),
-                    });
-                }
-            }
+            EventKind::TextDelta { text } => self.on_text_delta(&turn, &text),
+            EventKind::ReasoningDelta { text } => self.on_reasoning_delta(turn, text),
             EventKind::TurnFinished {
                 text,
                 status,
                 prompt_id,
                 elapsed_ms,
             } => {
-                if self.detached_turn.as_deref() == Some(turn.as_str()) {
-                    self.detached_turn = None;
-                }
-                if self.side_turn.as_deref() == Some(turn.as_str()) {
-                    // The detached answer now lives on its own page; nothing of it
-                    // belongs in the live view of the primary turn. A failure has no
-                    // page, so its reason has to surface here.
-                    self.side_turn = None;
-                    self.entries
-                        .retain(|entry| entry.turn.as_deref() != Some(turn.as_str()));
-                    if status != "completed" && !text.is_empty() {
-                        self.note(format!("Side question failed: {text}"));
-                    }
-                    return Ok(Some((text, status)));
-                }
-                self.transcript.finish(&turn, &text);
-                if self.active_turn.is_some() && self.active_turn.as_deref() != Some(turn.as_str())
-                {
-                    // A detached side answer ended; the turn the composer reports
-                    // is still running, so keep its busy state and status.
-                    return Ok(Some((text, status)));
-                }
-                self.approval = None;
-                self.busy = false;
-                // A durable page fetched while the turn ran stops at the output
-                // it already had. Keep the live entries, which own the answer,
-                // until a later page load refreshes the durable view.
-                if self.pages.follow_latest {
-                    self.pages.text = None;
-                    self.pages.sections.clear();
-                }
-                self.cancel_prompt = false;
-                self.cancellation_requested = false;
-                self.active_turn = None;
-                self.activity.finish(std::time::Instant::now());
-                self.status = status.clone();
-                // A failed turn names its reason in this event, and the durable
-                // page shows that reason in place of the streamed text. The live
-                // row must carry the same text, or the view stops silently and
-                // only a page reload shows why.
-                if status == "failed" {
-                    let entry = self.entries.iter_mut().find(|entry| {
-                        entry.turn.as_ref() == Some(&turn)
-                            && matches!(entry.role.as_str(), "assistant" | "error")
-                    });
-                    match entry {
-                        Some(entry) => {
-                            entry.role = "error".into();
-                            if !text.trim().is_empty() {
-                                entry.text = text.clone();
-                            }
-                        }
-                        None if !text.trim().is_empty() => self.entries.push(Entry {
-                            role: "error".into(),
-                            text: text.clone(),
-                            turn: Some(turn.clone()),
-                            tool_id: None,
-                            images: Vec::new(),
-                        }),
-                        None => {}
-                    }
-                }
-                if let Some(index) = self.entries.iter().position(|e| {
-                    e.turn.as_ref() == Some(&turn)
-                        && matches!(e.role.as_str(), "assistant" | "error")
-                }) {
-                    let answer = self.entries.remove(index);
-                    self.entries.push(answer);
-                }
-                if let (Some(prompt_id), Some(elapsed_ms)) = (prompt_id, elapsed_ms)
-                    && (status == "failed" || self.snapshot["page"]["prompt_id"] == prompt_id)
-                {
-                    self.entries.push(Entry {
-                        role: "timer".into(),
-                        text: spore_protocol::timer::body(
-                            elapsed_ms,
-                            spore_protocol::timer::TimerTokens {
-                                output_tokens: self
-                                    .output_tokens
-                                    .saturating_sub(self.interaction_output_start),
-                                context_delta: self.context_tokens as i64
-                                    - self.interaction_context_start as i64,
-                            },
-                        ),
-                        turn: None,
-                        tool_id: None,
-                        images: Vec::new(),
-                    });
-                }
-                return Ok(Some((text, status)));
+                return Ok(self.on_turn_finished(turn, text, status, prompt_id, elapsed_ms));
             }
             EventKind::ExecStarted { id, command } => self.start_exec(id, command),
             EventKind::ExecFinished {
@@ -1364,28 +1488,7 @@ impl ClientState {
                 id,
                 name,
                 arguments,
-            } => {
-                self.status = format!("Running {name}");
-                self.track_tool(&id, &name);
-                let text =
-                    spore_protocol::preview::tool_preview(&name, &arguments).unwrap_or_else(|| {
-                        format!(
-                            "{name}{} · running",
-                            arguments["command"]
-                                .as_str()
-                                .map(|s| format!(" $ {s}"))
-                                .or_else(|| arguments["path"].as_str().map(|s| format!(" {s}")))
-                                .unwrap_or_default()
-                        )
-                    });
-                self.entries.push(Entry {
-                    role: if name == "exec" { "exec" } else { "tool" }.into(),
-                    text,
-                    turn: None,
-                    tool_id: Some(id),
-                    images: Vec::new(),
-                });
-            }
+            } => self.on_tool_started(id, name, &arguments),
             EventKind::Skill { name, content } => self.entries.push(Entry {
                 role: "skill".into(),
                 text: format!("{name}\n{content}"),
@@ -1397,87 +1500,7 @@ impl ClientState {
                 id,
                 is_error,
                 output,
-            } => {
-                let tracked = self.tool_names.remove(&id);
-                // A missing ToolStarted still recognizes a verified skill body,
-                // but a tracked non-resources tool never does.
-                let skill =
-                    if is_error || tracked.as_deref().is_some_and(|name| name != "resources") {
-                        None
-                    } else {
-                        loaded_skill(&output)
-                    };
-                if let Some((name, text)) = skill {
-                    let content = format!("{name}\n{text}");
-                    self.status = "Skill loaded".into();
-                    if let Some(entry) = self
-                        .entries
-                        .iter_mut()
-                        .find(|entry| entry.tool_id.as_ref() == Some(&id))
-                    {
-                        entry.role = "skill".into();
-                        entry.text = content;
-                    } else {
-                        self.entries.push(Entry {
-                            role: "skill".into(),
-                            text: content,
-                            turn: None,
-                            tool_id: Some(id),
-                            images: Vec::new(),
-                        });
-                    }
-                } else {
-                    self.status = if is_error {
-                        "Tool failed"
-                    } else {
-                        "Tool completed"
-                    }
-                    .into();
-                    let diff_tool = matches!(tracked.as_deref(), Some("edit" | "write"));
-                    if let Some(entry) = self
-                        .entries
-                        .iter_mut()
-                        .find(|e| e.tool_id.as_ref() == Some(&id))
-                    {
-                        if diff_tool {
-                            entry.text = entry.text.replacen(
-                                " · running",
-                                if is_error {
-                                    " · failed"
-                                } else {
-                                    " · completed"
-                                },
-                                1,
-                            );
-                            if is_error {
-                                spore_protocol::preview::append_error_output(
-                                    &mut entry.text,
-                                    &output,
-                                );
-                                entry.role = "error".into();
-                            } else if tracked.as_deref() == Some("edit")
-                                && let Some(ranges) = spore_protocol::preview::match_ranges(&output)
-                            {
-                                entry.text =
-                                    spore_protocol::preview::number_preview(&entry.text, &ranges);
-                            }
-                        } else {
-                            let name = entry
-                                .text
-                                .strip_suffix(" · running")
-                                .unwrap_or(&entry.text)
-                                .to_owned();
-                            entry.text = format!(
-                                "{name} · {}\n{output}",
-                                if is_error { "failed" } else { "completed" }
-                            );
-                            if is_error && entry.role != "exec" {
-                                entry.role = "error".into();
-                            }
-                        }
-                    }
-                }
-            }
+            } => self.on_tool_finished(id, is_error, output),
             EventKind::RequestStarted { purpose, .. } => {
                 if self.busy && self.active_turn.as_deref() == Some(turn.as_str()) {
                     self.status = if purpose == "context_retry" {
