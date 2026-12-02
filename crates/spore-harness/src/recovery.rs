@@ -54,74 +54,88 @@ pub fn inspect(records: &[Value]) -> io::Result<Vec<Uncertain>> {
                     // admission still requires all calls to be explicitly resolved.
                     prompt_id = Some(index as u64 + 1);
                 }
-                if message.role == "assistant" {
-                    for call in message.tool_calls {
-                        if pending.contains_key(&call.id) {
-                            return Err(invalid("duplicate unresolved tool call identity"));
-                        }
-                        pending.insert(
-                            call.id.clone(),
-                            Uncertain {
-                                prompt_id: prompt_id
-                                    .ok_or_else(|| invalid("tool call has no user prompt"))?,
-                                tool_id: call.id,
-                                tool_name: call.name,
-                                proposal_saved: true,
-                                intent_saved: false,
-                                outcome_saved: false,
-                            },
-                        );
-                    }
-                }
-                if message.role == "tool" {
-                    pending.remove(message.tool_call_id.as_deref().unwrap_or(""));
-                }
+                note_message(&mut pending, message, prompt_id)?;
             }
-            Some("tool_intent") => {
-                let id = record["id"]
-                    .as_str()
-                    .ok_or_else(|| invalid("invalid tool intent identity"))?;
-                if let Some(call) = pending.get_mut(id) {
-                    call.intent_saved = true;
-                } else {
-                    pending.insert(
-                        id.into(),
-                        Uncertain {
-                            prompt_id: prompt_id.unwrap_or(0),
-                            tool_id: id.into(),
-                            tool_name: record["name"].as_str().unwrap_or("unknown").into(),
-                            proposal_saved: false,
-                            intent_saved: true,
-                            outcome_saved: false,
-                        },
-                    );
-                }
-            }
-            Some("tool_reconciliation") => {
-                let record: Reconciliation = serde_json::from_value(record.clone())
-                    .map_err(|_| invalid("invalid reconciliation schema"))?;
-                if record.kind != "tool_reconciliation"
-                    || record.evidence.trim().is_empty()
-                    || record.evidence.len() > 2000
-                    || record.tool_id.len() > 256
-                {
-                    return Err(invalid("invalid bounded reconciliation"));
-                }
-                let call = pending
-                    .get(&record.tool_id)
-                    .ok_or_else(|| invalid("reconciliation has no unresolved tool call"))?;
-                if !call.proposal_saved
-                    || record.prompt_id == 0
-                    || call.prompt_id != record.prompt_id
-                {
-                    return Err(invalid("reconciliation prompt identity mismatch"));
-                }
-                pending.remove(&record.tool_id);
-            }
+            Some("tool_intent") => note_intent(&mut pending, record, prompt_id)?,
+            Some("tool_reconciliation") => resolve_pending(&mut pending, record)?,
             _ => {}
         }
     }
     Ok(pending.into_values().collect())
+}
+
+fn note_message(
+    pending: &mut BTreeMap<String, Uncertain>,
+    message: Message,
+    prompt_id: Option<u64>,
+) -> io::Result<()> {
+    if message.role == "assistant" {
+        for call in message.tool_calls {
+            if pending.contains_key(&call.id) {
+                return Err(invalid("duplicate unresolved tool call identity"));
+            }
+            pending.insert(
+                call.id.clone(),
+                Uncertain {
+                    prompt_id: prompt_id.ok_or_else(|| invalid("tool call has no user prompt"))?,
+                    tool_id: call.id,
+                    tool_name: call.name,
+                    proposal_saved: true,
+                    intent_saved: false,
+                    outcome_saved: false,
+                },
+            );
+        }
+    } else if message.role == "tool" {
+        pending.remove(message.tool_call_id.as_deref().unwrap_or(""));
+    }
+    Ok(())
+}
+
+fn note_intent(
+    pending: &mut BTreeMap<String, Uncertain>,
+    record: &Value,
+    prompt_id: Option<u64>,
+) -> io::Result<()> {
+    let id = record["id"]
+        .as_str()
+        .ok_or_else(|| invalid("invalid tool intent identity"))?;
+    if let Some(call) = pending.get_mut(id) {
+        call.intent_saved = true;
+    } else {
+        pending.insert(
+            id.into(),
+            Uncertain {
+                prompt_id: prompt_id.unwrap_or(0),
+                tool_id: id.into(),
+                tool_name: record["name"].as_str().unwrap_or("unknown").into(),
+                proposal_saved: false,
+                intent_saved: true,
+                outcome_saved: false,
+            },
+        );
+    }
+    Ok(())
+}
+
+fn resolve_pending(pending: &mut BTreeMap<String, Uncertain>, record: &Value) -> io::Result<()> {
+    let record: Reconciliation = serde_json::from_value(record.clone())
+        .map_err(|_| invalid("invalid reconciliation schema"))?;
+    if record.kind != "tool_reconciliation"
+        || record.evidence.trim().is_empty()
+        || record.evidence.len() > 2000
+        || record.tool_id.len() > 256
+    {
+        return Err(invalid("invalid bounded reconciliation"));
+    }
+    let call = pending
+        .get(&record.tool_id)
+        .ok_or_else(|| invalid("reconciliation has no unresolved tool call"))?;
+    if !call.proposal_saved || record.prompt_id == 0 || call.prompt_id != record.prompt_id {
+        return Err(invalid("reconciliation prompt identity mismatch"));
+    }
+    pending.remove(&record.tool_id);
+    Ok(())
 }
 
 pub(crate) fn message(record: &Value) -> io::Result<Message> {
