@@ -496,6 +496,154 @@ fn push_wrapped_detail(lines: &mut Vec<Line<'static>>, line: &str, width: usize,
     ));
 }
 
+fn push_group_heading(lines: &mut Vec<Line<'static>>, row: &Row<'_>, width: usize, theme: Theme) {
+    if !lines.is_empty() {
+        lines.push(Line::default());
+    }
+    lines.push(Line::styled(
+        row.group().to_string(),
+        theme.style(Token::Muted),
+    ));
+    if skill_name(&row.entry.key).is_none() {
+        return;
+    }
+    let (agent, user) = column_widths(width);
+    let labels = if width >= 42 {
+        ("Agent visible", "User visible")
+    } else {
+        ("AI", "User")
+    };
+    lines.push(Line::styled(
+        catalog_pair(
+            "  Name",
+            &format!("{:<agent$}{:<user$}", labels.0, labels.1),
+            width,
+        ),
+        theme.style(Token::Muted),
+    ));
+}
+
+fn row_status(window: &Window, row: &Row<'_>, width: usize) -> String {
+    let entry = row.entry;
+    let value = window.effective_value(entry);
+    let mut status = if let Some(tool) = row.tool.as_deref() {
+        checkbox(
+            value
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item.as_str() == Some(tool))),
+        )
+        .to_string()
+    } else if skill_name(&entry.key).is_some() {
+        let (agent, user) = column_widths(width);
+        format!(
+            "{:<agent$}{:<user$}",
+            checkbox(window.skill_visibility(entry, "agent_visible")),
+            checkbox(window.skill_visibility(entry, "user_visible"))
+        )
+    } else if entry.key == "tools" {
+        format!("{}  [select]", tools_summary(&value))
+    } else {
+        setting_value_label(&entry.key, &value)
+    };
+    if entry.restriction.is_some() {
+        status.push_str(" · Unavailable");
+    }
+    status
+}
+
+fn visibility_changed(window: &Window, entry: &Setting) -> bool {
+    let Some(name) = skill_name(&entry.key) else {
+        return false;
+    };
+    let Some(snapshot) = window.snapshot.as_ref() else {
+        return false;
+    };
+    snapshot.entries.iter().any(|item| {
+        (item.key == format!("skills.{name}.agent_visible")
+            || item.key == format!("skills.{name}.user_visible"))
+            && window.changed(item)
+    })
+}
+
+fn focused_skill_status(window: &Window, entry: &Setting, width: usize) -> String {
+    let (agent, user) = column_widths(width);
+    let agent_status = checkbox(window.skill_visibility(entry, "agent_visible"));
+    let user_status = checkbox(window.skill_visibility(entry, "user_visible"));
+    if window.catalog_column == 0 {
+        format!(
+            "{:<agent$}{:<user$}",
+            format!(">{agent_status}"),
+            user_status
+        )
+    } else {
+        format!(
+            "{:<agent$}{:<user$}",
+            agent_status,
+            format!(">{user_status}")
+        )
+    }
+}
+
+fn row_line(
+    window: &Window,
+    row: &Row<'_>,
+    selected: bool,
+    width: usize,
+    theme: Theme,
+) -> Line<'static> {
+    let mut title = row.name();
+    if window.changed(row.entry) || visibility_changed(window, row.entry) {
+        title.push_str(" *");
+    }
+    let status = if selected && skill_name(&row.entry.key).is_some() {
+        focused_skill_status(window, row.entry, width)
+    } else {
+        row_status(window, row, width)
+    };
+    let marker = if selected { theme.marker() } else { " " };
+    Line::styled(
+        catalog_pair(&format!("{marker} {title}"), &status, width),
+        if selected {
+            theme.selected()
+        } else {
+            theme.style(Token::Text)
+        },
+    )
+}
+
+fn push_row_details(
+    lines: &mut Vec<Line<'static>>,
+    window: &Window,
+    row: &Row<'_>,
+    width: usize,
+    theme: Theme,
+) {
+    let entry = row.entry;
+    let id = row.tool.as_deref().unwrap_or(&entry.key);
+    if !window.catalog_expanded.contains(id) {
+        return;
+    }
+    let description = row
+        .tool
+        .as_deref()
+        .map(tool_description)
+        .unwrap_or(&entry.description);
+    let next_launch = if skill_name(&entry.key).is_some() {
+        format!(
+            "Agent visible: {} · User visible: {}",
+            checkbox(window.skill_visibility(entry, "agent_visible")),
+            checkbox(window.skill_visibility(entry, "user_visible"))
+        )
+    } else {
+        String::new()
+    };
+    let text = expanded_description(window, entry, description, &next_launch);
+    // Wrap before scrolling so pointer targets use actual visual rows.
+    for line in text.lines() {
+        push_wrapped_detail(lines, line, width, theme);
+    }
+}
+
 pub(super) fn draw(frame: &mut Frame, window: &Window, theme: Theme, area: Rect) {
     let rows = window.catalog_rows();
     let selected = window.selected.min(rows.len().saturating_sub(1));
@@ -513,158 +661,17 @@ pub(super) fn draw(frame: &mut Frame, window: &Window, theme: Theme, area: Rect)
     let mut selected_end = 0;
     let mut heading = String::new();
     for (index, row) in rows.iter().enumerate() {
-        let entry = row.entry;
-        let name = row.tool.as_deref().or_else(|| skill_name(&entry.key));
-        let group = if let Some(tool) = row.tool.as_deref() {
-            if MINIMAL_TOOL_CHOICES.contains(&tool) {
-                "Core tools"
-            } else {
-                "Optional tools"
-            }
-        } else if skill_name(&entry.key).is_some() {
-            entry.source.as_str()
-        } else {
-            "Configuration"
-        };
+        let group = row.group();
         if group != heading {
-            if !lines.is_empty() {
-                lines.push(Line::default());
-            }
-            lines.push(Line::styled(group.to_string(), theme.style(Token::Muted)));
+            push_group_heading(&mut lines, row, width, theme);
             heading = group.into();
-            if skill_name(&entry.key).is_some() {
-                let (agent, user) = column_widths(width);
-                let labels = if width >= 42 {
-                    ("Agent visible", "User visible")
-                } else {
-                    ("AI", "User")
-                };
-                lines.push(Line::styled(
-                    catalog_pair(
-                        "  Name",
-                        &format!("{:<agent$}{:<user$}", labels.0, labels.1),
-                        width,
-                    ),
-                    theme.style(Token::Muted),
-                ));
-            }
         }
-        let value = window.effective_value(entry);
-        let mut status = if let Some(tool) = row.tool.as_deref() {
-            if value
-                .as_array()
-                .is_some_and(|items| items.iter().any(|item| item.as_str() == Some(tool)))
-            {
-                "[x]".to_string()
-            } else {
-                "[ ]".to_string()
-            }
-        } else if skill_name(&entry.key).is_some() {
-            let (agent, user) = column_widths(width);
-            format!(
-                "{:<agent$}{:<user$}",
-                checkbox(window.skill_visibility(entry, "agent_visible")),
-                checkbox(window.skill_visibility(entry, "user_visible"))
-            )
-        } else if entry.key == "tools" {
-            format!("{}  [select]", tools_summary(&value))
-        } else {
-            setting_value_label(&entry.key, &value)
-        };
-        if entry.restriction.is_some() {
-            status.push_str(" · Unavailable");
-        }
-        let visibility_changed = skill_name(&entry.key).is_some_and(|name| {
-            window.snapshot.as_ref().is_some_and(|snapshot| {
-                snapshot.entries.iter().any(|item| {
-                    (item.key == format!("skills.{name}.agent_visible")
-                        || item.key == format!("skills.{name}.user_visible"))
-                        && window.changed(item)
-                })
-            })
-        });
-        let changed = window.changed(entry) || visibility_changed;
         if index == selected {
             selected_line = lines.len();
         }
         hits.push((index, lines.len()));
-        let mut title = name.map(str::to_owned).unwrap_or_else(|| {
-            if entry.key == "tools" {
-                "Profile".into()
-            } else {
-                label(&entry.key)
-            }
-        });
-        if changed {
-            title.push_str(" *");
-        }
-        if index == selected && skill_name(&entry.key).is_some() {
-            // Keep the focused checkbox visible for keyboard users.
-            let (agent, user) = column_widths(width);
-            let checked = checkbox(window.skill_visibility(
-                entry,
-                if window.catalog_column == 0 {
-                    "agent_visible"
-                } else {
-                    "user_visible"
-                },
-            ));
-            let other = checkbox(window.skill_visibility(
-                entry,
-                if window.catalog_column == 0 {
-                    "user_visible"
-                } else {
-                    "agent_visible"
-                },
-            ));
-            status = if window.catalog_column == 0 {
-                format!("{:<agent$}{:<user$}", format!(">{checked}"), other)
-            } else {
-                format!("{:<agent$}{:<user$}", other, format!(">{checked}"))
-            };
-        }
-        lines.push(Line::styled(
-            catalog_pair(
-                &format!(
-                    "{} {title}",
-                    if index == selected {
-                        theme.marker()
-                    } else {
-                        " "
-                    }
-                ),
-                &status,
-                width,
-            ),
-            if index == selected {
-                theme.selected()
-            } else {
-                theme.style(Token::Text)
-            },
-        ));
-        let id = row.tool.as_deref().unwrap_or(&entry.key);
-        if window.catalog_expanded.contains(id) {
-            let description = row
-                .tool
-                .as_deref()
-                .map(tool_description)
-                .unwrap_or(&entry.description);
-            let next_launch = if skill_name(&entry.key).is_some() {
-                format!(
-                    "Agent visible: {} · User visible: {}",
-                    checkbox(window.skill_visibility(entry, "agent_visible")),
-                    checkbox(window.skill_visibility(entry, "user_visible"))
-                )
-            } else {
-                String::new()
-            };
-            let text = expanded_description(window, entry, description, &next_launch);
-            // Wrap before scrolling so selection and pointer targets use the
-            // actual visual rows, including expanded descriptions.
-            for line in text.lines() {
-                push_wrapped_detail(&mut lines, line, width, theme);
-            }
-        }
+        lines.push(row_line(window, row, index == selected, width, theme));
+        push_row_details(&mut lines, window, row, width, theme);
         if index == selected {
             selected_end = lines.len();
         }

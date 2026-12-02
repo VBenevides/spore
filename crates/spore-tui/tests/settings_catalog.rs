@@ -135,6 +135,33 @@ fn skill_is_one_row_with_independent_active_and_visibility_actions() {
 }
 
 #[test]
+fn skill_rows_keep_focus_and_visibility_draft_markers() {
+    let mut window = skills();
+    let text = render(&window, 120, 30);
+    assert!(text.contains(">[ ]"));
+    assert!(!text.contains("example *"));
+    window.key(key(KeyCode::Right));
+    assert!(render(&window, 120, 30).contains(">[x]"));
+    window
+        .drafts
+        .insert("skills.example.user_visible".into(), json!(false));
+    let text = render(&window, 120, 30);
+    assert!(text.contains("example *"));
+    assert!(text.contains(">[ ]"));
+}
+
+#[test]
+fn restricted_tool_rows_keep_unavailable_status() {
+    let mut entry = setting("tools", json!(["read"]));
+    entry.restriction = Some("Locked by launch configuration".into());
+    let mut window = window(vec![entry]);
+    select_tool(&mut window, "read");
+    let text = render(&window, 120, 45);
+    assert!(text.contains("[x] · Unavailable"));
+    assert!(text.contains("[ ] · Unavailable"));
+}
+
+#[test]
 fn optional_tools_enable_discovery_and_execution_dependencies() {
     let mut window = tools(json!(["read"]));
     assert_eq!(
