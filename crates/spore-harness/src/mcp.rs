@@ -668,6 +668,53 @@ impl Mcp {
             .and_then(|catalog| catalog.iter().find(|entry| entry["name"] == *tool).cloned())
             .ok_or_else(|| denied("list current MCP schemas before calling"))
     }
+
+    /// Resolve the approved command or endpoint and the catalog key of a call.
+    fn resolve_transport(
+        &self,
+        arguments: &Arguments,
+        configuration: &Path,
+    ) -> Result<
+        (
+            String,
+            Option<crate::project_trust::ApprovedCommand>,
+            Option<http::ApprovedEndpoint>,
+        ),
+        ExecutionError,
+    > {
+        match arguments.transport {
+            Transport::Stdio => {
+                let command =
+                    self.config
+                        .project_command(configuration, "mcp", &arguments.server)?;
+                let key = format!(
+                    "{}:{}:{}:stdio",
+                    arguments.configuration,
+                    arguments.server,
+                    command.configuration_sha256()
+                );
+                Ok((key, Some(command), None))
+            }
+            Transport::Http => {
+                if !self.config.web_network {
+                    return Err(denied("server egress is disabled for MCP HTTP"));
+                }
+                let endpoint = http::endpoint(
+                    &self.config.workspace,
+                    configuration,
+                    &self.config.project_trust,
+                    &arguments.server,
+                )?;
+                let key = format!(
+                    "{}:{}:{}:http",
+                    arguments.configuration,
+                    arguments.server,
+                    endpoint.configuration_sha256()
+                );
+                Ok((key, None, Some(endpoint)))
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -697,38 +744,7 @@ impl Tool for Mcp {
         let policy = spore_policy::ToolPolicy::new(self.config.mode, self.config.tools.clone());
         policy.authorize("mcp", false, &cancel)?;
         let configuration = Path::new(&arguments.configuration);
-        let (key, command, endpoint) = match arguments.transport {
-            Transport::Stdio => {
-                let command =
-                    self.config
-                        .project_command(configuration, "mcp", &arguments.server)?;
-                let key = format!(
-                    "{}:{}:{}:stdio",
-                    arguments.configuration,
-                    arguments.server,
-                    command.configuration_sha256()
-                );
-                (key, Some(command), None)
-            }
-            Transport::Http => {
-                if !self.config.web_network {
-                    return Err(denied("server egress is disabled for MCP HTTP"));
-                }
-                let endpoint = http::endpoint(
-                    &self.config.workspace,
-                    configuration,
-                    &self.config.project_trust,
-                    &arguments.server,
-                )?;
-                let key = format!(
-                    "{}:{}:{}:http",
-                    arguments.configuration,
-                    arguments.server,
-                    endpoint.configuration_sha256()
-                );
-                (key, None, Some(endpoint))
-            }
-        };
+        let (key, command, endpoint) = self.resolve_transport(&arguments, configuration)?;
         let expected_schema = if action == McpAction::Call {
             Some(self.listed_schema(&arguments, &key, &policy, &cancel)?)
         } else {
