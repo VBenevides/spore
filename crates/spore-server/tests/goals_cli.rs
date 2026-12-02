@@ -15,6 +15,8 @@ fn goal(state: &Path, args: &[&str]) -> (bool, serde_json::Value) {
     let output = Command::new(env!("CARGO_BIN_EXE_spore-server"))
         .arg("goal")
         .args(args)
+        .arg("--session")
+        .arg("fixture-session")
         .arg("--state-dir")
         .arg(state)
         .output()
@@ -60,7 +62,7 @@ fn the_goal_command_persists_status_and_requires_an_output() {
     {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(
-            std::fs::metadata(state.join("goal.json"))
+            std::fs::metadata(state.join("goals").join("fixture-session.json"))
                 .unwrap()
                 .permissions()
                 .mode()
@@ -69,7 +71,7 @@ fn the_goal_command_persists_status_and_requires_an_output() {
         );
     }
     assert!(
-        std::fs::read_to_string(state.join("goal.json"))
+        std::fs::read_to_string(state.join("goals").join("fixture-session.json"))
             .unwrap()
             .contains("goal-")
     );

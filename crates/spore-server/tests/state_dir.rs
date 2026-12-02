@@ -38,7 +38,7 @@ fn a_fresh_home_uses_dot_spore() {
     let home = tempfile::tempdir().unwrap();
     run({
         let mut command = server(home.path());
-        command.args(["goal", "status"]);
+        command.args(["goal", "status", "--session", "state-fixture"]);
         command
     });
     let state = home.path().join(".spore");
@@ -67,7 +67,7 @@ fn an_existing_legacy_directory_is_used_in_place() {
     let legacy = private_directory(&home.path().join(".local").join("share"), "spore");
     run({
         let mut command = server(home.path());
-        command.args(["goal", "status"]);
+        command.args(["goal", "status", "--session", "state-fixture"]);
         command
     });
     assert!(legacy.is_dir());
@@ -83,11 +83,11 @@ fn xdg_data_home_is_used_before_the_home_legacy_fallback() {
     run({
         let mut command = server(home.path());
         command.env("XDG_DATA_HOME", xdg.path());
-        command.args(["goal", "start", "use xdg"]);
+        command.args(["goal", "start", "use xdg", "--session", "state-fixture"]);
         command
     });
-    assert!(xdg_state.join("goal.json").is_file());
-    assert!(!legacy.join("goal.json").exists());
+    assert!(xdg_state.join("goals").join("state-fixture.json").is_file());
+    assert!(!legacy.join("goals").join("state-fixture.json").exists());
     assert!(!home.path().join(".spore").exists());
 }
 
@@ -101,12 +101,12 @@ fn dot_spore_wins_when_new_and_legacy_directories_both_exist() {
     run({
         let mut command = server(home.path());
         command.env("XDG_DATA_HOME", xdg.path());
-        command.args(["goal", "start", "use preferred"]);
+        command.args(["goal", "start", "use preferred", "--session", "state-fixture"]);
         command
     });
-    assert!(preferred.join("goal.json").is_file());
-    assert!(!legacy.join("goal.json").exists());
-    assert!(!xdg_state.join("goal.json").exists());
+    assert!(preferred.join("goals").join("state-fixture.json").is_file());
+    assert!(!legacy.join("goals").join("state-fixture.json").exists());
+    assert!(!xdg_state.join("goals").join("state-fixture.json").exists());
 }
 
 #[test]
@@ -116,7 +116,7 @@ fn the_environment_override_is_used_when_no_flag_is_given() {
     run({
         let mut command = server(home.path());
         command.env("SPORE_STATE_DIR", &override_state);
-        command.args(["goal", "status"]);
+        command.args(["goal", "status", "--session", "state-fixture"]);
         command
     });
     assert!(override_state.is_dir());
@@ -133,20 +133,21 @@ fn the_cli_state_directory_wins_over_environment_and_discovery() {
     run({
         let mut command = server(home.path());
         command.env("SPORE_STATE_DIR", &override_state);
-        command.args(["goal", "start", "use cli", "--state-dir"]);
+        command.args(["goal", "start", "use cli", "--session", "state-fixture", "--state-dir"]);
         command.arg(&explicit);
         command
     });
-    assert!(explicit.join("goal.json").is_file());
+    assert!(explicit.join("goals").join("state-fixture.json").is_file());
     assert!(!override_state.exists());
-    assert!(!home.path().join(".spore").join("goal.json").exists());
+    assert!(!home.path().join(".spore").join("goals").join("state-fixture.json").exists());
     assert!(
         !home
             .path()
             .join(".local")
             .join("share")
             .join("spore")
-            .join("goal.json")
+            .join("goals")
+            .join("state-fixture.json")
             .exists()
     );
 }
