@@ -422,6 +422,21 @@ fn option_lines(form: &Form, theme: Theme) -> Vec<Line<'static>> {
     lines
 }
 
+fn decorate_custom_rows(form: &Form, rows: &mut [String], marker: &str) {
+    let last = rows.len().saturating_sub(1);
+    let marker_box = if form.editing { 'x' } else { ' ' };
+    for (index, row) in rows.iter_mut().enumerate() {
+        if index == 0 {
+            *row = format!("{marker} [{marker_box}] Custom: {row}");
+        } else {
+            *row = format!("{}{row}", " ".repeat(Form::CUSTOM_PREFIX_WIDTH));
+        }
+        if form.editing && index == last {
+            row.push('_');
+        }
+    }
+}
+
 /// The free-text answer row, wrapped to `width` while it holds text.
 fn custom_lines(form: &Form, theme: Theme, width: usize) -> Vec<Line<'static>> {
     let selected = form.editing || form.selected == form.question.options.len();
@@ -440,18 +455,7 @@ fn custom_lines(form: &Form, theme: Theme, width: usize) -> Vec<Line<'static>> {
         return vec![Line::styled(text, style)];
     }
     let mut rows = form.custom_rows(width);
-    let last = rows.len().saturating_sub(1);
-    let marker_box = if form.editing { 'x' } else { ' ' };
-    for (index, row) in rows.iter_mut().enumerate() {
-        if index == 0 {
-            *row = format!("{marker} [{marker_box}] Custom: {row}");
-        } else {
-            *row = format!("{}{row}", " ".repeat(Form::CUSTOM_PREFIX_WIDTH));
-        }
-        if form.editing && index == last {
-            row.push('_');
-        }
-    }
+    decorate_custom_rows(form, &mut rows, marker);
     rows.into_iter()
         .map(|row| Line::styled(row, style))
         .collect()

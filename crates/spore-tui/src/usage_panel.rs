@@ -693,6 +693,20 @@ fn draw_panel_at(
     hits
 }
 
+fn first_visible_row(panel: &UsagePanel, selected: usize, capacity: usize) -> usize {
+    let mut start = selected;
+    let mut used = row_height(panel.expanded, selected);
+    while start > 0 {
+        let previous = row_height(panel.expanded, start - 1);
+        if used.saturating_add(previous) > capacity {
+            break;
+        }
+        start -= 1;
+        used = used.saturating_add(previous);
+    }
+    start
+}
+
 /// Draw the account rows that fit in `capacity` lines and return their hit
 /// rectangles. Expanded rows contribute three extra lines. Drawing starts at
 /// the selected row and walks upward while its block still fits, then renders
@@ -707,16 +721,7 @@ fn draw_rows(
     capacity: usize,
 ) -> Vec<(usize, ratatui::layout::Rect)> {
     let mut hits = Vec::new();
-    let mut start = selected;
-    let mut used = row_height(panel.expanded, selected);
-    while start > 0 {
-        let previous = row_height(panel.expanded, start - 1);
-        if used.saturating_add(previous) > capacity {
-            break;
-        }
-        start -= 1;
-        used = used.saturating_add(previous);
-    }
+    let start = first_visible_row(panel, selected, capacity);
     let mut line = 0usize;
     for index in start..panel.rows.len() {
         if line >= capacity {

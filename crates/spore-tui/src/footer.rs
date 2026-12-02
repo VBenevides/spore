@@ -1448,6 +1448,30 @@ fn scan_entry(entry: &fs::DirEntry, depth: usize, index_time: std::time::SystemT
     }
 }
 
+fn scan_directory(
+    entries: fs::ReadDir,
+    depth: usize,
+    index_time: std::time::SystemTime,
+    stack: &mut Vec<(PathBuf, usize)>,
+    visited: &mut usize,
+    changes: &mut usize,
+) {
+    for entry in entries {
+        *visited += 1;
+        if *visited > MAX_SCAN_ENTRIES || *changes >= MAX_CHANGES {
+            break;
+        }
+        let Ok(entry) = entry else {
+            continue;
+        };
+        match scan_entry(&entry, depth, index_time) {
+            ScanEntry::Skip => {}
+            ScanEntry::Descend => stack.push((entry.path(), depth + 1)),
+            ScanEntry::Changed => *changes += 1,
+        }
+    }
+}
+
 fn dirty_scan(workspace: &Path, git_dir: &Path) -> Option<(usize, bool)> {
     let index = git_dir.join("index");
     let metadata = fs::symlink_metadata(&index).ok()?;
@@ -1464,20 +1488,14 @@ fn dirty_scan(workspace: &Path, git_dir: &Path) -> Option<(usize, bool)> {
             Err(_) if depth == 0 => return None,
             Err(_) => continue,
         };
-        for entry in entries {
-            visited += 1;
-            if visited > MAX_SCAN_ENTRIES || changes >= MAX_CHANGES {
-                break;
-            }
-            let Ok(entry) = entry else {
-                continue;
-            };
-            match scan_entry(&entry, depth, index_time) {
-                ScanEntry::Skip => {}
-                ScanEntry::Descend => stack.push((entry.path(), depth + 1)),
-                ScanEntry::Changed => changes += 1,
-            }
-        }
+        scan_directory(
+            entries,
+            depth,
+            index_time,
+            &mut stack,
+            &mut visited,
+            &mut changes,
+        );
         if visited > MAX_SCAN_ENTRIES || changes >= MAX_CHANGES {
             break;
         }
