@@ -2027,31 +2027,7 @@ pub fn draw(frame: &mut Frame, window: &Window, colors: bool) {
         draw_fields(frame, window, theme, columns[2], &entries);
     }
     if detail_height > 0 {
-        let details = selected.map(|entry| {
-            format!(
-                "Source: {}\nScope: {}\nApplies: {}\nSaved default: {}\n{}\nActive: {}",
-                entry.source,
-                entry.scope,
-                entry.application,
-                entry
-                    .saved
-                    .as_ref()
-                    .map(Value::to_string)
-                    .unwrap_or_else(|| "not saved".into()),
-                entry
-                    .restriction
-                    .as_deref()
-                    .unwrap_or("Startup defaults take effect when the server restarts."),
-                window.effective_value(entry)
-            )
-        });
-        frame.render_widget(
-            Paragraph::new(sanitize(details.as_deref().unwrap_or("")))
-                .wrap(Wrap { trim: false })
-                .scroll((window.detail_scroll, 0))
-                .style(theme.style(Token::Muted)),
-            rows[3],
-        );
+        draw_details(frame, window, theme, rows[3]);
     }
     if let Some((name, editor)) = &window.editing {
         draw_editor(frame, window, theme, rows[4], name, editor);
@@ -2066,42 +2042,8 @@ pub fn draw(frame: &mut Frame, window: &Window, colors: bool) {
             rows[4],
         );
     }
-    let mut description = selected
-        .map(|entry| {
-            let mut text = entry.description.clone();
-            if window.changed(entry)
-                && let Some(confirmation) = &entry.confirmation
-            {
-                text.push_str(" Risk: ");
-                text.push_str(confirmation);
-            }
-            text
-        })
-        .unwrap_or_else(|| {
-            if window.search.is_some() {
-                "No settings match. Backspace or Esc clears search.".into()
-            } else if window.snapshot.is_none() {
-                "Loading settings...".into()
-            } else {
-                "No settings in this section. Press / to search all settings.".into()
-            }
-        });
-    if window
-        .editing
-        .as_ref()
-        .is_some_and(|(name, _)| name == "read_only_roots")
-        && !window.path_suggestions.is_empty()
-    {
-        description = window
-            .path_suggestions
-            .iter()
-            .take(2)
-            .map(|suggestion| format!("Tab: {suggestion}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-    }
     frame.render_widget(
-        Paragraph::new(sanitize(&description))
+        Paragraph::new(sanitize(&setting_description(window, selected)))
             .wrap(Wrap { trim: false })
             .style(theme.style(Token::Muted)),
         rows[5],
@@ -2111,6 +2053,83 @@ pub fn draw(frame: &mut Frame, window: &Window, colors: bool) {
             .style(theme.style(Token::Muted)),
         rows[6],
     );
+    draw_action_hint(frame, window, theme, rows[7]);
+    if let Some(menu) = &window.menu {
+        draw_choice_menu(frame, menu, theme, &window.choice_hits);
+    }
+    if let Some(checks) = &window.checks {
+        draw_check_menu(frame, checks, theme, &window.check_hits);
+    }
+    if window.confirm_discard {
+        draw_discard_dialog(frame, window, theme);
+    }
+}
+
+/// The provenance and effective value of the selected setting.
+fn draw_details(frame: &mut Frame, window: &Window, theme: Theme, area: Rect) {
+    let details = window.selected_setting().map(|entry| {
+        format!(
+            "Source: {}\nScope: {}\nApplies: {}\nSaved default: {}\n{}\nActive: {}",
+            entry.source,
+            entry.scope,
+            entry.application,
+            entry
+                .saved
+                .as_ref()
+                .map(Value::to_string)
+                .unwrap_or_else(|| "not saved".into()),
+            entry
+                .restriction
+                .as_deref()
+                .unwrap_or("Startup defaults take effect when the server restarts."),
+            window.effective_value(entry)
+        )
+    });
+    frame.render_widget(
+        Paragraph::new(sanitize(details.as_deref().unwrap_or("")))
+            .wrap(Wrap { trim: false })
+            .scroll((window.detail_scroll, 0))
+            .style(theme.style(Token::Muted)),
+        area,
+    );
+}
+
+/// The selected setting's description, its risk, or the path suggestions.
+fn setting_description(window: &Window, selected: Option<&Setting>) -> String {
+    if window
+        .editing
+        .as_ref()
+        .is_some_and(|(name, _)| name == "read_only_roots")
+        && !window.path_suggestions.is_empty()
+    {
+        return window
+            .path_suggestions
+            .iter()
+            .take(2)
+            .map(|suggestion| format!("Tab: {suggestion}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    match selected {
+        Some(entry) => {
+            let mut text = entry.description.clone();
+            if window.changed(entry)
+                && let Some(confirmation) = &entry.confirmation
+            {
+                text.push_str(" Risk: ");
+                text.push_str(confirmation);
+            }
+            text
+        }
+        None if window.search.is_some() => {
+            "No settings match. Backspace or Esc clears search.".into()
+        }
+        None if window.snapshot.is_none() => "Loading settings...".into(),
+        None => "No settings in this section. Press / to search all settings.".into(),
+    }
+}
+
+fn draw_action_hint(frame: &mut Frame, window: &Window, theme: Theme, area: Rect) {
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(
@@ -2134,49 +2153,45 @@ pub fn draw(frame: &mut Frame, window: &Window, colors: bool) {
                 theme.style(Token::Muted),
             ),
         ])),
-        rows[7],
+        area,
     );
-    if let Some(menu) = &window.menu {
-        draw_choice_menu(frame, menu, theme, &window.choice_hits);
-    }
-    if let Some(checks) = &window.checks {
-        draw_check_menu(frame, checks, theme, &window.check_hits);
-    }
-    if window.confirm_discard {
-        let dialog = crate::theme::panel_below(frame.area(), 9, crate::theme::MODAL_RESERVED_TOP);
-        frame.render_widget(Clear, dialog);
-        let block = Block::default()
-            .title(" Unsaved edits ")
-            .borders(Borders::ALL)
-            .style(theme.surface())
-            .border_style(theme.style(Token::Warning));
-        let inner = block.inner(dialog);
-        frame.render_widget(block, dialog);
-        let mut lines = vec![Line::from(
-            "Save changes, discard them, or continue editing?",
-        )];
-        for (i, label) in ["s Save", "d Discard", "c Continue editing (Esc)"]
-            .iter()
-            .enumerate()
-        {
-            lines.push(Line::styled(
-                format!(
-                    "{} {label}",
-                    if i == window.exit_choice {
-                        theme.marker()
-                    } else {
-                        " "
-                    }
-                ),
+}
+
+/// Ask whether to save, discard, or keep editing unsaved changes.
+fn draw_discard_dialog(frame: &mut Frame, window: &Window, theme: Theme) {
+    let dialog = crate::theme::panel_below(frame.area(), 9, crate::theme::MODAL_RESERVED_TOP);
+    frame.render_widget(Clear, dialog);
+    let block = Block::default()
+        .title(" Unsaved edits ")
+        .borders(Borders::ALL)
+        .style(theme.surface())
+        .border_style(theme.style(Token::Warning));
+    let inner = block.inner(dialog);
+    frame.render_widget(block, dialog);
+    let mut lines = vec![Line::from(
+        "Save changes, discard them, or continue editing?",
+    )];
+    for (i, label) in ["s Save", "d Discard", "c Continue editing (Esc)"]
+        .iter()
+        .enumerate()
+    {
+        lines.push(Line::styled(
+            format!(
+                "{} {label}",
                 if i == window.exit_choice {
-                    theme.selected()
+                    theme.marker()
                 } else {
-                    theme.style(Token::Text)
-                },
-            ));
-        }
-        frame.render_widget(Paragraph::new(lines), inner);
+                    " "
+                }
+            ),
+            if i == window.exit_choice {
+                theme.selected()
+            } else {
+                theme.style(Token::Text)
+            },
+        ));
     }
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn tab_line(window: &Window, theme: Theme, area: Rect) -> (Line<'static>, Vec<(usize, Rect)>) {
