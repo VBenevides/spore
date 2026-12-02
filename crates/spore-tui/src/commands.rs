@@ -4082,6 +4082,23 @@ impl Interaction {
         self.finish_command(spec, command, pending, state)
     }
 
+    fn goal_command(spec: &CommandSpec, words: &[&str]) -> Result<(Command, Pending), String> {
+        let result = match words {
+            [_] | [_, "status"] => (Command::GoalStatus, Pending::Goal { set: false }),
+            [_, "clear"] => (Command::GoalClear, Pending::Goal { set: false }),
+            [_, "resume"] => (Command::GoalResume, Pending::Goal { set: false }),
+            [_, "pause"] => (Command::GoalPause, Pending::Goal { set: false }),
+            [_, "set", objective @ ..] if !objective.is_empty() => (
+                Command::GoalSet {
+                    objective: objective.join(" "),
+                },
+                Pending::Goal { set: true },
+            ),
+            _ => return Err(format!("Usage: {}", spec.usage)),
+        };
+        Ok(result)
+    }
+
     fn submit_c(
         &mut self,
         spec: &'static CommandSpec,
@@ -4090,19 +4107,7 @@ impl Interaction {
         state: &mut ClientState,
     ) -> Result<Option<Action>, String> {
         let (command, pending) = match spec.kind {
-            CommandKind::Goal => match words.as_slice() {
-                [_] | [_, "status"] => (Command::GoalStatus, Pending::Goal { set: false }),
-                [_, "clear"] => (Command::GoalClear, Pending::Goal { set: false }),
-                [_, "resume"] => (Command::GoalResume, Pending::Goal { set: false }),
-                [_, "pause"] => (Command::GoalPause, Pending::Goal { set: false }),
-                [_, "set", objective @ ..] if !objective.is_empty() => (
-                    Command::GoalSet {
-                        objective: objective.join(" "),
-                    },
-                    Pending::Goal { set: true },
-                ),
-                _ => return Err(format!("Usage: {}", spec.usage)),
-            },
+            CommandKind::Goal => Self::goal_command(spec, &words)?,
             CommandKind::Delegate => match words.as_slice() {
                 [_] => (Command::SetDelegation { enabled: None }, Pending::Delegate),
                 [_, "on"] => (
@@ -4509,6 +4514,33 @@ impl Interaction {
             }
         }
     }
+    fn account_selected(
+        &mut self,
+        value: &Value,
+        accounts: &[AccountSummary],
+        state: &mut ClientState,
+    ) {
+        let provider = value["selected"]["provider"].as_str().unwrap_or_default();
+        let account_id = value["selected"]["account_id"].as_str();
+        let label = accounts
+            .iter()
+            .find(|account| {
+                account.provider == provider
+                    && account_id.is_some_and(|id| account.account_id == id)
+            })
+            .map(account_label);
+        state.command_note(match label {
+            Some(label) => format!("Active account switched: {provider} · {label}"),
+            None => format!("Active account switched: {provider}"),
+        });
+        self.account_focus = None;
+        self.mode = if self.account_provider.is_some() {
+            Mode::Picker(self.account_picker(accounts, None))
+        } else {
+            Mode::Chat
+        };
+    }
+
     fn receive_accounts(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
         if !matches!(
             pending,
@@ -4542,27 +4574,7 @@ impl Interaction {
             return;
         }
         if matches!(pending, Pending::AccountSelect) {
-            let provider = message["result"]["selected"]["provider"]
-                .as_str()
-                .unwrap_or_default();
-            let account_id = message["result"]["selected"]["account_id"].as_str();
-            let label = accounts
-                .iter()
-                .find(|account| {
-                    account.provider == provider
-                        && account_id.is_some_and(|id| account.account_id == id)
-                })
-                .map(account_label);
-            state.command_note(match label {
-                Some(label) => format!("Active account switched: {provider} · {label}"),
-                None => format!("Active account switched: {provider}"),
-            });
-            self.account_focus = None;
-            self.mode = if self.account_provider.is_some() {
-                Mode::Picker(self.account_picker(&accounts, None))
-            } else {
-                Mode::Chat
-            };
+            self.account_selected(&message["result"], &accounts, state);
             return;
         }
         if matches!(pending, Pending::AccountLogout)
