@@ -148,6 +148,12 @@ struct SummaryRequest {
     prefix: bool,
 }
 
+struct SummaryScope<'a> {
+    original: &'a Request,
+    split: usize,
+    split_turn: bool,
+}
+
 /// Prepare a summary above this share of the context window, up to the trigger.
 pub const SPECULATION_PERCENT: usize = 60;
 /// Newest tool results the single-interaction fallback keeps verbatim.
@@ -732,10 +738,8 @@ impl ContextManager {
 
     async fn summary_reply_with_fallback(
         &self,
-        original: &Request,
+        scope: SummaryScope<'_>,
         summary: SummaryRequest,
-        split: usize,
-        split_turn: bool,
         cancel: CancellationToken,
         events: Option<&mpsc::Sender<AgentEvent>>,
         usage: &mut Vec<Usage>,
@@ -745,8 +749,9 @@ impl ContextManager {
         usage.push(reply.usage.clone());
         match Self::validate_summary(&reply) {
             Ok(()) => Ok(reply),
-            Err(_) if use_prefix => {
-                let fallback = self.standalone_summary_request(original, split, split_turn)?;
+            Err(_) if use_prefix && !reply.tool_calls.is_empty() => {
+                let fallback =
+                    self.standalone_summary_request(scope.original, scope.split, scope.split_turn)?;
                 let reply = self.summary_reply(fallback.request, cancel, events).await?;
                 usage.push(reply.usage.clone());
                 Self::validate_summary(&reply)?;
@@ -775,10 +780,12 @@ impl ContextManager {
         }
         let reply = self
             .summary_reply_with_fallback(
-                &request,
+                SummaryScope {
+                    original: &request,
+                    split,
+                    split_turn,
+                },
                 summary_request,
-                split,
-                split_turn,
                 cancel,
                 events,
                 usage,

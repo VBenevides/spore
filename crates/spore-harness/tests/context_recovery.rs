@@ -162,10 +162,24 @@ async fn every_compaction_path_summarizes_the_same_pruned_model_view() {
         );
         let requests = provider.requests();
         assert_eq!(requests.len(), 1, "{mode}");
-        let summarized: Vec<Message> = serde_json::from_str(&requests[0].messages[0].text).unwrap();
-        assert_eq!(summarized, view.messages[..split], "{mode}");
-        assert_eq!(summarized[0], original.messages[0]);
-        assert_ne!(summarized[2].text, original.messages[2].text);
+        assert_eq!(requests[0].system, original.system, "{mode}");
+        assert_eq!(
+            requests[0].messages[..split],
+            view.messages[..split],
+            "{mode}"
+        );
+        assert!(
+            requests[0]
+                .messages
+                .last()
+                .is_some_and(|message| message.text.contains("Summarize the following")),
+            "{mode}"
+        );
+        assert_eq!(view.messages[..split][0], original.messages[0], "{mode}");
+        assert_ne!(
+            view.messages[..split][2].text, original.messages[2].text,
+            "{mode}"
+        );
         assert_eq!(
             original.messages[2].text.matches("stale-body-").count(),
             500
@@ -191,8 +205,16 @@ async fn disabled_pruning_preserves_full_summary_input() {
         .unwrap()
         .unwrap();
     let requests = provider.requests();
-    let summarized: Vec<Message> = serde_json::from_str(&requests[0].messages[0].text).unwrap();
-    assert_eq!(summarized, original.messages[..original.messages.len() - 1]);
+    assert_eq!(
+        requests[0].messages[..original.messages.len() - 1],
+        original.messages[..original.messages.len() - 1]
+    );
+    assert!(
+        requests[0]
+            .messages
+            .last()
+            .is_some_and(|message| message.text.contains("Summarize the following"))
+    );
 }
 
 #[tokio::test]
@@ -253,17 +275,15 @@ async fn summary_text_excludes_provider_replay_without_changing_normal_requests(
         };
         let calls = provider.requests();
         assert_eq!(calls.len(), 1);
-        let source = &calls[0].messages[0].text;
+        let prefix = manager.model_view(original.clone()).unwrap();
+        assert_eq!(calls[0].messages[..2], prefix.messages[..2]);
         assert!(
-            !source.contains("opaque-ciphertext"),
-            "replay data must not become prompt text"
+            !calls[0]
+                .messages
+                .iter()
+                .any(|message| message.text.contains("opaque-ciphertext"))
         );
-        assert!(!source.contains("function_call"));
-        assert!(source.len() < 1_000);
-        let summarized: Vec<Message> = serde_json::from_str(source).unwrap();
-        assert_eq!(summarized[0], original.messages[0]);
-        assert_eq!(summarized[1].text, original.messages[1].text);
-        assert!(summarized[1].provider_data.is_none());
+        assert_eq!(calls[0].messages[1].provider_data, Some(replay.clone()));
         assert_eq!(recovered.messages[1..], original.messages[2..]);
         assert_eq!(original.messages[1].provider_data, Some(replay));
     }
@@ -310,9 +330,8 @@ async fn speculative_summary_is_not_reused_after_effective_pruning_changes() {
     assert_eq!(usage.len(), 1);
     let calls = provider.requests();
     assert_eq!(calls.len(), 2);
-    assert_ne!(calls[0].messages[0].text, calls[1].messages[0].text);
-    let summarized: Vec<Message> = serde_json::from_str(&calls[1].messages[0].text).unwrap();
-    assert_eq!(summarized, expected.messages[..split]);
+    assert_ne!(calls[0].messages, calls[1].messages);
+    assert_eq!(calls[1].messages[..split], expected.messages[..split]);
 }
 
 #[tokio::test]
@@ -328,8 +347,7 @@ async fn summary_context_rejection_does_not_add_retry_requests() {
     assert!(usage.is_empty());
     let calls = provider.requests();
     assert_eq!(calls.len(), 1);
-    let source: Vec<Message> = serde_json::from_str(&calls[0].messages[0].text).unwrap();
-    assert_eq!(source, expected.messages[..expected.messages.len() - 1]);
+    assert_eq!(calls[0].messages[..expected.messages.len() - 1], expected.messages[..expected.messages.len() - 1]);
     assert!(original.messages[2].text.contains("stale-body-"));
 }
 
