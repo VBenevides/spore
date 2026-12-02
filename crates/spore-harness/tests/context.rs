@@ -35,6 +35,98 @@ fn compaction_limit_combines_percent_absolute_and_reserve() {
 }
 
 #[tokio::test]
+async fn invalid_prefix_summary_falls_back_once_without_tools() {
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        Step {
+            reply: Reply {
+                tool_calls: vec![ToolCall {
+                    id: "call-1".into(),
+                    name: "read".into(),
+                    arguments: serde_json::json!({"path": "x"}),
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        Step {
+            reply: Reply {
+                text: "fallback summary".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    ]));
+    let manager = ContextManager::new(provider.clone());
+    manager.compact_next();
+    let request = Request {
+        system: "session system".into(),
+        messages: vec![Message::user("old work"), Message::user("current")],
+        tools: vec![ToolDefinition {
+            name: "read".into(),
+            description: "read a file".into(),
+            parameters: serde_json::json!({"type": "object"}),
+        }],
+        max_output_tokens: 100,
+    };
+
+    let result = manager
+        .apply(request, CancellationToken::new())
+        .await
+        .unwrap();
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].system, "session system");
+    assert!(!requests[1].system.is_empty());
+    assert_ne!(requests[1].system, "session system");
+    assert!(requests[1].tools.is_empty());
+    assert!(result.messages[0].text.contains("fallback summary"));
+}
+
+#[tokio::test]
+async fn summary_reuses_the_canonical_prefix() {
+    let provider = Arc::new(ScriptedProvider::new(vec![Step {
+        reply: Reply {
+            text: "prefix summary".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }]));
+    let manager = ContextManager::new(provider.clone());
+    manager.compact_next();
+    let tools = vec![ToolDefinition {
+        name: "read".into(),
+        description: "read a file".into(),
+        parameters: serde_json::json!({"type": "object"}),
+    }];
+    let request = Request {
+        system: "session system".into(),
+        messages: vec![Message::user("old work"), Message::user("current")],
+        tools: tools.clone(),
+        max_output_tokens: 100,
+    };
+
+    manager
+        .apply(request, CancellationToken::new())
+        .await
+        .unwrap();
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].system, "session system");
+    assert_eq!(requests[0].tools.len(), 1);
+    assert_eq!(requests[0].tools[0].name, "read");
+    assert_eq!(requests[0].tools[0].parameters, tools[0].parameters);
+    assert_eq!(requests[0].messages[0].text, "old work");
+    assert!(
+        requests[0]
+            .messages
+            .last()
+            .is_some_and(|message| message.text.contains("Summarize the following"))
+    );
+}
+
+#[tokio::test]
 async fn reserve_threshold_compacts_before_eighty_percent() {
     let provider = Arc::new(ScriptedProvider::new(vec![Step {
         reply: Reply {

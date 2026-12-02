@@ -142,6 +142,12 @@ struct Speculation {
     summary: String,
 }
 
+struct SummaryRequest {
+    request: Request,
+    /// True when the request continues the canonical session prefix.
+    prefix: bool,
+}
+
 /// Prepare a summary above this share of the context window, up to the trigger.
 pub const SPECULATION_PERCENT: usize = 60;
 /// Newest tool results the single-interaction fallback keeps verbatim.
@@ -334,7 +340,7 @@ impl ContextManager {
             Ok(request) => request,
             Err(error) => return (Err(error), vec![]),
         };
-        let source_digest = match digest_source(&summary_request) {
+        let source_digest = match digest_source(&summary_request.request) {
             Ok(digest) => digest,
             Err(error) => return (Err(error), vec![]),
         };
@@ -351,7 +357,10 @@ impl ContextManager {
         {
             return (Ok(None), vec![]);
         }
-        match self.summary_reply(summary_request, cancel, events).await {
+        match self
+            .summary_reply(summary_request.request, cancel, events)
+            .await
+        {
             Ok(reply) => {
                 if let Err(error) = Self::validate_summary(&reply) {
                     return (Err(error), vec![]);
@@ -657,7 +666,41 @@ impl ContextManager {
         request: &Request,
         split: usize,
         split_turn: bool,
-    ) -> Result<Request, ModelError> {
+    ) -> Result<SummaryRequest, ModelError> {
+        let carried = self.carried_summary().unwrap_or_default();
+        let view = self.model_view(request.clone())?;
+        let model = self.provider.model();
+        // The continuation keeps the same system prompt, tools, message order, and
+        // provider replay data as the normal request. Only the final instruction
+        // is new, so providers can reuse the cached prefix.
+        let mut prefix = Request {
+            system: request.system.clone(),
+            messages: view.messages[..split].to_vec(),
+            tools: request.tools.clone(),
+            max_output_tokens: model.output_tokens,
+        };
+        let instruction = if carried.is_empty() {
+            SUMMARY_PROMPT.to_owned()
+        } else {
+            format!("{SUMMARY_PROMPT}\n\nPrevious summary:\n{carried}")
+        };
+        prefix.messages.push(Message::user(instruction));
+        if prefix.check_budget(&model).is_ok() {
+            return Ok(SummaryRequest {
+                request: prefix,
+                prefix: true,
+            });
+        }
+        self.standalone_summary_request(request, split, split_turn)
+    }
+
+    /// Bounded fallback for a prefix that exceeds the model window.
+    fn standalone_summary_request(
+        &self,
+        request: &Request,
+        split: usize,
+        split_turn: bool,
+    ) -> Result<SummaryRequest, ModelError> {
         let carried = self.carried_summary().unwrap_or_default();
         let mut view = self.model_view(request.clone())?;
         for message in &mut view.messages[..split] {
@@ -681,7 +724,36 @@ impl ContextManager {
             max_output_tokens: model.output_tokens,
         };
         request.check_budget(&model)?;
-        Ok(request)
+        Ok(SummaryRequest {
+            request,
+            prefix: false,
+        })
+    }
+
+    async fn summary_reply_with_fallback(
+        &self,
+        original: &Request,
+        summary: SummaryRequest,
+        split: usize,
+        split_turn: bool,
+        cancel: CancellationToken,
+        events: Option<&mpsc::Sender<AgentEvent>>,
+        usage: &mut Vec<Usage>,
+    ) -> Result<Reply, ModelError> {
+        let use_prefix = summary.prefix;
+        let reply = self.summary_reply(summary.request, cancel.clone(), events).await?;
+        usage.push(reply.usage.clone());
+        match Self::validate_summary(&reply) {
+            Ok(()) => Ok(reply),
+            Err(_) if use_prefix => {
+                let fallback = self.standalone_summary_request(original, split, split_turn)?;
+                let reply = self.summary_reply(fallback.request, cancel, events).await?;
+                usage.push(reply.usage.clone());
+                Self::validate_summary(&reply)?;
+                Ok(reply)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Generate and apply one summary for the covered prefix. Speculation is
@@ -696,16 +768,22 @@ impl ContextManager {
         events: Option<&mpsc::Sender<AgentEvent>>,
     ) -> Result<Request, ModelError> {
         let summary_request = self.summary_request(&request, split, split_turn)?;
-        if let Some(summary) = self.take_matching(&request.messages, split, &summary_request) {
+        if let Some(summary) = self.take_matching(&request.messages, split, &summary_request.request) {
             request.messages.splice(..split, [summary]);
             self.forget_measurement();
             return Ok(request);
         }
-        let reply = self.summary_reply(summary_request, cancel, events).await?;
-        // Usage remains billable even if the summary is invalid. A failure never
-        // changes history or triggers extra summary requests.
-        usage.push(reply.usage.clone());
-        Self::validate_summary(&reply)?;
+        let reply = self
+            .summary_reply_with_fallback(
+                &request,
+                summary_request,
+                split,
+                split_turn,
+                cancel,
+                events,
+                usage,
+            )
+            .await?;
         request
             .messages
             .splice(..split, [summary_message(&reply.text)]);

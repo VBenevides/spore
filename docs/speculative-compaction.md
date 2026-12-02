@@ -44,7 +44,7 @@ The retry is the only retry. A second context-limit reply becomes `AgentError::C
 
 Preparation performs one provider request. The usage of that request is recorded as a `usage` record with source `speculation` and is emitted as an event. Summary usage from normal compaction and forced recovery is recorded with source `compaction`. All summary usage is part of billed context. It is never hidden.
 
-The summary request has no tools and uses the model's own output cap. The validator rejects only empty summaries, summaries with tool calls, and summaries whose generation stopped at the model output limit. The preparation request must pass local output and image validation; context size is the provider's decision. It is not truncated to fit.
+The summary request reuses the session's system prompt, tool schemas, message prefix, and model output cap. It adds one final instruction and does not execute tools. A prefix reply that calls a tool is rejected; the bounded standalone fallback has no tools and serializes only the covered messages. The validator rejects empty summaries, summaries with tool calls, and summaries whose generation stopped at the model output limit. The preparation request must pass local output and image validation; context size is the provider's decision. It is not truncated to fit.
 
 ## Why preparation stays synchronous
 
