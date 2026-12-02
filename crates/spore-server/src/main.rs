@@ -1068,7 +1068,7 @@ mod tests {
             return;
         }
         let parser = include_str!("main.rs");
-        let needle = concat!("if flag == \"", "--read-only-host", "\"");
+        let needle = concat!("\"", "--read-only-host", "\" =>");
         assert!(parser.contains(needle), "main.rs does not parse the flag");
     }
 
