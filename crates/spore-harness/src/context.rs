@@ -5,7 +5,7 @@ use crate::config::{
 };
 use async_trait::async_trait;
 use spore_agent::{AgentEvent, ContextPass};
-use spore_models::{Message, ModelError, Provider, Reply, Request, Usage};
+use spore_models::{Message, ModelError, ModelInfo, Provider, Reply, Request, Usage};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -112,6 +112,8 @@ mod pruning_tests;
 
 pub struct ContextManager {
     provider: Arc<dyn Provider>,
+    /// Limits that keep a request valid across every fallback route.
+    model: ModelInfo,
     manual: AtomicBool,
     prune: Option<Policy>,
     /// The `stale_tool_chars` override is an explicit per-request ceiling, so it
@@ -259,6 +261,7 @@ fn summary_message(text: &str) -> Message {
 impl ContextManager {
     pub fn new(provider: Arc<dyn Provider>) -> Self {
         Self {
+            model: provider.context_model(),
             provider,
             manual: AtomicBool::new(false),
             prune: Some(Policy::default()),
@@ -309,7 +312,7 @@ impl ContextManager {
         cancel: CancellationToken,
         events: Option<&mpsc::Sender<AgentEvent>>,
     ) -> (Result<Option<usize>, ModelError>, Vec<Usage>) {
-        let model = self.provider.model();
+        let model = self.model.clone();
         let window = model.context_tokens;
         let reserve = self.compact_reserve_tokens.load(Ordering::Relaxed);
         let percent = self.compact_threshold_percent.load(Ordering::Relaxed);
@@ -498,7 +501,7 @@ impl ContextManager {
     /// Effective compaction trigger for the current model and live settings.
     pub fn compaction_limit(&self) -> usize {
         compaction_limit(
-            self.provider.model().context_tokens,
+            self.model.context_tokens,
             self.compact_reserve_tokens
                 .load(std::sync::atomic::Ordering::Relaxed),
             self.compact_threshold_percent
@@ -673,7 +676,7 @@ impl ContextManager {
         } else {
             format!("Previous summary:\n{carried}\n\n{source}")
         };
-        let model = self.provider.model();
+        let model = self.model.clone();
         let request = Request {
             system: SUMMARY_PROMPT.into(),
             messages: vec![Message::user(source)],
@@ -720,7 +723,7 @@ impl ContextManager {
         usage: &mut Vec<Usage>,
         events: Option<&mpsc::Sender<AgentEvent>>,
     ) -> Result<Request, ModelError> {
-        let model = self.provider.model();
+        let model = self.model.clone();
         let manual = self.manual.swap(false, Ordering::AcqRel);
         let reserve = self.compact_reserve_tokens.load(Ordering::Relaxed);
         let percent = self.compact_threshold_percent.load(Ordering::Relaxed);
@@ -911,5 +914,45 @@ mod live_compaction_tests {
         assert_eq!(after, MAX_COMPACT_AFTER_TOKENS);
         assert!(!background);
         assert_eq!(keep_recent, MAX_COMPACT_AFTER_TOKENS);
+    }
+
+    struct TwoWindowProvider;
+
+    #[async_trait::async_trait]
+    impl Provider for TwoWindowProvider {
+        fn model(&self) -> ModelInfo {
+            ModelInfo {
+                id: "active".into(),
+                context_tokens: 1_000_000,
+                output_tokens: 128_000,
+                tools: true,
+            }
+        }
+
+        fn context_model(&self) -> ModelInfo {
+            let mut model = self.model();
+            model.context_tokens = 128_000;
+            model.output_tokens = 8_192;
+            model
+        }
+
+        async fn stream(
+            &self,
+            _request: Request,
+            _events: mpsc::Sender<spore_models::ModelEvent>,
+            _cancel: CancellationToken,
+        ) -> Result<Reply, ModelError> {
+            Err(ModelError::Invalid("unused test provider".into()))
+        }
+    }
+
+    #[test]
+    fn compaction_uses_the_fallback_budget_not_the_active_window() {
+        let manager = ContextManager::new(Arc::new(TwoWindowProvider));
+        assert_eq!(
+            manager.compaction_limit(),
+            102_400,
+            "the active 1M window must not replace the 128k fallback budget"
+        );
     }
 }

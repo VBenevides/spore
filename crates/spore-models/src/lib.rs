@@ -581,6 +581,11 @@ pub enum ModelEvent {
 #[async_trait]
 pub trait Provider: Send + Sync {
     fn model(&self) -> ModelInfo;
+    /// Limits that keep a request valid across every route that can serve it.
+    /// Most providers have one route, so this is the same as [`Self::model`].
+    fn context_model(&self) -> ModelInfo {
+        self.model()
+    }
     /// Whether the currently selected route can carry image parts. The default
     /// keeps scripted and mock providers working without an implementation.
     fn supports_images(&self) -> bool {

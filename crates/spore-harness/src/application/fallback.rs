@@ -66,6 +66,15 @@ impl QuotaFallbackProvider {
 #[async_trait]
 impl Provider for QuotaFallbackProvider {
     fn model(&self) -> ModelInfo {
+        let index = self.active_route.load(Ordering::SeqCst);
+        self.routes
+            .get(index)
+            .map_or_else(|| self.routes[0].model(), |route| route.model())
+    }
+
+    /// Keep the context budget inside every route the chain may switch to.
+    /// The active route's window is reported separately by [`Self::model`].
+    fn context_model(&self) -> ModelInfo {
         self.routes
             .iter()
             .skip(1)
@@ -647,16 +656,20 @@ mod tests {
     }
 
     #[test]
-    fn model_metadata_uses_the_safe_minimum() {
+    fn model_metadata_names_the_active_route_and_budget_keeps_the_minimum() {
         let (primary, _) = MockProvider::provider("primary", 100, 10, true, Outcome::Quota);
         let (secondary, _) = MockProvider::provider("secondary", 50, 20, false, Outcome::Quota);
         let (fallback, _) = QuotaFallbackProvider::new(primary, secondary);
 
         let model = fallback.model();
-
         assert_eq!(model.id, "primary");
-        assert_eq!(model.context_tokens, 50);
+        assert_eq!(model.context_tokens, 100);
         assert_eq!(model.output_tokens, 10);
-        assert!(!model.tools);
+        assert!(model.tools);
+
+        let budget = fallback.context_model();
+        assert_eq!(budget.context_tokens, 50);
+        assert_eq!(budget.output_tokens, 10);
+        assert!(!budget.tools);
     }
 }
