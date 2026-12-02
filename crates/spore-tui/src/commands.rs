@@ -2698,59 +2698,76 @@ impl Interaction {
             picker.toggle_focus();
         }
     }
+    fn move_usage_row(picker: &mut Picker, delta: isize) {
+        let len = picker.visible().len();
+        if len == 0 {
+            picker.selected = 0;
+        } else if delta == 1 {
+            picker.selected = (picker.selected + 1).min(len - 1);
+        } else if delta == -1 {
+            picker.selected = picker.selected.saturating_sub(1);
+        } else {
+            picker.selected = picker.selected.saturating_add_signed(delta).min(len - 1);
+        }
+    }
+
+    fn move_provider_row(picker: &mut Picker, delta: isize) {
+        if delta == 1 {
+            picker.rail_down();
+        } else if delta == -1 {
+            picker.rail_up();
+        } else if delta < 0 {
+            picker.rail.selected = 0;
+            picker.selected = 0;
+        } else if delta > 0 {
+            picker.rail.selected = picker.rail_rows().len().saturating_sub(1);
+            picker.selected = 0;
+        }
+    }
+
+    fn move_model_row(picker: &mut Picker, delta: isize) -> bool {
+        if picker.kind != PickerKind::Models || picker.is_searching_all() {
+            return false;
+        }
+        if picker.focus == RailFocus::Providers {
+            Self::move_provider_row(picker, delta);
+            return true;
+        }
+        if delta == 1 {
+            picker.model_down();
+            return true;
+        }
+        if delta == -1 {
+            picker.model_up();
+            return true;
+        }
+        false
+    }
+
     pub fn move_selection(&mut self, delta: isize) {
-        if let Mode::Picker(picker) = &mut self.mode {
-            if picker.kind == PickerKind::Usage {
-                let len = picker.visible().len();
-                if len == 0 {
-                    picker.selected = 0;
-                } else if delta == 1 {
-                    picker.selected = (picker.selected + 1).min(len - 1);
-                } else if delta == -1 {
-                    picker.selected = picker.selected.saturating_sub(1);
-                } else {
-                    picker.selected = picker.selected.saturating_add_signed(delta).min(len - 1);
-                }
-                return;
-            }
-            if picker.kind == PickerKind::Models && !picker.is_searching_all() {
-                if picker.focus == RailFocus::Providers {
-                    if delta == 1 {
-                        picker.rail_down();
-                    } else if delta == -1 {
-                        picker.rail_up();
-                    } else if delta < 0 {
-                        picker.rail.selected = 0;
-                        picker.selected = 0;
-                    } else if delta > 0 {
-                        picker.rail.selected = picker.rail_rows().len().saturating_sub(1);
-                        picker.selected = 0;
-                    }
-                    return;
-                }
-                if delta == 1 {
-                    picker.model_down();
-                    return;
-                }
-                if delta == -1 {
-                    picker.model_up();
-                    return;
-                }
-            }
-            let len = picker.visible().len();
-            if len == 0 {
-                picker.selected = 0;
-            } else if delta == 1 {
-                picker.selected = (picker.selected + 1) % len;
-            } else if delta == -1 {
-                picker.selected = if picker.selected == 0 {
-                    len - 1
-                } else {
-                    picker.selected - 1
-                };
+        let Mode::Picker(picker) = &mut self.mode else {
+            return;
+        };
+        if picker.kind == PickerKind::Usage {
+            Self::move_usage_row(picker, delta);
+            return;
+        }
+        if Self::move_model_row(picker, delta) {
+            return;
+        }
+        let len = picker.visible().len();
+        if len == 0 {
+            picker.selected = 0;
+        } else if delta == 1 {
+            picker.selected = (picker.selected + 1) % len;
+        } else if delta == -1 {
+            picker.selected = if picker.selected == 0 {
+                len - 1
             } else {
-                picker.selected = picker.selected.saturating_add_signed(delta).min(len - 1);
-            }
+                picker.selected - 1
+            };
+        } else {
+            picker.selected = picker.selected.saturating_add_signed(delta).min(len - 1);
         }
     }
     /// Space on the usage dashboard expands or collapses the selected row's

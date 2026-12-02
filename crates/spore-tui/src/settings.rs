@@ -69,48 +69,52 @@ impl Preferences {
             let Some(key) = entry["key"].as_str() else {
                 continue;
             };
-            let value = &entry["value"];
-            match key {
-                "interface.colors" => {
-                    if let Some(value) = value.as_bool() {
-                        self.colors = value;
-                    }
+            self.read_entry(key, &entry["value"]);
+        }
+    }
+
+    fn read_segments(&mut self, value: &Value) {
+        let Some(items) = value.as_array() else {
+            return;
+        };
+        let names = items.iter().filter_map(Value::as_str);
+        let segments = crate::footer::sanitize_segment_names(names);
+        // Malformed entries keep the previous list. An intentional empty list is valid.
+        if !segments.is_empty() || items.is_empty() {
+            self.status_segments = segments;
+        }
+    }
+
+    fn read_entry(&mut self, key: &str, value: &Value) {
+        match key {
+            "interface.colors" => {
+                if let Some(value) = value.as_bool() {
+                    self.colors = value;
                 }
-                "interface.tool_details" => {
-                    if let Some(value) = value.as_bool() {
-                        self.tool_details = value;
-                    }
-                }
-                "interface.footer_details" => {
-                    if let Some(value) = value.as_bool() {
-                        self.footer_details = value;
-                    }
-                }
-                "interface.theme" => {
-                    if let Some(theme) = value.as_str().and_then(ThemeName::parse) {
-                        self.theme = theme;
-                        crate::theme::set_active_theme(Some(theme));
-                    }
-                }
-                "interface.status_preset" => {
-                    if let Some(preset) = value.as_str().and_then(StatusPreset::parse) {
-                        self.status_preset = preset;
-                    }
-                }
-                "interface.status_segments" => {
-                    if let Some(items) = value.as_array() {
-                        let names = items.iter().filter_map(Value::as_str);
-                        let segments = crate::footer::sanitize_segment_names(names);
-                        // An empty custom list is allowed only when the source
-                        // list was intentionally empty; malformed entries keep
-                        // the previous value.
-                        if !segments.is_empty() || items.is_empty() {
-                            self.status_segments = segments;
-                        }
-                    }
-                }
-                _ => {}
             }
+            "interface.tool_details" => {
+                if let Some(value) = value.as_bool() {
+                    self.tool_details = value;
+                }
+            }
+            "interface.footer_details" => {
+                if let Some(value) = value.as_bool() {
+                    self.footer_details = value;
+                }
+            }
+            "interface.theme" => {
+                if let Some(theme) = value.as_str().and_then(ThemeName::parse) {
+                    self.theme = theme;
+                    crate::theme::set_active_theme(Some(theme));
+                }
+            }
+            "interface.status_preset" => {
+                if let Some(preset) = value.as_str().and_then(StatusPreset::parse) {
+                    self.status_preset = preset;
+                }
+            }
+            "interface.status_segments" => self.read_segments(value),
+            _ => {}
         }
     }
 }
