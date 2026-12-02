@@ -47,6 +47,80 @@ impl ApiKeyProvider {
         })
     }
 }
+impl ApiKeyProvider {
+    /// Try the environment key first. `Ok(None)` means fall through to stored accounts.
+    async fn try_environment(
+        &self,
+        value: String,
+        request: &Request,
+        events: &mpsc::Sender<ModelEvent>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Reply>, ModelError> {
+        let key = resolve_key(None, Some(value.as_str()), None)?;
+        let result = self
+            .attempt(
+                key,
+                None,
+                None,
+                request.clone(),
+                events.clone(),
+                cancel.clone(),
+            )
+            .await;
+        match result {
+            Err(error)
+                if self.config.default_models.is_some()
+                    && error.is_quota()
+                    && !cancel.is_cancelled() =>
+            {
+                Ok(None)
+            }
+            result => result.map(Some),
+        }
+    }
+
+    async fn stored_credential(
+        &self,
+        store: &spore_models::auth::CredentialStore,
+        current: &spore_models::auth::Account,
+        now: u64,
+        cancel: &CancellationToken,
+    ) -> Result<(Secret, Option<String>, Option<String>), ModelError> {
+        match current.credential.clone() {
+            Credential::ApiKey { key } => Ok((key, None, None)),
+            Credential::OAuth { expires_at, .. }
+                if self.config.provider == Some(Kind::OpenCodeGo) =>
+            {
+                let credential = if expires_at <= now {
+                    crate::model_discovery::refresh_account(
+                        store,
+                        self.config.provider.unwrap_or(Kind::Codex),
+                        &current.id,
+                        cancel.clone(),
+                    )
+                    .await?
+                } else {
+                    current.credential.clone()
+                };
+                let Credential::OAuth {
+                    access,
+                    account_id,
+                    org_id,
+                    ..
+                } = credential
+                else {
+                    return Err(ModelError::Invalid(
+                        "OpenCode Go refresh returned the wrong credential type".into(),
+                    ));
+                };
+                Ok((access, account_id, org_id))
+            }
+            Credential::OAuth { .. } => {
+                Err(ModelError::Invalid(spore_models::SUBSCRIPTION_ROUTE.into()))
+            }
+        }
+    }
+}
 #[async_trait]
 impl Provider for ApiKeyProvider {
     fn model(&self) -> ModelInfo {
@@ -71,25 +145,12 @@ impl Provider for ApiKeyProvider {
             .api_key_variable();
         let environment = std::env::var(variable).ok();
         let had_environment_key = environment.is_some();
-        if let Some(value) = environment {
-            let key = resolve_key(None, Some(value.as_str()), None)?;
-            let result = self
-                .attempt(
-                    key,
-                    None,
-                    None,
-                    request.clone(),
-                    events.clone(),
-                    cancel.clone(),
-                )
-                .await;
-            match result {
-                Err(error)
-                    if self.config.default_models.is_some()
-                        && error.is_quota()
-                        && !cancel.is_cancelled() => {}
-                result => return result,
-            }
+        if let Some(value) = environment
+            && let Some(reply) = self
+                .try_environment(value, &request, &events, &cancel)
+                .await?
+        {
+            return Ok(reply);
         }
         let store = crate::state::credential_store(&self.config.state_dir);
         let provider = self.config.provider.unwrap_or(Kind::Codex).credential_id();
@@ -114,39 +175,9 @@ impl Provider for ApiKeyProvider {
                 break;
             };
             let _ = store.touch(provider, &current.id, spore_models::auth::now());
-            let (key, account_id, org_id) = match current.credential.clone() {
-                Credential::ApiKey { key } => (key, None, None),
-                Credential::OAuth { expires_at, .. }
-                    if self.config.provider == Some(Kind::OpenCodeGo) =>
-                {
-                    let credential = if expires_at <= now {
-                        crate::model_discovery::refresh_account(
-                            &store,
-                            self.config.provider.unwrap_or(Kind::Codex),
-                            &current.id,
-                            cancel.clone(),
-                        )
-                        .await?
-                    } else {
-                        current.credential.clone()
-                    };
-                    let Credential::OAuth {
-                        access,
-                        account_id,
-                        org_id,
-                        ..
-                    } = credential
-                    else {
-                        return Err(ModelError::Invalid(
-                            "OpenCode Go refresh returned the wrong credential type".into(),
-                        ));
-                    };
-                    (access, account_id, org_id)
-                }
-                Credential::OAuth { .. } => {
-                    return Err(ModelError::Invalid(spore_models::SUBSCRIPTION_ROUTE.into()));
-                }
-            };
+            let (key, account_id, org_id) = self
+                .stored_credential(&store, &current, now, &cancel)
+                .await?;
             match self
                 .attempt(
                     key,
