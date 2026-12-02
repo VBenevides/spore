@@ -163,12 +163,12 @@ fn clicking_a_section_rail_row_selects_that_section() {
 fn clicking_a_boolean_field_toggles_its_draft_on_the_first_click() {
     let mut window = load_window(vec![setting(
         "interface.colors",
-        GROUPS[4],
+        GROUPS[3],
         "boolean",
         json!(true),
         vec![],
     )]);
-    window.group = 4;
+    window.group = 0;
     draw(&window);
     let index = entry_index(&window, "interface.colors");
     let rect = hit(&window.field_hits, index);
@@ -185,12 +185,12 @@ fn clicking_a_boolean_field_toggles_its_draft_on_the_first_click() {
 fn clicking_enum_and_list_fields_opens_their_menus() {
     let mut window = load_window(vec![setting(
         "interface.theme",
-        GROUPS[4],
+        GROUPS[3],
         "enum",
         json!("dark"),
         choices(&THEME_CHOICES),
     )]);
-    window.group = 4;
+    window.group = 0;
     draw(&window);
     let index = entry_index(&window, "interface.theme");
     let rect = hit(&window.field_hits, index);
@@ -258,12 +258,12 @@ fn clicking_a_checkbox_row_toggles_that_choice() {
 fn clicking_a_choice_row_applies_that_choice() {
     let mut window = load_window(vec![setting(
         "interface.theme",
-        GROUPS[4],
+        GROUPS[3],
         "enum",
         json!("dark"),
         choices(&THEME_CHOICES),
     )]);
-    window.group = 4;
+    window.group = 0;
     draw(&window);
     let index = entry_index(&window, "interface.theme");
     let rect = hit(&window.field_hits, index);
@@ -320,12 +320,12 @@ fn wheel_scrolling_moves_the_open_menu_selection() {
     };
     let mut window = load_window(vec![setting(
         "interface.theme",
-        GROUPS[4],
+        GROUPS[3],
         "enum",
         json!("dark"),
         choices(&THEME_CHOICES),
     )]);
-    window.group = 4;
+    window.group = 0;
     draw(&window);
     let index = entry_index(&window, "interface.theme");
     let rect = hit(&window.field_hits, index);

@@ -89,7 +89,10 @@ fn render(window: &Window) -> String {
 
 #[test]
 fn proxy_tab_has_a_label_navigation_and_shared_validation() {
-    assert_eq!(TAB_LABELS[5], "API Proxy");
+    assert_eq!(
+        TAB_LABELS[spore_tui::settings::api_proxy_tab()],
+        "API Proxy"
+    );
     let mut window = window(None);
     assert!(render(&window).contains("API Proxy"));
     assert!(render(&window).contains("Provider compatibility"));

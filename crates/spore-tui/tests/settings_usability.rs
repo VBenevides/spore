@@ -34,6 +34,27 @@ fn load_window(entries: Vec<Setting>) -> Window {
     });
     window
 }
+#[test]
+fn sandbox_sections_do_not_relabel_unrelated_fallback_keys() {
+    let entries = [
+        "backend",
+        "sandbox_scan_limit",
+        "shell_environment",
+        "shell_home",
+        "mode",
+    ]
+    .map(|name| setting(name, GROUPS[3], "text", json!("value"), json!("value")))
+    .to_vec();
+    let mut window = load_window(entries);
+    window.open_group(0);
+    assert_eq!(window.sections(), ["Other", "Sandbox", "Sandbox Settings"]);
+    window.select_section("Sandbox Settings");
+    assert_eq!(window.entries().len(), 3);
+    assert!(window.entries().iter().all(|entry| entry.key != "mode"));
+    window.select_section("Other");
+    assert_eq!(window.entries()[0].key, "mode");
+}
+
 fn type_query(window: &mut Window, query: &str) {
     for c in query.chars() {
         window.key(key(KeyCode::Char(c)));
@@ -128,7 +149,12 @@ fn tab_bar_uses_short_labels_and_left_right_switch_tabs() {
         .enumerate()
     {
         assert_eq!(window.group, index);
-        assert_eq!(window.entries()[0].group, *group);
+        let expected = match index {
+            0 => GROUPS[3],
+            2 => GROUPS[4],
+            _ => *group,
+        };
+        assert_eq!(window.entries()[0].group, expected);
         window.key(key(KeyCode::Right));
     }
     assert_eq!(window.group, 0, "Right wraps to the first tab");
@@ -290,14 +316,11 @@ fn execution_tab_groups_bubblewrap_controls_and_keeps_typed_editors() {
         ),
     ]);
     window.group = 0;
-    assert_eq!(
-        window.sections(),
-        vec!["Bubblewrap", "Tool execution limits"]
-    );
+    assert_eq!(window.sections(), vec!["Sandbox", "Tool execution limits"]);
     window.section = window
         .sections()
         .iter()
-        .position(|name| *name == "Bubblewrap")
+        .position(|name| *name == "Sandbox")
         .unwrap();
     let keys = window
         .entries()
@@ -307,7 +330,7 @@ fn execution_tab_groups_bubblewrap_controls_and_keeps_typed_editors() {
     assert_eq!(keys, ["backend", "sandbox_network", "read_only_roots"]);
 
     let text = render(&window, 120, 32);
-    assert!(text.contains("Bubblewrap"));
+    assert!(text.contains("Sandbox"));
     assert!(text.contains("Sandbox backend"));
     assert!(text.contains("Sandbox network"));
     assert!(text.contains("Read-only paths"));
@@ -410,7 +433,7 @@ fn printable_characters_start_search_counts_tab_jump_and_enter_selects() {
     let count = window.entries().len();
     assert!(count >= 2);
     let counts = window.search_counts();
-    assert_eq!(counts.len(), 6, "one search count per protocol group");
+    assert_eq!(counts.len(), 4, "one search count per UI tab");
     assert!(counts[2] >= 2, "both tool keys sit in the merged tab");
     window.key(key(KeyCode::Tab));
     let first_tab = window.group;
@@ -429,7 +452,7 @@ fn printable_characters_start_search_counts_tab_jump_and_enter_selects() {
     );
     let expected_section = match selected.key.as_str() {
         "tools" => "Tools",
-        "backend" => "Bubblewrap",
+        "backend" => "Sandbox",
         "interface.tool_details" => "Interface",
         k if k.starts_with("compact_") => "Compaction",
         _ => "Other",

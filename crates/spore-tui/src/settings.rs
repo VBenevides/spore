@@ -247,7 +247,8 @@ fn section(key: &str) -> &'static str {
         | "container_image"
         | "sandbox_network"
         | "sandbox_read_only_home"
-        | "read_only_roots" => "Bubblewrap",
+        | "read_only_roots" => "Sandbox",
+        "sandbox_scan_limit" | "shell_environment" | "shell_home" => "Sandbox Settings",
         "quota" => "Tool execution limits",
         k if k.starts_with("quota.") => "Tool execution limits",
         _ => "Other",

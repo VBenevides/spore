@@ -211,7 +211,7 @@ fn interface_setting(
 ) -> Setting {
     Setting {
         key: key.into(),
-        group: GROUPS[4].into(),
+        group: GROUPS[3].into(),
         value: value.clone(),
         saved: None,
         source: "default".into(),
@@ -253,7 +253,8 @@ fn interface_window() -> Window {
             ),
         ],
     });
-    window.group = 4;
+    window.group = 0;
+    window.select_section("Interface");
     window.focus = Focus::Fields;
     window
 }
@@ -289,7 +290,8 @@ fn malformed_interface_defaults_are_normalized_and_use_protocol_editors() {
             interface_setting("interface.status_segments", "boolean", json!(true), vec![]),
         ],
     });
-    window.group = 4;
+    window.group = 0;
+    window.select_section("Interface");
     window.focus = Focus::Fields;
     let text = render(&window, 120, 32);
     assert!(text.contains("dark"));

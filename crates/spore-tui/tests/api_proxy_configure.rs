@@ -50,7 +50,7 @@ fn prepared() -> Interaction {
     let mut ui = Interaction::default();
     let mut window = Window::default();
     window.load(snapshot());
-    window.open_group(5);
+    window.open_group(spore_tui::settings::api_proxy_tab());
     window.selected = window
         .entries()
         .iter()
@@ -78,7 +78,10 @@ fn open_models(ui: &mut Interaction, models: Value) {
 #[test]
 fn configure_opens_the_api_proxy_tab() {
     assert_eq!(GROUPS[5], "API Proxy");
-    assert_eq!(TAB_LABELS[5], "API Proxy");
+    assert_eq!(
+        TAB_LABELS[spore_tui::settings::api_proxy_tab()],
+        "API Proxy"
+    );
     let mut ui = Interaction::default();
     let mut state = ClientState::default();
     state.ready = true;
@@ -91,7 +94,11 @@ fn configure_opens_the_api_proxy_tab() {
     ui.track("settings".into(), Pending::Settings);
     ui.receive(&json!({"id":"settings","result": snapshot()}), &mut state);
     let window = ui.settings.as_ref().unwrap();
-    assert_eq!(window.group, 5, "the snapshot keeps the proxy tab");
+    assert_eq!(
+        window.group,
+        spore_tui::settings::api_proxy_tab(),
+        "the snapshot keeps the proxy tab"
+    );
     assert_eq!(window.sections(), ["API Proxy"]);
     assert_eq!(window.entries().len(), 4, "the proxy tab lists every field");
 }

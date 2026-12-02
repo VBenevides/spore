@@ -89,7 +89,7 @@ fn compaction_window(value: u64) -> Window {
     let mut entry = setting("compact_after_tokens", "number", json!(value), json!(0), 7);
     entry.group = GROUPS[4].into();
     let mut window = window(vec![entry]);
-    window.group = 4;
+    window.group = 2;
     window
 }
 
