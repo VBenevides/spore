@@ -138,16 +138,7 @@ fn chunk_pieces(pieces: Vec<Piece>, offset: usize, tail: bool) -> Result<Window,
             break;
         }
         let body = take_chars(&piece, &mut remaining, &mut window);
-        if !body.is_empty() {
-            let body = clean_body(body, header, kind, at_start);
-            if !body.is_empty() {
-                window.blocks.push(if images.is_empty() {
-                    json!({"kind":kind,"text":body})
-                } else {
-                    json!({"kind":kind,"text":body,"images":images})
-                });
-            }
-        }
+        push_block(&mut window, body, &images, header, kind, at_start);
         if window.more {
             break;
         }
@@ -156,6 +147,28 @@ fn chunk_pieces(pieces: Vec<Piece>, offset: usize, tail: bool) -> Result<Window,
         return Err("history offset is beyond the page".into());
     }
     Ok(window)
+}
+
+fn push_block(
+    window: &mut Window,
+    body: String,
+    images: &[String],
+    header: &str,
+    kind: &str,
+    at_start: bool,
+) {
+    if body.is_empty() {
+        return;
+    }
+    let body = clean_body(body, header, kind, at_start);
+    if body.is_empty() {
+        return;
+    }
+    window.blocks.push(if images.is_empty() {
+        json!({"kind":kind,"text":body})
+    } else {
+        json!({"kind":kind,"text":body,"images":images})
+    });
 }
 
 /// Copy the characters of a piece into the window. The first `remaining`
