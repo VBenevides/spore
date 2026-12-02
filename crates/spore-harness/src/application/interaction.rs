@@ -563,18 +563,22 @@ impl Application {
         Self::account_usage_at(&self.config.state_dir).await
     }
 
-    /// Fetch monitoring data without borrowing the application owned by a turn.
-    pub async fn account_usage_at(
-        state_dir: &std::path::Path,
-    ) -> Result<Vec<UsageAccount>, AppError> {
-        let store = crate::state::credential_store(state_dir);
-        let groups = store.summaries_all()?;
-        let now = spore_models::auth::now();
-        let history = crate::usage_history::UsageHistory::new(state_dir);
-        let local = history.summaries(now);
-        let mut quotas = std::collections::BTreeMap::<(String, String), AccountQuota>::new();
+    /// Fetch the quota of every account within a bounded deadline. A failure
+    /// or a timeout becomes an error text for that account.
+    async fn fetch_quotas<'a>(
+        store: &spore_models::auth::CredentialStore,
+        providers: impl Iterator<Item = &'a String>,
+    ) -> Result<
+        (
+            std::collections::BTreeMap<(String, String), AccountQuota>,
+            std::collections::HashMap<(String, String), String>,
+        ),
+        AppError,
+    > {
+        let mut quotas = std::collections::BTreeMap::new();
+        let mut errors = std::collections::HashMap::new();
         let mut jobs = Vec::new();
-        for provider in groups.keys() {
+        for provider in providers {
             let Some(kind) = route_kind(provider) else {
                 continue;
             };
@@ -587,67 +591,75 @@ impl Application {
                 ));
             }
         }
-        let mut errors = std::collections::HashMap::new();
-        if !jobs.is_empty() {
-            let client = QuotaClient::new();
-            let cancel = CancellationToken::new();
-            let mut set = tokio::task::JoinSet::new();
-            for (provider, kind, account, credential) in jobs {
-                let client = client.clone();
-                let cancel = cancel.clone();
-                let labeled = store.accounts(&provider)?.iter().any(|stored| {
-                    stored.id == account && (stored.label.is_some() || credential.email().is_some())
-                });
-                let store = store.clone();
-                set.spawn(async move {
-                    // An expired token returns no quota, and the account row then
-                    // looks unsupported. Refresh it the way a model call would.
-                    let credential = Self::refreshed_credential(
-                        &store,
-                        kind,
-                        &account,
-                        credential,
-                        cancel.clone(),
-                    )
-                    .await;
-                    if !labeled
-                        && let Some(email) = client
-                            .profile_email(kind, &credential, cancel.clone())
-                            .await
-                    {
-                        let _ = store.label_if_empty(&provider, &account, &email);
-                    }
-                    let quota = client.fetch(kind, &credential, cancel).await;
-                    (provider, account, quota)
-                });
-            }
-            let deadline = tokio::time::sleep(Duration::from_secs(7));
-            tokio::pin!(deadline);
-            loop {
-                tokio::select! {
-                    joined = set.join_next() => {
-                        let Some(joined) = joined else { break };
-                        let Ok((provider, account, quota)) = joined else { continue };
-                        match quota {
-                            Ok(quota) => {
-                                quotas.insert((provider.clone(), account.clone()), protocol_quota(quota));
-                            }
-                            Err(error) => {
-                                errors.insert((provider, account), quota_error(&error));
-                            }
+        if jobs.is_empty() {
+            return Ok((quotas, errors));
+        }
+        let client = QuotaClient::new();
+        let cancel = CancellationToken::new();
+        let mut set = tokio::task::JoinSet::new();
+        for (provider, kind, account, credential) in jobs {
+            let client = client.clone();
+            let cancel = cancel.clone();
+            let labeled = store.accounts(&provider)?.iter().any(|stored| {
+                stored.id == account && (stored.label.is_some() || credential.email().is_some())
+            });
+            let store = store.clone();
+            set.spawn(async move {
+                // An expired token returns no quota, and the account row then
+                // looks unsupported. Refresh it the way a model call would.
+                let credential =
+                    Self::refreshed_credential(&store, kind, &account, credential, cancel.clone())
+                        .await;
+                if !labeled
+                    && let Some(email) = client
+                        .profile_email(kind, &credential, cancel.clone())
+                        .await
+                {
+                    let _ = store.label_if_empty(&provider, &account, &email);
+                }
+                let quota = client.fetch(kind, &credential, cancel).await;
+                (provider, account, quota)
+            });
+        }
+        let deadline = tokio::time::sleep(Duration::from_secs(7));
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                joined = set.join_next() => {
+                    let Some(joined) = joined else { break };
+                    let Ok((provider, account, quota)) = joined else { continue };
+                    match quota {
+                        Ok(quota) => {
+                            quotas.insert((provider, account), protocol_quota(quota));
+                        }
+                        Err(error) => {
+                            errors.insert((provider, account), quota_error(&error));
                         }
                     }
-                    _ = &mut deadline => {
-                        cancel.cancel();
-                        set.abort_all();
-                        while let Some(Ok((provider, account, _))) = set.join_next().await {
-                            errors.insert((provider, account), "timed out".into());
-                        }
-                        break;
+                }
+                _ = &mut deadline => {
+                    cancel.cancel();
+                    set.abort_all();
+                    while let Some(Ok((provider, account, _))) = set.join_next().await {
+                        errors.insert((provider, account), "timed out".into());
                     }
+                    break;
                 }
             }
         }
+        Ok((quotas, errors))
+    }
+
+    /// Fetch monitoring data without borrowing the application owned by a turn.
+    pub async fn account_usage_at(
+        state_dir: &std::path::Path,
+    ) -> Result<Vec<UsageAccount>, AppError> {
+        let store = crate::state::credential_store(state_dir);
+        let groups = store.summaries_all()?;
+        let now = spore_models::auth::now();
+        let history = crate::usage_history::UsageHistory::new(state_dir);
+        let local = history.summaries(now);
+        let (quotas, errors) = Self::fetch_quotas(&store, groups.keys()).await?;
         let mut accounts = Vec::new();
         for (provider, summaries) in groups {
             let active = store.active(&provider, now)?.map(|account| account.id);
