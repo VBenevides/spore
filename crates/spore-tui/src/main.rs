@@ -941,7 +941,25 @@ async fn interactive(
                     let control=key.modifiers.contains(KeyModifiers::CONTROL);
                     let alt=key.modifiers.contains(KeyModifiers::ALT);
                     let shift=key.modifiers.contains(KeyModifiers::SHIFT);
-                    let ctrl_c=control && key.code==KeyCode::Char('c');
+                    let copy_key = copy_shortcut(*key);
+                    let ctrl_c=control && !shift && !alt && key.code==KeyCode::Char('c');
+                    if copy_key && state.transcript_selection.is_none() && state.selection.is_none() {
+                        let text = if let Some(window) = &interaction.settings {
+                            if let Some((_, field)) = &window.editing {
+                                field.selected_text()
+                            } else if window.search.is_some() {
+                                window.search_editor.selected_text()
+                            } else {
+                                None
+                            }
+                        } else {
+                            editor.selected_text()
+                        };
+                        if let Some(text) = text {
+                            copy_transcript_text(&mut state, &text).await;
+                        }
+                        continue;
+                    }
                     if key.code != KeyCode::Esc {
                         cancel.reset();
                         state.cancel_prompt = false;
@@ -969,12 +987,10 @@ async fn interactive(
                         continue;
                     }
                     if state.transcript_selection.is_some() {
-                        let copy_shortcut =
-                            control && matches!(key.code, KeyCode::Char('c' | 'C'));
                         let yank_shortcut = !control
                             && !alt
                             && matches!(key.code, KeyCode::Char('y' | 'Y'));
-                        if copy_shortcut || yank_shortcut {
+                        if copy_key || yank_shortcut {
                             copy_transcript_selection(&mut state).await;
                             state.transcript_selection = None;
                             redraw.changed();
@@ -993,12 +1009,10 @@ async fn interactive(
                     }
                     if state.selection.is_some() {
                         let points = state.selection;
-                        let copy_shortcut =
-                            control && matches!(key.code, KeyCode::Char('c' | 'C'));
                         let yank_shortcut = !control
                             && !alt
                             && matches!(key.code, KeyCode::Char('y' | 'Y'));
-                        if copy_shortcut || yank_shortcut {
+                        if copy_key || yank_shortcut {
                             if let Some((start, end)) = points {
                                 copy_region(&mut state, selection_buffer.as_ref(), start, end)
                                     .await;
@@ -1203,7 +1217,7 @@ async fn interactive(
                         redraw.changed();
                         continue;
                     }
-                    if control && !shift && !alt && key.code==KeyCode::Char('v') && (interaction.menu_accepts_paste() || interaction.accepts_composer_paste()) {
+                    if paste_shortcut(*key) && (interaction.menu_accepts_paste() || interaction.accepts_composer_paste()) {
                         // A menu with its own field takes text only. An image has no
                         // place in a search box or a model field.
                         if interaction.menu_accepts_paste() && !interaction.accepts_composer_paste() {
@@ -1447,7 +1461,7 @@ async fn interactive(
                         KeyCode::Backspace=>editor.backspace(),
                         KeyCode::Delete if control=>editor.kill_word_right(),
                         KeyCode::Delete=>editor.delete(),
-                        KeyCode::Char('a') if control=>editor.home(),
+                        KeyCode::Char('a' | 'A') if control=>editor.select_all(),
                         KeyCode::Char('e') if control=>editor.end(),
                         KeyCode::Char('b') if control=>editor.left(),
                         KeyCode::Char('f') if control=>editor.right(),
@@ -1830,6 +1844,17 @@ async fn interactive(
     }
 }
 
+fn copy_shortcut(key: KeyEvent) -> bool {
+    key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+        && matches!(key.code, KeyCode::Char('c' | 'C'))
+}
+
+fn paste_shortcut(key: KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Char('v' | 'V'))
+        && (key.modifiers == KeyModifiers::CONTROL
+            || key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT))
+}
+
 async fn handle_transcript_key(key: KeyEvent, state: &mut ClientState) -> bool {
     if key.modifiers == KeyModifiers::CONTROL | KeyModifiers::ALT {
         match key.code {
@@ -2106,6 +2131,28 @@ mod tests {
 mod selection_tests {
     use super::*;
     use ratatui::{buffer::Buffer, layout::Rect, style::Style};
+
+    #[test]
+    fn clipboard_shortcuts_never_confuse_copy_with_interrupt() {
+        let control = KeyModifiers::CONTROL;
+        let shifted = control | KeyModifiers::SHIFT;
+        assert!(!copy_shortcut(KeyEvent::new(KeyCode::Char('c'), control)));
+        for letter in ['c', 'C'] {
+            assert!(copy_shortcut(KeyEvent::new(KeyCode::Char(letter), shifted)));
+        }
+        for modifiers in [control, shifted] {
+            for letter in ['v', 'V'] {
+                assert!(paste_shortcut(KeyEvent::new(
+                    KeyCode::Char(letter),
+                    modifiers
+                )));
+            }
+        }
+        assert!(!paste_shortcut(KeyEvent::new(
+            KeyCode::Char('v'),
+            KeyModifiers::ALT
+        )));
+    }
 
     #[tokio::test]
     async fn transcript_keys_extend_selection_and_return_typing_to_composer() {

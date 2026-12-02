@@ -297,6 +297,13 @@ KEYS
     Shift+Enter, Ctrl+J
         Insert a newline in the composer.
 
+    Ctrl+A
+        Select all composer text. Home moves to the line start.
+
+    Ctrl+Shift+C, Ctrl+Shift+V
+        Copy selected text, or paste from the clipboard. Ctrl+V also pastes.
+        These copy keys never cancel a turn or exit.
+
     Ctrl+C
         Cancel the active turn, or clear a non-empty idle composer. Three
         consecutive presses within 1.5 seconds on an idle empty composer quit.

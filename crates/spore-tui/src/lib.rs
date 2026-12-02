@@ -477,6 +477,16 @@ impl Editor {
         let (start, end) = (anchor.min(self.cursor), anchor.max(self.cursor));
         (start < end).then_some((start, end))
     }
+    /// Selected text with complete paste markers expanded to their payloads.
+    pub fn selected_text(&self) -> Option<String> {
+        let (start, end) = self.selection()?;
+        let selected = Self {
+            buffer: self.buffer[start..end].to_vec(),
+            pastes: self.pastes.clone(),
+            ..Self::default()
+        };
+        Some(selected.expanded_text())
+    }
     pub fn has_selection(&self) -> bool {
         self.selection().is_some()
     }
