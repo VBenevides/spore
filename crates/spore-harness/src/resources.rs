@@ -366,6 +366,44 @@ impl Resources {
         Ok(())
     }
 
+    fn add_global_skills(
+        &self,
+        roots: &mut usize,
+        configured_native_root: bool,
+        result: &mut Vec<Resolved>,
+        reserved: &mut BTreeMap<String, (Kind, Option<String>)>,
+    ) -> Result<(), ExecutionError> {
+        let Some(root) = self.global_root()? else {
+            return Ok(());
+        };
+        *roots += 1;
+        if *roots > MAX_ROOTS {
+            return Err(denied("resource catalog exceeds 8 skill roots"));
+        }
+        for relative in scan_candidates(&root)? {
+            let path = root.join(relative);
+            let skill = self.discovered_skill(&path, SkillTrust::Global)?;
+            if self.replaces_bundled_workspace_skill(&skill, configured_native_root, result) {
+                result.retain(|prior| prior.name != skill.name);
+                reserved.remove(&skill.name);
+            }
+            insert_skill(result, reserved, skill)?;
+        }
+        Ok(())
+    }
+
+    fn restrict_skill_invocation(&self, result: &mut [Resolved]) {
+        // Preferences can restrict the catalog, never override frontmatter.
+        for entry in result {
+            if entry.kind == Kind::Skill && self.skill_mode(&entry.name) != "agent" {
+                entry
+                    .frontmatter
+                    .get_or_insert_with(Frontmatter::default)
+                    .disable_model_invocation = true;
+            }
+        }
+    }
+
     fn catalog(&self) -> Result<Vec<Resolved>, ExecutionError> {
         validate(&self.config.resources).map_err(|error| denied(&error))?;
         let mut reserved: BTreeMap<String, (Kind, Option<String>)> = self
@@ -420,36 +458,19 @@ impl Resources {
         // The global state `skills` directory is independent of the workspace
         // and never requires project trust. It is always scanned after the
         // workspace root, and duplicate names fail closed.
-        if let Some(root) = self.global_root()? {
-            roots += 1;
-            if roots > MAX_ROOTS {
-                return Err(denied("resource catalog exceeds 8 skill roots"));
-            }
-            for relative in scan_candidates(&root)? {
-                let path = root.join(relative);
-                let skill = self.discovered_skill(&path, SkillTrust::Global)?;
-                if self.replaces_bundled_workspace_skill(&skill, configured_native_root, &result) {
-                    result.retain(|prior| prior.name != skill.name);
-                    reserved.remove(&skill.name);
-                }
-                insert_skill(&mut result, &mut reserved, skill)?;
-            }
-        }
+        self.add_global_skills(
+            &mut roots,
+            configured_native_root,
+            &mut result,
+            &mut reserved,
+        )?;
         if result.len() > MAX_ENTRIES {
             return Err(denied(
                 "resolved resource and skill catalog exceeds 32 entries",
             ));
         }
         self.add_builtin_skills(&mut result, &mut reserved)?;
-        // Preferences can restrict the catalog, never override frontmatter.
-        for entry in &mut result {
-            if entry.kind == Kind::Skill && self.skill_mode(&entry.name) != "agent" {
-                entry
-                    .frontmatter
-                    .get_or_insert_with(Frontmatter::default)
-                    .disable_model_invocation = true;
-            }
-        }
+        self.restrict_skill_invocation(&mut result);
         result.sort_by(|left, right| left.name.cmp(&right.name));
         Ok(result)
     }

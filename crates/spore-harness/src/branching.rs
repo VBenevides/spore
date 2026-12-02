@@ -560,6 +560,26 @@ fn current_pages(records: &[Value]) -> (Vec<Value>, bool) {
     (pages, start > 0)
 }
 
+fn branch_status(current: bool, active: bool) -> &'static str {
+    if !current {
+        return "saved";
+    }
+    if active { "active" } else { "idle" }
+}
+
+fn related_branch(
+    id: &str,
+    current: &str,
+    root: &str,
+    current_lineage: &[String],
+    lineage: &[String],
+) -> bool {
+    id == current
+        || id == root
+        || current_lineage.iter().any(|parent| parent == id)
+        || lineage.iter().any(|parent| parent == root)
+}
+
 /// Bounded page/branch metadata. It never returns owner paths or transcript text
 /// beyond one short preview per branch/page.
 pub fn tree(state: &Path, current_id: &str, records: &[Value], active: bool) -> io::Result<Value> {
@@ -575,11 +595,7 @@ pub fn tree(state: &Path, current_id: &str, records: &[Value], active: bool) -> 
     let mut pages = Vec::new();
     for (id, path, header, created) in headers {
         let lineage = lineage_ids(&header);
-        let related = id == current_id
-            || id == root
-            || current_lineage.contains(&id)
-            || lineage.contains(&root);
-        if !related {
+        if !related_branch(&id, current_id, &root, &current_lineage, &lineage) {
             continue;
         }
         if branches.len() >= MAX_BRANCHES {
@@ -598,11 +614,7 @@ pub fn tree(state: &Path, current_id: &str, records: &[Value], active: bool) -> 
             truncated |= cut;
         }
         let parent = lineage.last().cloned().filter(|parent| parent != &id);
-        let status = if id == current_id {
-            if active { "active" } else { "idle" }
-        } else {
-            "saved"
-        };
+        let status = branch_status(id == current_id, active);
         branches.push(json!({
             "session": id,
             "label": summary.label.clone().unwrap_or_else(|| id.clone()),
