@@ -138,8 +138,9 @@ SERVER OPTIONS
 
     --approval-policy off|lax|strict
         Set the approval policy for this session without changing the persisted
-        file. off attaches no approval gate and turns guard decisions into
-        allow. lax keeps the gate for dangerous writes. strict also asks for
+        file. Download tools ask in every mode, including off. Saved grants
+        do not bypass download approval. off allows other calls without prompts.
+        lax asks for dangerous writes. strict also asks for
         dangerous reads. Forced read-only host inspection always uses strict.
         Without this flag the persisted policy applies.
 

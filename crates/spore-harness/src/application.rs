@@ -1148,9 +1148,8 @@ impl Application {
             .with_retries(config.provider_retries)?
             .with_context(context.clone());
         agent.set_reasoning_trace(config.reasoning_trace);
-        if approval_policy != spore_policy::approval_policy::Mode::Off {
-            agent = agent.with_approvals(Arc::new(approvals.clone()));
-        }
+        // Download tools require approval even when ordinary approvals are off.
+        agent = agent.with_approvals(Arc::new(approvals.clone()));
         mark("Tools and modules");
         // Discovery failure degrades to no completion metadata; it never blocks
         // startup. Metadata is cached once and ordered for deterministic output.
@@ -1439,10 +1438,8 @@ impl Application {
                 mode
             });
         }
-        self.agent.set_approvals(
-            (mode != spore_policy::approval_policy::Mode::Off)
-                .then(|| Arc::new(self.approvals.clone()) as Arc<dyn spore_agent::ApprovalGate>),
-        );
+        self.agent
+            .set_approvals(Some(Arc::new(self.approvals.clone())));
         self.approval_policy = mode;
         Ok(())
     }

@@ -18,6 +18,64 @@ use std::{
 };
 use tree_sitter::{Node, Parser};
 
+/// Download tools require fresh consent even when ordinary approvals are off.
+/// Inspect parsed command names and literal interpreter payloads conservatively.
+pub fn requires_download_approval(script: &str) -> bool {
+    download_script(script, 0)
+}
+
+fn download_word(word: &str) -> bool {
+    let literal = word.replace(['\\', '\'', '"'], "");
+    matches!(
+        command_basename(&literal),
+        "curl" | "wget" | "aria2c" | "http" | "https"
+    )
+}
+
+fn download_literal(text: &str) -> bool {
+    text.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '/' | '.')))
+        .any(download_word)
+}
+
+fn download_script(script: &str, depth: usize) -> bool {
+    if depth > MAX_SHELL_DEPTH {
+        return download_literal(script);
+    }
+    let mut parser = Parser::new();
+    if parser
+        .set_language(&tree_sitter_bash::LANGUAGE.into())
+        .is_err()
+    {
+        return download_literal(script);
+    }
+    let Some(tree) = parser.parse(script, None) else {
+        return download_literal(script);
+    };
+    let mut found = false;
+    let _ = walk_tree(tree.root_node(), |node| {
+        if node.kind() == "command"
+            && let Some(info) = command_info(node, script)
+        {
+            let name = info.tokens.first().map(|word| command_basename(word));
+            found |= name.is_some_and(download_word);
+            if let Some(inner) = shell_script(&info.tokens) {
+                found |= download_script(&inner, depth + 1);
+            }
+            if name.is_some_and(|name| matches!(name, "sudo" | "xargs"))
+                || opaque_interpreter(&info.tokens)
+            {
+                found |= info
+                    .tokens
+                    .iter()
+                    .skip(1)
+                    .any(|token| download_literal(token));
+            }
+        }
+        Ok(())
+    });
+    found || (tree.root_node().has_error() && download_literal(script))
+}
+
 const MAX_RULES: usize = 128;
 const MAX_PATTERN_LEN: usize = 256;
 const MAX_SHELL_DEPTH: usize = 16;
@@ -302,6 +360,21 @@ impl Guard {
     }
 
     fn check_command_with(&self, mode: ApprovalPolicyMode, command: &str) -> GuardDecision {
+        if requires_download_approval(command) {
+            let mut collected = Collected::default();
+            if let Err(reason) = self.collect(command, 0, &mut collected) {
+                return self.apply_approval_policy(
+                    ApprovalPolicyMode::Strict,
+                    GuardDecision::Deny(reason),
+                );
+            }
+            collected.note(
+                Risk::High,
+                "download tool requires approval on every call",
+                None,
+            );
+            return collected.finish();
+        }
         if mode == ApprovalPolicyMode::Off {
             return GuardDecision::Allow;
         }
@@ -1651,6 +1724,44 @@ mod tests {
             guard,
             _directory: directory,
         }
+    }
+
+    #[test]
+    fn download_tools_require_fresh_approval_in_every_mode() {
+        let fixture = fixture();
+        for mode in [
+            ApprovalPolicyMode::Off,
+            ApprovalPolicyMode::Lax,
+            ApprovalPolicyMode::Strict,
+        ] {
+            fixture.guard.set_approval_policy(mode);
+            for command in [
+                "curl https://example.com",
+                "wget -q https://example.com",
+                "aria2c https://example.com",
+                "http GET https://example.com",
+                "https example.com",
+                "env X=1 curl example.com",
+                "sudo -u root wget example.com",
+                "printf x | curl example.com",
+                "echo $(curl example.com)",
+                "bash -c 'curl example.com'",
+                "python3 -c 'import os; os.system(\"curl example.com\")'",
+                "c\\url example.com",
+                "/usr/bin/curl example.com",
+            ] {
+                let decision = fixture.guard.check_command(command);
+                assert!(
+                    matches!(decision, GuardDecision::Ask(_)),
+                    "{mode:?}: {command}: {decision:?}"
+                );
+            }
+            assert!(matches!(
+                fixture.guard.check_command("pwd"),
+                GuardDecision::Allow
+            ));
+        }
+        assert!(!requires_download_approval("printf 'curl is a tool'"));
     }
 
     fn approval_fixture() -> Fixture {
