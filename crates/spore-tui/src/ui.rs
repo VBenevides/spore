@@ -458,24 +458,7 @@ fn render(
         ));
     }
     if let Some(area) = queue_area {
-        let count = state.queued.len();
-        let separator = if theme.ascii { "|" } else { "·" };
-        let mut lines = Vec::with_capacity(1 + count.min(3));
-        let header = format!("Queue ({count}) {separator} Alt+Up recalls the last");
-        lines.push(Line::styled(
-            crate::components::ellipsize(&header, area.width as usize, theme.ascii),
-            theme.style(Token::Muted),
-        ));
-        let start = count.saturating_sub(3);
-        for (offset, queued) in state.queued.iter().skip(start).enumerate() {
-            let message = queued.text.split_whitespace().collect::<Vec<_>>().join(" ");
-            let line = format!("[{}/{}] {message}", start + offset + 1, count);
-            lines.push(Line::styled(
-                crate::components::ellipsize(&line, area.width as usize, theme.ascii),
-                theme.style(Token::Cyan),
-            ));
-        }
-        frame.render_widget(Paragraph::new(Text::from(lines)), area);
+        draw_queue(frame, area, state, theme);
     }
     // Page chrome is part of the base chat layer. Overlays paint after this
     // row, so they still cover it where they actually overlap.
@@ -629,42 +612,7 @@ fn render(
         // wrapped rows and the scroll offset line up with the rendered text.
         if let Some((start, end)) = editor.selection() {
             let text = sanitize(&editor.text());
-            let characters: Vec<char> = text.chars().collect();
-            let start = start.min(characters.len());
-            let end = end.min(characters.len());
-            let head: String = characters[..start].iter().collect();
-            let tail: String = characters[..end].iter().collect();
-            let (start_row, start_column) = crate::components::caret_position(&head, inner_width);
-            let (end_row, end_column) = crate::components::caret_position(&tail, inner_width);
-            let buffer = frame.buffer_mut();
-            for row in start_row..=end_row {
-                if row < scroll as usize {
-                    continue;
-                }
-                let screen_row = area.y + (row - scroll as usize) as u16;
-                if screen_row >= area.bottom() {
-                    break;
-                }
-                let from = if row == start_row { start_column } else { 0 };
-                let to = if row == end_row {
-                    // A caret at column 0 of a later row ends the selection on
-                    // the previous row; a wrap point owns no cell.
-                    if end_column == 0 && row > start_row {
-                        0
-                    } else {
-                        end_column
-                    }
-                } else {
-                    inner_width
-                };
-                for column in from..to {
-                    let x = area.x.saturating_add(column as u16);
-                    if x >= area.right() {
-                        break;
-                    }
-                    buffer[(x, screen_row)].set_style(theme.selection());
-                }
-            }
+            paint_composer_selection(frame, area, &text, (start, end), scroll, theme);
         }
         if area.width > 0 && area.height > 0 && state.approval.is_none() {
             frame.set_cursor_position((
@@ -740,62 +688,14 @@ fn render(
         let area = completion::popup_rect(frame.area(), composer, c.popup_height());
         completion::draw(frame, c, area, state.preferences.colors);
     }
-    if let Some(((sx, sy), (ex, ey))) = state.selection {
-        let (start, end) = if (sy, sx) <= (ey, ex) {
-            ((sx, sy), (ex, ey))
-        } else {
-            ((ex, ey), (sx, sy))
-        };
-        let buffer = frame.buffer_mut();
-        let area = buffer.area;
-        for y in start.1..=end.1.min(area.bottom().saturating_sub(1)) {
-            let first = if y == start.1 { start.0 } else { area.x };
-            let last = if y == end.1 {
-                end.0
-            } else {
-                area.right().saturating_sub(1)
-            };
-            for x in first..=last.min(area.right().saturating_sub(1)) {
-                if x >= area.x && y >= area.y {
-                    buffer[(x, y)].set_style(theme.selection());
-                }
-            }
-        }
+    if let Some(selection) = state.selection {
+        paint_screen_selection(frame, selection, theme);
     }
     // The transcript selection is stored in content cells, so it is converted
     // back to screen cells here. Scrolling only changes that conversion: the
     // same text stays highlighted, and rows outside the body are not painted.
-    if let Some(((sx, sy), (ex, ey))) = state.transcript_selection {
-        let (start, end) = if (sy, sx) <= (ey, ex) {
-            ((sx, sy), (ex, ey))
-        } else {
-            ((ex, ey), (sx, sy))
-        };
-        if let Some(body) = state.transcript_area.get() {
-            let buffer = frame.buffer_mut();
-            let frame_area = buffer.area;
-            for row in start.1..=end.1 {
-                let Some((first, y)) = state.transcript_screen((start.0, row)) else {
-                    continue;
-                };
-                let last = if row == end.1 {
-                    state
-                        .transcript_screen((end.0, row))
-                        .map(|(x, _)| x)
-                        .unwrap_or(first)
-                } else {
-                    body.right().saturating_sub(1)
-                };
-                if y >= frame_area.bottom() {
-                    continue;
-                }
-                for x in first..=last.min(frame_area.right().saturating_sub(1)) {
-                    if x >= body.x && x < body.right() && y >= body.y && y < body.bottom() {
-                        buffer[(x, y)].set_style(theme.selection());
-                    }
-                }
-            }
-        }
+    if let Some(selection) = state.transcript_selection {
+        paint_transcript_selection(frame, state, selection, theme);
     }
     if state.transcript_focused
         && let Some(body) = state.transcript_area.get()
@@ -819,6 +719,140 @@ fn render(
     Overlays {
         greeting: image,
         attachments,
+    }
+}
+
+fn draw_queue(frame: &mut Frame, area: Rect, state: &ClientState, theme: crate::theme::Theme) {
+    use crate::theme::Token;
+    let count = state.queued.len();
+    let separator = if theme.ascii { "|" } else { "·" };
+    let mut lines = Vec::with_capacity(1 + count.min(3));
+    let header = format!("Queue ({count}) {separator} Alt+Up recalls the last");
+    lines.push(Line::styled(
+        crate::components::ellipsize(&header, area.width as usize, theme.ascii),
+        theme.style(Token::Muted),
+    ));
+    let start = count.saturating_sub(3);
+    for (offset, queued) in state.queued.iter().skip(start).enumerate() {
+        let message = queued.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let line = format!("[{}/{}] {message}", start + offset + 1, count);
+        lines.push(Line::styled(
+            crate::components::ellipsize(&line, area.width as usize, theme.ascii),
+            theme.style(Token::Cyan),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Text::from(lines)), area);
+}
+
+/// Highlight the composer selection. Both ends use the same wrapper as the
+/// caret, so wrapped rows and the scroll offset line up with the rendered text.
+fn paint_composer_selection(
+    frame: &mut Frame,
+    area: Rect,
+    text: &str,
+    (start, end): (usize, usize),
+    scroll: u16,
+    theme: crate::theme::Theme,
+) {
+    let inner_width = area.width.max(1) as usize;
+    let characters: Vec<char> = text.chars().collect();
+    let start = start.min(characters.len());
+    let end = end.min(characters.len());
+    let head: String = characters[..start].iter().collect();
+    let tail: String = characters[..end].iter().collect();
+    let (start_row, start_column) = crate::components::caret_position(&head, inner_width);
+    let (end_row, end_column) = crate::components::caret_position(&tail, inner_width);
+    let buffer = frame.buffer_mut();
+    for row in start_row..=end_row {
+        if row < scroll as usize {
+            continue;
+        }
+        let screen_row = area.y + (row - scroll as usize) as u16;
+        if screen_row >= area.bottom() {
+            break;
+        }
+        let from = if row == start_row { start_column } else { 0 };
+        let to = if row != end_row {
+            inner_width
+        } else if end_column == 0 && row > start_row {
+            // A caret at column 0 of a later row ends the selection on the
+            // previous row; a wrap point owns no cell.
+            0
+        } else {
+            end_column
+        };
+        for column in from..to {
+            let x = area.x.saturating_add(column as u16);
+            if x >= area.right() {
+                break;
+            }
+            buffer[(x, screen_row)].set_style(theme.selection());
+        }
+    }
+}
+
+type Cell = (u16, u16);
+
+fn ordered<T: Ord + Copy>(selection: ((u16, T), (u16, T))) -> ((u16, T), (u16, T)) {
+    let ((sx, sy), (ex, ey)) = selection;
+    if (sy, sx) <= (ey, ex) {
+        ((sx, sy), (ex, ey))
+    } else {
+        ((ex, ey), (sx, sy))
+    }
+}
+
+fn paint_screen_selection(frame: &mut Frame, selection: (Cell, Cell), theme: crate::theme::Theme) {
+    let (start, end) = ordered(selection);
+    let buffer = frame.buffer_mut();
+    let area = buffer.area;
+    for y in start.1..=end.1.min(area.bottom().saturating_sub(1)) {
+        let first = if y == start.1 { start.0 } else { area.x };
+        let last = if y == end.1 {
+            end.0
+        } else {
+            area.right().saturating_sub(1)
+        };
+        for x in first..=last.min(area.right().saturating_sub(1)) {
+            if x >= area.x && y >= area.y {
+                buffer[(x, y)].set_style(theme.selection());
+            }
+        }
+    }
+}
+
+fn paint_transcript_selection(
+    frame: &mut Frame,
+    state: &ClientState,
+    selection: ((u16, usize), (u16, usize)),
+    theme: crate::theme::Theme,
+) {
+    let (start, end) = ordered(selection);
+    let Some(body) = state.transcript_area.get() else {
+        return;
+    };
+    let buffer = frame.buffer_mut();
+    let frame_area = buffer.area;
+    for row in start.1..=end.1 {
+        let Some((first, y)) = state.transcript_screen((start.0, row)) else {
+            continue;
+        };
+        let last = if row == end.1 {
+            state
+                .transcript_screen((end.0, row))
+                .map(|(x, _)| x)
+                .unwrap_or(first)
+        } else {
+            body.right().saturating_sub(1)
+        };
+        if y >= frame_area.bottom() {
+            continue;
+        }
+        for x in first..=last.min(frame_area.right().saturating_sub(1)) {
+            if x >= body.x && x < body.right() && y >= body.y && y < body.bottom() {
+                buffer[(x, y)].set_style(theme.selection());
+            }
+        }
     }
 }
 
