@@ -3539,6 +3539,15 @@ impl Interaction {
                 window.group = crate::settings::TAB_MODEL;
             }
         }
+        self.submit_a(spec, words, trimmed, state)
+    }
+    fn submit_a(
+        &mut self,
+        spec: &'static CommandSpec,
+        words: Vec<&str>,
+        trimmed: &str,
+        state: &mut ClientState,
+    ) -> Result<Option<Action>, String> {
         let (command, pending) = match spec.kind {
             CommandKind::Exec => {
                 if !state.supports("exec") {
@@ -3714,6 +3723,18 @@ impl Interaction {
                 ["/storage", "clean"] => (Command::CleanStorage, Pending::Storage),
                 _ => return Err(format!("Usage: {}", spec.usage)),
             },
+            _ => return self.submit_b(spec, words, trimmed, state),
+        };
+        self.finish_command(spec, command, pending, state)
+    }
+    fn submit_b(
+        &mut self,
+        spec: &'static CommandSpec,
+        words: Vec<&str>,
+        trimmed: &str,
+        state: &mut ClientState,
+    ) -> Result<Option<Action>, String> {
+        let (command, pending) = match spec.kind {
             CommandKind::Jobs => {
                 if words.len() != 1 {
                     return Err(format!("Usage: {}", spec.usage));
@@ -3866,6 +3887,18 @@ impl Interaction {
                 }
                 (Command::Compact, Pending::Compact)
             }
+            _ => return self.submit_c(spec, words, trimmed, state),
+        };
+        self.finish_command(spec, command, pending, state)
+    }
+    fn submit_c(
+        &mut self,
+        spec: &'static CommandSpec,
+        words: Vec<&str>,
+        trimmed: &str,
+        state: &mut ClientState,
+    ) -> Result<Option<Action>, String> {
+        let (command, pending) = match spec.kind {
             CommandKind::Goal => match words.as_slice() {
                 [_] | [_, "status"] => (Command::GoalStatus, Pending::Goal { set: false }),
                 [_, "clear"] => (Command::GoalClear, Pending::Goal { set: false }),
@@ -4018,7 +4051,19 @@ impl Interaction {
                 };
                 (Command::SessionTree { session }, Pending::Tree)
             }
+            // Every other kind is handled by an earlier stage.
+            _ => unreachable!("command kind handled by an earlier stage"),
         };
+        self.finish_command(spec, command, pending, state)
+    }
+    /// Hold a branch or rewind for confirmation when it would move work.
+    fn finish_command(
+        &mut self,
+        spec: &CommandSpec,
+        command: Command,
+        pending: Pending,
+        state: &mut ClientState,
+    ) -> Result<Option<Action>, String> {
         let action = Action { command, pending };
         let needs_confirmation = matches!(spec.kind, CommandKind::Branch | CommandKind::Rewind)
             && (state.busy || !state.queued.is_empty() || !self.attachments.is_empty());
