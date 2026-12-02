@@ -4247,57 +4247,70 @@ impl Interaction {
                 let applied = window.saving;
                 window.saving = false;
                 if let Some(error) = message.get("error") {
-                    let reason = error["message"]
-                        .as_str()
-                        .unwrap_or("Settings request failed");
-                    // The server rejects a save whose revision moved. Refresh the
-                    // snapshot and save again instead of asking for a restart.
-                    if applied
-                        && !self.settings_retried
-                        && reason.contains("reload before applying")
-                    {
-                        self.settings_retried = true;
-                        self.settings_retry = SettingsRetry::Reload;
-                        window.message =
-                            "Settings changed on the server. Reloading and saving again.".into();
-                    } else {
-                        window.message = reason.into();
-                    }
+                    self.settings_error(applied, error);
                 } else {
-                    match serde_json::from_value(message["result"].clone()) {
-                        Ok(snapshot) => {
-                            let drafts = if applied {
-                                None
-                            } else {
-                                Some(std::mem::take(&mut window.drafts))
-                            };
-                            window.load(snapshot);
-                            if let Some(drafts) = drafts {
-                                window.drafts = drafts;
-                            }
-                            if let Some(tab) = self.settings_tab.take() {
-                                window.open_group(tab);
-                            }
-                            if let Some(section) = self.settings_section.take() {
-                                window.select_section(section);
-                            }
-                            if let Some(section) = self.settings_section_name.take() {
-                                window.select_section(section);
-                            }
-                            if applied {
-                                self.settings_retried = false;
-                                // The server defers a save made while a turn owns the
-                                // agent; its message says when the values apply.
-                                window.message=message["result"]["message"]
-                                    .as_str()
-                                    .map(sanitize)
-                                    .unwrap_or_else(||"Saved. Startup defaults apply when the server restarts; interface changes apply now.".into());
-                            }
-                        }
-                        Err(_) => window.message = "Invalid settings snapshot".into(),
-                    }
+                    self.settings_snapshot(message, applied);
                 }
             }
+        }
+    }
+    /// Show a settings error, retrying a save rejected for a stale revision.
+    fn settings_error(&mut self, applied: bool, error: &Value) {
+        let Some(window) = self.settings.as_mut() else {
+            return;
+        };
+        let reason = error["message"]
+            .as_str()
+            .unwrap_or("Settings request failed");
+        // The server rejects a save whose revision moved. Refresh the snapshot
+        // and save again instead of asking for a restart.
+        if applied && !self.settings_retried && reason.contains("reload before applying") {
+            self.settings_retried = true;
+            self.settings_retry = SettingsRetry::Reload;
+            window.message = "Settings changed on the server. Reloading and saving again.".into();
+        } else {
+            window.message = reason.into();
+        }
+    }
+    /// Load a settings snapshot, keeping drafts when this was a read.
+    fn settings_snapshot(&mut self, message: &Value, applied: bool) {
+        let Ok(snapshot) = serde_json::from_value(message["result"].clone()) else {
+            if let Some(window) = self.settings.as_mut() {
+                window.message = "Invalid settings snapshot".into();
+            }
+            return;
+        };
+        let Some(window) = self.settings.as_mut() else {
+            return;
+        };
+        let drafts = if applied {
+            None
+        } else {
+            Some(std::mem::take(&mut window.drafts))
+        };
+        window.load(snapshot);
+        if let Some(drafts) = drafts {
+            window.drafts = drafts;
+        }
+        if let Some(tab) = self.settings_tab.take() {
+            window.open_group(tab);
+        }
+        if let Some(section) = self.settings_section.take() {
+            window.select_section(section);
+        }
+        if let Some(section) = self.settings_section_name.take() {
+            window.select_section(section);
+        }
+        if applied {
+            self.settings_retried = false;
+            // The server defers a save made while a turn owns the agent; its
+            // message says when the values apply.
+            window.message = message["result"]["message"]
+                .as_str()
+                .map(sanitize)
+                .unwrap_or_else(|| {
+                    "Saved. Startup defaults apply when the server restarts; interface changes apply now.".into()
+                });
         }
     }
     fn receive_auth_usage(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
