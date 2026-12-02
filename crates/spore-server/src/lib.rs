@@ -1627,6 +1627,42 @@ async fn finish_running_turn(
     Ok(())
 }
 
+/// Settle every background task and shut the application down. Each failure is
+/// kept so the caller can report the first one after all cleanup ran.
+async fn settle_all_tasks(
+    state: &mut LoopState,
+    events_rx: &mut mpsc::Receiver<AgentEvent>,
+    output: (&mpsc::Sender<Frame>, &mut u64),
+) -> io::Result<()> {
+    if let Some(current) = state.take_running() {
+        settle_task(current.task, &current.cancel, state).await;
+        while let Ok(event) = events_rx.try_recv() {
+            let _ = forward(output.0, event, &current.turn, output.1).await;
+        }
+    }
+    if let Some(current) = state.compacting.take() {
+        settle_task(current.task, &current.cancel, state).await;
+    }
+    if let Some(current) = state.authenticating.take() {
+        settle_task(current.task, &current.cancel, state).await;
+    }
+    match state.take_application() {
+        Some(mut app) => app.shutdown().await.map_err(io::Error::other),
+        None => Ok(()),
+    }
+}
+
+/// Stop the writer task within four seconds.
+async fn stop_writer(mut writer: JoinHandle<io::Result<()>>) -> io::Result<io::Result<()>> {
+    match tokio::time::timeout(Duration::from_secs(4), &mut writer).await {
+        Ok(result) => result.map_err(io::Error::other),
+        Err(_) => {
+            writer.abort();
+            Err(io::Error::other("protocol writer did not stop"))
+        }
+    }
+}
+
 /// Serve one client until it stops or the session ends. The returned session
 /// name asks the caller to replace its process image so settings that are only
 /// read at launch take effect; the client stays connected across the restart.
@@ -1642,7 +1678,7 @@ where
 {
     let environment = application.environment.clone();
     let (out_tx, out_rx) = mpsc::channel::<Frame>(EVENT_QUEUE_CAPACITY);
-    let mut writer = tokio::spawn(write_frames(output, out_rx, stop.clone()));
+    let writer = tokio::spawn(write_frames(output, out_rx, stop.clone()));
     let (input_tx, mut input_rx) = mpsc::channel(8);
     let reader = tokio::spawn(read_frames(input, input_tx));
     let exec_agent = application.exec_agent();
@@ -2788,38 +2824,15 @@ where
     while exec_tasks.join_next().await.is_some() {}
     let question_shutdown = questions.close().map_err(io::Error::other);
     let shutdown = environment.shutdown().await.map_err(io::Error::other);
-    let jobs_shutdown = if let Some(jobs) = &job_handle {
-        jobs.shutdown().await
-    } else {
-        Ok(())
+    let jobs_shutdown = match &job_handle {
+        Some(jobs) => jobs.shutdown().await,
+        None => Ok(()),
     };
-    if let Some(current) = state.take_running() {
-        settle_task(current.task, &current.cancel, &mut state).await;
-        while let Ok(event) = events_rx.try_recv() {
-            let _ = forward(&out_tx, event, &current.turn, &mut sequence).await;
-        }
-    }
-    if let Some(current) = state.compacting.take() {
-        settle_task(current.task, &current.cancel, &mut state).await;
-    }
-    if let Some(current) = state.authenticating.take() {
-        settle_task(current.task, &current.cancel, &mut state).await;
-    }
-    let cleanup = if let Some(mut app) = state.take_application() {
-        app.shutdown().await.map_err(io::Error::other)
-    } else {
-        Ok(())
-    };
+    let cleanup = settle_all_tasks(&mut state, &mut events_rx, (&out_tx, &mut sequence)).await;
     reader.abort();
     let _ = reader.await;
     drop(out_tx);
-    let written = match tokio::time::timeout(Duration::from_secs(4), &mut writer).await {
-        Ok(result) => result.map_err(io::Error::other)?,
-        Err(_) => {
-            writer.abort();
-            return Err(io::Error::other("protocol writer did not stop"));
-        }
-    };
+    let written = stop_writer(writer).await?;
     outcome?;
     shutdown?;
     question_shutdown?;
