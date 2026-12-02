@@ -297,6 +297,81 @@ fn contains_model(rows: &[ModelRow], provider: &str, id: &str) -> bool {
         .any(|row| row.provider == provider && row.id == id)
 }
 
+/// Live discovery fills identities the bundled catalog does not know. A
+/// configured OpenCode Go account still has a selectable default even when
+/// discovery fails and the route publishes no other entry.
+fn add_discovered_models(config: &Config, models: &mut Vec<ModelRow>) {
+    let mut go_discovered = false;
+    let mut go_fallback = false;
+    for kind in [
+        Kind::OpenAi,
+        Kind::Anthropic,
+        Kind::OpenCode,
+        Kind::OpenCodeGo,
+    ] {
+        let environment = std::env::var(kind.api_key_variable()).ok();
+        if !crate::model_discovery::configured(kind, &config.state_dir, environment.as_deref()) {
+            continue;
+        }
+        let billing = billing_label(kind, &config.state_dir).to_owned();
+        match crate::model_discovery::list_blocking(
+            kind,
+            &config.state_dir,
+            environment,
+            config.endpoint.as_deref(),
+        ) {
+            Ok(report) if !report.models.is_empty() => {
+                go_discovered |= kind == Kind::OpenCodeGo;
+                for model in report.models {
+                    if !contains_model(models, route_name(kind), &model.id) {
+                        models.push(ModelRow::from_discovery(kind, &model, billing.clone()));
+                    }
+                }
+            }
+            _ if kind == Kind::OpenCodeGo => go_fallback = true,
+            _ => {}
+        }
+    }
+    if go_fallback
+        && !go_discovered
+        && !models
+            .iter()
+            .any(|model| model.provider == route_name(Kind::OpenCodeGo))
+    {
+        let mut defaults = config.clone();
+        defaults.provider = Some(Kind::OpenCodeGo);
+        defaults.model = None;
+        let id = defaults.model_id().to_owned();
+        let billing = billing_label(Kind::OpenCodeGo, &config.state_dir).to_owned();
+        models.push(ModelRow::current(Kind::OpenCodeGo, &id, billing));
+    }
+}
+
+/// Whether each route has a stored account or an environment API key.
+fn configured_routes(
+    state_dir: &std::path::Path,
+) -> std::collections::BTreeMap<&'static str, bool> {
+    let credentials = crate::state::credential_store(state_dir);
+    let mut configured = std::collections::BTreeMap::new();
+    for kind in [
+        Kind::Codex,
+        Kind::Claude,
+        Kind::OpenAi,
+        Kind::Anthropic,
+        Kind::OpenCode,
+        Kind::OpenCodeGo,
+    ] {
+        let stored = credentials
+            .accounts(kind.credential_id())
+            .map(|accounts| !accounts.is_empty())
+            .unwrap_or(false);
+        let from_env =
+            std::env::var(kind.api_key_variable()).is_ok_and(|value| !value.trim().is_empty());
+        configured.insert(route_name(kind), stored || from_env);
+    }
+    configured
+}
+
 pub(super) fn route(name: &str) -> Result<Kind, AppError> {
     match name {
         "codex" => Ok(Kind::Codex),
@@ -379,56 +454,7 @@ impl Application {
                 models.push(ModelRow::custom(kind, model, billing));
             }
         }
-        // Live discovery fills identities the bundled catalog does not know.
-        // A configured OpenCode Go account still has a selectable default even
-        // when discovery fails and the route publishes no other entry.
-        let mut go_discovered = false;
-        let mut go_fallback = false;
-        for kind in [
-            Kind::OpenAi,
-            Kind::Anthropic,
-            Kind::OpenCode,
-            Kind::OpenCodeGo,
-        ] {
-            let environment = std::env::var(kind.api_key_variable()).ok();
-            if !crate::model_discovery::configured(kind, &config.state_dir, environment.as_deref())
-            {
-                continue;
-            }
-            let billing = billing_label(kind, &config.state_dir).to_owned();
-            match crate::model_discovery::list_blocking(
-                kind,
-                &config.state_dir,
-                environment,
-                config.endpoint.as_deref(),
-            ) {
-                Ok(report) if !report.models.is_empty() => {
-                    for model in report.models {
-                        if kind == Kind::OpenCodeGo {
-                            go_discovered = true;
-                        }
-                        if !contains_model(&models, route_name(kind), &model.id) {
-                            models.push(ModelRow::from_discovery(kind, &model, billing.clone()));
-                        }
-                    }
-                }
-                _ if kind == Kind::OpenCodeGo => go_fallback = true,
-                _ => {}
-            }
-        }
-        if go_fallback
-            && !go_discovered
-            && !models
-                .iter()
-                .any(|model| model.provider == route_name(Kind::OpenCodeGo))
-        {
-            let mut defaults = config.clone();
-            defaults.provider = Some(Kind::OpenCodeGo);
-            defaults.model = None;
-            let id = defaults.model_id().to_owned();
-            let billing = billing_label(Kind::OpenCodeGo, &config.state_dir).to_owned();
-            models.push(ModelRow::current(Kind::OpenCodeGo, &id, billing));
-        }
+        add_discovered_models(config, &mut models);
         if let Some(kind) = config.selected_provider()
             && !contains_model(&models, route_name(kind), current_model)
         {
@@ -442,25 +468,7 @@ impl Application {
                 model.json(current_provider == Some(model.provider) && model.id == current_model)
             })
             .collect::<Vec<_>>();
-        // `configured`: at least one stored account or an environment API key.
-        let credentials = crate::state::credential_store(&config.state_dir);
-        let mut configured = std::collections::BTreeMap::new();
-        for kind in [
-            Kind::Codex,
-            Kind::Claude,
-            Kind::OpenAi,
-            Kind::Anthropic,
-            Kind::OpenCode,
-            Kind::OpenCodeGo,
-        ] {
-            let stored = credentials
-                .accounts(kind.credential_id())
-                .map(|accounts| !accounts.is_empty())
-                .unwrap_or(false);
-            let from_env =
-                std::env::var(kind.api_key_variable()).is_ok_and(|value| !value.trim().is_empty());
-            configured.insert(route_name(kind), stored || from_env);
-        }
+        let configured = configured_routes(&config.state_dir);
         for (value, model) in values.iter_mut().zip(models.iter()) {
             value["configured"] = json!(configured.get(model.provider).copied().unwrap_or(false));
         }
