@@ -1487,6 +1487,181 @@ impl Window {
             }
         }
     }
+    fn discard_key(&mut self, key: KeyEvent) -> Effect {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('c') => self.confirm_discard = false,
+            KeyCode::Char('s') => return self.apply(),
+            KeyCode::Char('d') => return Effect::Close,
+            KeyCode::Tab | KeyCode::Right | KeyCode::Down => {
+                self.exit_choice = (self.exit_choice + 1) % 3
+            }
+            KeyCode::BackTab | KeyCode::Left | KeyCode::Up => {
+                self.exit_choice = (self.exit_choice + 2) % 3
+            }
+            KeyCode::Enter => match self.exit_choice {
+                0 => return self.apply(),
+                1 => return Effect::Close,
+                _ => self.confirm_discard = false,
+            },
+            _ => {}
+        }
+        Effect::None
+    }
+    fn search_key(&mut self, key: KeyEvent) -> Effect {
+        self.sync_search_editor();
+        let last = self.field_count().saturating_sub(1);
+        match key.code {
+            KeyCode::Esc => {
+                self.search = None;
+                self.search_editor.clear();
+                self.selected = 0;
+            }
+            KeyCode::Backspace if key.modifiers.is_empty() => {
+                self.search_editor.backspace();
+                self.sync_search_from_editor();
+            }
+            KeyCode::Tab => self.jump_search_tab(true),
+            KeyCode::BackTab => self.jump_search_tab(false),
+            KeyCode::Enter => self.jump_to_search_result(),
+            KeyCode::Up => self.selected = self.selected.saturating_sub(1),
+            KeyCode::Down => self.selected = self.selected.saturating_add(1).min(last),
+            KeyCode::Home => self.selected = 0,
+            KeyCode::End => self.selected = last,
+            KeyCode::PageUp => self.selected = self.selected.saturating_sub(5),
+            KeyCode::PageDown => self.selected = self.selected.saturating_add(5).min(last),
+            _ => {
+                if editor_key(&mut self.search_editor, key, false, 64) {
+                    self.sync_search_from_editor();
+                }
+            }
+        }
+        Effect::None
+    }
+    /// Handle a key in the check list. `checks` was taken from the window and
+    /// goes back unless the key closes it.
+    fn checks_key(&mut self, mut checks: CheckMenu, key: KeyEvent) -> Effect {
+        let visible = checks.visible();
+        let last = visible.len().saturating_sub(1);
+        let mut close = false;
+        match key.code {
+            KeyCode::Esc => close = true,
+            KeyCode::Up | KeyCode::BackTab => {
+                checks.selected = checks.selected.checked_sub(1).unwrap_or(last);
+            }
+            KeyCode::Down | KeyCode::Tab => {
+                let count = visible.len().max(1);
+                checks.selected = (checks.selected + 1) % count;
+            }
+            KeyCode::Home => checks.selected = 0,
+            KeyCode::End => checks.selected = last,
+            KeyCode::PageUp => checks.selected = checks.selected.saturating_sub(5),
+            KeyCode::PageDown => {
+                checks.selected = checks.selected.saturating_add(5).min(last);
+            }
+            KeyCode::Char(' ') if key.modifiers.is_empty() => {
+                if let Some(index) = checks.selected_choice() {
+                    checks.toggle(index);
+                }
+            }
+            KeyCode::Enter => {
+                let value = Value::Array(checks.apply_values());
+                if (Update {
+                    revision: 0,
+                    changes: BTreeMap::from([(checks.key.clone(), value.clone())]),
+                })
+                .validate()
+                .is_ok()
+                {
+                    if !checks.note.is_empty() {
+                        self.message = checks.note.clone();
+                    }
+                    self.drafts.insert(checks.key.clone(), value);
+                    return self.apply();
+                }
+                self.message = "Invalid value. Check allowed choices, tokens, and bounds.".into();
+            }
+            KeyCode::Char('p')
+                if key.modifiers.is_empty()
+                    && checks.key == "tools"
+                    && checks.filter.is_empty() =>
+            {
+                checks.cycle_profile();
+            }
+            KeyCode::Backspace => {
+                checks.filter.pop();
+                checks.selected = 0;
+            }
+            KeyCode::Char(c) if filter_char(key, c) => {
+                checks.filter.push(c);
+                checks.selected = 0;
+            }
+            _ => {}
+        }
+        if !close {
+            self.checks = Some(checks);
+        }
+        Effect::None
+    }
+    /// Handle a key in the choice menu. `menu` was taken from the window and
+    /// goes back unless the key closes it.
+    fn menu_key(&mut self, mut menu: ChoiceMenu, key: KeyEvent) -> Effect {
+        let mut close = false;
+        match key.code {
+            KeyCode::Esc => close = true,
+            KeyCode::Up | KeyCode::BackTab => {
+                let count = menu.visible().len();
+                menu.selected = menu
+                    .selected
+                    .checked_sub(1)
+                    .unwrap_or(count.saturating_sub(1));
+            }
+            KeyCode::Down | KeyCode::Tab => {
+                let count = menu.visible().len().max(1);
+                menu.selected = (menu.selected + 1) % count;
+            }
+            KeyCode::Home => menu.selected = 0,
+            KeyCode::End => menu.selected = menu.visible().len().saturating_sub(1),
+            KeyCode::Enter => {
+                if let Some(choice) = menu.selected_choice().cloned() {
+                    return self.choose_menu_item(menu, choice);
+                }
+            }
+            KeyCode::Backspace => {
+                menu.filter.pop();
+                menu.selected = 0;
+            }
+            KeyCode::Char(c) if filter_char(key, c) => {
+                menu.filter.push(c);
+                menu.selected = 0;
+            }
+            _ => {}
+        }
+        if !close {
+            self.menu = Some(menu);
+        }
+        Effect::None
+    }
+    fn choose_menu_item(&mut self, menu: ChoiceMenu, choice: Value) -> Effect {
+        if menu.key == "tools.profile" {
+            return self.select_tool_profile(&choice);
+        }
+        if menu.key == "compact_after_tokens" && choice.as_str() == Some("Custom") {
+            let value = self
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.entries.iter().find(|entry| entry.key == menu.key))
+                .map(|entry| self.effective_value(entry))
+                .unwrap_or(Value::from(0));
+            let mut editor = Editor::default();
+            for c in display_value(&value).chars() {
+                editor.insert(c);
+            }
+            self.editing = Some((menu.key, editor));
+            return Effect::None;
+        }
+        self.drafts.insert(menu.key.clone(), choice);
+        self.apply()
+    }
     pub fn key(&mut self, key: KeyEvent) -> Effect {
         if self.saving {
             return if key.code == KeyCode::Esc {
@@ -1496,198 +1671,20 @@ impl Window {
             };
         }
         if self.confirm_discard {
-            match key.code {
-                KeyCode::Esc | KeyCode::Char('c') => self.confirm_discard = false,
-                KeyCode::Char('s') => return self.apply(),
-                KeyCode::Char('d') => return Effect::Close,
-                KeyCode::Tab | KeyCode::Right | KeyCode::Down => {
-                    self.exit_choice = (self.exit_choice + 1) % 3
-                }
-                KeyCode::BackTab | KeyCode::Left | KeyCode::Up => {
-                    self.exit_choice = (self.exit_choice + 2) % 3
-                }
-                KeyCode::Enter => match self.exit_choice {
-                    0 => return self.apply(),
-                    1 => return Effect::Close,
-                    _ => self.confirm_discard = false,
-                },
-                _ => {}
-            }
-            return Effect::None;
+            return self.discard_key(key);
         }
         if self.search.is_some() {
-            self.sync_search_editor();
-            match key.code {
-                KeyCode::Esc => {
-                    self.search = None;
-                    self.search_editor.clear();
-                    self.selected = 0;
-                }
-                KeyCode::Backspace if key.modifiers.is_empty() => {
-                    self.search_editor.backspace();
-                    self.sync_search_from_editor();
-                }
-                KeyCode::Tab => self.jump_search_tab(true),
-                KeyCode::BackTab => self.jump_search_tab(false),
-                KeyCode::Enter => self.jump_to_search_result(),
-                KeyCode::Up => self.selected = self.selected.saturating_sub(1),
-                KeyCode::Down => {
-                    self.selected = self
-                        .selected
-                        .saturating_add(1)
-                        .min(self.field_count().saturating_sub(1))
-                }
-                KeyCode::Home => self.selected = 0,
-                KeyCode::End => self.selected = self.field_count().saturating_sub(1),
-                KeyCode::PageUp => self.selected = self.selected.saturating_sub(5),
-                KeyCode::PageDown => {
-                    self.selected = self
-                        .selected
-                        .saturating_add(5)
-                        .min(self.field_count().saturating_sub(1))
-                }
-                _ => {
-                    if editor_key(&mut self.search_editor, key, false, 64) {
-                        self.sync_search_from_editor();
-                    }
-                }
-            }
-            return Effect::None;
+            return self.search_key(key);
         }
-        if let Some(mut checks) = self.checks.take() {
-            let visible = checks.visible();
-            let last = visible.len().saturating_sub(1);
-            let mut close = false;
-            match key.code {
-                KeyCode::Esc => close = true,
-                KeyCode::Up | KeyCode::BackTab => {
-                    checks.selected = checks.selected.checked_sub(1).unwrap_or(last);
-                }
-                KeyCode::Down | KeyCode::Tab => {
-                    let count = visible.len().max(1);
-                    checks.selected = (checks.selected + 1) % count;
-                }
-                KeyCode::Home => checks.selected = 0,
-                KeyCode::End => checks.selected = last,
-                KeyCode::PageUp => checks.selected = checks.selected.saturating_sub(5),
-                KeyCode::PageDown => {
-                    checks.selected = checks.selected.saturating_add(5).min(last);
-                }
-                KeyCode::Char(' ') if key.modifiers.is_empty() => {
-                    if let Some(index) = checks.selected_choice() {
-                        checks.toggle(index);
-                    }
-                }
-                KeyCode::Enter => {
-                    let value = Value::Array(checks.apply_values());
-                    if (Update {
-                        revision: 0,
-                        changes: BTreeMap::from([(checks.key.clone(), value.clone())]),
-                    })
-                    .validate()
-                    .is_ok()
-                    {
-                        if !checks.note.is_empty() {
-                            self.message = checks.note.clone();
-                        }
-                        self.drafts.insert(checks.key.clone(), value);
-                        return self.apply();
-                    }
-                    self.message =
-                        "Invalid value. Check allowed choices, tokens, and bounds.".into();
-                }
-                KeyCode::Char('p')
-                    if key.modifiers.is_empty()
-                        && checks.key == "tools"
-                        && checks.filter.is_empty() =>
-                {
-                    checks.cycle_profile();
-                }
-                KeyCode::Backspace => {
-                    checks.filter.pop();
-                    checks.selected = 0;
-                }
-                KeyCode::Char(c)
-                    if !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                        && !c.is_control() =>
-                {
-                    checks.filter.push(c);
-                    checks.selected = 0;
-                }
-                _ => {}
-            }
-            if !close {
-                self.checks = Some(checks);
-            }
-            return Effect::None;
+        if let Some(checks) = self.checks.take() {
+            return self.checks_key(checks, key);
         }
         if key.code == KeyCode::Char('/') && key.modifiers.is_empty() && self.editing.is_none() {
             self.begin_search(None);
             return Effect::None;
         }
-        if let Some(mut menu) = self.menu.take() {
-            let mut close = false;
-            match key.code {
-                KeyCode::Esc => close = true,
-                KeyCode::Up | KeyCode::BackTab => {
-                    let count = menu.visible().len();
-                    menu.selected = menu
-                        .selected
-                        .checked_sub(1)
-                        .unwrap_or(count.saturating_sub(1));
-                }
-                KeyCode::Down | KeyCode::Tab => {
-                    let count = menu.visible().len().max(1);
-                    menu.selected = (menu.selected + 1) % count;
-                }
-                KeyCode::Home => menu.selected = 0,
-                KeyCode::End => menu.selected = menu.visible().len().saturating_sub(1),
-                KeyCode::Enter => {
-                    if let Some(choice) = menu.selected_choice().cloned() {
-                        if menu.key == "tools.profile" {
-                            return self.select_tool_profile(&choice);
-                        }
-                        if menu.key == "compact_after_tokens" && choice.as_str() == Some("Custom") {
-                            let value = self
-                                .snapshot
-                                .as_ref()
-                                .and_then(|snapshot| {
-                                    snapshot.entries.iter().find(|entry| entry.key == menu.key)
-                                })
-                                .map(|entry| self.effective_value(entry))
-                                .unwrap_or(Value::from(0));
-                            let mut editor = Editor::default();
-                            for c in display_value(&value).chars() {
-                                editor.insert(c);
-                            }
-                            self.editing = Some((menu.key, editor));
-                            return Effect::None;
-                        }
-                        self.drafts.insert(menu.key.clone(), choice);
-                        return self.apply();
-                    }
-                }
-                KeyCode::Backspace => {
-                    menu.filter.pop();
-                    menu.selected = 0;
-                }
-                KeyCode::Char(c)
-                    if !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                        && !c.is_control() =>
-                {
-                    menu.filter.push(c);
-                    menu.selected = 0;
-                }
-                _ => {}
-            }
-            if !close {
-                self.menu = Some(menu);
-            }
-            return Effect::None;
+        if let Some(menu) = self.menu.take() {
+            return self.menu_key(menu, key);
         }
         let edit_limit = self
             .editing
@@ -1885,6 +1882,13 @@ impl Window {
         self.confirm_discard = false;
         self.usage_effect()
     }
+}
+
+/// A printable character typed into a menu filter.
+fn filter_char(key: KeyEvent, c: char) -> bool {
+    !key.modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        && !c.is_control()
 }
 
 pub fn draw_nested(
