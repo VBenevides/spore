@@ -770,11 +770,9 @@ fn session_goals(
 /// Notice for a turn that is retried automatically: it settles the goal only
 /// when it reports an outcome outright, because the work runs again.
 fn goal_reported_notice(app: &Application, text: &str) -> Option<String> {
-    let goals = spore_harness::goals::Goals::for_session(
-        app.config.state_dir.clone(),
-        app.session_id(),
-    )
-    .ok()?;
+    let goals =
+        spore_harness::goals::Goals::for_session(app.config.state_dir.clone(), app.session_id())
+            .ok()?;
     match goal_reported_step(&goals, text) {
         Ok(Some(step)) => Some(goal_notice(step)),
         Ok(None) => None,
@@ -784,11 +782,9 @@ fn goal_reported_notice(app: &Application, text: &str) -> Option<String> {
 
 /// Prompt that hands an unfinished goal back for its next turn.
 fn idle_goal_prompt(app: &Application) -> Option<String> {
-    let goals = spore_harness::goals::Goals::for_session(
-        app.config.state_dir.clone(),
-        app.session_id(),
-    )
-    .ok()?;
+    let goals =
+        spore_harness::goals::Goals::for_session(app.config.state_dir.clone(), app.session_id())
+            .ok()?;
     match goals.load() {
         Ok(Some(goal)) if goal.status == spore_harness::goals::Status::Active => {
             Some(continuation_prompt(&goal.objective))
@@ -829,13 +825,14 @@ fn goal_follow(
         .as_u64()
         .unwrap_or(0)
         .saturating_sub(previous["usage"]["output_tokens"].as_u64().unwrap_or(0));
-    let goals = spore_harness::goals::Goals::for_session(
-        app.config.state_dir.clone(),
-        app.session_id(),
-    )
-    .ok();
+    let goals =
+        spore_harness::goals::Goals::for_session(app.config.state_dir.clone(), app.session_id())
+            .ok();
     let Some(goals) = goals else {
-        return (Some("Goal not advanced: session identity is invalid".into()), None);
+        return (
+            Some("Goal not advanced: session identity is invalid".into()),
+            None,
+        );
     };
     match goal_step(&goals, text, status, tokens) {
         Ok(Some(GoalStep::Continue(prompt))) => (None, Some(prompt)),
