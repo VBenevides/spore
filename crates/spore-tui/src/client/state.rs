@@ -57,6 +57,95 @@ fn finish_diff_entry(entry: &mut Entry, is_edit: bool, is_error: bool, output: &
     }
 }
 
+/// Convert the durable messages of a snapshot into transcript entries.
+fn snapshot_entries(snapshot: &Value) -> Vec<Entry> {
+    let mut entries = Vec::new();
+    for message in snapshot["messages"].as_array().into_iter().flatten() {
+        let role = if message["is_error"] == true {
+            "error"
+        } else {
+            message["role"].as_str().unwrap_or("message")
+        };
+        let text = message["text"].as_str().unwrap_or_default();
+        let images: Vec<String> = message["images"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|image| image.as_str())
+            .filter(|image| {
+                !image.is_empty()
+                    && image.len() <= 1024
+                    && !image.chars().any(char::is_control)
+                    && !image.starts_with('/')
+                    && !image.split('/').any(|part| part == "..")
+            })
+            .take(crate::commands::MAX_ATTACHMENTS)
+            .map(str::to_owned)
+            .collect();
+        if role == "user" {
+            push_user_entries(&mut entries, message, text, images);
+            continue;
+        }
+        entries.push(Entry {
+            role: role.into(),
+            text: text.into(),
+            turn: None,
+            tool_id: None,
+            images,
+        });
+    }
+    entries
+}
+
+/// A user message carries explicit skill records or wrapped skill text. Both
+/// become skill entries before the remaining prompt text.
+fn push_user_entries(entries: &mut Vec<Entry>, message: &Value, text: &str, images: Vec<String>) {
+    let explicit = message["skills"].as_array();
+    if let Some(explicit) = explicit.filter(|skills| !skills.is_empty()) {
+        for skill in explicit {
+            let (Some(name), Some(body)) = (skill["name"].as_str(), skill["text"].as_str()) else {
+                continue;
+            };
+            entries.push(Entry {
+                role: "skill".into(),
+                text: format!("{name}\n{body}"),
+                turn: None,
+                tool_id: None,
+                images: Vec::new(),
+            });
+        }
+        if !text.is_empty() {
+            entries.push(Entry {
+                role: "user".into(),
+                text: text.into(),
+                turn: None,
+                tool_id: None,
+                images,
+            });
+        }
+        return;
+    }
+    let (skills, remainder) = skill_envelopes(text);
+    for (name, body) in skills {
+        entries.push(Entry {
+            role: "skill".into(),
+            text: format!("{name}\n{body}"),
+            turn: None,
+            tool_id: None,
+            images: Vec::new(),
+        });
+    }
+    if !remainder.is_empty() {
+        entries.push(Entry {
+            role: "user".into(),
+            text: remainder,
+            turn: None,
+            tool_id: None,
+            images,
+        });
+    }
+}
+
 /// Restore only entries that still describe a readable side page. A malformed
 /// entry is skipped instead of discarding the rest of the registry.
 fn restored_detached_page(value: Value) -> Option<pages::DetachedPage> {
@@ -851,87 +940,7 @@ impl ClientState {
             self.show_agents = false;
         }
         self.skills = parse_skills(&snapshot);
-        let mut entries = Vec::new();
-        for message in snapshot["messages"].as_array().into_iter().flatten() {
-            let role = if message["is_error"] == true {
-                "error"
-            } else {
-                message["role"].as_str().unwrap_or("message")
-            };
-            let text = message["text"].as_str().unwrap_or_default();
-            let images: Vec<String> = message["images"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|image| image.as_str())
-                .filter(|image| {
-                    !image.is_empty()
-                        && image.len() <= 1024
-                        && !image.chars().any(char::is_control)
-                        && !image.starts_with('/')
-                        && !image.split('/').any(|part| part == "..")
-                })
-                .take(crate::commands::MAX_ATTACHMENTS)
-                .map(str::to_owned)
-                .collect();
-            if role == "user" {
-                let explicit = message["skills"].as_array();
-                if let Some(explicit) = explicit.filter(|skills| !skills.is_empty()) {
-                    for skill in explicit {
-                        let Some(name) = skill["name"].as_str() else {
-                            continue;
-                        };
-                        let Some(body) = skill["text"].as_str() else {
-                            continue;
-                        };
-                        entries.push(Entry {
-                            role: "skill".into(),
-                            text: format!("{name}\n{body}"),
-                            turn: None,
-                            tool_id: None,
-                            images: Vec::new(),
-                        });
-                    }
-                    if !text.is_empty() {
-                        entries.push(Entry {
-                            role: "user".into(),
-                            text: text.into(),
-                            turn: None,
-                            tool_id: None,
-                            images: images.clone(),
-                        });
-                    }
-                    continue;
-                }
-                let (skills, remainder) = skill_envelopes(text);
-                for (name, body) in skills {
-                    entries.push(Entry {
-                        role: "skill".into(),
-                        text: format!("{name}\n{body}"),
-                        turn: None,
-                        tool_id: None,
-                        images: Vec::new(),
-                    });
-                }
-                if !remainder.is_empty() {
-                    entries.push(Entry {
-                        role: "user".into(),
-                        text: remainder,
-                        turn: None,
-                        tool_id: None,
-                        images: images.clone(),
-                    });
-                }
-                continue;
-            }
-            entries.push(Entry {
-                role: role.into(),
-                text: text.into(),
-                turn: None,
-                tool_id: None,
-                images: images.clone(),
-            });
-        }
+        let entries = snapshot_entries(&snapshot);
         // A snapshot also arrives mid-turn, for operator changes such as the
         // mode, the approval policy, or applied settings. The live entries own
         // the streaming answer and its thinking blocks, and the durable history
