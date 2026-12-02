@@ -81,6 +81,24 @@ fn evidence_matches(task: &Task) -> bool {
         Status::Pending | Status::Active => task.evidence.is_none(),
     }
 }
+/// Validate the tasks of one phase and return how many are active.
+fn validate_phase_tasks<'a>(
+    phase: &'a Phase,
+    titles: &mut std::collections::BTreeSet<&'a String>,
+) -> Result<usize, ProtocolError> {
+    let mut active = 0;
+    for task in &phase.tasks {
+        if !text(&task.title, 200)
+            || task.title.contains('\n')
+            || !titles.insert(&task.title)
+            || !evidence_matches(task)
+        {
+            return Err(invalid());
+        }
+        active += usize::from(task.status == Status::Active);
+    }
+    Ok(active)
+}
 impl Board {
     pub fn validate(&self) -> Result<(), ProtocolError> {
         if !crate::valid_display_session(&self.session_id) || self.phases.len() > 16 {
@@ -97,16 +115,7 @@ impl Board {
             {
                 return Err(invalid());
             }
-            for task in &phase.tasks {
-                if !text(&task.title, 200)
-                    || task.title.contains('\n')
-                    || !tasks.insert(&task.title)
-                    || !evidence_matches(task)
-                {
-                    return Err(invalid());
-                }
-                active += usize::from(task.status == Status::Active);
-            }
+            active += validate_phase_tasks(phase, &mut tasks)?;
         }
         let open = self
             .phases
