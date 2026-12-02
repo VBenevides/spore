@@ -24,10 +24,36 @@ async fn unpinning_during_a_turn_updates_the_route_after_it_finishes() {
 async fn check_unpin(during_turn: bool) {
     let root = tempfile::tempdir().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let config = Config {
-        endpoint: Some(format!("http://{}/v1", listener.local_addr().unwrap())),
-        workspace: root.path().join("work"),
-        state_dir: root.path().join("state"),
+    let config = unpin_config(root.path(), listener.local_addr().unwrap());
+    std::fs::create_dir_all(&config.workspace).unwrap();
+    seed_accounts(&config);
+    let app = Application::open(config, std::env::current_exe().unwrap(), None)
+        .await
+        .unwrap();
+    let (client, server) = tokio::io::duplex(65536);
+    let (read, write) = tokio::io::split(server);
+    let server = tokio::spawn(spore_server::serve(
+        app,
+        read,
+        write,
+        CancellationToken::new(),
+    ));
+    let (read, mut write) = tokio::io::split(client);
+    let mut lines = BufReader::new(read).lines();
+    handshake_and_unpin(&mut lines, &mut write, during_turn).await;
+    watch_unpin_result(&mut lines, &mut write, during_turn).await;
+    drop(write);
+    server.abort();
+}
+
+type Lines = tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>;
+type Writer = tokio::io::WriteHalf<tokio::io::DuplexStream>;
+
+fn unpin_config(root: &std::path::Path, address: std::net::SocketAddr) -> Config {
+    Config {
+        endpoint: Some(format!("http://{address}/v1")),
+        workspace: root.join("work"),
+        state_dir: root.join("state"),
         backend: "none".into(),
         delegation_enabled: false,
         provider: Some(Kind::OpenAi),
@@ -50,8 +76,10 @@ async fn check_unpin(during_turn: bool) {
             ..Default::default()
         }),
         ..Default::default()
-    };
-    std::fs::create_dir_all(&config.workspace).unwrap();
+    }
+}
+
+fn seed_accounts(config: &Config) {
     let store = credential_store(&config.state_dir);
     for (provider, key) in [
         ("opencode-go", "primary-test-key"),
@@ -66,62 +94,48 @@ async fn check_unpin(during_turn: bool) {
     store
         .mark_quota("opencode-go", &account.id, spore_models::auth::now())
         .unwrap();
-    let app = Application::open(config, std::env::current_exe().unwrap(), None)
+}
+
+async fn send_line(write: &mut Writer, request: &Value) {
+    write
+        .write_all(format!("{request}\n").as_bytes())
         .await
         .unwrap();
-    let (client, server) = tokio::io::duplex(65536);
-    let (read, write) = tokio::io::split(server);
-    let server = tokio::spawn(spore_server::serve(
-        app,
-        read,
-        write,
-        CancellationToken::new(),
-    ));
-    let (read, mut write) = tokio::io::split(client);
-    let mut lines = BufReader::new(read).lines();
-    for request in [
-        json!({"jsonrpc":"2.0","id":"init","method":"initialize","params":{"version":1}}),
-        json!({"jsonrpc":"2.0","id":"settings","method":"get_settings"}),
-    ] {
-        write
-            .write_all(format!("{request}\n").as_bytes())
-            .await
-            .unwrap();
-        loop {
-            let line = lines.next_line().await.unwrap().unwrap();
-            let value: Value = serde_json::from_str(&line).unwrap();
-            if value["id"] == request["id"] {
-                assert!(value["error"].is_null(), "{value}");
-                if request["id"] == "settings" {
-                    if during_turn {
-                        let prompt = json!({"jsonrpc":"2.0","id":"prompt","method":"prompt","params":{"text":"Hold this turn"}});
-                        write
-                            .write_all(format!("{prompt}\n").as_bytes())
-                            .await
-                            .unwrap();
-                        loop {
-                            let event: Value =
-                                serde_json::from_str(&lines.next_line().await.unwrap().unwrap())
-                                    .unwrap();
-                            if event["id"] == "prompt" {
-                                assert_eq!(event["result"]["accepted"], true, "{event}");
-                                break;
-                            }
-                        }
-                    }
-                    let update = json!({"jsonrpc":"2.0","id":"apply","method":"apply_settings","params":{
-                        "revision":value["result"]["revision"],
-                        "changes":{"pinned_model":null}
-                    }});
-                    write
-                        .write_all(format!("{update}\n").as_bytes())
-                        .await
-                        .unwrap();
-                }
-                break;
-            }
+}
+
+/// Send one request and return its reply, skipping notifications.
+async fn reply_to(lines: &mut Lines, request: &Value) -> Value {
+    loop {
+        let line = lines.next_line().await.unwrap().unwrap();
+        let value: Value = serde_json::from_str(&line).unwrap();
+        if value["id"] == request["id"] {
+            assert!(value["error"].is_null(), "{value}");
+            return value;
         }
     }
+}
+
+async fn handshake_and_unpin(lines: &mut Lines, write: &mut Writer, during_turn: bool) {
+    let init = json!({"jsonrpc":"2.0","id":"init","method":"initialize","params":{"version":1}});
+    send_line(write, &init).await;
+    reply_to(lines, &init).await;
+    let settings = json!({"jsonrpc":"2.0","id":"settings","method":"get_settings"});
+    send_line(write, &settings).await;
+    let value = reply_to(lines, &settings).await;
+    if during_turn {
+        let prompt = json!({"jsonrpc":"2.0","id":"prompt","method":"prompt","params":{"text":"Hold this turn"}});
+        send_line(write, &prompt).await;
+        let event = reply_to(lines, &prompt).await;
+        assert_eq!(event["result"]["accepted"], true, "{event}");
+    }
+    let update = json!({"jsonrpc":"2.0","id":"apply","method":"apply_settings","params":{
+        "revision":value["result"]["revision"],
+        "changes":{"pinned_model":null}
+    }});
+    send_line(write, &update).await;
+}
+
+async fn watch_unpin_result(lines: &mut Lines, write: &mut Writer, during_turn: bool) {
     let mut resolved = false;
     loop {
         let line = tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line())
@@ -154,6 +168,4 @@ async fn check_unpin(during_turn: bool) {
             break;
         }
     }
-    drop(write);
-    server.abort();
 }

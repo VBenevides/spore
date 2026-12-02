@@ -4,6 +4,59 @@ use spore_harness::{application::Application, config::Config};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
+type Lines = tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>;
+type Writer = tokio::io::WriteHalf<tokio::io::DuplexStream>;
+
+async fn send_request(write: &mut Writer, request: &Value) {
+    write
+        .write_all(format!("{request}\n").as_bytes())
+        .await
+        .unwrap();
+}
+
+/// Wait for the next published question and return it.
+async fn next_question(lines: &mut Lines) -> Value {
+    loop {
+        let event = next(lines).await;
+        if event["params"]["event"] == "question_state"
+            && event["params"]["data"]["question"].is_object()
+        {
+            return event["params"]["data"]["question"].clone();
+        }
+    }
+}
+
+/// A forged answer with an extra approval field must fail as a bad request.
+async fn reject_forged_answer(lines: &mut Lines, write: &mut Writer, params: &Value) {
+    let mut forged = params.clone();
+    forged["approve"] = json!(true);
+    let request = json!({"jsonrpc":"2.0","id":"forged","method":"answer_question","params":forged});
+    send_request(write, &request).await;
+    loop {
+        let value = next(lines).await;
+        if value.get("error").is_some() {
+            assert!(value["id"].is_null());
+            assert_eq!(value["error"]["code"], -32600);
+            return;
+        }
+    }
+}
+
+/// The first answer succeeds and the duplicate fails.
+async fn answer_twice(lines: &mut Lines, write: &mut Writer, params: &Value) {
+    for id in ["answer", "duplicate"] {
+        let request = json!({"jsonrpc":"2.0","id":id,"method":"answer_question","params":params});
+        send_request(write, &request).await;
+        loop {
+            let value = next(lines).await;
+            if value["id"] == id {
+                assert_eq!(value.get("error").is_some(), id == "duplicate");
+                break;
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn headless_questions_answer_once_and_disconnect_cancels_waiting_tools() {
     let root = tempfile::tempdir().unwrap();
@@ -52,44 +105,10 @@ async fn headless_questions_answer_once_and_disconnect_cancels_waiting_tools() {
         )
         .await
     });
-    let question = loop {
-        let event = next(&mut lines).await;
-        if event["params"]["event"] == "question_state"
-            && event["params"]["data"]["question"].is_object()
-        {
-            break event["params"]["data"]["question"].clone();
-        }
-    };
+    let question = next_question(&mut lines).await;
     let params = json!({"question_id":question["id"],"session":question["session_id"],"selections":[1],"custom":null,"cancel":false});
-    let mut forged = params.clone();
-    forged["approve"] = json!(true);
-    let request = json!({"jsonrpc":"2.0","id":"forged","method":"answer_question","params":forged});
-    write
-        .write_all(format!("{request}\n").as_bytes())
-        .await
-        .unwrap();
-    loop {
-        let value = next(&mut lines).await;
-        if value.get("error").is_some() {
-            assert!(value["id"].is_null());
-            assert_eq!(value["error"]["code"], -32600);
-            break;
-        }
-    }
-    for id in ["answer", "duplicate"] {
-        let request = json!({"jsonrpc":"2.0","id":id,"method":"answer_question","params":params});
-        write
-            .write_all(format!("{request}\n").as_bytes())
-            .await
-            .unwrap();
-        loop {
-            let value = next(&mut lines).await;
-            if value["id"] == id {
-                assert_eq!(value.get("error").is_some(), id == "duplicate");
-                break;
-            }
-        }
-    }
+    reject_forged_answer(&mut lines, &mut write, &params).await;
+    answer_twice(&mut lines, &mut write, &params).await;
     let result: Value = serde_json::from_str(&task.await.unwrap().unwrap()).unwrap();
     assert_eq!(result["selected"], json!(["two"]));
     let tool = questions.clone();
@@ -101,14 +120,7 @@ async fn headless_questions_answer_once_and_disconnect_cancels_waiting_tools() {
         )
         .await
     });
-    loop {
-        let event = next(&mut lines).await;
-        if event["params"]["event"] == "question_state"
-            && event["params"]["data"]["question"].is_object()
-        {
-            break;
-        }
-    }
+    next_question(&mut lines).await;
     write.shutdown().await.unwrap();
     server.await.unwrap().unwrap();
     assert!(pending.await.unwrap().is_err());
