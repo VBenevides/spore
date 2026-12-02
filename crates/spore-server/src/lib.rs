@@ -1383,6 +1383,250 @@ async fn follow_goal_after_turn(
     Ok(())
 }
 
+/// Everything a deferred turn needs besides the loop state.
+struct DeferredContext<'a> {
+    settings_store: &'a spore_harness::settings_store::Store,
+    pending_selections: &'a mut std::collections::VecDeque<Command>,
+    snapshot: &'a mut Value,
+    history_cache: &'a mut HistoryCache,
+    events_tx: &'a mpsc::Sender<AgentEvent>,
+}
+
+/// Spawn one background application call and record it as the running turn.
+fn spawn_running<F>(
+    state: &mut LoopState,
+    app: Application,
+    prompt: String,
+    events_tx: &mpsc::Sender<AgentEvent>,
+    run: F,
+) where
+    F: for<'a> FnOnce(
+            &'a mut Application,
+            mpsc::Sender<AgentEvent>,
+            CancellationToken,
+        )
+            -> Pin<Box<dyn Future<Output = Result<String, AppError>> + Send + 'a>>
+        + Send
+        + 'static,
+{
+    let turn = app.next_turn_id();
+    let cancel = CancellationToken::new();
+    let task_cancel = cancel.clone();
+    let tx = events_tx.clone();
+    let events = tx.clone();
+    let task = tokio::spawn(guarded(app, Some(events), move |app| {
+        run(app, tx, task_cancel)
+    }));
+    state.set_running(Running {
+        task,
+        cancel,
+        turn,
+        prompt,
+    });
+}
+
+/// Start the turn that waited for compaction. A queued prompt starts even if
+/// compaction found nothing or failed.
+async fn start_deferred_turn(
+    state: &mut LoopState,
+    deferred: DeferredTurn,
+    context: DeferredContext<'_>,
+    output: (&mpsc::Sender<Frame>, &mut u64),
+) -> io::Result<()> {
+    let (out_tx, sequence) = output;
+    let Ok(mut app) = state.take_idle() else {
+        let reason = "the session is unavailable for the queued turn";
+        return send(
+            out_tx,
+            spore_protocol::error(Some(&deferred.id), -32000, reason),
+        )
+        .await;
+    };
+    if matches!(&deferred.command, Command::Prompt { .. }) && !context.pending_selections.is_empty()
+    {
+        if let Err(error) =
+            apply_pending_selections(&mut app, context.settings_store, context.pending_selections)
+        {
+            *context.snapshot = app.snapshot();
+            state.set_application(app);
+            let reason = format!("pending selection failed; interaction not started: {error}");
+            return send(
+                out_tx,
+                spore_protocol::error(Some(&deferred.id), -32000, &reason),
+            )
+            .await;
+        }
+        publish_selection_state(&app, context.snapshot, out_tx, sequence).await?;
+    }
+    state.side_config = app.config.clone();
+    context.history_cache.replace(app.display_records());
+    match deferred.command {
+        Command::Prompt { text, attachments } => {
+            if let Err(error) = app.attach_images(&attachments) {
+                state.set_application(app);
+                return send(
+                    out_tx,
+                    spore_protocol::error(Some(&deferred.id), -32000, &error.to_string()),
+                )
+                .await;
+            }
+            announce_route(
+                &mut app,
+                context.events_tx,
+                context.snapshot,
+                out_tx,
+                sequence,
+            )
+            .await?;
+            let accepted = json!({"accepted":true,"turn_id":app.next_turn_id()});
+            send(out_tx, result(&deferred.id, accepted)).await?;
+            let body = text.clone();
+            spawn_running(
+                state,
+                app,
+                text,
+                context.events_tx,
+                move |app, tx, cancel| Box::pin(async move { app.prompt(&body, tx, cancel).await }),
+            );
+        }
+        Command::Btw { text, .. } => {
+            let accepted = json!({"accepted":true,"turn_id":app.next_turn_id(),"detached":true});
+            send(out_tx, result(&deferred.id, accepted)).await?;
+            let body = text.clone();
+            spawn_running(
+                state,
+                app,
+                text,
+                context.events_tx,
+                move |app, tx, cancel| Box::pin(async move { app.btw(&body, tx, cancel).await }),
+            );
+        }
+        Command::Request { text } => {
+            let accepted = json!({"accepted":true,"turn_id":app.next_turn_id(),"detached":true});
+            send(out_tx, result(&deferred.id, accepted)).await?;
+            let body = text.clone();
+            spawn_running(
+                state,
+                app,
+                text,
+                context.events_tx,
+                move |app, tx, cancel| {
+                    Box::pin(async move { app.request(&body, tx, cancel).await })
+                },
+            );
+        }
+        _ => unreachable!("only turns are deferred during compaction"),
+    }
+    Ok(())
+}
+
+/// Update the cached snapshot and history from one agent event before it is forwarded.
+fn track_agent_event(
+    event: &mut AgentEvent,
+    state: &LoopState,
+    snapshot: &mut Value,
+    history_cache: &mut HistoryCache,
+) {
+    match event {
+        AgentEvent::PromptSaved {
+            prompt_id,
+            total,
+            archived,
+        } => {
+            let (prompt_id, archived) = (*prompt_id, *archived);
+            snapshot["page_count"] = json!(*total);
+            snapshot["page"] = json!(Page {
+                prompt_id,
+                index: total.saturating_sub(1),
+                archived,
+                favorite: false,
+                detached: false
+            });
+            // Mirror only a confirmed durable prompt in the read-only active cache.
+            if let Some(current) = &state.running
+                && prompt_id == history_cache.len() as u64 + 1
+            {
+                history_cache.push(
+                    json!({"type":"message","message":{"role":"user","text":current.prompt}}),
+                );
+            }
+            // Detached pages shift indices and totals beyond what the engine
+            // counted from user messages alone.
+            let pages = history_cache.pages();
+            if let Some(page) = pages.iter().find(|page| page.prompt_id == prompt_id) {
+                snapshot["page_count"] = json!(pages.len());
+                snapshot["page"] = json!(page);
+                *total = pages.len();
+            }
+        }
+        AgentEvent::BtwSaved {
+            prompt_id,
+            index,
+            total,
+        } => {
+            snapshot["page_count"] = json!(total);
+            snapshot["page"] = json!(Page {
+                prompt_id: *prompt_id,
+                index: *index,
+                archived: Some(false),
+                favorite: false,
+                detached: true
+            });
+        }
+        AgentEvent::ContextCommitted {
+            through,
+            active_from,
+            summary,
+        } => {
+            history_cache.push(json!({"type":"context_checkpoint","through":through,"active_from":active_from,"summary":summary}));
+            snapshot["archived_through"] = json!(through);
+        }
+        _ => {}
+    }
+}
+
+/// Finish the running turn when its terminal event arrives. The state is
+/// restored before clients can react to completion.
+async fn finish_running_turn(
+    state: &mut LoopState,
+    event: AgentEvent,
+    cache: (&mut Value, &mut HistoryCache),
+    events_tx: &mpsc::Sender<AgentEvent>,
+    output: (&mpsc::Sender<Frame>, &mut u64),
+) -> io::Result<()> {
+    let Some(current) = state.take_running() else {
+        return Ok(());
+    };
+    let previous = cache.0.clone();
+    let (text, status) = match &event {
+        AgentEvent::Finished { text, status, .. } => (text.clone(), status.clone()),
+        _ => (String::new(), String::new()),
+    };
+    let (app, _) = current.task.await.map_err(io::Error::other)?;
+    *cache.0 = app.snapshot();
+    cache.1.replace(app.display_records());
+    let (notice, next_prompt) = goal_follow(&app, &text, &status, &previous, cache.0);
+    state.set_application(app);
+    forward(output.0, event, &current.turn, output.1).await?;
+    // This path takes the task before the completion arm runs, so the
+    // route-change notice must happen here or the footer keeps the old model.
+    if route_changed(&previous, cache.0) {
+        let kind = EventKind::State {
+            snapshot: cache.0.clone().into(),
+        };
+        notify(output.0, output.1, kind).await?;
+    }
+    if let Some(message) = notice {
+        notify(output.0, output.1, EventKind::Notice { message }).await?;
+    }
+    if let Some(prompt) = next_prompt
+        && let Some(app) = state.take_application()
+    {
+        start_prompt_turn(state, app, prompt, events_tx);
+    }
+    Ok(())
+}
+
 /// Serve one client until it stops or the session ends. The returned session
 /// name asks the caller to replace its process image so settings that are only
 /// read at launch take effect; the client stays connected across the restart.
@@ -1612,52 +1856,7 @@ where
                     snapshot=app.snapshot();history_cache.replace(app.display_records());state.set_application(app);
                     publish_compaction_outcome(outcome,&snapshot,&out_tx,&mut sequence).await?;
                     if let Some(deferred)=deferred_turn.take() {
-                        // A queued prompt starts even if compaction found nothing or failed.
-                        let Ok(mut app)=state.take_idle() else {
-                            send(&out_tx,spore_protocol::error(Some(&deferred.id),-32000,"the session is unavailable for the queued turn")).await?;
-                            continue;
-                        };
-                        if matches!(&deferred.command,Command::Prompt{..}) && !pending_selections.is_empty() {
-                            if let Err(error)=apply_pending_selections(&mut app,&settings_store,&mut pending_selections) {
-                                snapshot=app.snapshot();
-                                state.set_application(app);
-                                send(&out_tx,spore_protocol::error(Some(&deferred.id),-32000,&format!("pending selection failed; interaction not started: {error}"))).await?;
-                                continue;
-                            }
-                            publish_selection_state(&app,&mut snapshot,&out_tx,&mut sequence).await?;
-                        }
-                        state.side_config=app.config.clone();
-                        history_cache.replace(app.display_records());
-                        match deferred.command {
-                            Command::Prompt{text,attachments}=>{
-                                if let Err(error)=app.attach_images(&attachments) {
-                                    send(&out_tx,spore_protocol::error(Some(&deferred.id),-32000,&error.to_string())).await?;
-                                    state.set_application(app);
-                                    continue;
-                                }
-                                let turn=app.next_turn_id();let cancel=CancellationToken::new();let task_cancel=cancel.clone();let tx=events_tx.clone();
-                                announce_route(&mut app,&tx,&mut snapshot,&out_tx,&mut sequence).await?;
-                                send(&out_tx,result(&deferred.id,json!({"accepted":true,"turn_id":turn}))).await?;
-                                let prompt=text.clone();
-                                let events=tx.clone();let task=tokio::spawn(guarded(app,Some(events),move|app|Box::pin(async move{app.prompt(&text,tx,task_cancel).await})));
-                                state.set_running(Running{task,cancel,turn,prompt});
-                            }
-                            Command::Btw{text,..}=>{
-                                let turn=app.next_turn_id();let cancel=CancellationToken::new();let task_cancel=cancel.clone();let tx=events_tx.clone();
-                                send(&out_tx,result(&deferred.id,json!({"accepted":true,"turn_id":turn,"detached":true}))).await?;
-                                let prompt=text.clone();
-                                let events=tx.clone();let task=tokio::spawn(guarded(app,Some(events),move|app|Box::pin(async move{app.btw(&text,tx,task_cancel).await})));
-                                state.set_running(Running{task,cancel,turn,prompt});
-                            }
-                            Command::Request{text}=>{
-                                let turn=app.next_turn_id();let cancel=CancellationToken::new();let task_cancel=cancel.clone();let tx=events_tx.clone();
-                                send(&out_tx,result(&deferred.id,json!({"accepted":true,"turn_id":turn,"detached":true}))).await?;
-                                let prompt=text.clone();
-                                let events=tx.clone();let task=tokio::spawn(guarded(app,Some(events),move|app|Box::pin(async move{app.request(&text,tx,task_cancel).await})));
-                                state.set_running(Running{task,cancel,turn,prompt});
-                            }
-                            _=>unreachable!("only turns are deferred during compaction"),
-                        }
+                        start_deferred_turn(&mut state,deferred,DeferredContext{settings_store:&settings_store,pending_selections:&mut pending_selections,snapshot:&mut snapshot,history_cache:&mut history_cache,events_tx:&events_tx},(&out_tx,&mut sequence)).await?;
                     }
                 }
                 completed=async{match &mut state.authenticating{Some(auth)=>(&mut auth.task).await,None=>std::future::pending().await}}=>{
@@ -1701,63 +1900,9 @@ where
                     }
                 }
                 Some(mut event)=events_rx.recv()=>{
-                    if let AgentEvent::PromptSaved {prompt_id,total,archived} = &event {
-                        let prompt_id=*prompt_id;let total=*total;let archived=*archived;
-                        snapshot["page_count"]=json!(total);
-                        snapshot["page"]=json!(Page { prompt_id,index:total.saturating_sub(1),archived,favorite:false,detached:false });
-                        if let Some(current)=&state.running {
-                            // Mirror only a confirmed durable prompt in the read-only active cache.
-                            if prompt_id == history_cache.len() as u64 + 1 {
-                                history_cache.push(json!({"type":"message","message":{"role":"user","text":current.prompt}}));
-                            }
-                        }
-                        // Detached pages shift indices and totals beyond what the engine
-                        // counted from user messages alone.
-                        let pages=history_cache.pages();
-                        if let Some(page)=pages.iter().find(|page|page.prompt_id==prompt_id) {
-                            snapshot["page_count"]=json!(pages.len());
-                            snapshot["page"]=json!(page);
-                            if let AgentEvent::PromptSaved {total,..}=&mut event {*total=pages.len();}
-                        }
-                    }
-                    if let AgentEvent::BtwSaved {prompt_id,index,total} = &event {
-                        snapshot["page_count"]=json!(total);
-                        snapshot["page"]=json!(Page { prompt_id:*prompt_id,index:*index,archived:Some(false),favorite:false,detached:true });
-                    }
-                    if let AgentEvent::ContextCommitted {through,active_from,summary} = &event {
-                        history_cache.push(json!({"type":"context_checkpoint","through":through,"active_from":active_from,"summary":summary}));
-                        snapshot["archived_through"] = json!(through);
-                    }
+                    track_agent_event(&mut event,&state,&mut snapshot,&mut history_cache);
                     if matches!(&event, AgentEvent::Finished { .. }) {
-                        // Restore authoritative state before clients can react to completion.
-                        if let Some(current)=state.take_running() {
-                            let previous=snapshot.clone();
-                            let (text,status)=match &event{AgentEvent::Finished{text,status,..}=>(text.clone(),status.clone()),_=>(String::new(),String::new())};
-                            let (app,_)=current.task.await.map_err(io::Error::other)?;
-                            snapshot=app.snapshot();history_cache.replace(app.display_records());
-                            let (notice,next_prompt)=goal_follow(&app,&text,&status,&previous,&snapshot);
-                            state.set_application(app);
-                            forward(&out_tx,event,&current.turn,&mut sequence).await?;
-                            // This branch takes the task before the completion
-                            // arm runs, so the route-change notice must happen
-                            // here or the footer keeps the old model forever.
-                            if route_changed(&previous,&snapshot) {
-                                sequence+=1;
-                                send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::State{snapshot:snapshot.clone().into()}})).await?;
-                            }
-                            if let Some(message)=notice {
-                                sequence+=1;
-                                send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::Notice{message}})).await?;
-                            }
-                            if let Some(prompt)=next_prompt
-                                && let Some(app)=state.take_application()
-                            {
-                                let turn=app.next_turn_id();let cancel=CancellationToken::new();let task_cancel=cancel.clone();let tx=events_tx.clone();
-                                let events=tx.clone();let body=prompt.clone();
-                                let task=tokio::spawn(guarded(app,Some(events),move|app|Box::pin(async move{app.prompt(&body,tx,task_cancel).await})));
-                                state.set_running(Running{task,cancel,turn,prompt});
-                            }
-                        }
+                        finish_running_turn(&mut state,event,(&mut snapshot,&mut history_cache),&events_tx,(&out_tx,&mut sequence)).await?;
                     } else if let Some(current)=&state.running {
                         forward(&out_tx,event,&current.turn,&mut sequence).await?;
                     }
