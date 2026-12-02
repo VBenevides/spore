@@ -11,6 +11,30 @@ fn config_path(root: &std::path::Path) -> std::path::PathBuf {
 }
 
 #[test]
+fn composer_line_numbers_persist_as_a_local_interface_setting() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("settings.json");
+    let key = "interface.composer_line_numbers";
+    assert_eq!(spore_protocol::settings::default_value(key), false);
+    assert!(update(0, json!({key: "yes"})).validate().is_err());
+    let changes = update(0, json!({key: true}));
+    assert!(spore_protocol::settings::restart_keys(&changes.changes).is_empty());
+    Store::new(path.clone()).apply(&changes).unwrap();
+    let store = Store::new(path);
+    assert_eq!(store.load().unwrap().values[key], true);
+    let snapshot = store.snapshot(&Config::default()).unwrap();
+    let entry = snapshot
+        .entries
+        .iter()
+        .find(|entry| entry.key == key)
+        .unwrap();
+    assert_eq!(entry.value, true);
+    assert_eq!(entry.kind, "boolean");
+    store.apply(&update(1, json!({key: null}))).unwrap();
+    assert!(!store.load().unwrap().values.contains_key(key));
+}
+
+#[test]
 fn vim_composer_setting_persists_and_resets_without_engine_restart() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("settings.json");

@@ -34,6 +34,7 @@ pub struct Preferences {
     /// Master color switch. The selected theme only chooses a palette.
     pub colors: bool,
     pub vim: bool,
+    pub composer_line_numbers: bool,
     pub theme: ThemeName,
     pub tool_details: bool,
     pub footer_details: bool,
@@ -45,6 +46,7 @@ impl Default for Preferences {
         Self {
             colors: true,
             vim: false,
+            composer_line_numbers: false,
             theme: ThemeName::Dark,
             tool_details: false,
             footer_details: true,
@@ -94,6 +96,11 @@ impl Preferences {
                     .filter(|mode| matches!(*mode, "default" | "vim"))
                 {
                     self.vim = mode == "vim";
+                }
+            }
+            "interface.composer_line_numbers" => {
+                if let Some(value) = value.as_bool() {
+                    self.composer_line_numbers = value;
                 }
             }
             "interface.colors" => {

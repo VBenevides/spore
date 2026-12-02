@@ -129,6 +129,237 @@ fn insert_commands_and_line_operators() {
     }
 }
 
+fn at(text: &str, cursor: usize) -> (Vim, Editor) {
+    let (vim, mut editor) = setup(text);
+    for _ in 0..cursor {
+        editor.right();
+    }
+    (vim, editor)
+}
+
+#[test]
+fn word_text_objects_delete_whole_words_and_keep_punctuation_rules() {
+    for (text, cursor, command, expected) in [
+        ("one two three", 5, "diw", "one  three"),
+        ("one two three", 5, "daw", "one three"),
+        ("one two", 5, "daw", "one"),
+        ("one  two three", 3, "diw", "onetwo three"),
+        ("one  two three", 3, "daw", "one three"),
+        ("hello.world next", 7, "diw", "hello. next"),
+        ("hello.world next", 7, "diW", " next"),
+        ("one two three", 1, "d2iw", " three"),
+        ("one two three", 1, "2diw", " three"),
+        ("héllo 世界 next", 7, "diw", "héllo  next"),
+    ] {
+        let (mut vim, mut editor) = at(text, cursor);
+        keys(&mut vim, &mut editor, command);
+        assert_eq!(editor.text(), expected, "{command} in {text}");
+        assert_eq!(vim.mode, Mode::Normal);
+        assert!(!editor.has_selection());
+        keys(&mut vim, &mut editor, "u");
+        assert_eq!(
+            editor.text(),
+            text,
+            "text object edits must undo in one step"
+        );
+    }
+}
+
+#[test]
+fn quote_text_objects_preserve_or_remove_delimiters_and_skip_escaped_quotes() {
+    for (text, cursor, command, expected) in [
+        ("say \"hello world\" now", 7, "di\"", "say \"\" now"),
+        ("say \"hello world\" now", 7, "da\"", "say  now"),
+        ("say 'hello' now", 6, "di'", "say '' now"),
+        ("say `hello` now", 6, "di`", "say `` now"),
+        ("say \"héllo\" now", 0, "di\"", "say \"\" now"),
+        (r#"say "a\"b" now"#, 7, "di\"", "say \"\" now"),
+        ("'one' 'two'", 8, "di'", "'one' ''"),
+    ] {
+        let (mut vim, mut editor) = at(text, cursor);
+        keys(&mut vim, &mut editor, command);
+        assert_eq!(editor.text(), expected, "{command} in {text}");
+    }
+}
+
+#[test]
+fn paired_text_objects_handle_nesting_multiline_ranges_and_aliases() {
+    for (text, cursor, command, expected) in [
+        ("a (one (two) three) z", 9, "di(", "a (one () three) z"),
+        ("a (one (two) three) z", 9, "d2i(", "a () z"),
+        ("a (one (two) three) z", 9, "da)", "a (one  three) z"),
+        ("(one\ntwo)", 4, "dib", "()"),
+        ("[one]", 0, "di]", "[]"),
+        ("[one]", 4, "da[", ""),
+        ("{one}", 2, "diB", "{}"),
+        ("{one}", 2, "da}", ""),
+    ] {
+        let (mut vim, mut editor) = at(text, cursor);
+        keys(&mut vim, &mut editor, command);
+        assert_eq!(editor.text(), expected, "{command} in {text}");
+    }
+}
+
+#[test]
+fn text_objects_support_change_visual_selection_and_clipboard_yanks() {
+    let (mut vim, mut editor) = at("a \"hello\" z", 5);
+    keys(&mut vim, &mut editor, "ci\"new");
+    assert_eq!(vim.mode, Mode::Insert);
+    esc(&mut vim, &mut editor);
+    assert_eq!(editor.text(), "a \"new\" z");
+    keys(&mut vim, &mut editor, "u");
+    assert_eq!(editor.text(), "a \"hello\" z");
+
+    let (mut vim, mut editor) = at("one two three", 5);
+    keys(&mut vim, &mut editor, "viwy");
+    assert_eq!(vim.take_clipboard_yank().as_deref(), Some("two"));
+    assert_eq!(editor.text(), "one two three");
+    keys(&mut vim, &mut editor, "yiw");
+    assert_eq!(vim.take_clipboard_yank().as_deref(), Some("two"));
+
+    let (mut vim, mut editor) = at("a [hello] z", 5);
+    keys(&mut vim, &mut editor, "va[d");
+    assert_eq!(editor.text(), "a  z");
+    let (mut vim, mut editor) = at("\"\"", 0);
+    keys(&mut vim, &mut editor, "ci\"X");
+    esc(&mut vim, &mut editor);
+    assert_eq!(editor.text(), "\"X\"");
+}
+
+#[test]
+fn missing_or_cancelled_objects_do_not_edit_or_leave_a_pending_operator() {
+    for (text, command) in [
+        ("plain", "di\""),
+        ("(unclosed", "di("),
+        ("plain", "di#"),
+        ("\"one\ntwo\"", "di\""),
+    ] {
+        let (mut vim, mut editor) = setup(text);
+        keys(&mut vim, &mut editor, command);
+        assert_eq!(editor.text(), text);
+        assert_eq!(vim.mode, Mode::Normal);
+        assert!(vim.take_clipboard_yank().is_none());
+        keys(&mut vim, &mut editor, "l");
+        assert_eq!(editor.text(), text, "failed object must clear its operator");
+    }
+    let (mut vim, mut editor) = setup("one two three");
+    keys(&mut vim, &mut editor, "2di");
+    assert!(esc(&mut vim, &mut editor));
+    keys(&mut vim, &mut editor, "dw");
+    assert_eq!(editor.text(), "two three");
+}
+
+#[test]
+fn text_object_delete_repeats_with_dot() {
+    let (mut vim, mut editor) = setup("one two three");
+    keys(&mut vim, &mut editor, "diww.");
+    assert_eq!(editor.text(), "  three");
+}
+
+#[test]
+fn find_colon_remains_a_motion_not_a_command_prompt() {
+    let (mut vim, mut editor) = setup("key:value");
+    keys(&mut vim, &mut editor, "f:");
+    assert_eq!(editor.before_cursor(), "key");
+    assert!(vim.command_line().is_none());
+}
+
+#[test]
+fn visual_yanks_request_clipboard_copy_and_keep_the_local_register() {
+    let (mut vim, mut editor) = setup("héllo 世界\nsecond");
+    keys(&mut vim, &mut editor, "vly");
+    assert_eq!(vim.take_clipboard_yank().as_deref(), Some("hé"));
+    assert!(
+        vim.take_clipboard_yank().is_none(),
+        "copy requests are consumed once"
+    );
+    assert_eq!(editor.text(), "héllo 世界\nsecond");
+    assert_eq!(vim.mode, Mode::Normal);
+    keys(&mut vim, &mut editor, "p");
+    assert_eq!(editor.text(), "hhééllo 世界\nsecond");
+
+    let (mut vim, mut editor) = setup("one\ntwo");
+    keys(&mut vim, &mut editor, "yy");
+    assert_eq!(vim.take_clipboard_yank().as_deref(), Some("one\n"));
+    keys(&mut vim, &mut editor, "dw");
+    assert!(
+        vim.take_clipboard_yank().is_none(),
+        "deletes do not write the system clipboard"
+    );
+}
+
+#[test]
+fn visual_yanks_expand_complete_long_paste_markers() {
+    let (mut vim, mut editor) = setup("");
+    let payload = "Unicode 世界\n".repeat(500);
+    editor.insert_paste(&payload);
+    editor.buffer_start();
+    keys(&mut vim, &mut editor, "v$y");
+    assert_eq!(vim.take_clipboard_yank().as_deref(), Some(payload.as_str()));
+    assert_eq!(editor.expanded_text(), payload);
+}
+
+fn enter(vim: &mut Vim, editor: &mut Editor) -> bool {
+    vim.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), editor)
+}
+
+#[test]
+fn colon_line_addresses_move_without_editing_or_submitting_the_draft() {
+    let text = "first\n世界\nthird\nfourth\nfifth";
+    let (mut vim, mut editor) = setup(text);
+    for (command, before) in [
+        (":+3", "first\n世界\nthird\n"),
+        (":-1", "first\n世界\n"),
+        (":2", "first\n"),
+        (":$", "first\n世界\nthird\nfourth\n"),
+        (":-99999", ""),
+        (":+99999", "first\n世界\nthird\nfourth\n"),
+        (":.", "first\n世界\nthird\nfourth\n"),
+    ] {
+        keys(&mut vim, &mut editor, command);
+        assert_eq!(vim.command_line(), Some(&command[1..]));
+        assert!(enter(&mut vim, &mut editor), "command Enter must not send");
+        assert!(vim.command_line().is_none());
+        assert_eq!(editor.before_cursor(), before, "{command}");
+        assert_eq!(editor.text(), text);
+    }
+    assert!(
+        !enter(&mut vim, &mut editor),
+        "ordinary Enter remains a host send"
+    );
+}
+
+#[test]
+fn invalid_and_cancelled_colon_commands_never_change_the_draft() {
+    let (mut vim, mut editor) = setup("one\ntwo");
+    for command in [
+        ":w",
+        ":!echo no",
+        ":0",
+        ":999999999999999999999999999999999",
+        ":",
+    ] {
+        keys(&mut vim, &mut editor, command);
+        assert!(enter(&mut vim, &mut editor));
+        assert!(vim.take_notice().is_some());
+        assert_eq!(editor.before_cursor(), "");
+        assert_eq!(editor.text(), "one\ntwo");
+    }
+    let mut cancel = spore_tui::CancelGuard::default();
+    keys(&mut vim, &mut editor, ":+1");
+    assert!(vim.key_with_cancel(
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        &mut editor,
+        &mut cancel
+    ));
+    assert!(vim.command_line().is_none());
+    assert!(
+        !cancel.press(0, Some("turn")),
+        "command Esc must not arm interruption"
+    );
+    assert_eq!(editor.before_cursor(), "");
+}
+
 #[test]
 fn settings_schema_and_preferences_accept_only_known_modes() {
     use serde_json::json;
@@ -156,6 +387,11 @@ fn settings_schema_and_preferences_accept_only_known_modes() {
     );
     let mut preferences = spore_tui::settings::Preferences::default();
     assert!(!preferences.vim);
+    assert!(!preferences.composer_line_numbers);
+    preferences.read(&json!({"entries":[{"key":"interface.composer_line_numbers","value":true}]}));
+    assert!(preferences.composer_line_numbers);
+    preferences.read(&json!({"entries":[{"key":"interface.composer_line_numbers","value":false}]}));
+    assert!(!preferences.composer_line_numbers);
     preferences.read(&json!({"entries":[{"key":key,"value":"vim"}]}));
     assert!(preferences.vim);
     preferences.read(&json!({"entries":[{"key":key,"value":"default"}]}));

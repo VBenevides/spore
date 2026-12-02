@@ -226,10 +226,12 @@ pub struct ClientState {
     pub transcript_caret: Option<(u16, usize)>,
     pub transcript_focused: bool,
     pub composer_area: std::cell::Cell<Option<ratatui::layout::Rect>>,
+    pub composer_gutter: std::cell::Cell<u16>,
     pub composer_scroll: std::cell::Cell<usize>,
     pub composer_manual_scroll: std::cell::Cell<Option<usize>>,
     pub composer_max_scroll: std::cell::Cell<usize>,
     pub vim_mode: std::cell::Cell<crate::vim::Mode>,
+    pub vim_command: Option<String>,
     /// Wrapped help scroll offset while the local help panel is open.
     pub help_scroll: Option<u16>,
     pub help_search: Option<String>,

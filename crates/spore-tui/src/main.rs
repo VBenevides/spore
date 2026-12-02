@@ -1103,6 +1103,7 @@ async fn interactive(
                     if vim_enabled != state.preferences.vim {
                         vim_enabled = state.preferences.vim;
                         vim = spore_tui::vim::Vim::default();
+                        state.vim_command = None;
                         crossterm::execute!(io::stdout(), crossterm::cursor::SetCursorStyle::DefaultUserShape)?;
                         cancel.reset();
                         state.cancel_prompt = false;
@@ -1115,6 +1116,13 @@ async fn interactive(
                     {
                         let handled = vim.key_with_cancel(*key, &mut editor, &mut cancel);
                         state.vim_mode.set(vim.mode);
+                        state.vim_command = vim.command_line().map(str::to_owned);
+                        if let Some(text) = vim.take_clipboard_yank() {
+                            copy_transcript_text(&mut state, &text).await;
+                        }
+                        if let Some(notice) = vim.take_notice() {
+                            state.command_note = Some(notice);
+                        }
                         let shape = if vim.mode == spore_tui::vim::Mode::Insert {
                             crossterm::cursor::SetCursorStyle::SteadyBar
                         } else {
@@ -1861,7 +1869,7 @@ async fn interactive(
                         && !state.show_agents
                     {
                         if let Some(area) = state.composer_area.get()
-                            && mouse.column >= area.x && mouse.column <= area.right()
+                            && mouse.column >= area.x.saturating_sub(state.composer_gutter.get()) && mouse.column <= area.right()
                             && mouse.row >= area.y && mouse.row < area.bottom()
                             && matches!(mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown)
                         {
@@ -1887,12 +1895,12 @@ async fn interactive(
                         match mouse.kind {
                             MouseEventKind::Down(MouseButton::Left) => {
                                 if let Some(area) = state.composer_area.get()
-                                    && mouse.column >= area.x && mouse.column < area.right()
+                                    && mouse.column >= area.x.saturating_sub(state.composer_gutter.get()) && mouse.column < area.right()
                                     && mouse.row >= area.y && mouse.row < area.bottom()
                                 {
                                     editor.place_caret(
                                         state.composer_scroll.get() + usize::from(mouse.row - area.y),
-                                        usize::from(mouse.column - area.x),
+                                        usize::from(mouse.column.saturating_sub(area.x)),
                                         usize::from(area.width),
                                     );
                                     state.transcript_focused = false;

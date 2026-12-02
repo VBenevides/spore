@@ -64,6 +64,102 @@ fn composer_payload(screen: &[String]) -> String {
 }
 
 #[test]
+fn line_numbers_are_visual_only_in_both_editor_modes() {
+    for vim in [false, true] {
+        let mut state = ClientState::default();
+        state.preferences.vim = vim;
+        state.preferences.composer_line_numbers = true;
+        let mut editor = typed("first\n世界\nthird");
+        editor.select_all();
+        let mut terminal = Terminal::new(TestBackend::new(60, 30)).unwrap();
+        terminal
+            .draw(|frame| {
+                spore_tui::ui::draw_interactive(frame, &state, &editor, 0, &Interaction::default())
+            })
+            .unwrap();
+        let area = state.composer_area.get().unwrap();
+        assert_eq!(state.composer_gutter.get(), 2);
+        for (row, number) in ["1", "2", "3"].iter().enumerate() {
+            let cell = &terminal.backend().buffer()[(area.x - 2, area.y + row as u16)];
+            assert_eq!(cell.symbol(), *number);
+            assert_eq!(
+                cell.fg,
+                state
+                    .preferences
+                    .theme()
+                    .color(spore_tui::theme::Token::Grey)
+            );
+        }
+        assert_eq!(terminal.backend().buffer()[(area.x, area.y)].symbol(), "f");
+        assert_eq!(editor.expanded_text(), "first\n世界\nthird");
+        assert_eq!(
+            editor.selected_text().as_deref(),
+            Some("first\n世界\nthird")
+        );
+        editor.place_caret(1, 0, usize::from(area.width));
+        assert_eq!(
+            editor.before_cursor(),
+            "first\n",
+            "click positions exclude the gutter"
+        );
+    }
+}
+
+#[test]
+fn line_numbers_follow_logical_lines_through_wrapping_and_scrolling() {
+    let mut state = ClientState::default();
+    state.preferences.composer_line_numbers = true;
+    let editor = typed(&format!("{}\nsecond\nthird", "x".repeat(40)));
+    let mut terminal = Terminal::new(TestBackend::new(24, 30)).unwrap();
+    terminal
+        .draw(|frame| {
+            spore_tui::ui::draw_interactive(frame, &state, &editor, 0, &Interaction::default())
+        })
+        .unwrap();
+    let area = state.composer_area.get().unwrap();
+    let buffer = terminal.backend().buffer();
+    assert_eq!(buffer[(area.x - 2, area.y)].symbol(), "1");
+    assert_eq!(
+        buffer[(area.x - 2, area.y + 1)].symbol(),
+        " ",
+        "soft wraps have no extra line number"
+    );
+    assert_eq!(buffer[(area.x - 2, area.y + 2)].symbol(), "2");
+
+    let editor = typed(
+        &(1..=12)
+            .map(|i| format!("line{i}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    terminal
+        .draw(|frame| {
+            spore_tui::ui::draw_interactive(frame, &state, &editor, 0, &Interaction::default())
+        })
+        .unwrap();
+    assert_eq!(state.composer_gutter.get(), 3);
+    assert!(state.composer_scroll.get() > 0);
+    let area = state.composer_area.get().unwrap();
+    let first = state.composer_scroll.get() + 1;
+    let buffer = terminal.backend().buffer();
+    let label = (area.x - 3..area.x)
+        .map(|x| buffer[(x, area.y)].symbol())
+        .collect::<String>();
+    assert_eq!(label.trim(), first.to_string());
+    state.composer_manual_scroll.set(Some(0));
+    terminal
+        .draw(|frame| {
+            spore_tui::ui::draw_interactive(frame, &state, &editor, 0, &Interaction::default())
+        })
+        .unwrap();
+    let area = state.composer_area.get().unwrap();
+    assert_eq!(
+        terminal.backend().buffer()[(area.x - 2, area.y)].symbol(),
+        "1"
+    );
+}
+
+#[test]
 fn idle_escape_keeps_the_composer_draft_visible() {
     let mut state = ClientState::default();
     let editor = typed("Keep this draft");

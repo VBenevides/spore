@@ -482,12 +482,16 @@ impl Editor {
     /// Selected text with complete paste markers expanded to their payloads.
     pub fn selected_text(&self) -> Option<String> {
         let (start, end) = self.selection()?;
+        Some(self.expanded_range(start, end))
+    }
+    /// Copy a character range without display markers or other editor chrome.
+    pub(crate) fn expanded_range(&self, start: usize, end: usize) -> String {
         let selected = Self {
             buffer: self.buffer[start..end].to_vec(),
             pastes: self.pastes.clone(),
             ..Self::default()
         };
-        Some(selected.expanded_text())
+        selected.expanded_text()
     }
     pub fn has_selection(&self) -> bool {
         self.selection().is_some()

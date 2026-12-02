@@ -1,6 +1,8 @@
-//! Bounded Vim-style composer editing, without Ex commands or external execution.
+//! Bounded Vim-style composer editing with numeric line addresses, never external execution.
 use crate::Editor;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+mod text_objects;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
@@ -22,8 +24,12 @@ impl Mode {
 #[derive(Default)]
 pub struct Vim {
     pub mode: Mode,
+    command: Option<String>,
+    clipboard_yank: Option<String>,
+    notice: Option<String>,
     count: usize,
     operator: Option<char>,
+    text_object: Option<bool>,
     operator_count: usize,
     g: bool,
     find: Option<char>,
@@ -46,6 +52,77 @@ fn class(c: char) -> u8 {
 }
 
 impl Vim {
+    pub fn command_line(&self) -> Option<&str> {
+        self.command.as_deref()
+    }
+
+    /// The host owns clipboard IO. Vim keeps its local register for `p` as well.
+    pub fn take_clipboard_yank(&mut self) -> Option<String> {
+        self.clipboard_yank.take()
+    }
+
+    pub fn take_notice(&mut self) -> Option<String> {
+        self.notice.take()
+    }
+
+    fn command_key(&mut self, key: KeyEvent, editor: &mut Editor) -> bool {
+        match key.code {
+            KeyCode::Enter => {
+                let command = self.command.take().unwrap_or_default();
+                if let Some(line) = self.address(editor, &command) {
+                    editor.cursor = self.line_index(editor, line);
+                    editor.anchor = None;
+                    editor.inserting = false;
+                } else {
+                    self.notice =
+                        Some("Use :N, :+N, :-N, :., or :$ to move to a draft line.".into());
+                }
+            }
+            KeyCode::Backspace => {
+                self.command.as_mut().unwrap().pop();
+            }
+            KeyCode::Char(c) if !c.is_control() => {
+                let command = self.command.as_mut().unwrap();
+                if command.len() < 32 {
+                    command.push(c);
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn address(&self, editor: &Editor, command: &str) -> Option<usize> {
+        let current = editor.buffer[..editor.cursor]
+            .iter()
+            .filter(|c| **c == '\n')
+            .count();
+        let last = editor.buffer.iter().filter(|c| **c == '\n').count();
+        let command = command.trim();
+        let line = match command {
+            "." => current,
+            "$" => last,
+            _ => {
+                let (relative, digits) = match command.as_bytes().first()? {
+                    b'+' => (1, &command[1..]),
+                    b'-' => (-1, &command[1..]),
+                    _ => (0, command),
+                };
+                if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
+                    return None;
+                }
+                let count = digits.parse::<usize>().ok()?;
+                match relative {
+                    1 => current.saturating_add(count),
+                    -1 => current.saturating_sub(count),
+                    _ if count > 0 => count - 1,
+                    _ => return None,
+                }
+            }
+        };
+        Some(line.min(last))
+    }
+
     /// Editing keys never contribute to the host interruption sequence.
     pub fn key_with_cancel(
         &mut self,
@@ -62,7 +139,11 @@ impl Vim {
 
     /// Return false only for host shortcuts or Esc in Normal mode.
     pub fn key(&mut self, key: KeyEvent, editor: &mut Editor) -> bool {
-        if key.code == KeyCode::Char('.') && self.mode == Mode::Normal && self.operator.is_none() {
+        if key.code == KeyCode::Char('.')
+            && self.mode == Mode::Normal
+            && self.operator.is_none()
+            && self.command.is_none()
+        {
             let replay = self.last.clone();
             let count = self.count.max(1);
             self.count = 0;
@@ -112,7 +193,8 @@ impl Vim {
             || self.operator.is_some()
             || self.find.is_some()
             || self.g
-            || self.count > 0;
+            || self.count > 0
+            || self.command.is_some();
         if self.mode == Mode::Insert {
             if let Some(start) = self.insert_undo.take() {
                 editor.undo.truncate(start + 1);
@@ -124,7 +206,10 @@ impl Vim {
         editor.inserting = false;
         editor.anchor = None;
         self.mode = Mode::Normal;
+        self.command = None;
         self.operator = None;
+        self.text_object = None;
+        self.operator_count = 0;
         self.find = None;
         self.g = false;
         self.count = 0;
@@ -139,11 +224,28 @@ impl Vim {
             return false;
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) {
-            if self.mode == Mode::Normal && key.code == KeyCode::Char('r') {
+            if self.mode == Mode::Normal && self.command.is_none() && key.code == KeyCode::Char('r')
+            {
                 editor.redo();
                 return true;
             }
             return false;
+        }
+        if self.command.is_some() {
+            return self.command_key(key, editor);
+        }
+        if self.mode == Mode::Normal
+            && self.find.is_none()
+            && self.text_object.is_none()
+            && key.code == KeyCode::Char(':')
+        {
+            self.command = Some(String::new());
+            self.operator = None;
+            self.operator_count = 0;
+            self.count = 0;
+            self.g = false;
+            self.find = None;
+            return true;
         }
         if self.mode == Mode::Insert {
             match key.code {
@@ -170,6 +272,23 @@ impl Vim {
             KeyCode::Down => 'j',
             _ => return false,
         };
+        if let Some(around) = self.text_object.take() {
+            let count = self.take_count();
+            if let Some((start, end)) =
+                text_objects::range(&editor.buffer, editor.cursor, c, around, count)
+            {
+                if let Some(operator) = self.operator.take() {
+                    self.operate(editor, operator, start, end, false);
+                } else if start < end {
+                    editor.anchor = Some(start);
+                    editor.cursor = end - 1;
+                    editor.inserting = false;
+                }
+            } else {
+                self.operator = None;
+            }
+            return true;
+        }
         if let Some(find) = self.find.take() {
             let count = self.take_count();
             let start = editor.cursor;
@@ -196,6 +315,10 @@ impl Vim {
                 self.operator = None;
                 self.count = 0;
             }
+            return true;
+        }
+        if matches!(c, 'i' | 'a') && (self.operator.is_some() || self.mode == Mode::Visual) {
+            self.text_object = Some(c == 'a');
             return true;
         }
         if c == 'g' {
@@ -502,6 +625,9 @@ impl Vim {
     ) {
         self.operator = None;
         self.register = editor.buffer[start..end].iter().collect();
+        if operator == 'y' && start < end {
+            self.clipboard_yank = Some(editor.expanded_range(start, end));
+        }
         self.linewise = linewise;
         editor.anchor = None;
         self.mode = Mode::Normal;

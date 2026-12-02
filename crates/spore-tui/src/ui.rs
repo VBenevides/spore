@@ -350,6 +350,16 @@ fn pane_border(frame: &mut Frame, outer: Rect, focused: bool, theme: crate::them
     inner
 }
 
+/// Logical lines keep one number across soft-wrapped continuation rows.
+fn composer_gutter_width(input: &str, width: u16, enabled: bool) -> u16 {
+    if !enabled {
+        return 0;
+    }
+    let lines = input.bytes().filter(|c| *c == b'\n').count() + 1;
+    let gutter = lines.to_string().len() as u16 + 1;
+    if width > gutter + 1 { gutter } else { 0 }
+}
+
 fn draw_composer(
     frame: &mut Frame,
     state: &ClientState,
@@ -363,13 +373,28 @@ fn draw_composer(
     );
     let mut area = pane_border(frame, composer, !state.transcript_focused, theme);
     if state.preferences.vim && composer.width > 14 && composer.height >= 3 {
-        let label = format!(" {} ", state.vim_mode.get().label());
+        let label = if let Some(command) = &state.vim_command {
+            format!(" :{command} ")
+        } else {
+            format!(" {} ", state.vim_mode.get().label())
+        };
         frame.render_widget(
             Paragraph::new(label).style(theme.accent()),
-            Rect::new(composer.x + 2, composer.y, 10, 1),
+            Rect::new(
+                composer.x + 2,
+                composer.y,
+                composer.width.saturating_sub(4),
+                1,
+            ),
         );
     }
     let input = sanitize(&editor.text());
+    let gutter_width =
+        composer_gutter_width(&input, area.width, state.preferences.composer_line_numbers);
+    let gutter = Rect::new(area.x, area.y, gutter_width, area.height);
+    state.composer_gutter.set(gutter_width);
+    area.x += gutter_width;
+    area.width = area.width.saturating_sub(gutter_width);
     let overflow = crate::components::wrap_lines(&input, usize::from(area.width.max(1))).len()
         > usize::from(area.height);
     let track = overflow && area.width > 1 && area.height > 0;
@@ -404,6 +429,28 @@ fn draw_composer(
             frame.buffer_mut()[(area.right(), area.y + row as u16)]
                 .set_symbol(symbol)
                 .set_style(theme.style(crate::theme::Token::Muted));
+        }
+    }
+    if gutter_width > 0 {
+        let mut row = 0usize;
+        for (index, line) in input.split('\n').enumerate() {
+            if row >= usize::from(scroll) && row < usize::from(scroll) + usize::from(area.height) {
+                let number = format!(
+                    "{:>width$} ",
+                    index + 1,
+                    width = usize::from(gutter_width - 1)
+                );
+                frame.render_widget(
+                    Paragraph::new(number).style(theme.style(crate::theme::Token::Grey)),
+                    Rect::new(
+                        gutter.x,
+                        gutter.y + (row - usize::from(scroll)) as u16,
+                        gutter_width,
+                        1,
+                    ),
+                );
+            }
+            row += crate::components::wrap_lines(line, inner_width).len();
         }
     }
     state.composer_area.set(Some(area));
@@ -897,7 +944,9 @@ fn layout_plan(
         || state.show_agents
         || state.proxy_status.is_some();
     let input = sanitize(&editor.text());
-    let width = usize::from(area.width.saturating_sub(2).max(1));
+    let inner = area.width.saturating_sub(2);
+    let gutter = composer_gutter_width(&input, inner, state.preferences.composer_line_numbers);
+    let width = usize::from(inner.saturating_sub(gutter).max(1));
     let input_rows = crate::components::caret_position(&input, width)
         .0
         .saturating_add(1);

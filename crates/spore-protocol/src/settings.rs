@@ -92,8 +92,9 @@ pub const GROUPS: [&str; 6] = [
     "Compaction",
     "API Proxy",
 ];
-pub const RESETTABLE: [&str; 42] = [
+pub const RESETTABLE: [&str; 43] = [
     "interface.composer_mode",
+    "interface.composer_line_numbers",
     "pinned_model",
     "api_proxy.port",
     "api_proxy.provider_model",
@@ -277,8 +278,9 @@ pub fn restart_keys(changes: &BTreeMap<String, Value>) -> Vec<String> {
         .cloned()
         .collect()
 }
-pub const INTERFACE_KEYS: [&str; 7] = [
+pub const INTERFACE_KEYS: [&str; 8] = [
     "interface.composer_mode",
+    "interface.composer_line_numbers",
     "interface.colors",
     "interface.theme",
     "interface.tool_details",
@@ -743,6 +745,9 @@ pub fn description(key: &str) -> &'static str {
         "interface.composer_mode" => {
             "Composer keys: default editing or Vim Normal, Insert, and Visual modes."
         }
+        "interface.composer_line_numbers" => {
+            "Show logical line numbers in the composer. Display only, never sent to the AI or copied with text."
+        }
         "interface.theme" => {
             "Palette: dark, light, system, none, ascii, or custom. System uses terminal signals only."
         }
@@ -813,6 +818,7 @@ pub fn title(key: &str) -> String {
         "sandbox_scan_limit" => Some("Secret scan limit"),
         "interface.colors" => Some("Colors"),
         "interface.composer_mode" => Some("Composer mode"),
+        "interface.composer_line_numbers" => Some("Composer line numbers"),
         "interface.theme" => Some("Theme"),
         "interface.tool_details" => Some("Tool details"),
         "interface.footer_details" => Some("Footer details"),
@@ -870,9 +876,11 @@ pub fn default_value(key: &str) -> Value {
     match key {
         "pinned_model" => Value::String("auto".into()),
         "interface.colors" | "interface.footer_details" => Value::Bool(true),
-        "interface.tool_details" | "auto_resume" | "adhd" | "compact_background" => {
-            Value::Bool(false)
-        }
+        "interface.composer_line_numbers"
+        | "interface.tool_details"
+        | "auto_resume"
+        | "adhd"
+        | "compact_background" => Value::Bool(false),
         "sandbox_network" => Value::Bool(true),
         "delegation_enabled" => Value::Bool(false),
         "sandbox_read_only_home" => Value::Bool(false),
