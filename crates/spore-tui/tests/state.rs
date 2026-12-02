@@ -54,6 +54,57 @@ fn final_snapshot_does_not_duplicate_streamed_text() {
 }
 
 #[test]
+fn rejected_event_sequences_cannot_start_activity_or_update_usage() {
+    let mut state = ClientState::default();
+    state
+        .apply(Event {
+            sequence: 1,
+            turn_id: None,
+            kind: EventKind::Usage {
+                input_tokens: 7,
+                output_tokens: 3,
+                cache_read_tokens: 2,
+                cache_write_tokens: 1,
+            },
+        })
+        .unwrap();
+    let duplicate = Event {
+        sequence: 1,
+        turn_id: Some("unexpected".into()),
+        kind: EventKind::TextDelta {
+            text: "ignored".into(),
+        },
+    };
+    assert_eq!(state.apply(duplicate).unwrap(), None);
+    assert!(
+        state
+            .apply(Event {
+                sequence: 3,
+                turn_id: Some("unexpected".into()),
+                kind: EventKind::TextDelta { text: "gap".into() },
+            })
+            .is_err()
+    );
+    state
+        .apply(Event {
+            sequence: 2,
+            turn_id: None,
+            kind: EventKind::AccountsState {
+                accounts: Vec::new(),
+            },
+        })
+        .unwrap();
+    assert!(!state.busy);
+    assert!(state.active_turn.is_none());
+    assert_eq!(state.context_tokens, 10);
+    assert_eq!(state.input_tokens, 7);
+    assert_eq!(state.output_tokens, 3);
+    assert_eq!(state.cache_read_tokens, 2);
+    assert_eq!(state.cache_write_tokens, 1);
+    assert!(state.entries.is_empty());
+}
+
+#[test]
 fn a_detached_side_turn_does_not_end_the_running_turn() {
     let mut state = ClientState::default();
     let side_finish = EventKind::TurnFinished {
