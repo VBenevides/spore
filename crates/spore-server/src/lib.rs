@@ -1290,6 +1290,99 @@ async fn apply_pending_unpin(
     }
 }
 
+/// Publish the result of a background compaction.
+async fn publish_compaction_outcome(
+    outcome: Result<CompactionOutcome, AppError>,
+    snapshot: &Value,
+    out_tx: &mpsc::Sender<Frame>,
+    sequence: &mut u64,
+) -> io::Result<()> {
+    match outcome {
+        Ok(CompactionOutcome::Compacted { through, .. }) => {
+            notify(out_tx, sequence, EventKind::ContextArchived { through }).await?;
+            let message = format!("Context compacted through page {through}.");
+            notify(out_tx, sequence, EventKind::Notice { message }).await?;
+            let kind = EventKind::State {
+                snapshot: snapshot.clone().into(),
+            };
+            notify(out_tx, sequence, kind).await
+        }
+        Ok(CompactionOutcome::Nothing) => {
+            let message = "No older interaction to compact.".to_string();
+            notify(out_tx, sequence, EventKind::Notice { message }).await
+        }
+        Err(error) => {
+            let message = format!("Compaction failed: {error}");
+            notify(out_tx, sequence, EventKind::Notice { message }).await
+        }
+    }
+}
+
+/// Start a prompt turn on the application and record it as the running turn.
+fn start_prompt_turn(
+    state: &mut LoopState,
+    app: Application,
+    prompt: String,
+    events_tx: &mpsc::Sender<AgentEvent>,
+) {
+    let turn = app.next_turn_id();
+    let cancel = CancellationToken::new();
+    let task_cancel = cancel.clone();
+    let tx = events_tx.clone();
+    let events = tx.clone();
+    let body = prompt.clone();
+    let task = tokio::spawn(guarded(app, Some(events), move |app| {
+        Box::pin(async move { app.prompt(&body, tx, task_cancel).await })
+    }));
+    state.set_running(Running {
+        task,
+        cancel,
+        turn,
+        prompt,
+    });
+}
+
+/// Continue the turn after quota moved the route to another account.
+async fn continue_after_switch(
+    state: &mut LoopState,
+    app: Application,
+    text: &str,
+    events_tx: &mpsc::Sender<AgentEvent>,
+    output: (&mpsc::Sender<Frame>, &mut u64),
+) -> io::Result<()> {
+    // The retried turn counts nothing towards the goal, but a terminal marker in
+    // it still settles the goal, and a settled goal leaves nothing to retry.
+    if let Some(message) = goal_reported_notice(&app, text) {
+        notify(output.0, output.1, EventKind::Notice { message }).await?;
+        state.set_application(app);
+        return Ok(());
+    }
+    let message = "Quota exhausted; switched accounts and continuing automatically. Set auto_continue_on_quota to false to stop this.".to_string();
+    notify(output.0, output.1, EventKind::Notice { message }).await?;
+    start_prompt_turn(state, app, AUTO_CONTINUE_PROMPT.to_string(), events_tx);
+    Ok(())
+}
+
+/// Count a finished turn towards the goal and start the next turn when due.
+async fn follow_goal_after_turn(
+    state: &mut LoopState,
+    app: Application,
+    finished: (&str, &str),
+    views: (&Value, &Value),
+    events_tx: &mpsc::Sender<AgentEvent>,
+    output: (&mpsc::Sender<Frame>, &mut u64),
+) -> io::Result<()> {
+    let (notice, next_prompt) = goal_follow(&app, finished.0, finished.1, views.0, views.1);
+    if let Some(message) = notice {
+        notify(output.0, output.1, EventKind::Notice { message }).await?;
+    }
+    match next_prompt {
+        Some(prompt) => start_prompt_turn(state, app, prompt, events_tx),
+        None => state.set_application(app),
+    }
+    Ok(())
+}
+
 /// Serve one client until it stops or the session ends. The returned session
 /// name asks the caller to replace its process image so settings that are only
 /// read at launch take effect; the client stays connected across the restart.
@@ -1487,6 +1580,7 @@ where
                         sequence+=1;
                         send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::State{snapshot:snapshot.clone().into()}})).await?;
                     }
+                    let text=match &result{Ok(text)=>text.clone(),Err(_)=>String::new()};
                     if switched {
                         // The failure moved the route to another account, so the
                         // user does not have to retype the interrupted request.
@@ -1495,44 +1589,13 @@ where
                         let next_account=app.active_account_id();
                         if let Some(account)=&next_account{state.continued_accounts.push(account.clone());}
                         state.turn_account=next_account;
-                        let text=match &result{Ok(text)=>text.clone(),Err(_)=>String::new()};
-                        // The retried turn counts nothing towards the goal, but a
-                        // terminal marker in it still settles the goal, and a
-                        // settled goal leaves nothing to retry.
-                        match goal_reported_notice(&app,&text) {
-                            Some(message)=>{
-                                sequence+=1;
-                                send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::Notice{message}})).await?;
-                                state.set_application(app);
-                            }
-                            None=>{
-                                sequence+=1;
-                                send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::Notice{message:"Quota exhausted; switched accounts and continuing automatically. Set auto_continue_on_quota to false to stop this.".into()}})).await?;
-                                let turn=app.next_turn_id();let cancel=CancellationToken::new();let task_cancel=cancel.clone();let tx=events_tx.clone();
-                                let prompt=AUTO_CONTINUE_PROMPT.to_string();
-                                let events=tx.clone();let task=tokio::spawn(guarded(app,Some(events),move|app|Box::pin(async move{app.prompt(&prompt,tx,task_cancel).await})));
-                                state.set_running(Running{task,cancel,turn,prompt:AUTO_CONTINUE_PROMPT.to_string()});
-                            }
-                        }
+                        continue_after_switch(&mut state,app,&text,&events_tx,(&out_tx,&mut sequence)).await?;
                     } else {
                         // A goal is not finished because one turn ended: count
                         // the turn, honour a terminal marker, and otherwise
                         // start the next one, bounded by the goal budget.
-                        let text=match &result{Ok(text)=>text.clone(),Err(_)=>String::new()};
                         let status=match &result{Ok(_)=>"completed",Err(_) if current.cancel.is_cancelled()=>"cancelled",Err(_)=>"failed"};
-                        let (notice,next_prompt)=goal_follow(&app,&text,status,&previous,&snapshot);
-                        if let Some(message)=notice {
-                            sequence+=1;
-                            send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::Notice{message}})).await?;
-                        }
-                        if let Some(prompt)=next_prompt {
-                            let turn=app.next_turn_id();let cancel=CancellationToken::new();let task_cancel=cancel.clone();let tx=events_tx.clone();
-                            let events=tx.clone();let body=prompt.clone();
-                            let task=tokio::spawn(guarded(app,Some(events),move|app|Box::pin(async move{app.prompt(&body,tx,task_cancel).await})));
-                            state.set_running(Running{task,cancel,turn,prompt});
-                        } else {
-                            state.set_application(app);
-                        }
+                        follow_goal_after_turn(&mut state,app,(&text,status),(&previous,&snapshot),&events_tx,(&out_tx,&mut sequence)).await?;
                     }
                 }
                 completed=async{match &mut state.side_running{Some(r)=>(&mut r.task).await,None=>std::future::pending().await}}=>{
@@ -1545,27 +1608,9 @@ where
                 completed=async{match &mut state.compacting{Some(c)=>(&mut c.task).await,None=>std::future::pending().await}}=>{
                     state.compacting.take();
                     let (app,outcome)=completed.map_err(io::Error::other)?;
-                    sequence+=1;
-                    send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::ContextCompaction{active:false}})).await?;
+                    notify(&out_tx,&mut sequence,EventKind::ContextCompaction{active:false}).await?;
                     snapshot=app.snapshot();history_cache.replace(app.display_records());state.set_application(app);
-                    match outcome {
-                        Ok(CompactionOutcome::Compacted{through,..})=>{
-                            sequence+=1;
-                            send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::ContextArchived{through}})).await?;
-                            sequence+=1;
-                            send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::Notice{message:format!("Context compacted through page {through}.")}})).await?;
-                            sequence+=1;
-                            send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::State{snapshot:snapshot.clone().into()}})).await?;
-                        }
-                        Ok(CompactionOutcome::Nothing)=>{
-                            sequence+=1;
-                            send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::Notice{message:"No older interaction to compact.".into()}})).await?;
-                        }
-                        Err(error)=>{
-                            sequence+=1;
-                            send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::Notice{message:format!("Compaction failed: {error}")}})).await?;
-                        }
-                    }
+                    publish_compaction_outcome(outcome,&snapshot,&out_tx,&mut sequence).await?;
                     if let Some(deferred)=deferred_turn.take() {
                         // A queued prompt starts even if compaction found nothing or failed.
                         let Ok(mut app)=state.take_idle() else {
