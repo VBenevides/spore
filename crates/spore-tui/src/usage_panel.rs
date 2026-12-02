@@ -670,59 +670,7 @@ fn draw_panel_at(
             },
         );
     } else {
-        // Expanded rows contribute three extra lines. Start at the selected
-        // row and walk upward while its block still fits, then render forward
-        // so rows below the selection fill any remaining viewport space.
-        let mut start = selected;
-        let mut used = row_height(panel.expanded, selected);
-        while start > 0 {
-            let previous = row_height(panel.expanded, start - 1);
-            if used.saturating_add(previous) > capacity {
-                break;
-            }
-            start -= 1;
-            used = used.saturating_add(previous);
-        }
-        let mut line = 0usize;
-        for index in start..len {
-            if line >= capacity {
-                break;
-            }
-            let row = &panel.rows[index];
-            let is_selected = index == selected;
-            let text = row_line(row, usize::from(inner.width), is_selected, now, theme.ascii);
-            let style = if is_selected {
-                theme.selected()
-            } else {
-                theme.style(status_token(row.status))
-            };
-            let rect = ratatui::layout::Rect {
-                x: inner.x,
-                y: inner.y.saturating_add(1).saturating_add(line as u16),
-                width: inner.width,
-                height: 1,
-            };
-            frame.render_widget(Paragraph::new(Line::styled(text, style)), rect);
-            hits.push((index, rect));
-            line += 1;
-            if panel.expanded == Some(index) {
-                for detail in detail_lines(row, usize::from(inner.width), now, theme.ascii) {
-                    if line >= capacity {
-                        break;
-                    }
-                    frame.render_widget(
-                        Paragraph::new(Line::styled(detail, theme.style(Token::Muted))),
-                        ratatui::layout::Rect {
-                            x: inner.x,
-                            y: inner.y.saturating_add(1).saturating_add(line as u16),
-                            width: inner.width,
-                            height: 1,
-                        },
-                    );
-                    line += 1;
-                }
-            }
-        }
+        hits = draw_rows(frame, panel, selected, theme, inner, now, capacity);
     }
     let footer = match (theme.ascii, modal) {
         (true, true) => "arrows scroll | Space details | Esc close",
@@ -743,6 +691,73 @@ fn draw_panel_at(
         },
     );
     hits
+}
+
+/// Draw the account rows that fit in `capacity` lines and return their hit
+/// rectangles. Expanded rows contribute three extra lines. Drawing starts at
+/// the selected row and walks upward while its block still fits, then renders
+/// forward so rows below the selection fill any remaining viewport space.
+fn draw_rows(
+    frame: &mut Frame,
+    panel: &UsagePanel,
+    selected: usize,
+    theme: Theme,
+    inner: ratatui::layout::Rect,
+    now: u64,
+    capacity: usize,
+) -> Vec<(usize, ratatui::layout::Rect)> {
+    let mut hits = Vec::new();
+    let mut start = selected;
+    let mut used = row_height(panel.expanded, selected);
+    while start > 0 {
+        let previous = row_height(panel.expanded, start - 1);
+        if used.saturating_add(previous) > capacity {
+            break;
+        }
+        start -= 1;
+        used = used.saturating_add(previous);
+    }
+    let mut line = 0usize;
+    for index in start..panel.rows.len() {
+        if line >= capacity {
+            break;
+        }
+        let row = &panel.rows[index];
+        let is_selected = index == selected;
+        let text = row_line(row, usize::from(inner.width), is_selected, now, theme.ascii);
+        let style = if is_selected {
+            theme.selected()
+        } else {
+            theme.style(status_token(row.status))
+        };
+        let rect = line_rect(inner, line);
+        frame.render_widget(Paragraph::new(Line::styled(text, style)), rect);
+        hits.push((index, rect));
+        line += 1;
+        if panel.expanded == Some(index) {
+            for detail in detail_lines(row, usize::from(inner.width), now, theme.ascii) {
+                if line >= capacity {
+                    break;
+                }
+                frame.render_widget(
+                    Paragraph::new(Line::styled(detail, theme.style(Token::Muted))),
+                    line_rect(inner, line),
+                );
+                line += 1;
+            }
+        }
+    }
+    hits
+}
+
+/// The one-row rectangle `line` rows below the header.
+fn line_rect(inner: ratatui::layout::Rect, line: usize) -> ratatui::layout::Rect {
+    ratatui::layout::Rect {
+        x: inner.x,
+        y: inner.y.saturating_add(1).saturating_add(line as u16),
+        width: inner.width,
+        height: 1,
+    }
 }
 
 fn row_height(expanded: Option<usize>, index: usize) -> usize {
