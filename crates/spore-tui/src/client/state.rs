@@ -645,6 +645,29 @@ impl ClientState {
         let default = self.preferences.tool_details;
         self.blocks.toggle_at(column, row, default)
     }
+    fn working_phase(&self) -> String {
+        if self.cancellation_requested {
+            return "Cancelling".into();
+        }
+        if self.approval.is_some() {
+            return "Waiting for Approval".into();
+        }
+        if let Some(tool) = self.status.strip_prefix("Running ") {
+            return format!("Running Tool ({tool})");
+        }
+        match self.status.as_str() {
+            "Model running" | "Waiting for model" | "Queued" => "Waiting for Model",
+            "Thinking" => "Thinking",
+            "Receiving model output" => "Responding",
+            "Tool completed" => "Tool Completed",
+            "Tool failed" => "Tool Failed",
+            "Skill loaded" => "Tool Completed (Skill Loaded)",
+            "Compacting context" => "Compacting Context",
+            other => other,
+        }
+        .to_owned()
+    }
+
     pub fn working_status(&self, now: std::time::Instant) -> String {
         // The clock may not have started yet (turn start not received, or a
         // reattached turn); the phase still shows with a zero clock.
@@ -661,25 +684,7 @@ impl ClientState {
             } else {
                 ""
             };
-            let phase = if self.cancellation_requested {
-                "Cancelling".into()
-            } else if self.approval.is_some() {
-                "Waiting for Approval".into()
-            } else if let Some(tool) = self.status.strip_prefix("Running ") {
-                format!("Running Tool ({tool})")
-            } else {
-                match self.status.as_str() {
-                    "Model running" | "Waiting for model" | "Queued" => "Waiting for Model",
-                    "Thinking" => "Thinking",
-                    "Receiving model output" => "Responding",
-                    "Tool completed" => "Tool Completed",
-                    "Tool failed" => "Tool Failed",
-                    "Skill loaded" => "Tool Completed (Skill Loaded)",
-                    "Compacting context" => "Compacting Context",
-                    other => other,
-                }
-                .to_owned()
-            };
+            let phase = self.working_phase();
             // "Working - " marks active model or tool work only. Waiting,
             // retry, approval, and cancel phases show the bare phase.
             let active = [
@@ -870,6 +875,32 @@ impl ClientState {
         self.active_turn = None;
         self.activity = activity::Activity::default();
     }
+    fn accept_snapshot_pages(&mut self, snapshot: &Value) {
+        // A page another session owns is unreachable once the identity changes.
+        let session = snapshot["session"].as_str().unwrap_or_default();
+        if self.snapshot["session"].as_str().unwrap_or_default() != session {
+            self.pages.pending_detached = None;
+            self.pages.pending_detached_page = None;
+            self.pages.view_detached = None;
+            self.pages.session = None;
+            self.pages.origin = None;
+        }
+        let Some(total) = snapshot["page_count"].as_u64() else {
+            return;
+        };
+        let total = total as usize;
+        self.pages.main_total = total;
+        if self.pages.session.is_none() {
+            self.pages.total = total;
+            if self.pages.follow_latest
+                && let Ok(page) =
+                    serde_json::from_value::<spore_protocol::Page>(snapshot["page"].clone())
+            {
+                self.pages.confirm(&page, total);
+            }
+        }
+    }
+
     pub fn accept_snapshot(&mut self, snapshot: Value) {
         let session = snapshot["session"].as_str().unwrap_or_default();
         if snapshot["auto_resumed"] == true
@@ -949,29 +980,7 @@ impl ClientState {
         if !self.busy {
             self.entries = entries;
         }
-        // A page another session owns is unreachable once the identity changes.
-        // The registry itself was just reset or restored with the Pager above.
-        let session = snapshot["session"].as_str().unwrap_or_default();
-        if self.snapshot["session"].as_str().unwrap_or_default() != session {
-            self.pages.pending_detached = None;
-            self.pages.pending_detached_page = None;
-            self.pages.view_detached = None;
-            self.pages.session = None;
-            self.pages.origin = None;
-        }
-        if let Some(total) = snapshot["page_count"].as_u64() {
-            let total = total as usize;
-            self.pages.main_total = total;
-            if self.pages.session.is_none() {
-                self.pages.total = total;
-                if self.pages.follow_latest
-                    && let Ok(page) =
-                        serde_json::from_value::<spore_protocol::Page>(snapshot["page"].clone())
-                {
-                    self.pages.confirm(&page, total);
-                }
-            }
-        }
+        self.accept_snapshot_pages(&snapshot);
         self.snapshot = snapshot;
         self.track_cache_route();
     }
@@ -1651,6 +1660,30 @@ impl ClientState {
         }
         Ok(None)
     }
+    fn accept_initialization(&mut self, result: &Value) -> Result<(), String> {
+        let version = result.get("version").and_then(Value::as_u64);
+        if version != Some(u64::from(spore_protocol::VERSION)) {
+            return Err(match version {
+                Some(version) => format!(
+                    "Server speaks protocol version {version}; this client supports {}.",
+                    spore_protocol::VERSION
+                ),
+                None => "Server did not report a protocol version.".to_string(),
+            });
+        }
+        self.capabilities = result
+            .get("capabilities")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(())
+    }
+
     pub fn handle(&mut self, value: Value) -> Result<Option<(String, String)>, String> {
         if let Some(error) = value.get("error") {
             self.note(error["message"].as_str().unwrap_or("server error"));
@@ -1664,26 +1697,7 @@ impl ClientState {
         if let Some(result) = value.get("result") {
             if let Some(snapshot) = result.get("state") {
                 if !self.ready {
-                    let version = result.get("version").and_then(Value::as_u64);
-                    if version != Some(u64::from(spore_protocol::VERSION)) {
-                        return Err(match version {
-                            Some(version) => format!(
-                                "Server speaks protocol version {version}; this client supports {}.",
-                                spore_protocol::VERSION
-                            ),
-                            None => "Server did not report a protocol version.".to_string(),
-                        });
-                    }
-                    self.capabilities = result
-                        .get("capabilities")
-                        .and_then(Value::as_array)
-                        .map(|list| {
-                            list.iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_owned)
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                    self.accept_initialization(result)?;
                 }
                 self.accept_snapshot(snapshot.clone());
                 self.ready = true;
