@@ -52,6 +52,41 @@ pub struct AttachmentGraphics {
     placements: Vec<Placement>,
 }
 
+/// Bring one placement in line with its image. Returns whether it wrote.
+fn reconcile(
+    output: &mut impl Write,
+    placement: &mut Placement,
+    image: &NativeImage,
+) -> io::Result<bool> {
+    let digest = fingerprint(image);
+    // A partial upload from a failed write must be restarted, not placed as if
+    // its data were complete.
+    let changed = !placement.uploaded
+        || placement.digest != digest
+        || placement.width != image.width
+        || placement.height != image.height
+        || placement.uploading;
+    if changed {
+        remove_image(output, placement)?;
+        placement.digest = digest;
+        placement.width = image.width;
+        placement.height = image.height;
+        upload(output, placement, &image.rgba)?;
+        place(output, placement, image.area)?;
+        return Ok(true);
+    }
+    if placement.area != image.area {
+        remove_placement(output, placement)?;
+        place(output, placement, image.area)?;
+        return Ok(true);
+    }
+    if !placement.placed {
+        place(output, placement, image.area)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 impl AttachmentGraphics {
     pub fn new(enabled: bool) -> Self {
         Self {
@@ -85,6 +120,30 @@ impl AttachmentGraphics {
         Ok(())
     }
 
+    /// Track a new image. Placeholder images share the outer terminal across
+    /// tmux panes, so they must not reuse the fixed attachment range in each
+    /// process.
+    fn add_placement(&mut self, image: &NativeImage) {
+        let id = if self.placeholders {
+            placeholder_id(&image.key, std::process::id())
+        } else {
+            self.next_id
+        };
+        self.placements.push(Placement {
+            key: image.key.clone(),
+            id,
+            area: image.area,
+            width: image.width,
+            height: image.height,
+            digest: fingerprint(image),
+            uploaded: false,
+            uploading: false,
+            placed: false,
+            placeholders: self.placeholders,
+        });
+        self.next_id = self.next_id.saturating_add(1);
+    }
+
     /// Reconcile the requested images with the placements on screen. Output is
     /// written once per changed placement and flushed only when something was
     /// written.
@@ -105,64 +164,17 @@ impl AttachmentGraphics {
                 .iter()
                 .position(|placement| placement.key == image.key)
             {
-                Some(index) => {
-                    if seen[index] {
-                        // A duplicate key is ignored after the first occurrence.
-                        continue;
-                    }
-                    index
-                }
+                // A duplicate key is ignored after the first occurrence.
+                Some(index) if seen[index] => continue,
+                Some(index) => index,
                 None => {
-                    let placement = Placement {
-                        key: image.key.clone(),
-                        // Placeholder images share the outer terminal across tmux
-                        // panes: don't reuse the fixed attachment range in each process.
-                        id: if self.placeholders {
-                            placeholder_id(&image.key, std::process::id())
-                        } else {
-                            self.next_id
-                        },
-                        area: image.area,
-                        width: image.width,
-                        height: image.height,
-                        digest: fingerprint(image),
-                        uploaded: false,
-                        uploading: false,
-                        placed: false,
-                        placeholders: self.placeholders,
-                    };
-                    self.next_id = self.next_id.saturating_add(1);
-                    self.placements.push(placement);
+                    self.add_placement(image);
                     seen.push(false);
                     self.placements.len() - 1
                 }
             };
             seen[index] = true;
-            let placement = &mut self.placements[index];
-            let digest = fingerprint(image);
-            // A partial upload from a failed write must be restarted, not
-            // placed as if its data were complete.
-            let changed = !placement.uploaded
-                || placement.digest != digest
-                || placement.width != image.width
-                || placement.height != image.height
-                || placement.uploading;
-            if changed {
-                remove_image(output, placement)?;
-                placement.digest = digest;
-                placement.width = image.width;
-                placement.height = image.height;
-                upload(output, placement, &image.rgba)?;
-                place(output, placement, image.area)?;
-                wrote = true;
-            } else if placement.area != image.area {
-                remove_placement(output, placement)?;
-                place(output, placement, image.area)?;
-                wrote = true;
-            } else if !placement.placed {
-                place(output, placement, image.area)?;
-                wrote = true;
-            }
+            wrote |= reconcile(output, &mut self.placements[index], image)?;
         }
         // Drop placements whose keys are no longer requested. On a write
         // failure, keep the placement so the next frame or clear can retry.

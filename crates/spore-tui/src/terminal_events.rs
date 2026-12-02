@@ -139,6 +139,25 @@ enum Tail {
     Other,
 }
 
+/// Classify one field of a mouse report. `None` means the field is valid.
+/// `Some(Tail::Prefix)` marks an empty last field of an unfinished report.
+fn field_verdict(index: usize, field: &str, complete: bool, last: bool) -> Option<Tail> {
+    if field.is_empty() {
+        return Some(if !complete && last {
+            Tail::Prefix
+        } else {
+            Tail::Other
+        });
+    }
+    if field.len() > 5 || !field.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Some(Tail::Other);
+    }
+    let Ok(value) = field.parse::<u16>() else {
+        return Some(Tail::Other);
+    };
+    ((index == 0 && value > 255) || (complete && index > 0 && value == 0)).then_some(Tail::Other)
+}
+
 fn report_tail(text: &str) -> Tail {
     if matches!(text, "[" | "[<") {
         return Tail::Prefix;
@@ -160,30 +179,16 @@ fn report_tail(text: &str) -> Tail {
         return Tail::Other;
     }
     for (index, field) in fields.iter().enumerate() {
-        if field.is_empty() {
-            if !complete && index == fields.len() - 1 {
-                return Tail::Prefix;
-            }
-            return Tail::Other;
-        }
-        if field.len() > 5 || !field.bytes().all(|byte| byte.is_ascii_digit()) {
-            return Tail::Other;
-        }
-        let Ok(value) = field.parse::<u16>() else {
-            return Tail::Other;
-        };
-        if (index == 0 && value > 255) || (complete && index > 0 && value == 0) {
-            return Tail::Other;
+        if let Some(verdict) = field_verdict(index, field, complete, index == fields.len() - 1) {
+            return verdict;
         }
     }
-    if complete {
-        if fields.len() == 3 {
-            Tail::Complete
-        } else {
-            Tail::Other
-        }
-    } else {
+    if !complete {
         Tail::Prefix
+    } else if fields.len() == 3 {
+        Tail::Complete
+    } else {
+        Tail::Other
     }
 }
 
