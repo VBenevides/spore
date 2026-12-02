@@ -266,6 +266,84 @@ impl Window {
         }
     }
 
+    fn cycle_tool_profile(&mut self, entry: Setting) -> Option<Effect> {
+        if let Some(reason) = &entry.restriction {
+            self.message = reason.clone();
+            return Some(Effect::None);
+        }
+        self.open_check_choices(&entry, &self.effective_value(&entry));
+        let mut checks = self.checks.take()?;
+        checks.cycle_profile();
+        self.drafts
+            .insert(entry.key, Value::Array(checks.apply_values()));
+        self.message = checks.note;
+        Some(self.apply())
+    }
+
+    fn catalog_enter(&mut self, entry: Setting, tool: Option<String>) -> Option<Effect> {
+        if skill_name(&entry.key).is_some() {
+            let field = if self.catalog_column == 0 {
+                "agent_visible"
+            } else {
+                "user_visible"
+            };
+            return Some(self.toggle_skill_visibility(entry, field));
+        }
+        let Some(tool) = tool else {
+            if entry.key == "tools" {
+                return Some(self.open_profile_menu(entry));
+            }
+            return Some(self.activate_entry(entry));
+        };
+        if let Some(reason) = &entry.restriction {
+            self.message = reason.clone();
+            return Some(Effect::None);
+        }
+        self.open_check_choices(&entry, &self.effective_value(&entry));
+        let mut checks = self.checks.take()?;
+        let index = choice_index(&checks.choices, &tool)?;
+        checks.toggle(index);
+        let value = Value::Array(checks.apply_values());
+        self.drafts.insert(entry.key, value);
+        if !checks.note.is_empty() {
+            self.message = checks.note;
+        }
+        Some(self.apply())
+    }
+
+    fn open_profile_menu(&mut self, entry: Setting) -> Effect {
+        if let Some(reason) = entry.restriction {
+            self.message = reason;
+            return Effect::None;
+        }
+        let current = ToolProfile::from_tools(
+            self.effective_value(&entry)
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+        );
+        let index = match current {
+            ToolProfile::Default => 0,
+            ToolProfile::Minimal => 1,
+            ToolProfile::Custom => 2,
+        };
+        let mut menu = ChoiceMenu {
+            key: "tools.profile".into(),
+            title: "Tool profile".into(),
+            choices: vec![
+                Value::String("Default".into()),
+                Value::String("Minimal".into()),
+                Value::String("Custom".into()),
+            ],
+            selected: index,
+            filter: String::new(),
+            current: Some(index),
+        };
+        menu.focus_current();
+        self.menu = Some(menu);
+        Effect::None
+    }
+
     pub(super) fn catalog_key(&mut self, key: KeyEvent) -> Option<Effect> {
         if !self.catalog_visible() || self.focus != Focus::Fields || !key.modifiers.is_empty() {
             return None;
@@ -294,83 +372,8 @@ impl Window {
             KeyCode::Char('u') if skill_name(&entry.key).is_some() => {
                 Some(self.toggle_skill_visibility(entry, "user_visible"))
             }
-            KeyCode::Char('p') if entry.key == "tools" => {
-                if let Some(reason) = &entry.restriction {
-                    self.message = reason.clone();
-                    return Some(Effect::None);
-                }
-                self.open_check_choices(&entry, &self.effective_value(&entry));
-                let mut checks = self.checks.take()?;
-                checks.cycle_profile();
-                self.drafts
-                    .insert(entry.key, Value::Array(checks.apply_values()));
-                self.message = checks.note;
-                Some(self.apply())
-            }
-            KeyCode::Enter => {
-                if skill_name(&entry.key).is_some() {
-                    return Some(self.toggle_skill_visibility(
-                        entry,
-                        if self.catalog_column == 0 {
-                            "agent_visible"
-                        } else {
-                            "user_visible"
-                        },
-                    ));
-                }
-                if entry.key == "tools" && tool.is_none() {
-                    if let Some(reason) = entry.restriction {
-                        self.message = reason;
-                        return Some(Effect::None);
-                    }
-                    let current = ToolProfile::from_tools(
-                        self.effective_value(&entry)
-                            .as_array()
-                            .map(Vec::as_slice)
-                            .unwrap_or(&[]),
-                    );
-                    self.menu = Some(ChoiceMenu {
-                        key: "tools.profile".into(),
-                        title: "Tool profile".into(),
-                        choices: vec![
-                            Value::String("Default".into()),
-                            Value::String("Minimal".into()),
-                            Value::String("Custom".into()),
-                        ],
-                        selected: match current {
-                            ToolProfile::Default => 0,
-                            ToolProfile::Minimal => 1,
-                            ToolProfile::Custom => 2,
-                        },
-                        filter: String::new(),
-                        current: Some(match current {
-                            ToolProfile::Default => 0,
-                            ToolProfile::Minimal => 1,
-                            ToolProfile::Custom => 2,
-                        }),
-                    });
-                    self.menu.as_mut().unwrap().focus_current();
-                    return Some(Effect::None);
-                }
-                if let Some(tool) = tool {
-                    if let Some(reason) = &entry.restriction {
-                        self.message = reason.clone();
-                        return Some(Effect::None);
-                    }
-                    self.open_check_choices(&entry, &self.effective_value(&entry));
-                    let mut checks = self.checks.take()?;
-                    let index = choice_index(&checks.choices, &tool)?;
-                    checks.toggle(index);
-                    let value = Value::Array(checks.apply_values());
-                    self.drafts.insert(entry.key, value);
-                    if !checks.note.is_empty() {
-                        self.message = checks.note;
-                    }
-                    Some(self.apply())
-                } else {
-                    Some(self.activate_entry(entry))
-                }
-            }
+            KeyCode::Char('p') if entry.key == "tools" => self.cycle_tool_profile(entry),
+            KeyCode::Enter => self.catalog_enter(entry, tool),
             // A catalog row is not a separate persisted setting. Reset its
             // backing setting, never an index into the flattened row list.
             KeyCode::Char('r') => {
