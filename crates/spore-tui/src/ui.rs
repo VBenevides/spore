@@ -935,7 +935,10 @@ fn paint_transcript_selection(
     let buffer = frame.buffer_mut();
     let frame_area = buffer.area;
     for row in start.1..=end.1 {
-        let Some((first, y)) = state.transcript_screen((start.0, row)) else {
+        // Only the first row starts at the anchor column; later rows run from
+        // the left edge, like a stream selection in a text editor.
+        let from = if row == start.1 { start.0 } else { 0 };
+        let Some((first, y)) = state.transcript_screen((from, row)) else {
             continue;
         };
         let last = if row == end.1 {

@@ -266,3 +266,34 @@ fn clicking_the_output_focuses_it_and_clicking_elsewhere_returns() {
     assert_eq!(state.focus_transcript_at(5, 22), None);
     assert!(!state.transcript_focused);
 }
+
+#[test]
+fn a_multi_row_selection_runs_from_the_left_edge_on_later_rows() {
+    let mut state = ClientState::default();
+    state.submitted("hello");
+    let editor = Editor::default();
+    let draw = |state: &ClientState| {
+        let mut terminal = Terminal::new(TestBackend::new(60, 24)).unwrap();
+        terminal
+            .draw(|frame| spore_tui::ui::draw(frame, state, &editor, 0))
+            .unwrap();
+        terminal.backend().buffer().clone()
+    };
+    draw(&state);
+    let plain = draw(&state);
+    state.transcript_selection = Some(((10, 3), (5, 5)));
+    let selected = draw(&state);
+    let body = state.transcript_area.get().unwrap();
+    let bg = |buffer: &ratatui::buffer::Buffer, column: u16, row: u16| {
+        buffer[(body.x + column, body.y + row)].bg
+    };
+    // The first row starts at the anchor column.
+    assert_eq!(bg(&selected, 9, 3), bg(&plain, 9, 3));
+    assert_ne!(bg(&selected, 10, 3), bg(&plain, 10, 3));
+    // A middle row is highlighted from its first column.
+    assert_ne!(bg(&selected, 0, 4), bg(&plain, 0, 4));
+    // The last row ends at the head column.
+    assert_ne!(bg(&selected, 0, 5), bg(&plain, 0, 5));
+    assert_ne!(bg(&selected, 5, 5), bg(&plain, 5, 5));
+    assert_eq!(bg(&selected, 6, 5), bg(&plain, 6, 5));
+}
