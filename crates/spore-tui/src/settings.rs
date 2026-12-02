@@ -2320,6 +2320,7 @@ fn draw_fields(frame: &mut Frame, window: &Window, theme: Theme, area: Rect, ent
             }
         }
         let selected = index == selected_index;
+        let line = field_row(window, entry, searching, selected, theme);
         let style = if selected {
             theme.selected()
         } else if entry.restriction.is_some() {
@@ -2327,38 +2328,8 @@ fn draw_fields(frame: &mut Frame, window: &Window, theme: Theme, area: Rect, ent
         } else {
             theme.style(Token::Text)
         };
-        let mut prefix = String::new();
-        if searching {
-            prefix.push_str(&format!(
-                "{} · {} · ",
-                TAB_LABELS[tab_of(entry)],
-                section(&entry.key)
-            ));
-        }
-        let marker = if selected { theme.marker() } else { " " };
-        let left = format!("{marker} {prefix}{}", label(&entry.key));
-        let value = window.effective_value(entry);
-        let mut right = if entry.key == "tools" {
-            tools_summary(&value)
-        } else if entry.key.starts_with("quota.") && value.is_null() {
-            "none".into()
-        } else {
-            setting_value_label(&entry.key, &value)
-        };
-        if window.changed(entry) {
-            right.push_str(" [unsaved]");
-        }
-        if entry.restriction.is_some() && !entry.key.starts_with("auth.") {
-            // Launch-only values are literally read-only; anything else is marked
-            // as not applicable so a backend switch never looks blocked.
-            right.push_str(if kind_of(entry) == "read-only" {
-                " [read-only]"
-            } else {
-                " [n/a]"
-            });
-        }
         lines.push(Line::styled(
-            align_pair(&left, &right, usize::from(list_area.width)),
+            align_pair(&line.0, &line.1, usize::from(list_area.width)),
             style,
         ));
         if list_area.width > 0 {
@@ -2385,56 +2356,85 @@ fn draw_fields(frame: &mut Frame, window: &Window, theme: Theme, area: Rect, ent
     }
     frame.render_widget(Paragraph::new(lines), list_area);
     if show_preview && parts.len() > 1 {
-        let provider = window
-            .snapshot
-            .as_ref()
-            .and_then(|snapshot| {
-                snapshot
-                    .entries
-                    .iter()
-                    .find(|entry| entry.key == "provider")
-            })
-            .map(|entry| display_value(window.value_of(entry)))
-            .unwrap_or_else(|| "-".into());
-        let model = window
-            .snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.entries.iter().find(|entry| entry.key == "model"))
-            .map(|entry| display_value(window.value_of(entry)))
-            .unwrap_or_else(|| "-".into());
-        let workspace = window
-            .snapshot
-            .as_ref()
-            .and_then(|snapshot| {
-                snapshot
-                    .entries
-                    .iter()
-                    .find(|entry| entry.key == "workspace")
-            })
-            .map(|entry| display_value(window.value_of(entry)))
-            .unwrap_or_else(|| "-".into());
-        let ctx = if window.context_limit > 0 {
-            format!(
-                "ctx {}/{}",
-                format_tokens(window.context_used),
-                format_tokens(window.context_limit)
-            )
-        } else {
-            "ctx -/--".to_string()
-        };
-        let width = usize::from(parts[1].width);
-        frame.render_widget(
-            Paragraph::new(vec![
-                Line::styled(truncate("Preview", width), theme.style(Token::Muted)),
-                Line::styled(
-                    truncate(&format!("{provider}/{model} · {workspace}"), width),
-                    theme.style(Token::Cyan),
-                ),
-                Line::styled(truncate(&ctx, width), theme.style(Token::Muted)),
-            ]),
-            parts[1],
-        );
+        draw_preview(frame, window, theme, parts[1]);
     }
+}
+
+/// The label and value columns of one settings row.
+fn field_row(
+    window: &Window,
+    entry: &Setting,
+    searching: bool,
+    selected: bool,
+    theme: Theme,
+) -> (String, String) {
+    let mut prefix = String::new();
+    if searching {
+        prefix.push_str(&format!(
+            "{} · {} · ",
+            TAB_LABELS[tab_of(entry)],
+            section(&entry.key)
+        ));
+    }
+    let marker = if selected { theme.marker() } else { " " };
+    let left = format!("{marker} {prefix}{}", label(&entry.key));
+    let value = window.effective_value(entry);
+    let mut right = if entry.key == "tools" {
+        tools_summary(&value)
+    } else if entry.key.starts_with("quota.") && value.is_null() {
+        "none".into()
+    } else {
+        setting_value_label(&entry.key, &value)
+    };
+    if window.changed(entry) {
+        right.push_str(" [unsaved]");
+    }
+    if entry.restriction.is_some() && !entry.key.starts_with("auth.") {
+        // Launch-only values are literally read-only; anything else is marked
+        // as not applicable so a backend switch never looks blocked.
+        right.push_str(if kind_of(entry) == "read-only" {
+            " [read-only]"
+        } else {
+            " [n/a]"
+        });
+    }
+    (left, right)
+}
+
+/// The bounded provider, model, workspace, and context preview.
+fn draw_preview(frame: &mut Frame, window: &Window, theme: Theme, area: Rect) {
+    let snapshot_value = |key: &str| {
+        window
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.entries.iter().find(|entry| entry.key == key))
+            .map(|entry| display_value(window.value_of(entry)))
+            .unwrap_or_else(|| "-".into())
+    };
+    let provider = snapshot_value("provider");
+    let model = snapshot_value("model");
+    let workspace = snapshot_value("workspace");
+    let ctx = if window.context_limit > 0 {
+        format!(
+            "ctx {}/{}",
+            format_tokens(window.context_used),
+            format_tokens(window.context_limit)
+        )
+    } else {
+        "ctx -/--".to_string()
+    };
+    let width = usize::from(area.width);
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::styled(truncate("Preview", width), theme.style(Token::Muted)),
+            Line::styled(
+                truncate(&format!("{provider}/{model} · {workspace}"), width),
+                theme.style(Token::Cyan),
+            ),
+            Line::styled(truncate(&ctx, width), theme.style(Token::Muted)),
+        ]),
+        area,
+    );
 }
 
 fn checks_menu_title(
