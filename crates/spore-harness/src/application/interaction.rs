@@ -411,6 +411,38 @@ impl Application {
         Self::list_models_at(&self.config, &self.model.id)
     }
 
+    fn add_saved_models(config: &Config, models: &mut Vec<ModelRow>, saved: Vec<(Kind, String)>) {
+        for (kind, model) in saved {
+            if !contains_model(models, route_name(kind), &model) {
+                let billing = billing_label(kind, &config.state_dir).to_owned();
+                models.push(ModelRow::custom(kind, model, billing));
+            }
+        }
+    }
+
+    fn model_values(config: &Config, current_model: &str, models: &[ModelRow]) -> Vec<Value> {
+        let current_provider = config.selected_provider().map(route_name);
+        let mut values = models
+            .iter()
+            .map(|model| {
+                model.json(current_provider == Some(model.provider) && model.id == current_model)
+            })
+            .collect::<Vec<_>>();
+        let configured = configured_routes(&config.state_dir);
+        for (value, model) in values.iter_mut().zip(models.iter()) {
+            value["configured"] = json!(configured.get(model.provider).copied().unwrap_or(false));
+        }
+        // Keep the current route. With no configured route, keep every row.
+        if configured.values().any(|ready| *ready) {
+            values.retain(|model| model["configured"] == true || model["current"] == true);
+        }
+        if let Some(index) = values.iter().position(|model| model["current"] == true) {
+            let current = values.remove(index);
+            values.insert(0, current);
+        }
+        values
+    }
+
     /// List models from a read-only configuration while a turn owns the application.
     pub fn list_models_at(config: &Config, current_model: &str) -> Result<Vec<Value>, AppError> {
         if config.script.is_some() {
@@ -442,18 +474,16 @@ impl Application {
                 models.push(ModelRow::from_catalog(kind, model, billing.clone()));
             }
         }
-        for (kind, model) in catalog::read_workspace(&config.workspace)? {
-            if !contains_model(&models, route_name(kind), &model) {
-                let billing = billing_label(kind, &config.state_dir).to_owned();
-                models.push(ModelRow::custom(kind, model, billing));
-            }
-        }
-        for (kind, model) in catalog::read_legacy(&config.state_dir)? {
-            if !contains_model(&models, route_name(kind), &model) {
-                let billing = billing_label(kind, &config.state_dir).to_owned();
-                models.push(ModelRow::custom(kind, model, billing));
-            }
-        }
+        Self::add_saved_models(
+            config,
+            &mut models,
+            catalog::read_workspace(&config.workspace)?,
+        );
+        Self::add_saved_models(
+            config,
+            &mut models,
+            catalog::read_legacy(&config.state_dir)?,
+        );
         add_discovered_models(config, &mut models);
         if let Some(kind) = config.selected_provider()
             && !contains_model(&models, route_name(kind), current_model)
@@ -461,29 +491,7 @@ impl Application {
             let billing = billing_label(kind, &config.state_dir).to_owned();
             models.push(ModelRow::current(kind, current_model, billing));
         }
-        let current_provider = config.selected_provider().map(route_name);
-        let mut values = models
-            .iter()
-            .map(|model| {
-                model.json(current_provider == Some(model.provider) && model.id == current_model)
-            })
-            .collect::<Vec<_>>();
-        let configured = configured_routes(&config.state_dir);
-        for (value, model) in values.iter_mut().zip(models.iter()) {
-            value["configured"] = json!(configured.get(model.provider).copied().unwrap_or(false));
-        }
-        // The picker lists only routes that can answer: a provider with a stored
-        // account or an environment key. The current route stays, so the footer
-        // and the picker agree. With no configured route at all, every row stays
-        // so the picker never collapses to the current row alone.
-        if configured.values().any(|ready| *ready) {
-            values.retain(|model| model["configured"] == true || model["current"] == true);
-        }
-        if let Some(index) = values.iter().position(|model| model["current"] == true) {
-            let current = values.remove(index);
-            values.insert(0, current);
-        }
-        Ok(values)
+        Ok(Self::model_values(config, current_model, &models))
     }
     /// Sanitized account list. It never exposes credential material.
     pub fn list_accounts(&self, provider: Option<&str>) -> Result<Vec<AccountSummary>, AppError> {
@@ -650,6 +658,35 @@ impl Application {
         Ok((quotas, errors))
     }
 
+    fn record_account_quota(
+        store: &spore_models::auth::CredentialStore,
+        provider: &str,
+        account: &str,
+        quota: AccountQuota,
+        now: u64,
+    ) {
+        if let Some(remaining) = [quota.five_hour, quota.weekly, quota.monthly]
+            .into_iter()
+            .flatten()
+            .map(|window| window.remaining_percent)
+            .min()
+        {
+            // An exhausted window blocks this route until its reset.
+            let reset_at = [quota.five_hour, quota.weekly, quota.monthly]
+                .into_iter()
+                .flatten()
+                .filter(|window| window.remaining_percent == 0)
+                .map(|window| window.resets_at)
+                .filter(|resets_at| *resets_at > now)
+                .max()
+                .unwrap_or(0);
+            let _ = store.record_remaining(provider, account, remaining, reset_at, now);
+        }
+        if let Some(window) = quota.five_hour {
+            let _ = store.record_five_hour(provider, account, window.remaining_percent, now);
+        }
+    }
+
     /// Fetch monitoring data without borrowing the application owned by a turn.
     pub async fn account_usage_at(
         state_dir: &std::path::Path,
@@ -681,33 +718,7 @@ impl Application {
                 };
                 // Feed fresh provider quota back to account selection so a nearly
                 // exhausted account yields to another account of the same provider.
-                if let Some(remaining) = [quota.five_hour, quota.weekly, quota.monthly]
-                    .into_iter()
-                    .flatten()
-                    .map(|window| window.remaining_percent)
-                    .min()
-                {
-                    // An exhausted window blocks the route until its reset, so
-                    // the route with quota is used without a failing request.
-                    let reset_at = [quota.five_hour, quota.weekly, quota.monthly]
-                        .into_iter()
-                        .flatten()
-                        .filter(|window| window.remaining_percent == 0)
-                        .map(|window| window.resets_at)
-                        .filter(|resets_at| *resets_at > now)
-                        .max()
-                        .unwrap_or(0);
-                    let _ =
-                        store.record_remaining(&provider, &summary.id, remaining, reset_at, now);
-                }
-                if let Some(window) = quota.five_hour {
-                    let _ = store.record_five_hour(
-                        &provider,
-                        &summary.id,
-                        window.remaining_percent,
-                        now,
-                    );
-                }
+                Self::record_account_quota(&store, &provider, &summary.id, quota, now);
                 let status = if stored_status == AccountStatus::Ok
                     && [quota.five_hour, quota.weekly, quota.monthly]
                         .into_iter()
