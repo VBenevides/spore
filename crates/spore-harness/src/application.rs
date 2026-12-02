@@ -805,47 +805,15 @@ impl Application {
         Ok(seeded)
     }
 
-    pub async fn open(
-        mut config: Config,
-        worker: PathBuf,
-        resume: Option<&str>,
-    ) -> Result<Self, AppError> {
-        let mut started = std::time::Instant::now();
-        let mut startup_steps = Vec::new();
-        let mut mark = |name| {
-            let now = std::time::Instant::now();
-            startup_steps.push((name, now.duration_since(started).as_millis() as u64));
-            started = now;
-        };
-        let worker_path = worker.clone();
-        config.resolve_reasoning();
-        config.validate().map_err(AppError::Config)?;
-        config.prepare_state()?;
-        // User approval preferences are independent of forced read-only tools.
-        // The read-only guard retains strict enforcement below.
-        let approval_policy = if config.read_only_host {
-            config
-                .approval_policy
-                .unwrap_or_else(|| crate::approval_policy::load(&config.state_dir))
-        } else {
-            config
-                .launch_approval_policy()
-                .unwrap_or_else(|| crate::approval_policy::load(&config.state_dir))
-        };
-        // Build the guard after state preparation so relative workspace and
-        // read-only roots are checked against their canonical paths.
-        let guard = Some(Arc::new(
-            Guard::new(config.guard_policy()).map_err(AppError::Config)?,
-        ));
-        if let Some(guard) = &guard {
-            guard.set_approval_policy(if config.read_only_host {
-                spore_policy::approval_policy::Mode::Strict
-            } else {
-                approval_policy
-            });
-        }
-        let _ = crate::attachments::prune_session_images(&config.sessions_dir());
-        mark("State and guard preparation");
+    /// Choose the starting model route. Returns the primary provider, model,
+    /// and endpoint that the configuration named before any override.
+    fn select_route(
+        config: &mut Config,
+    ) -> (
+        Option<spore_models::http::Kind>,
+        Option<String>,
+        Option<String>,
+    ) {
         let defaults = config.effective_default_models();
         if config.default_models.is_none() {
             config.launch_default_models = Some(defaults.clone());
@@ -895,11 +863,16 @@ impl Application {
             }
         }
         config.resolve_reasoning();
-        mark("Model route selection");
-        // The session is reserved before the backend starts so the execution
-        // profile can name the scratch directory that the session owns.
-        let mut auto_resumed = false;
-        let (id, mut session) = match resume {
+        (primary_provider, primary_model, primary_endpoint)
+    }
+
+    /// Open the resumed session, the newest session when auto-resume applies,
+    /// or a new one. The flag tells whether auto-resume attached.
+    fn open_session(
+        config: &Config,
+        resume: Option<&str>,
+    ) -> Result<(String, Session, bool), AppError> {
+        match resume {
             Some(id) => {
                 if !valid_id(id) {
                     return Err(AppError::Config("invalid session identifier".into()));
@@ -908,40 +881,98 @@ impl Application {
                 if !path.is_file() {
                     return Err(AppError::Config("session does not exist".into()));
                 }
-                (id.to_owned(), Session::open(&path)?)
+                Ok((id.to_owned(), Session::open(&path)?, false))
             }
             None if config.auto_resume && config.script.is_none() => {
-                match auto_resume_session(&config) {
-                    Some((id, session)) => {
-                        auto_resumed = true;
-                        (id, session)
+                match auto_resume_session(config) {
+                    Some((id, session)) => Ok((id, session, true)),
+                    None => {
+                        let (id, session) = names::create(&config.sessions_dir())?;
+                        Ok((id, session, false))
                     }
-                    None => names::create(&config.sessions_dir())?,
                 }
             }
-            None => names::create(&config.sessions_dir())?,
+            None => {
+                let (id, session) = names::create(&config.sessions_dir())?;
+                Ok((id, session, false))
+            }
+        }
+    }
+
+    /// Build the sandbox backend that the configuration names.
+    fn build_backend(
+        config: &Config,
+        worker: PathBuf,
+    ) -> Result<Box<dyn spore_policy::ExecutionBackend>, AppError> {
+        if !matches!(config.backend.as_str(), "bubblewrap" | "docker" | "podman") {
+            return Ok(select_backend_with_worker(&config.backend, worker)?);
+        }
+        let mut backend = spore_policy::bubblewrap::BubblewrapBackend::with_scan_limit(
+            worker,
+            config.sandbox_scan_limit,
+        )?;
+        if config.backend != "bubblewrap" {
+            backend = backend.with_container(spore_policy::container::Runtime::new(
+                &config.backend,
+                config
+                    .container_image
+                    .as_deref()
+                    .ok_or_else(|| AppError::Config("container image is required".into()))?,
+            )?);
+        }
+        Ok(Box::new(backend))
+    }
+
+    pub async fn open(
+        mut config: Config,
+        worker: PathBuf,
+        resume: Option<&str>,
+    ) -> Result<Self, AppError> {
+        let mut started = std::time::Instant::now();
+        let mut startup_steps = Vec::new();
+        let mut mark = |name| {
+            let now = std::time::Instant::now();
+            startup_steps.push((name, now.duration_since(started).as_millis() as u64));
+            started = now;
         };
+        let worker_path = worker.clone();
+        config.resolve_reasoning();
+        config.validate().map_err(AppError::Config)?;
+        config.prepare_state()?;
+        // User approval preferences are independent of forced read-only tools.
+        // The read-only guard retains strict enforcement below.
+        let approval_policy = if config.read_only_host {
+            config
+                .approval_policy
+                .unwrap_or_else(|| crate::approval_policy::load(&config.state_dir))
+        } else {
+            config
+                .launch_approval_policy()
+                .unwrap_or_else(|| crate::approval_policy::load(&config.state_dir))
+        };
+        // Build the guard after state preparation so relative workspace and
+        // read-only roots are checked against their canonical paths.
+        let guard = Some(Arc::new(
+            Guard::new(config.guard_policy()).map_err(AppError::Config)?,
+        ));
+        if let Some(guard) = &guard {
+            guard.set_approval_policy(if config.read_only_host {
+                spore_policy::approval_policy::Mode::Strict
+            } else {
+                approval_policy
+            });
+        }
+        let _ = crate::attachments::prune_session_images(&config.sessions_dir());
+        mark("State and guard preparation");
+        let (primary_provider, primary_model, primary_endpoint) = Self::select_route(&mut config);
+        mark("Model route selection");
+        // The session is reserved before the backend starts so the execution
+        // profile can name the scratch directory that the session owns.
+        let (id, mut session, auto_resumed) = Self::open_session(&config, resume)?;
         mark("Session open");
         let default_mode = config.mode;
-        let backend: Box<dyn spore_policy::ExecutionBackend> =
-            if matches!(config.backend.as_str(), "bubblewrap" | "docker" | "podman") {
-                let mut backend = spore_policy::bubblewrap::BubblewrapBackend::with_scan_limit(
-                    worker,
-                    config.sandbox_scan_limit,
-                )?;
-                if config.backend != "bubblewrap" {
-                    backend = backend.with_container(spore_policy::container::Runtime::new(
-                        &config.backend,
-                        config.container_image.as_deref().ok_or_else(|| {
-                            AppError::Config("container image is required".into())
-                        })?,
-                    )?);
-                }
-                Box::new(backend)
-            } else {
-                select_backend_with_worker(&config.backend, worker)?
-            };
-        let backend: Arc<dyn spore_policy::ExecutionBackend> = Arc::from(backend);
+        let backend: Arc<dyn spore_policy::ExecutionBackend> =
+            Arc::from(Self::build_backend(&config, worker)?);
         let profile = execution_profile(&config, Some(&id));
         let environment = backend.create(profile.clone()).await?;
         mark("Execution environment");
