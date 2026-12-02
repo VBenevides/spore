@@ -431,20 +431,15 @@ fn lineage_ids(header: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Bounded page/branch metadata. It never returns owner paths or transcript text
-/// beyond one short preview per branch/page.
-pub fn tree(state: &Path, current_id: &str, records: &[Value], active: bool) -> io::Result<Value> {
-    if records.is_empty() || records[0]["type"] != "session" {
-        return Err(invalid("session is not initialized"));
-    }
-    let header = &records[0];
-    let workspace = header["workspace"].clone();
-    let root = root_of(header, current_id);
-    let current_lineage = lineage_ids(header);
+type SessionHeader = (String, std::path::PathBuf, Value, u64);
+
+/// Saved sessions of one workspace, newest first, plus a truncation flag for
+/// the bounded directory scan.
+fn collect_headers(state: &Path, workspace: &Value) -> io::Result<(Vec<SessionHeader>, bool)> {
     let mut headers = Vec::new();
-    let mut truncated = false;
     let mut seen = std::collections::HashSet::new();
     let mut scanned = 0usize;
+    let mut truncated = false;
     'walk: for directory in crate::state::session_directories(state) {
         let entries = match std::fs::read_dir(&directory) {
             Ok(entries) => entries,
@@ -457,35 +452,125 @@ pub fn tree(state: &Path, current_id: &str, records: &[Value], active: bool) -> 
                 break 'walk;
             }
             scanned += 1;
-            let entry = entry?;
-            if !entry.file_type()?.is_file() {
-                continue;
+            if let Some(found) = session_header(&entry?, workspace, &mut seen)? {
+                headers.push(found);
             }
-            let path = entry.path();
-            if path.extension().and_then(|extension| extension.to_str()) != Some("jsonl") {
-                continue;
-            }
-            let Some(id) = path
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .filter(|id| !id.is_empty() && id.len() <= 80)
-            else {
-                continue;
-            };
-            if seen.contains(id) {
-                continue;
-            }
-            let Ok((header, created)) = read_header(&path) else {
-                continue;
-            };
-            if header["workspace"] != workspace {
-                continue;
-            }
-            seen.insert(id.to_owned());
-            headers.push((id.to_owned(), path, header, created));
         }
     }
     headers.sort_by(|left, right| right.3.cmp(&left.3).then_with(|| left.0.cmp(&right.0)));
+    Ok((headers, truncated))
+}
+
+/// The header of one directory entry, when it is a new session file of this
+/// workspace.
+fn session_header(
+    entry: &std::fs::DirEntry,
+    workspace: &Value,
+    seen: &mut std::collections::HashSet<String>,
+) -> io::Result<Option<SessionHeader>> {
+    if !entry.file_type()?.is_file() {
+        return Ok(None);
+    }
+    let path = entry.path();
+    if path.extension().and_then(|extension| extension.to_str()) != Some("jsonl") {
+        return Ok(None);
+    }
+    let Some(id) = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|id| !id.is_empty() && id.len() <= 80)
+    else {
+        return Ok(None);
+    };
+    if seen.contains(id) {
+        return Ok(None);
+    }
+    let Ok((header, created)) = read_header(&path) else {
+        return Ok(None);
+    };
+    if header["workspace"] != *workspace {
+        return Ok(None);
+    }
+    let id = id.to_owned();
+    seen.insert(id.clone());
+    Ok(Some((id, path, header, created)))
+}
+
+fn current_summary(records: &[Value]) -> Summary {
+    Summary {
+        pages: crate::pages::index(records).len(),
+        model: records
+            .iter()
+            .rev()
+            .find(|record| record["type"] == "model")
+            .map(|record| {
+                sanitize_text(
+                    &format!(
+                        "{}/{}",
+                        record["provider"].as_str().unwrap_or(""),
+                        record["model"].as_str().unwrap_or("")
+                    ),
+                    80,
+                )
+            })
+            .unwrap_or_default(),
+        preview: records
+            .iter()
+            .find(|record| record["type"] == "message" && record["message"]["role"] == "user")
+            .map(|record| {
+                sanitize_text(
+                    record["message"]["text"].as_str().unwrap_or(""),
+                    MAX_PREVIEW,
+                )
+            })
+            .unwrap_or_default(),
+        label: label(records),
+        truncated: false,
+    }
+}
+
+/// The last `MAX_PAGES` pages of the current session and whether older pages
+/// were left out.
+fn current_pages(records: &[Value]) -> (Vec<Value>, bool) {
+    let all = crate::pages::index(records);
+    let start = all.len().saturating_sub(MAX_PAGES);
+    let pages = all[start..]
+        .iter()
+        .map(|page| {
+            let preview = records
+                .get(page.prompt_id as usize - 1)
+                .map(|record| {
+                    sanitize_text(
+                        record["message"]["text"].as_str().unwrap_or(""),
+                        MAX_PREVIEW,
+                    )
+                })
+                .unwrap_or_default();
+            json!({
+                "page": page.index + 1,
+                "prompt_id": page.prompt_id,
+                "archived": page.archived,
+                "favorite": page.favorite,
+                "detached": page.detached,
+                "current": page.index + 1 == all.len(),
+                "preview": preview,
+            })
+        })
+        .collect();
+    (pages, start > 0)
+}
+
+/// Bounded page/branch metadata. It never returns owner paths or transcript text
+/// beyond one short preview per branch/page.
+pub fn tree(state: &Path, current_id: &str, records: &[Value], active: bool) -> io::Result<Value> {
+    if records.is_empty() || records[0]["type"] != "session" {
+        return Err(invalid("session is not initialized"));
+    }
+    let header = &records[0];
+    let workspace = header["workspace"].clone();
+    let root = root_of(header, current_id);
+    let current_lineage = lineage_ids(header);
+    let (headers, mut truncated) = collect_headers(state, &workspace)?;
     let mut branches = Vec::new();
     let mut pages = Vec::new();
     for (id, path, header, created) in headers {
@@ -502,66 +587,15 @@ pub fn tree(state: &Path, current_id: &str, records: &[Value], active: bool) -> 
             break;
         }
         let summary = if id == current_id {
-            Summary {
-                pages: crate::pages::index(records).len(),
-                model: records
-                    .iter()
-                    .rev()
-                    .find(|record| record["type"] == "model")
-                    .map(|record| {
-                        sanitize_text(
-                            &format!(
-                                "{}/{}",
-                                record["provider"].as_str().unwrap_or(""),
-                                record["model"].as_str().unwrap_or("")
-                            ),
-                            80,
-                        )
-                    })
-                    .unwrap_or_default(),
-                preview: records
-                    .iter()
-                    .find(|record| {
-                        record["type"] == "message" && record["message"]["role"] == "user"
-                    })
-                    .map(|record| {
-                        sanitize_text(
-                            record["message"]["text"].as_str().unwrap_or(""),
-                            MAX_PREVIEW,
-                        )
-                    })
-                    .unwrap_or_default(),
-                label: label(records),
-                truncated: false,
-            }
+            current_summary(records)
         } else {
             read_summary(&path)?
         };
         truncated |= summary.truncated;
         if id == current_id {
-            let all = crate::pages::index(records);
-            let start = all.len().saturating_sub(MAX_PAGES);
-            truncated |= start > 0;
-            for page in &all[start..] {
-                let preview = records
-                    .get(page.prompt_id as usize - 1)
-                    .map(|record| {
-                        sanitize_text(
-                            record["message"]["text"].as_str().unwrap_or(""),
-                            MAX_PREVIEW,
-                        )
-                    })
-                    .unwrap_or_default();
-                pages.push(json!({
-                    "page": page.index + 1,
-                    "prompt_id": page.prompt_id,
-                    "archived": page.archived,
-                    "favorite": page.favorite,
-                    "detached": page.detached,
-                    "current": page.index + 1 == all.len(),
-                    "preview": preview,
-                }));
-            }
+            let (current_pages, cut) = current_pages(records);
+            pages = current_pages;
+            truncated |= cut;
         }
         let parent = lineage.last().cloned().filter(|parent| parent != &id);
         let status = if id == current_id {
