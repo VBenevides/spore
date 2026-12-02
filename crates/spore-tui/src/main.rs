@@ -1979,7 +1979,13 @@ fn selection_row_text(
             line.push_str(symbol);
         }
     }
-    line.trim_end()
+    let trimmed = line.trim_end();
+    // A blank block row is only the gutter glyph, because trim_end removed the
+    // space after it. Drop it so a paragraph break pastes as an empty line.
+    if matches!(trimmed, "▎" | "|" | "█") {
+        return String::new();
+    }
+    trimmed
         .trim_start_matches("▎ ")
         .trim_start_matches("| ")
         .trim_start_matches("█ ")
@@ -2156,5 +2162,14 @@ mod selection_tests {
             selection_text(&buffer, (0, 0), (19, 2)),
             "hello world\nsecond\nwrapped"
         );
+    }
+
+    #[test]
+    fn blank_gutter_rows_paste_as_empty_lines() {
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 20, 3));
+        buffer.set_string(0, 0, "█ first", Style::default());
+        buffer.set_string(0, 1, "█ ", Style::default());
+        buffer.set_string(0, 2, "█ third", Style::default());
+        assert_eq!(selection_text(&buffer, (0, 0), (19, 2)), "first\n\nthird");
     }
 }
