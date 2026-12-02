@@ -745,7 +745,9 @@ impl ContextManager {
         usage: &mut Vec<Usage>,
     ) -> Result<Reply, ModelError> {
         let use_prefix = summary.prefix;
-        let reply = self.summary_reply(summary.request, cancel.clone(), events).await?;
+        let reply = self
+            .summary_reply(summary.request, cancel.clone(), events)
+            .await?;
         usage.push(reply.usage.clone());
         match Self::validate_summary(&reply) {
             Ok(()) => Ok(reply),
@@ -773,7 +775,9 @@ impl ContextManager {
         events: Option<&mpsc::Sender<AgentEvent>>,
     ) -> Result<Request, ModelError> {
         let summary_request = self.summary_request(&request, split, split_turn)?;
-        if let Some(summary) = self.take_matching(&request.messages, split, &summary_request.request) {
+        if let Some(summary) =
+            self.take_matching(&request.messages, split, &summary_request.request)
+        {
             request.messages.splice(..split, [summary]);
             self.forget_measurement();
             return Ok(request);

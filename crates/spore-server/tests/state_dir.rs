@@ -101,7 +101,13 @@ fn dot_spore_wins_when_new_and_legacy_directories_both_exist() {
     run({
         let mut command = server(home.path());
         command.env("XDG_DATA_HOME", xdg.path());
-        command.args(["goal", "start", "use preferred", "--session", "state-fixture"]);
+        command.args([
+            "goal",
+            "start",
+            "use preferred",
+            "--session",
+            "state-fixture",
+        ]);
         command
     });
     assert!(preferred.join("goals").join("state-fixture.json").is_file());
@@ -133,13 +139,27 @@ fn the_cli_state_directory_wins_over_environment_and_discovery() {
     run({
         let mut command = server(home.path());
         command.env("SPORE_STATE_DIR", &override_state);
-        command.args(["goal", "start", "use cli", "--session", "state-fixture", "--state-dir"]);
+        command.args([
+            "goal",
+            "start",
+            "use cli",
+            "--session",
+            "state-fixture",
+            "--state-dir",
+        ]);
         command.arg(&explicit);
         command
     });
     assert!(explicit.join("goals").join("state-fixture.json").is_file());
     assert!(!override_state.exists());
-    assert!(!home.path().join(".spore").join("goals").join("state-fixture.json").exists());
+    assert!(
+        !home
+            .path()
+            .join(".spore")
+            .join("goals")
+            .join("state-fixture.json")
+            .exists()
+    );
     assert!(
         !home
             .path()

@@ -177,7 +177,8 @@ async fn every_compaction_path_summarizes_the_same_pruned_model_view() {
         );
         assert_eq!(view.messages[..split][0], original.messages[0], "{mode}");
         assert_ne!(
-            view.messages[..split][2].text, original.messages[2].text,
+            view.messages[..split][2].text,
+            original.messages[2].text,
             "{mode}"
         );
         assert_eq!(
@@ -347,7 +348,10 @@ async fn summary_context_rejection_does_not_add_retry_requests() {
     assert!(usage.is_empty());
     let calls = provider.requests();
     assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].messages[..expected.messages.len() - 1], expected.messages[..expected.messages.len() - 1]);
+    assert_eq!(
+        calls[0].messages[..expected.messages.len() - 1],
+        expected.messages[..expected.messages.len() - 1]
+    );
     assert!(original.messages[2].text.contains("stale-body-"));
 }
 
