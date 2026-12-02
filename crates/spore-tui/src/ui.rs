@@ -361,26 +361,57 @@ fn draw_composer(
         ratatui::widgets::Block::default().style(theme.surface()),
         composer,
     );
-    let area = pane_border(frame, composer, !state.transcript_focused, theme);
+    let mut area = pane_border(frame, composer, !state.transcript_focused, theme);
+    let input = sanitize(&editor.text());
+    let overflow = crate::components::wrap_lines(&input, usize::from(area.width.max(1))).len()
+        > usize::from(area.height);
+    let track = overflow && area.width > 1 && area.height > 0;
+    if track {
+        area.width -= 1;
+    }
     let prefix = sanitize(&editor.before_cursor());
     let inner_width = area.width.max(1) as usize;
+    let rows = crate::components::wrap_lines(&input, inner_width);
+    let max_scroll = rows.len().saturating_sub(usize::from(area.height));
+    state.composer_max_scroll.set(max_scroll);
     let (cursor_row, cursor_column) = crate::components::caret_position(&prefix, inner_width);
-    let scroll = cursor_row
-        .saturating_sub(area.height.saturating_sub(1) as usize)
+    let follow = cursor_row.saturating_sub(area.height.saturating_sub(1) as usize);
+    let scroll = state
+        .composer_manual_scroll
+        .get()
+        .unwrap_or(follow)
+        .min(max_scroll)
         .min(u16::MAX as usize) as u16;
+    if track {
+        let height = usize::from(area.height);
+        let thumb = (height * height / rows.len().max(1)).max(1).min(height);
+        let top = usize::from(scroll) * (height - thumb) / max_scroll.max(1);
+        for row in 0..height {
+            let symbol = if row >= top && row < top + thumb {
+                if theme.ascii { "#" } else { "█" }
+            } else if theme.ascii {
+                "|"
+            } else {
+                "│"
+            };
+            frame.buffer_mut()[(area.right(), area.y + row as u16)]
+                .set_symbol(symbol)
+                .set_style(theme.style(crate::theme::Token::Muted));
+        }
+    }
     state.composer_area.set(Some(area));
     state.composer_scroll.set(usize::from(scroll));
-    let input = sanitize(&editor.text());
-    frame.render_widget(
-        Paragraph::new(crate::components::wrap_lines(&input, inner_width).join("\n"))
-            .scroll((scroll, 0)),
-        area,
-    );
+    frame.render_widget(Paragraph::new(rows.join("\n")).scroll((scroll, 0)), area);
     // Selection and caret use the same wrapper and scroll offset.
     if let Some((start, end)) = editor.selection() {
         paint_composer_selection(frame, area, &input, (start, end), scroll, theme);
     }
-    if area.width > 0 && area.height > 0 && state.approval.is_none() {
+    if area.width > 0
+        && area.height > 0
+        && state.approval.is_none()
+        && cursor_row >= usize::from(scroll)
+        && cursor_row < usize::from(scroll) + usize::from(area.height)
+    {
         frame.set_cursor_position((
             area.x.saturating_add(cursor_column as u16),
             area.y

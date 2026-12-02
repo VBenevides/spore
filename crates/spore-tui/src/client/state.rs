@@ -227,6 +227,8 @@ pub struct ClientState {
     pub transcript_focused: bool,
     pub composer_area: std::cell::Cell<Option<ratatui::layout::Rect>>,
     pub composer_scroll: std::cell::Cell<usize>,
+    pub composer_manual_scroll: std::cell::Cell<Option<usize>>,
+    pub composer_max_scroll: std::cell::Cell<usize>,
     /// Wrapped help scroll offset while the local help panel is open.
     pub help_scroll: Option<u16>,
     /// A successful goal resume opens a fresh live page on the next primary turn.

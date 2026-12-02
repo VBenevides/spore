@@ -938,6 +938,7 @@ async fn interactive(
                 if let InputEvent::Key(key) = &event {
                     trace_key(key);
                     if key.kind==KeyEventKind::Release{continue;}
+                    state.composer_manual_scroll.set(None);
                     if let Some(scroll) = state.help_scroll.as_mut() {
                         let max = state.help_max_scroll.get();
                         *scroll = (*scroll).min(max);
@@ -1773,6 +1774,21 @@ async fn interactive(
                         && !state.show_tasks
                         && !state.show_agents
                     {
+                        if let Some(area) = state.composer_area.get()
+                            && mouse.column >= area.x && mouse.column <= area.right()
+                            && mouse.row >= area.y && mouse.row < area.bottom()
+                            && matches!(mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown)
+                        {
+                            let current = state.composer_scroll.get();
+                            let next = if mouse.kind == MouseEventKind::ScrollUp {
+                                current.saturating_sub(3)
+                            } else {
+                                current.saturating_add(3).min(state.composer_max_scroll.get())
+                            };
+                            state.composer_manual_scroll.set(Some(next));
+                            redraw.changed();
+                            continue;
+                        }
                         // The scroll hint is a button: a click on it is the same
                         // as Ctrl+End, and never starts a text selection.
                         if mouse.kind == MouseEventKind::Down(MouseButton::Left)

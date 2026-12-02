@@ -40,13 +40,20 @@ fn composer_rows(screen: &[String]) -> Vec<String> {
         .iter()
         .rposition(|row| row.starts_with('╭'))
         .expect("composer top border");
-    screen[top + 1..bottom]
+    let payload = &screen[top + 1..bottom];
+    let scrollbar = payload
+        .iter()
+        .any(|row| row.chars().rev().nth(1) == Some('█'));
+    payload
         .iter()
         .map(|row| {
-            row.trim_start_matches('│')
-                .trim_end_matches('│')
-                .trim_end()
-                .to_string()
+            let mut cells = row.chars().collect::<Vec<_>>();
+            cells.remove(0);
+            cells.pop();
+            if scrollbar {
+                cells.pop();
+            }
+            cells.into_iter().collect::<String>().trim_end().to_string()
         })
         .collect()
 }
