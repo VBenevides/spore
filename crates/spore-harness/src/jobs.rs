@@ -828,6 +828,46 @@ struct Arguments {
     timeout_ms: Option<u64>,
     wait_ms: Option<u64>,
 }
+
+/// Check that an action carries only the fields it accepts. Returns whether
+/// the action needs a job id.
+fn validate_job_fields(args: &Arguments) -> Result<bool, ExecutionError> {
+    let action = args.action.as_str();
+    let (accepts_command, accepts_timeout, accepts_wait, needs_id) = match action {
+        "start" => (true, true, false, true),
+        "wait" => (false, false, true, true),
+        "status" | "output" | "cancel" => (false, false, false, true),
+        "list" => (false, false, false, false),
+        _ => return Err(ExecutionError::Denied("unknown managed job action".into())),
+    };
+    let accepted: Vec<&str> = [
+        Some("action"),
+        accepts_command.then_some("command"),
+        accepts_timeout.then_some("timeout_ms"),
+        needs_id.then_some("id"),
+        accepts_wait.then_some("wait_ms"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let unexpected: Vec<&str> = [
+        (!accepts_command && args.command.is_some()).then_some("command"),
+        (!accepts_timeout && args.timeout_ms.is_some()).then_some("timeout_ms"),
+        (!accepts_wait && args.wait_ms.is_some()).then_some("wait_ms"),
+        (action == "list" && args.id.is_some()).then_some("id"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !unexpected.is_empty() {
+        return Err(ExecutionError::Denied(format!(
+            "jobs {action} does not accept {}; accepted fields: {}",
+            unexpected.join(", "),
+            accepted.join(", ")
+        )));
+    }
+    Ok(needs_id)
+}
 #[async_trait]
 impl Tool for JobTool {
     fn definition(&self) -> ToolDefinition {
@@ -864,46 +904,7 @@ impl Tool for JobTool {
             }
         }
         let action = args.action.as_str();
-        let (accepts_command, accepts_timeout, accepts_wait, needs_id) = match action {
-            "start" => (true, true, false, true),
-            "wait" => (false, false, true, true),
-            "status" | "output" | "cancel" => (false, false, false, true),
-            "list" => (false, false, false, false),
-            _ => return Err(ExecutionError::Denied("unknown managed job action".into())),
-        };
-        let mut accepted = vec!["action"];
-        if accepts_command {
-            accepted.push("command");
-        }
-        if accepts_timeout {
-            accepted.push("timeout_ms");
-        }
-        if needs_id {
-            accepted.push("id");
-        }
-        if accepts_wait {
-            accepted.push("wait_ms");
-        }
-        let mut unexpected = Vec::new();
-        if !accepts_command && args.command.is_some() {
-            unexpected.push("command");
-        }
-        if !accepts_timeout && args.timeout_ms.is_some() {
-            unexpected.push("timeout_ms");
-        }
-        if !accepts_wait && args.wait_ms.is_some() {
-            unexpected.push("wait_ms");
-        }
-        if action == "list" && args.id.is_some() {
-            unexpected.push("id");
-        }
-        if !unexpected.is_empty() {
-            return Err(ExecutionError::Denied(format!(
-                "jobs {action} does not accept {}; accepted fields: {}",
-                unexpected.join(", "),
-                accepted.join(", ")
-            )));
-        }
+        let needs_id = validate_job_fields(&args)?;
         let id = args.id.as_deref().unwrap_or("");
         if needs_id && id.is_empty() {
             return Err(ExecutionError::Denied(format!(
