@@ -444,6 +444,58 @@ fn skill_name(key: &str) -> Option<&str> {
     key.strip_prefix("skills.")?.strip_suffix(".enabled")
 }
 
+/// The description and provenance shown when a catalog row is expanded.
+fn expanded_description(
+    window: &Window,
+    entry: &Setting,
+    description: &str,
+    next_launch: &str,
+) -> String {
+    let preferences = if skill_name(&entry.key).is_some() {
+        format!(
+            "\nNext launch: {next_launch}. Frontmatter can restrict agent invocation.\nCurrent invocation: {}.\nInvocation controls do not block file reads; sandbox and approval rules govern those.",
+            window
+                .skill_invocation(entry)
+                .and_then(|access| access.value.as_str())
+                .unwrap_or("unknown")
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "{description}{preferences}\nSource: {} · Applies: {}\n{}",
+        entry.source,
+        entry.application,
+        entry
+            .restriction
+            .as_deref()
+            .unwrap_or("Sandbox and approval policy remain in force.")
+    )
+}
+
+/// Wrap one detail line into indented rows that fit `width`.
+fn push_wrapped_detail(lines: &mut Vec<Line<'static>>, line: &str, width: usize, theme: Theme) {
+    let mut text = String::new();
+    let mut columns = 0;
+    for c in sanitize(line).chars() {
+        let size = c.width().unwrap_or(0);
+        if columns + size > width.saturating_sub(4).max(1) && !text.is_empty() {
+            lines.push(Line::styled(
+                format!("    {text}"),
+                theme.style(Token::Muted),
+            ));
+            text.clear();
+            columns = 0;
+        }
+        text.push(c);
+        columns += size;
+    }
+    lines.push(Line::styled(
+        format!("    {text}"),
+        theme.style(Token::Muted),
+    ));
+}
+
 pub(super) fn draw(frame: &mut Frame, window: &Window, theme: Theme, area: Rect) {
     let rows = window.catalog_rows();
     let selected = window.selected.min(rows.len().saturating_sub(1));
@@ -518,15 +570,6 @@ pub(super) fn draw(frame: &mut Frame, window: &Window, theme: Theme, area: Rect)
             format!("{}  [select]", tools_summary(&value))
         } else {
             setting_value_label(&entry.key, &value)
-        };
-        let next_launch = if skill_name(&entry.key).is_some() {
-            format!(
-                "Agent visible: {} · User visible: {}",
-                checkbox(window.skill_visibility(entry, "agent_visible")),
-                checkbox(window.skill_visibility(entry, "user_visible"))
-            )
-        } else {
-            status.clone()
         };
         if entry.restriction.is_some() {
             status.push_str(" · Unavailable");
@@ -606,48 +649,20 @@ pub(super) fn draw(frame: &mut Frame, window: &Window, theme: Theme, area: Rect)
                 .as_deref()
                 .map(tool_description)
                 .unwrap_or(&entry.description);
-            let preferences = if skill_name(&entry.key).is_some() {
+            let next_launch = if skill_name(&entry.key).is_some() {
                 format!(
-                    "\nNext launch: {next_launch}. Frontmatter can restrict agent invocation.\nCurrent invocation: {}.\nInvocation controls do not block file reads; sandbox and approval rules govern those.",
-                    window
-                        .skill_invocation(entry)
-                        .and_then(|access| access.value.as_str())
-                        .unwrap_or("unknown")
+                    "Agent visible: {} · User visible: {}",
+                    checkbox(window.skill_visibility(entry, "agent_visible")),
+                    checkbox(window.skill_visibility(entry, "user_visible"))
                 )
             } else {
                 String::new()
             };
-            let text = format!(
-                "{description}{preferences}\nSource: {} · Applies: {}\n{}",
-                entry.source,
-                entry.application,
-                entry
-                    .restriction
-                    .as_deref()
-                    .unwrap_or("Sandbox and approval policy remain in force.")
-            );
+            let text = expanded_description(window, entry, description, &next_launch);
             // Wrap before scrolling so selection and pointer targets use the
             // actual visual rows, including expanded descriptions.
             for line in text.lines() {
-                let mut text = String::new();
-                let mut columns = 0;
-                for c in sanitize(line).chars() {
-                    let size = c.width().unwrap_or(0);
-                    if columns + size > width.saturating_sub(4).max(1) && !text.is_empty() {
-                        lines.push(Line::styled(
-                            format!("    {text}"),
-                            theme.style(Token::Muted),
-                        ));
-                        text.clear();
-                        columns = 0;
-                    }
-                    text.push(c);
-                    columns += size;
-                }
-                lines.push(Line::styled(
-                    format!("    {text}"),
-                    theme.style(Token::Muted),
-                ));
+                push_wrapped_detail(&mut lines, line, width, theme);
             }
         }
         if index == selected {
