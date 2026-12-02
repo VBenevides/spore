@@ -753,39 +753,93 @@ fn draw_model_picker(frame: &mut Frame, area: Rect, picker: &Picker, theme: Them
     );
 }
 
+/// Draw the rows of a picker and return its input line and key hint.
+fn draw_picker_body(
+    frame: &mut Frame,
+    rows: &[Rect],
+    p: &Picker,
+    theme: Theme,
+) -> (String, &'static str) {
+    if p.kind == PickerKind::Models {
+        draw_model_picker(frame, rows[0], p, theme);
+    } else if p.kind == PickerKind::Profiling && rows[0].width >= 76 {
+        let columns = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(rows[0]);
+        frame.render_widget(
+            Paragraph::new(picker_rows(p, usize::from(columns[0].height), theme)),
+            columns[0],
+        );
+        if let Some(details) = p
+            .visible()
+            .get(p.selected)
+            .and_then(|index| p.items[*index].startup_details())
+        {
+            frame.render_widget(Paragraph::new(details.join("\n")), columns[1]);
+        }
+    } else {
+        frame.render_widget(
+            Paragraph::new(picker_rows(p, usize::from(rows[0].height), theme)),
+            rows[0],
+        );
+    }
+    let input = if p.kind == PickerKind::Profiling {
+        "Last 20 startup attempts".into()
+    } else {
+        format!("Search: {}", sanitize(&p.filter))
+    };
+    (input, picker_hint(p.kind, rows[3].width))
+}
+
+fn picker_hint(kind: PickerKind, width: u16) -> &'static str {
+    match kind {
+        PickerKind::Profiling => "Up/Down select · Enter show all timings · Esc close",
+        PickerKind::Accounts => "Enter switch · Alt+Up/Down reorder · X logout · Esc back",
+        PickerKind::Tree | PickerKind::Rewind => "Up/Down · Enter switch/resume · Esc close",
+        PickerKind::Models if width >= 73 => {
+            "←/→ providers · ↑↓ models · Enter select · / search · a add · Esc back"
+        }
+        PickerKind::Models => "←/→ · ↑↓ · Enter select · Esc back",
+        _ => "Esc back | Enter select | arrows | / search",
+    }
+}
+
+fn draw_branch_confirmation(frame: &mut Frame, prompt: &str, theme: Theme) {
+    let rect = theme::panel_below(frame.area(), 22, theme::MODAL_RESERVED_TOP);
+    let inner = panel(frame, rect, "Confirm branch", theme, Token::Warning);
+    if inner.width < 16 || inner.height < 3 {
+        frame.render_widget(
+            Paragraph::new("Resize terminal. Esc cancels.").wrap(Wrap { trim: false }),
+            inner,
+        );
+        return;
+    }
+    let rows = Layout::vertical([
+        Constraint::Min(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .split(inner);
+    frame.render_widget(
+        Paragraph::new(sanitize(prompt)).wrap(Wrap { trim: false }),
+        rows[0],
+    );
+    frame.render_widget(
+        Paragraph::new("The original session is retained. Confirm to fork.")
+            .style(theme.style(Token::Muted)),
+        rows[1],
+    );
+    frame.render_widget(
+        Paragraph::new("Enter/y confirm · Esc/n cancel").style(theme.style(Token::Cyan)),
+        rows[2],
+    );
+}
+
 pub fn draw(frame: &mut Frame, interaction: &Interaction, editor: &Editor, state: &ClientState) {
     interaction.clear_login_hits();
     interaction.clear_ops_hits();
     let theme = Theme::current(state.preferences.colors);
     if let Some(confirmation) = &interaction.confirmation {
-        let rect = theme::panel_below(frame.area(), 22, theme::MODAL_RESERVED_TOP);
-        let inner = panel(frame, rect, "Confirm branch", theme, Token::Warning);
-        if inner.width < 16 || inner.height < 3 {
-            frame.render_widget(
-                Paragraph::new("Resize terminal. Esc cancels.").wrap(Wrap { trim: false }),
-                inner,
-            );
-            return;
-        }
-        let rows = Layout::vertical([
-            Constraint::Min(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-        ])
-        .split(inner);
-        frame.render_widget(
-            Paragraph::new(sanitize(&confirmation.prompt)).wrap(Wrap { trim: false }),
-            rows[0],
-        );
-        frame.render_widget(
-            Paragraph::new("The original session is retained. Confirm to fork.")
-                .style(theme.style(Token::Muted)),
-            rows[1],
-        );
-        frame.render_widget(
-            Paragraph::new("Enter/y confirm · Esc/n cancel").style(theme.style(Token::Cyan)),
-            rows[2],
-        );
+        draw_branch_confirmation(frame, &confirmation.prompt, theme);
         return;
     }
     if let Some(panel) = &interaction.ops_panel {
@@ -848,53 +902,7 @@ pub fn draw(frame: &mut Frame, interaction: &Interaction, editor: &Editor, state
     ])
     .split(inner);
     let (input, hint) = match &interaction.mode {
-        Mode::Picker(p) => {
-            if p.kind == PickerKind::Models {
-                draw_model_picker(frame, rows[0], p, theme);
-            } else if p.kind == PickerKind::Profiling && rows[0].width >= 76 {
-                let columns =
-                    Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
-                        .split(rows[0]);
-                frame.render_widget(
-                    Paragraph::new(picker_rows(p, usize::from(columns[0].height), theme)),
-                    columns[0],
-                );
-                if let Some(details) = p
-                    .visible()
-                    .get(p.selected)
-                    .and_then(|index| p.items[*index].startup_details())
-                {
-                    frame.render_widget(Paragraph::new(details.join("\n")), columns[1]);
-                }
-            } else {
-                frame.render_widget(
-                    Paragraph::new(picker_rows(p, usize::from(rows[0].height), theme)),
-                    rows[0],
-                );
-            }
-            (
-                if p.kind == PickerKind::Profiling {
-                    "Last 20 startup attempts".into()
-                } else {
-                    format!("Search: {}", sanitize(&p.filter))
-                },
-                if p.kind == PickerKind::Profiling {
-                    "Up/Down select · Enter show all timings · Esc close"
-                } else if p.kind == PickerKind::Accounts {
-                    "Enter switch · Alt+Up/Down reorder · X logout · Esc back"
-                } else if matches!(p.kind, PickerKind::Tree | PickerKind::Rewind) {
-                    "Up/Down · Enter switch/resume · Esc close"
-                } else if p.kind == PickerKind::Models {
-                    if rows[3].width >= 73 {
-                        "←/→ providers · ↑↓ models · Enter select · / search · a add · Esc back"
-                    } else {
-                        "←/→ · ↑↓ · Enter select · Esc back"
-                    }
-                } else {
-                    "Esc back | Enter select | arrows | / search"
-                },
-            )
-        }
+        Mode::Picker(p) => draw_picker_body(frame, &rows, p, theme),
         Mode::Waiting(message) => {
             frame.render_widget(
                 Paragraph::new(sanitize(message)).wrap(Wrap { trim: false }),
