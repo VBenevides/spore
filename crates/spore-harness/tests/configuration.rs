@@ -134,7 +134,7 @@ fn compaction_reserve_and_context_prune_defaults_are_bounded() {
     let config: Config = serde_json::from_str("{}").unwrap();
     assert_eq!(config.compact_reserve_tokens, 16_384);
     assert_eq!(config.compact_threshold_percent, 80);
-    assert_eq!(config.compact_after_tokens, 0);
+    assert_eq!(config.compact_after_tokens, 128_000);
     assert!(!config.compact_background);
     assert!(config.context_prune.enabled);
     assert_eq!(config.context_prune.max_chars, 4_096);

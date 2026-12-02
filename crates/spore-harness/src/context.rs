@@ -1,6 +1,7 @@
 use crate::config::{
-    ContextPruneConfig, DEFAULT_COMPACT_RESERVE_TOKENS, DEFAULT_COMPACT_THRESHOLD_PERCENT,
-    MAX_COMPACT_AFTER_TOKENS, MAX_COMPACT_THRESHOLD_PERCENT, MIN_COMPACT_THRESHOLD_PERCENT,
+    ContextPruneConfig, DEFAULT_COMPACT_AFTER_TOKENS, DEFAULT_COMPACT_RESERVE_TOKENS,
+    DEFAULT_COMPACT_THRESHOLD_PERCENT, DEFAULT_KEEP_RECENT_TOKENS, MAX_COMPACT_AFTER_TOKENS,
+    MAX_COMPACT_THRESHOLD_PERCENT, MIN_COMPACT_THRESHOLD_PERCENT,
 };
 use async_trait::async_trait;
 use spore_agent::{AgentEvent, ContextPass};
@@ -123,6 +124,10 @@ pub struct ContextManager {
     compact_threshold_percent: AtomicUsize,
     compact_after_tokens: AtomicUsize,
     compact_background: AtomicBool,
+    /// Local estimate of the agent and tool context kept after a checkpoint.
+    keep_recent_tokens: AtomicUsize,
+    /// Serialized summary of the context removed by the latest checkpoint.
+    carried_summary: std::sync::Mutex<Option<String>>,
     speculation: std::sync::Mutex<Option<Speculation>>,
     /// The provider-measured context the last answered request left behind.
     /// Zero means no request has been measured yet on the current route.
@@ -192,16 +197,56 @@ pub fn compaction_limit(window: usize, reserve: usize, percent: usize, absolute:
 }
 
 /// Boundary for a summary: keep the complete current interaction and its tool groups.
-fn boundary(request: &Request) -> Option<usize> {
+fn boundary(request: &Request, budget: usize) -> Option<(usize, bool)> {
     let split = request
         .messages
         .iter()
         .rposition(|m| m.role == "user")
         .unwrap_or(0);
+    let tail = &request.messages[split..];
+    if let Some(index) = split_cut(tail, budget) {
+        return Some((split + index, true));
+    }
     request.messages[..split]
         .iter()
         .any(|m| m.role == "user")
-        .then_some(split)
+        .then_some((split, false))
+}
+
+/// Estimate recent agent and tool context inside one interaction.
+fn recent_tokens(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .filter(|message| matches!(message.role.as_str(), "assistant" | "tool"))
+        .map(|message| {
+            message.text.len().div_ceil(4)
+                + serde_json::to_string(&message.tool_calls)
+                    .map_or(usize::MAX, |text| text.len())
+                    .div_ceil(4)
+                + message.images.len() * 1_200
+        })
+        .fold(0, usize::saturating_add)
+}
+
+/// Start a cut inside one interaction when the retained tail exceeds its budget.
+fn split_cut(messages: &[Message], budget: usize) -> Option<usize> {
+    let first_user = messages.iter().position(|message| message.role == "user")?;
+    if recent_tokens(messages) <= budget {
+        return None;
+    }
+    let mut total: usize = 0;
+    let mut cut = None;
+    for index in (first_user + 1..messages.len()).rev() {
+        let message = &messages[index];
+        if message.role != "tool" || !complete_group(messages, index) {
+            continue;
+        }
+        total = total.saturating_add(message.text.len().div_ceil(4) + message.images.len() * 1_200);
+        if total >= budget {
+            cut = Some(index + 1);
+        }
+    }
+    cut.filter(|position| *position < messages.len())
 }
 
 fn summary_message(text: &str) -> Message {
@@ -221,8 +266,10 @@ impl ContextManager {
             applied: std::sync::Mutex::new(std::collections::HashMap::new()),
             compact_reserve_tokens: AtomicUsize::new(DEFAULT_COMPACT_RESERVE_TOKENS),
             compact_threshold_percent: AtomicUsize::new(DEFAULT_COMPACT_THRESHOLD_PERCENT),
-            compact_after_tokens: AtomicUsize::new(0),
+            compact_after_tokens: AtomicUsize::new(DEFAULT_COMPACT_AFTER_TOKENS),
             compact_background: AtomicBool::new(false),
+            keep_recent_tokens: AtomicUsize::new(DEFAULT_KEEP_RECENT_TOKENS),
+            carried_summary: std::sync::Mutex::new(None),
             speculation: std::sync::Mutex::new(None),
             measured_context_tokens: AtomicUsize::new(0),
         }
@@ -230,6 +277,22 @@ impl ContextManager {
     /// Drop any prepared summary, for example when the operator changes the route.
     pub fn discard_speculation(&self) {
         *self.speculation.lock().expect("speculation lock") = None;
+        *self.carried_summary.lock().expect("carried summary lock") = None;
+    }
+    /// Effective recent-context budget for cut selection.
+    pub fn keep_recent_tokens(&self) -> usize {
+        self.keep_recent_tokens.load(Ordering::Relaxed)
+    }
+    /// Keep the earlier history summary for the next checkpoint.
+    pub fn set_carried_summary(&self, summary: String) {
+        *self.carried_summary.lock().expect("carried summary lock") = Some(summary);
+    }
+    /// Earlier history summary retained across repeated checkpoints.
+    pub fn carried_summary(&self) -> Option<String> {
+        self.carried_summary
+            .lock()
+            .expect("carried summary lock")
+            .clone()
     }
     /// Generate one bounded summary ahead of the compaction trigger.
     /// Returns the number of covered messages, or `None` when no work was needed.
@@ -259,7 +322,7 @@ impl ContextManager {
         {
             return (Ok(None), vec![]);
         }
-        let Some(split) = boundary(request) else {
+        let Some((split, _)) = boundary(request, self.keep_recent_tokens()) else {
             return (Ok(None), vec![]);
         };
         // Bind to the exact covered content, not just the boundary index.
@@ -267,7 +330,7 @@ impl ContextManager {
             Ok(digest) => digest,
             Err(error) => return (Err(error), vec![]),
         };
-        let summary_request = match self.summary_request(request, split) {
+        let summary_request = match self.summary_request(request, split, false) {
             Ok(request) => request,
             Err(error) => return (Err(error), vec![]),
         };
@@ -416,6 +479,7 @@ impl ContextManager {
         percent: usize,
         after: usize,
         background: bool,
+        keep_recent: usize,
     ) {
         self.compact_reserve_tokens
             .store(reserve, Ordering::Relaxed);
@@ -426,6 +490,10 @@ impl ContextManager {
         self.compact_after_tokens
             .store(after.min(MAX_COMPACT_AFTER_TOKENS), Ordering::Relaxed);
         self.compact_background.store(background, Ordering::Relaxed);
+        self.keep_recent_tokens.store(
+            keep_recent.clamp(1, MAX_COMPACT_AFTER_TOKENS),
+            Ordering::Relaxed,
+        );
     }
     /// Effective compaction trigger for the current model and live settings.
     pub fn compaction_limit(&self) -> usize {
@@ -438,6 +506,10 @@ impl ContextManager {
             self.compact_after_tokens
                 .load(std::sync::atomic::Ordering::Relaxed),
         )
+    }
+    /// Recent-context budget used by checkpoint cut selection.
+    pub fn recent_budget(&self) -> usize {
+        self.keep_recent_tokens.load(Ordering::Relaxed)
     }
     /// Context pressure: the provider's measured context wins over the local
     /// estimate. The estimate is only the fallback before this route reports
@@ -491,7 +563,7 @@ impl ContextManager {
         prune_stale_tools(&mut fresh.messages, &pressured);
         // A completed interaction can be archived; the only interaction of
         // the session cannot, so its own older tool output is the last lever.
-        if boundary(&fresh).is_none() {
+        if boundary(&fresh, self.keep_recent_tokens()).is_none() {
             self.relieve_active_interaction(&mut fresh, policy.bash_max_chars);
         }
         self.remember_pruned(request, fresh);
@@ -560,12 +632,13 @@ impl ContextManager {
     }
 
     #[cfg(test)]
-    pub(crate) fn compaction_settings(&self) -> (usize, usize, usize, bool) {
+    pub(crate) fn compaction_settings(&self) -> (usize, usize, usize, bool, usize) {
         (
             self.compact_reserve_tokens.load(Ordering::Relaxed),
             self.compact_threshold_percent.load(Ordering::Relaxed),
             self.compact_after_tokens.load(Ordering::Relaxed),
             self.compact_background.load(Ordering::Relaxed),
+            self.keep_recent_tokens.load(Ordering::Relaxed),
         )
     }
     pub fn compact_next(&self) {
@@ -579,13 +652,27 @@ impl ContextManager {
     /// not summary text: encrypted reasoning would expand into opaque prompt
     /// tokens if serialized. Durable history, normal replay, and the current
     /// interaction stay untouched.
-    fn summary_request(&self, request: &Request, split: usize) -> Result<Request, ModelError> {
+    fn summary_request(
+        &self,
+        request: &Request,
+        split: usize,
+        split_turn: bool,
+    ) -> Result<Request, ModelError> {
+        let carried = self.carried_summary().unwrap_or_default();
         let mut view = self.model_view(request.clone())?;
         for message in &mut view.messages[..split] {
             message.provider_data = None;
         }
         let source = serde_json::to_string(&view.messages[..split])
-            .map_err(|error| ModelError::Invalid(error.to_string()))?;
+            .map_err(|error| ModelError::Invalid(error.to_string()))?
+            .chars()
+            .take(if split_turn { 2_000 } else { usize::MAX })
+            .collect::<String>();
+        let source = if carried.is_empty() {
+            source
+        } else {
+            format!("Previous summary:\n{carried}\n\n{source}")
+        };
         let model = self.provider.model();
         let request = Request {
             system: SUMMARY_PROMPT.into(),
@@ -603,11 +690,12 @@ impl ContextManager {
         &self,
         mut request: Request,
         split: usize,
+        split_turn: bool,
         cancel: CancellationToken,
         usage: &mut Vec<Usage>,
         events: Option<&mpsc::Sender<AgentEvent>>,
     ) -> Result<Request, ModelError> {
-        let summary_request = self.summary_request(&request, split)?;
+        let summary_request = self.summary_request(&request, split, split_turn)?;
         if let Some(summary) = self.take_matching(&request.messages, split, &summary_request) {
             request.messages.splice(..split, [summary]);
             self.forget_measurement();
@@ -621,6 +709,7 @@ impl ContextManager {
         request
             .messages
             .splice(..split, [summary_message(&reply.text)]);
+        self.set_carried_summary(reply.text.clone());
         self.forget_measurement();
         Ok(request)
     }
@@ -654,12 +743,12 @@ impl ContextManager {
             return Ok(request);
         }
         // Keep the complete current interaction and all of its tool-call/result groups.
-        let Some(split) = boundary(&request) else {
+        let Some((split, split_turn)) = boundary(&request, self.keep_recent_tokens()) else {
             request.check_budget(&model)?;
             return Ok(request);
         };
         let request = self
-            .checkpoint(request, split, cancel, usage, events)
+            .checkpoint(request, split, split_turn, cancel, usage, events)
             .await?;
         request.check_budget(&model)?;
         Ok(request)
@@ -681,11 +770,11 @@ impl ContextManager {
         events: Option<&mpsc::Sender<AgentEvent>>,
     ) -> (Result<Option<Request>, ModelError>, Vec<Usage>) {
         let mut usage = vec![];
-        let Some(split) = boundary(&request) else {
+        let Some((split, split_turn)) = boundary(&request, self.keep_recent_tokens()) else {
             return (Ok(None), usage);
         };
         let result = self
-            .checkpoint(request, split, cancel, &mut usage, events)
+            .checkpoint(request, split, split_turn, cancel, &mut usage, events)
             .await;
         (result.map(Some), usage)
     }
@@ -723,7 +812,7 @@ impl ContextPass for ContextManager {
                 self.apply_remembered(&mut request.messages);
                 let mut fresh = request.clone();
                 prune_stale_tools(&mut fresh.messages, policy);
-                if boundary(&fresh).is_none() {
+                if boundary(&fresh, self.keep_recent_tokens()).is_none() {
                     self.relieve_active_interaction(&mut fresh, policy.bash_max_chars);
                 }
                 self.remember_pruned(&mut request, fresh);
@@ -800,25 +889,27 @@ mod live_compaction_tests {
             (
                 DEFAULT_COMPACT_RESERVE_TOKENS,
                 DEFAULT_COMPACT_THRESHOLD_PERCENT,
-                0,
-                false
+                128_000,
+                false,
+                DEFAULT_KEEP_RECENT_TOKENS
             )
         );
-        manager.update_compaction(20_000, 75, 12_000, true);
-        let (reserve, percent, after, background) = manager.compaction_settings();
+        manager.update_compaction(20_000, 75, 12_000, true, 30_000);
+        let (reserve, percent, after, background, keep_recent) = manager.compaction_settings();
         assert_eq!(
-            (reserve, percent, after, background),
-            (20_000, 75, 12_000, true)
+            (reserve, percent, after, background, keep_recent),
+            (20_000, 75, 12_000, true, 30_000)
         );
         assert_eq!(
             compaction_limit(100_000, reserve, percent, after),
             12_000,
             "the new absolute limit reaches the trigger"
         );
-        manager.update_compaction(0, 0, usize::MAX, false);
-        let (_, percent, after, background) = manager.compaction_settings();
+        manager.update_compaction(0, 0, usize::MAX, false, usize::MAX);
+        let (_, percent, after, background, keep_recent) = manager.compaction_settings();
         assert_eq!(percent, MIN_COMPACT_THRESHOLD_PERCENT);
         assert_eq!(after, MAX_COMPACT_AFTER_TOKENS);
         assert!(!background);
+        assert_eq!(keep_recent, MAX_COMPACT_AFTER_TOKENS);
     }
 }

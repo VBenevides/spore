@@ -756,6 +756,7 @@ struct CompactionValues {
     percent: usize,
     after: usize,
     background: bool,
+    keep_recent: usize,
 }
 
 impl CompactionValues {
@@ -787,6 +788,11 @@ impl CompactionValues {
             "compact_background" => {
                 if let Some(enabled) = value.as_bool() {
                     self.background = enabled;
+                }
+            }
+            "compact_keep_recent_tokens" => {
+                if let Some(tokens) = value.as_u64() {
+                    self.keep_recent = tokens.min(MAX_COMPACT_AFTER_TOKENS as u64) as usize;
                 }
             }
             _ => {}
@@ -1907,6 +1913,7 @@ impl Application {
             percent: self.config.compact_threshold_percent,
             after: self.config.compact_after_tokens,
             background: self.config.compact_background,
+            keep_recent: self.context.recent_budget(),
         };
         for (key, value) in changes {
             let value = if value.is_null() {
@@ -1921,13 +1928,14 @@ impl Application {
             percent,
             after,
             background,
+            keep_recent,
         } = settings;
         self.config.compact_reserve_tokens = reserve;
         self.config.compact_threshold_percent = percent;
         self.config.compact_after_tokens = after;
         self.config.compact_background = background;
         self.context
-            .update_compaction(reserve, percent, after, background);
+            .update_compaction(reserve, percent, after, background, keep_recent);
     }
     /// Apply saved storage bounds in this process, so an explicit cleanup uses
     /// them without waiting for the next start.
@@ -3094,7 +3102,7 @@ mod worker_lifecycle_tests {
 #[cfg(test)]
 mod context_wiring_tests {
     use super::*;
-    use crate::config::ContextPruneConfig;
+    use crate::config::{ContextPruneConfig, DEFAULT_KEEP_RECENT_TOKENS};
     use spore_agent::ContextPass;
     use spore_models::{
         Message, Reply, Request, ToolCall,
@@ -3232,13 +3240,13 @@ mod context_wiring_tests {
         assert!(app.config.compact_background);
         assert_eq!(
             app.context.compaction_settings(),
-            (20_000, 75, 12_000, true)
+            (20_000, 75, 12_000, true, DEFAULT_KEEP_RECENT_TOKENS)
         );
         let rebuilt = context_manager(Arc::new(ScriptedProvider::new(vec![])), &app.config);
-        let (reserve, percent, after, background) = rebuilt.compaction_settings();
+        let (reserve, percent, after, background, keep_recent) = rebuilt.compaction_settings();
         assert_eq!(
-            (reserve, percent, after, background),
-            (20_000, 75, 12_000, true)
+            (reserve, percent, after, background, keep_recent),
+            (20_000, 75, 12_000, true, DEFAULT_KEEP_RECENT_TOKENS)
         );
         assert_eq!(
             crate::context::compaction_limit(100_000, reserve, percent, after),

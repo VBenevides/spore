@@ -32,6 +32,9 @@ pub const MINIMAL_PROFILE_TOOLS: [&str; 5] = ["read", "write", "edit", "bash", "
 /// Reserve room for the reply and compaction headroom when deciding to compact.
 pub const DEFAULT_COMPACT_RESERVE_TOKENS: usize = 16_384;
 pub const DEFAULT_COMPACT_THRESHOLD_PERCENT: usize = 80;
+pub const DEFAULT_COMPACT_AFTER_TOKENS: usize = 128_000;
+/// Default recent agent and tool context retained after a checkpoint.
+pub const DEFAULT_KEEP_RECENT_TOKENS: usize = 20_000;
 pub const DEFAULT_PRUNE_MAX_CHARS: usize = 4_096;
 pub const MAX_COMPACT_RESERVE_TOKENS: usize = 1_000_000;
 pub const MAX_COMPACT_AFTER_TOKENS: usize = 1_000_000;
@@ -482,7 +485,7 @@ impl Default for Config {
             reasoning_trace: true,
             compact_reserve_tokens: DEFAULT_COMPACT_RESERVE_TOKENS,
             compact_threshold_percent: DEFAULT_COMPACT_THRESHOLD_PERCENT,
-            compact_after_tokens: 0,
+            compact_after_tokens: DEFAULT_COMPACT_AFTER_TOKENS,
             compact_background: false,
             context_prune: ContextPruneConfig::default(),
             stale_tool_chars: None,
