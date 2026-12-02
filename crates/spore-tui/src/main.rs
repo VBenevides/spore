@@ -577,6 +577,133 @@ fn setup_terminal(
     Ok(terminal)
 }
 
+async fn refresh_requests(
+    state: &mut ClientState,
+    interaction: &mut Interaction,
+    connection: &mut Connection,
+) -> io::Result<()> {
+    if let Some(action) = interaction.history_request(state) {
+        dispatch(action, state, interaction, connection).await?;
+    }
+    if let Some(action) = interaction.detached_request(state) {
+        dispatch(action, state, interaction, connection).await?;
+    }
+    if let Some(action) = interaction.job_refresh() {
+        dispatch(action, state, interaction, connection).await?;
+    }
+    if let Some(action) = interaction.refresh_settings() {
+        dispatch(action, state, interaction, connection).await?;
+    }
+    if let Some(action) = interaction.settings_retry_request() {
+        dispatch(action, state, interaction, connection).await?;
+    }
+    if let Some(action) = interaction.quota_refresh(state) {
+        dispatch(action, state, interaction, connection).await?;
+    }
+    if state.ready
+        && !state.busy
+        && interaction.can_send_queued()
+        && let Some(queued) = state.queued.pop_front()
+    {
+        submit_queued(&queued, state, interaction, connection).await?;
+    }
+    Ok(())
+}
+
+fn finish_startup(state: &ClientState, interaction: &mut Interaction, startup: &mut Startup) {
+    if !state.ready {
+        return;
+    }
+    let Some(profile) = startup.finish(Outcome::Ready, &state.snapshot) else {
+        return;
+    };
+    interaction.latest_startup = Some(profile.clone());
+    if let Some(directory) = startup.directory().map(ToOwned::to_owned) {
+        tokio::task::spawn_blocking(move || {
+            let _ = profiling::save(&directory, &profile);
+        });
+    }
+}
+
+async fn send_after_frame(
+    finished: bool,
+    state: &mut ClientState,
+    interaction: &mut Interaction,
+    connection: &mut Connection,
+) -> io::Result<()> {
+    if finished
+        && interaction.is_chat()
+        && let Some(queued) = state.queued.pop_front()
+    {
+        submit_queued(&queued, state, interaction, connection).await?;
+    }
+    if interaction.is_chat()
+        && state.ready
+        && !state.busy
+        && let Some(text) = interaction.take_deferred_prompt()
+    {
+        submit(&text, state, interaction, connection).await?;
+    }
+    Ok(())
+}
+
+async fn receive_frame(
+    value: serde_json::Value,
+    state: &mut ClientState,
+    interaction: &mut Interaction,
+    editor: &mut Editor,
+    startup: &mut Startup,
+    connection: &mut Connection,
+) -> io::Result<()> {
+    let was_login = interaction.masked();
+    if interaction.consume_login_notification(&value, state) {
+        if was_login && !interaction.masked() {
+            editor.clear();
+        }
+        return Ok(());
+    }
+    let accounts_state = value["method"] == "event" && value["params"]["event"] == "accounts_state";
+    interaction.receive(&value, state);
+    let observed = interaction.ops_panel.is_some().then(|| value.clone());
+    let finished = state.handle(value).map_err(io::Error::other)?.is_some();
+    finish_startup(state, interaction, startup);
+    if state.reinitialize && !state.ready {
+        state.reinitialize = false;
+        let _ = connection
+            .send(Command::Initialize { version: VERSION })
+            .await?;
+    }
+    if let Some(value) = observed {
+        interaction.observe_event(&value, state);
+    }
+    if accounts_state {
+        let accounts = state.accounts.clone();
+        interaction.accounts_changed(&accounts, state);
+    }
+    send_after_frame(finished, state, interaction, connection).await
+}
+
+fn save_draft_when_due(
+    persistence: &mut Persistence,
+    editor: &Editor,
+    interaction: &Interaction,
+    last_saved: &mut String,
+    save_at: &mut Option<std::time::Instant>,
+) {
+    let draft = editor.expanded_text();
+    if !persistable_composer(interaction) || draft == *last_saved {
+        *save_at = None;
+        return;
+    }
+    let now = std::time::Instant::now();
+    let due = *save_at.get_or_insert(now + std::time::Duration::from_millis(200));
+    if now >= due {
+        let _ = persistence.save_draft(&draft);
+        *last_saved = draft;
+        *save_at = None;
+    }
+}
+
 async fn interactive(
     connection: &mut Connection,
     messages: &mut mpsc::Receiver<ServerMessage>,
@@ -636,31 +763,7 @@ async fn interactive(
             }
             mouse_captured = want_mouse;
         }
-        if let Some(action) = interaction.history_request(&state) {
-            dispatch(action, &mut state, &mut interaction, connection).await?;
-        }
-        if let Some(action) = interaction.detached_request(&mut state) {
-            dispatch(action, &mut state, &mut interaction, connection).await?;
-        }
-        if let Some(action) = interaction.job_refresh() {
-            dispatch(action, &mut state, &mut interaction, connection).await?;
-        }
-        if let Some(action) = interaction.refresh_settings() {
-            dispatch(action, &mut state, &mut interaction, connection).await?;
-        }
-        if let Some(action) = interaction.settings_retry_request() {
-            dispatch(action, &mut state, &mut interaction, connection).await?;
-        }
-        if let Some(action) = interaction.quota_refresh(&state) {
-            dispatch(action, &mut state, &mut interaction, connection).await?;
-        }
-        if state.ready
-            && !state.busy
-            && interaction.can_send_queued()
-            && let Some(queued) = state.queued.pop_front()
-        {
-            submit_queued(&queued, &mut state, &mut interaction, connection).await?;
-        }
+        refresh_requests(&mut state, &mut interaction, connection).await?;
         let now = std::time::Instant::now();
         if startup.warn(now) {
             state.note("Session is taking too long to initialize");
@@ -756,18 +859,13 @@ async fn interactive(
         }
         // Coalesce draft writes so disk syncs do not run on every keystroke.
         // Save after drawing, and never persist secret or modal input.
-        let current_draft = editor.expanded_text();
-        if persistable_composer(&interaction) && current_draft != last_saved_draft {
-            let now = std::time::Instant::now();
-            let due = *draft_save_at.get_or_insert(now + std::time::Duration::from_millis(200));
-            if now >= due {
-                let _ = persistence.save_draft(&current_draft);
-                last_saved_draft = current_draft;
-                draft_save_at = None;
-            }
-        } else {
-            draft_save_at = None;
-        }
+        save_draft_when_due(
+            &mut persistence,
+            &editor,
+            &interaction,
+            &mut last_saved_draft,
+            &mut draft_save_at,
+        );
         let deadline = [
             draft_save_at,
             redraw.deadline(std::time::Instant::now(), active),
@@ -784,44 +882,7 @@ async fn interactive(
             incoming=messages.recv()=>match incoming{
                 Some(ServerMessage::Frame(value))=>{
                     redraw.changed();
-                    let was_login=interaction.masked();
-                    if interaction.consume_login_notification(&value,&mut state) {
-                        if was_login && !interaction.masked(){editor.clear();}
-                        continue;
-                    }
-                    let accounts_state=value["method"]=="event" && value["params"]["event"]=="accounts_state";
-                    interaction.receive(&value,&mut state);
-                    let observed = interaction.ops_panel.is_some().then(|| value.clone());
-                    let finished=state.handle(value).map_err(io::Error::other)?.is_some();
-                    if state.ready && let Some(profile) = startup.finish(Outcome::Ready, &state.snapshot) {
-                        interaction.latest_startup = Some(profile.clone());
-                        if let Some(directory) = startup.directory().map(ToOwned::to_owned) {
-                            tokio::task::spawn_blocking(move || { let _ = profiling::save(&directory, &profile); });
-                        }
-                    }
-                    if state.reinitialize && !state.ready {
-                        // The replacement server is listening on the same pipes;
-                        // initializing again rebuilds the transcript from it.
-                        state.reinitialize = false;
-                        let _ = connection
-                            .send(Command::Initialize { version: VERSION })
-                            .await?;
-                    }
-                    if let Some(value) = observed {
-                        interaction.observe_event(&value, &state);
-                    }
-                    if accounts_state {
-                        let accounts=state.accounts.clone();
-                        interaction.accounts_changed(&accounts,&mut state);
-                    }
-                    if finished && interaction.is_chat() && let Some(queued)=state.queued.pop_front(){submit_queued(&queued,&mut state,&mut interaction,connection).await?;}
-                    if interaction.is_chat()
-                        && state.ready
-                        && !state.busy
-                        && let Some(text)=interaction.take_deferred_prompt()
-                    {
-                        submit(&text,&mut state,&mut interaction,connection).await?;
-                    }
+                    receive_frame(value, &mut state, &mut interaction, &mut editor, startup, connection).await?;
                 }
                 Some(ServerMessage::Diagnostic(text))=>{state.note(text.trim());redraw.changed();},
                 Some(ServerMessage::Closed(text))=>{
