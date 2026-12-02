@@ -176,6 +176,47 @@ fn copy_into(parent: &Path, path: &Path, root: &Path) -> io::Result<(String, Str
     Ok((relative, digest(path)?))
 }
 
+/// Copy the regular files of `parent` into `root` and record their digests.
+/// A workspace over the copy limits removes `root` and fails.
+fn copy_workspace(
+    parent: &Path,
+    root: &Path,
+    base: &mut BTreeMap<String, String>,
+) -> io::Result<()> {
+    let mut total = 0u64;
+    let mut stack = vec![parent.to_path_buf()];
+    while let Some(directory) = stack.pop() {
+        for entry in fs::read_dir(&directory)? {
+            let entry = entry?;
+            if secret_name(&entry.file_name().to_string_lossy()) {
+                continue;
+            }
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path)?;
+            if metadata.file_type().is_symlink() {
+                continue;
+            }
+            if metadata.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if !metadata.is_file() {
+                continue;
+            }
+            total = total.saturating_add(metadata.len());
+            if total > MAX_TOTAL_BYTES || base.len() >= MAX_FILES {
+                let _ = fs::remove_dir_all(root);
+                return Err(invalid(
+                    "workspace exceeds the subagent copy limits; reduce the workspace",
+                ));
+            }
+            let (relative, digest) = copy_into(parent, &path, root)?;
+            base.insert(relative, digest);
+        }
+    }
+    Ok(())
+}
+
 impl Subagent {
     /// Copy regular files from the parent into a private directory and record their digests.
     /// Secret-like names, symbolic links, and special files are skipped and counted.
@@ -188,38 +229,7 @@ impl Subagent {
         private_directory(&state_dir.join("agents"))?;
         private_directory(&root)?;
         let mut base = BTreeMap::new();
-        let mut total = 0u64;
-        let mut stack = vec![parent.to_path_buf()];
-        while let Some(directory) = stack.pop() {
-            for entry in fs::read_dir(&directory)? {
-                let entry = entry?;
-                let name = entry.file_name().to_string_lossy().to_string();
-                if secret_name(&name) {
-                    continue;
-                }
-                let path = entry.path();
-                let metadata = fs::symlink_metadata(&path)?;
-                if metadata.file_type().is_symlink() {
-                    continue;
-                }
-                if metadata.is_dir() {
-                    stack.push(path);
-                    continue;
-                }
-                if !metadata.is_file() {
-                    continue;
-                }
-                total = total.saturating_add(metadata.len());
-                if total > MAX_TOTAL_BYTES || base.len() >= MAX_FILES {
-                    let _ = fs::remove_dir_all(&root);
-                    return Err(invalid(
-                        "workspace exceeds the subagent copy limits; reduce the workspace",
-                    ));
-                }
-                let relative = copy_into(parent, &path, &root)?;
-                base.insert(relative.0, relative.1);
-            }
-        }
+        copy_workspace(parent, &root, &mut base)?;
         Ok(Self {
             id,
             root,
