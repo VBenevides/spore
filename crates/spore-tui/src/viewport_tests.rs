@@ -68,6 +68,62 @@ fn new_output_keeps_the_reading_position_on_its_first_frame() {
     );
 }
 
+fn draw_reference_view(
+    frame: &mut Frame,
+    state: &ClientState,
+    width: u16,
+    expanded: bool,
+    requested: u16,
+    theme: Theme,
+) {
+    let mut lines = Vec::new();
+    let mut backgrounds = Vec::new();
+    for block in state.section_blocks_shared().iter() {
+        let output = crate::sections::render_with_images(
+            &block.section,
+            width as usize,
+            expanded,
+            state.preferences.colors,
+            None,
+            None,
+            false,
+        );
+        let start = lines.len();
+        let end = start + output.lines.len()
+            - usize::from(output.lines.last().is_some_and(|line| line.width() == 0));
+        backgrounds.push((
+            start,
+            end,
+            theme.color(crate::sections::block_background(block.section.kind)),
+        ));
+        lines.extend(output.lines);
+    }
+    let (starts, rows) = crate::ui::wrapped_starts(&lines, width as usize);
+    let scroll = rows.saturating_sub(14).min(u16::MAX as usize) as u16;
+    let scroll = scroll.saturating_sub(requested) as usize;
+    for (start, end, color) in backgrounds {
+        let top = starts[start].saturating_sub(scroll).min(14);
+        let bottom = starts
+            .get(end)
+            .copied()
+            .unwrap_or(rows)
+            .saturating_sub(scroll)
+            .min(14);
+        if bottom > top {
+            frame.buffer_mut().set_style(
+                Rect::new(0, top as u16, width, (bottom - top) as u16),
+                Style::default().bg(color),
+            );
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(Text::from(lines))
+            .wrap(Wrap { trim: false })
+            .scroll((scroll as u16, 0)),
+        frame.area(),
+    );
+}
+
 #[test]
 fn virtual_view_matches_full_paragraph_across_resize_scroll_and_expansion() {
     let mut state = ClientState::default();
@@ -103,54 +159,7 @@ fn virtual_view_matches_full_paragraph_across_resize_scroll_and_expansion() {
                 let mut reference = Terminal::new(TestBackend::new(width, 14)).unwrap();
                 reference
                     .draw(|frame| {
-                        let mut lines = Vec::new();
-                        let mut backgrounds = Vec::new();
-                        for block in state.section_blocks_shared().iter() {
-                            let output = crate::sections::render_with_images(
-                                &block.section,
-                                width as usize,
-                                expanded,
-                                state.preferences.colors,
-                                None,
-                                None,
-                                false,
-                            );
-                            let start = lines.len();
-                            let end = start + output.lines.len()
-                                - usize::from(
-                                    output.lines.last().is_some_and(|line| line.width() == 0),
-                                );
-                            backgrounds.push((
-                                start,
-                                end,
-                                theme.color(crate::sections::block_background(block.section.kind)),
-                            ));
-                            lines.extend(output.lines);
-                        }
-                        let (starts, rows) = crate::ui::wrapped_starts(&lines, width as usize);
-                        let scroll = rows.saturating_sub(14).min(u16::MAX as usize) as u16;
-                        let scroll = scroll.saturating_sub(requested) as usize;
-                        for (start, end, color) in backgrounds {
-                            let top = starts[start].saturating_sub(scroll).min(14);
-                            let bottom = starts
-                                .get(end)
-                                .copied()
-                                .unwrap_or(rows)
-                                .saturating_sub(scroll)
-                                .min(14);
-                            if bottom > top {
-                                frame.buffer_mut().set_style(
-                                    Rect::new(0, top as u16, width, (bottom - top) as u16),
-                                    Style::default().bg(color),
-                                );
-                            }
-                        }
-                        frame.render_widget(
-                            Paragraph::new(Text::from(lines))
-                                .wrap(Wrap { trim: false })
-                                .scroll((scroll as u16, 0)),
-                            frame.area(),
-                        );
+                        draw_reference_view(frame, &state, width, expanded, requested, theme);
                     })
                     .unwrap();
                 assert_eq!(
