@@ -404,6 +404,30 @@ impl Resources {
         }
     }
 
+    fn add_native_skills(
+        &self,
+        roots: &mut usize,
+        configured_native_root: bool,
+        result: &mut Vec<Resolved>,
+        reserved: &mut BTreeMap<String, (Kind, Option<String>)>,
+    ) -> Result<(), ExecutionError> {
+        if configured_native_root {
+            return Ok(());
+        }
+        let Some(root) = self.native_root()? else {
+            return Ok(());
+        };
+        *roots += 1;
+        if *roots > MAX_ROOTS {
+            return Err(denied("resource catalog exceeds 8 skill roots"));
+        }
+        for path in self.scan_root(&root)? {
+            let skill = self.discovered_skill(&path, SkillTrust::Native)?;
+            insert_skill(result, reserved, skill)?;
+        }
+        Ok(())
+    }
+
     fn catalog(&self) -> Result<Vec<Resolved>, ExecutionError> {
         validate(&self.config.resources).map_err(|error| denied(&error))?;
         let mut reserved: BTreeMap<String, (Kind, Option<String>)> = self
@@ -445,16 +469,12 @@ impl Resources {
         // The workspace `skills` directory is a native default root. An explicit
         // `skill_root` for the same path owns it instead, keeping its configured
         // project-trust gate, and is never scanned twice.
-        if !configured_native_root && let Some(root) = self.native_root()? {
-            roots += 1;
-            if roots > MAX_ROOTS {
-                return Err(denied("resource catalog exceeds 8 skill roots"));
-            }
-            for path in self.scan_root(&root)? {
-                let skill = self.discovered_skill(&path, SkillTrust::Native)?;
-                insert_skill(&mut result, &mut reserved, skill)?;
-            }
-        }
+        self.add_native_skills(
+            &mut roots,
+            configured_native_root,
+            &mut result,
+            &mut reserved,
+        )?;
         // The global state `skills` directory is independent of the workspace
         // and never requires project trust. It is always scanned after the
         // workspace root, and duplicate names fail closed.
