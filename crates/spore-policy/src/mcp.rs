@@ -672,6 +672,40 @@ fn validate_call_result(result: &Value) -> Result<(), ExecutionError> {
     Ok(())
 }
 
+fn capability_for(action: McpAction, initialized: &Value) -> &Value {
+    match action {
+        McpAction::Tools | McpAction::Call => &initialized["capabilities"]["tools"],
+        McpAction::Resources | McpAction::ReadResource => &initialized["capabilities"]["resources"],
+        McpAction::Prompts | McpAction::GetPrompt => &initialized["capabilities"]["prompts"],
+    }
+}
+
+/// List tools, or call one whose listed schema still matches the approved one.
+async fn tools_action(
+    wire: &mut Wire,
+    input: &mut ChildStdin,
+    tool: Option<&str>,
+    tool_arguments: &Value,
+    expected_schema: Option<&Value>,
+) -> Result<Value, ExecutionError> {
+    let catalog = wire.request(input, 2, "tools/list", json!({})).await?;
+    let tools = validate_tool_catalog(&catalog)?;
+    let Some(tool) = tool else {
+        return Ok(catalog);
+    };
+    let schema = tools
+        .iter()
+        .find(|entry| entry["name"] == tool)
+        .ok_or_else(|| failed("unknown MCP tool"))?;
+    if expected_schema != Some(schema) {
+        return Err(failed("MCP schema changed; list again before calling"));
+    }
+    let params = json!({"name":tool,"arguments":tool_arguments});
+    let result = wire.request(input, 3, "tools/call", params).await?;
+    validate_call_result(&result)?;
+    Ok(result)
+}
+
 pub(crate) async fn run(
     profile: &ExecutionProfile,
     operation: Operation,
@@ -749,13 +783,7 @@ pub(crate) async fn run(
         if initialized["protocolVersion"] != "2025-03-26" {
             return Err(failed("unsupported MCP version"));
         }
-        let capability = match action {
-            McpAction::Tools | McpAction::Call => &initialized["capabilities"]["tools"],
-            McpAction::Resources | McpAction::ReadResource => {
-                &initialized["capabilities"]["resources"]
-            }
-            McpAction::Prompts | McpAction::GetPrompt => &initialized["capabilities"]["prompts"],
-        };
+        let capability = capability_for(action, &initialized);
         if !capability.is_object() {
             return Err(failed("MCP server lacks the requested capability"));
         }
@@ -766,24 +794,14 @@ pub(crate) async fn run(
         .await?;
         let result = match action {
             McpAction::Tools | McpAction::Call => {
-                let catalog = wire.request(&mut input, 2, "tools/list", json!({})).await?;
-                let tools = validate_tool_catalog(&catalog)?;
-                match tool.as_deref() {
-                    Some(tool) => {
-                        let schema = tools
-                            .iter()
-                            .find(|entry| entry["name"] == tool)
-                            .ok_or_else(|| failed("unknown MCP tool"))?;
-                        if expected_schema.as_ref() != Some(schema) {
-                            return Err(failed("MCP schema changed; list again before calling"));
-                        }
-                        let params = json!({"name":tool,"arguments":tool_arguments});
-                        let result = wire.request(&mut input, 3, "tools/call", params).await?;
-                        validate_call_result(&result)?;
-                        result
-                    }
-                    None => catalog,
-                }
+                tools_action(
+                    &mut wire,
+                    &mut input,
+                    tool.as_deref(),
+                    &tool_arguments,
+                    expected_schema.as_ref(),
+                )
+                .await?
             }
             McpAction::Resources => {
                 let result = wire
