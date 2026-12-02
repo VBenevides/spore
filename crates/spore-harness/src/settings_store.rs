@@ -22,6 +22,59 @@ pub struct Store {
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
+/// Apply one general setting change to the serialized configuration fields.
+fn apply_change(
+    fields: &mut serde_json::Map<String, Value>,
+    config: &Config,
+    defaults: &Value,
+    default_models: &Value,
+    key: &str,
+    value: &Value,
+) -> io::Result<()> {
+    if let Some(key) = key.strip_prefix("skills.") {
+        let (name, field) = key
+            .rsplit_once('.')
+            .ok_or_else(|| invalid("invalid skill setting"))?;
+        let preference = fields["skills"]
+            .as_object_mut()
+            .ok_or_else(|| invalid("invalid skill preferences"))?
+            .entry(name)
+            .or_insert_with(|| {
+                serde_json::to_value(
+                    crate::resources::Resources::new(config.clone()).skill_preference(name),
+                )
+                .expect("serializable skill preference")
+            });
+        preference[field] = value.clone();
+    } else if let Some(field) = key.strip_prefix("api_proxy.") {
+        fields["api_proxy"][field] = if value.is_null() {
+            defaults["api_proxy"][field].clone()
+        } else {
+            value.clone()
+        };
+    } else if let Some(slot) = key.strip_prefix("default_models.") {
+        let routes = fields
+            .entry("default_models")
+            .or_insert_with(|| default_models.clone());
+        if routes.is_null() {
+            *routes = default_models.clone();
+        }
+        routes
+            .as_object_mut()
+            .ok_or_else(|| invalid("invalid default models"))?
+            .insert(slot.into(), value.clone());
+    } else if value.is_null() {
+        fields.insert(
+            key.to_owned(),
+            defaults.get(key).cloned().unwrap_or(Value::Null),
+        );
+    } else if key == "provider" && value == "openai" {
+        fields.insert(key.to_owned(), Value::String("open_ai".into()));
+    } else {
+        fields.insert(key.to_owned(), value.clone());
+    }
+    Ok(())
+}
 impl Store {
     pub fn new(path: PathBuf) -> Self {
         Self { path }
@@ -103,95 +156,51 @@ impl Store {
         let _lock = self.lock()?;
         self.read()
     }
+    /// Write the general (non-interface) changes of an update to config.yml.
+    fn save_general(&self, update: &Update, persisted: Option<&Config>) -> io::Result<()> {
+        let mut config = match persisted {
+            Some(config) => config.clone(),
+            None => {
+                let mut config = Config::default();
+                let state_dir = self.parent()?.to_path_buf();
+                if config.state_dir != state_dir {
+                    config.state_dir = state_dir;
+                }
+                config
+            }
+        };
+        let default_models = serde_json::to_value(config.effective_default_models())
+            .map_err(|_| invalid("configuration serialization failed"))?;
+        let defaults = serde_json::to_value(Config::default())
+            .map_err(|_| invalid("configuration serialization failed"))?;
+        let mut values = serde_json::to_value(&config)
+            .map_err(|_| invalid("configuration serialization failed"))?;
+        let fields = values
+            .as_object_mut()
+            .ok_or_else(|| invalid("configuration serialization failed"))?;
+        for (key, value) in &update.changes {
+            if key.starts_with("interface.") {
+                continue;
+            }
+            apply_change(fields, &config, &defaults, &default_models, key, value)?;
+        }
+        config = serde_json::from_value(values)
+            .map_err(|_| invalid("saved configuration is invalid"))?;
+        config.resolve_reasoning();
+        config.validate().map_err(|message| invalid(&message))?;
+        config.save_yaml(&self.config_path()?)
+    }
     pub fn apply(&self, update: &Update) -> io::Result<Saved> {
         let _lock = self.lock()?;
         let mut saved = self.read()?;
         settings::authorize(update, saved.revision, true).map_err(invalid)?;
         let persisted = self.persisted_config()?;
-        let mut general = update
+        if update
             .changes
-            .iter()
-            .filter(|(key, _)| !key.starts_with("interface."));
-        if general.next().is_some() {
-            let mut config = match &persisted {
-                Some(config) => config.clone(),
-                None => {
-                    let mut config = Config::default();
-                    let state_dir = self.parent()?.to_path_buf();
-                    if config.state_dir != state_dir {
-                        config.state_dir = state_dir;
-                    }
-                    config
-                }
-            };
-            let default_models = serde_json::to_value(config.effective_default_models())
-                .map_err(|_| invalid("configuration serialization failed"))?;
-            let defaults = serde_json::to_value(Config::default())
-                .map_err(|_| invalid("configuration serialization failed"))?;
-            let mut values = serde_json::to_value(&config)
-                .map_err(|_| invalid("configuration serialization failed"))?;
-            let fields = values
-                .as_object_mut()
-                .ok_or_else(|| invalid("configuration serialization failed"))?;
-            for (key, value) in &update.changes {
-                if key.starts_with("interface.") {
-                    continue;
-                }
-                if let Some(key) = key.strip_prefix("skills.") {
-                    let (name, field) = key
-                        .rsplit_once('.')
-                        .ok_or_else(|| invalid("invalid skill setting"))?;
-                    let preference = fields["skills"]
-                        .as_object_mut()
-                        .ok_or_else(|| invalid("invalid skill preferences"))?
-                        .entry(name)
-                        .or_insert_with(|| {
-                            serde_json::to_value(
-                                crate::resources::Resources::new(config.clone())
-                                    .skill_preference(name),
-                            )
-                            .expect("serializable skill preference")
-                        });
-                    preference[field] = value.clone();
-                    continue;
-                }
-                if let Some(field) = key.strip_prefix("api_proxy.") {
-                    fields["api_proxy"][field] = if value.is_null() {
-                        defaults["api_proxy"][field].clone()
-                    } else {
-                        value.clone()
-                    };
-                    continue;
-                }
-                if let Some(slot) = key.strip_prefix("default_models.") {
-                    let routes = fields
-                        .entry("default_models")
-                        .or_insert_with(|| default_models.clone());
-                    if routes.is_null() {
-                        *routes = default_models.clone();
-                    }
-                    routes
-                        .as_object_mut()
-                        .ok_or_else(|| invalid("invalid default models"))?
-                        .insert(slot.into(), value.clone());
-                    continue;
-                }
-                if value.is_null() {
-                    fields.insert(
-                        key.clone(),
-                        defaults.get(key).cloned().unwrap_or(Value::Null),
-                    );
-                } else if key == "provider" && value == "openai" {
-                    fields.insert(key.clone(), Value::String("open_ai".into()));
-                } else {
-                    fields.insert(key.clone(), value.clone());
-                }
-            }
-            config = serde_json::from_value(values)
-                .map_err(|_| invalid("saved configuration is invalid"))?;
-            config.resolve_reasoning();
-            config.validate().map_err(|message| invalid(&message))?;
-            config.save_yaml(&self.config_path()?)?;
+            .keys()
+            .any(|key| !key.starts_with("interface."))
+        {
+            self.save_general(update, persisted.as_ref())?;
         }
         let mut values = saved.values.clone();
         for (key, value) in &update.changes {
