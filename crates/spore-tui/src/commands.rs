@@ -4275,39 +4275,40 @@ impl Interaction {
         }
     }
     fn receive_favorite(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
-        if let Pending::Favorite {
+        let Pending::Favorite {
             prompt_id,
             favorite,
         } = pending
+        else {
+            return;
+        };
+        state.pages.favorite_pending = false;
+        let expected = self.favorite_session.take();
+        if let Some(error) = message.get("error") {
+            state.note(error["message"].as_str().unwrap_or("Favorite save failed"));
+            return;
+        }
+        let value = &message["result"];
+        if expected.as_deref() != value["session_id"].as_str()
+            || value["session_id"] != state.snapshot["session"]
         {
-            state.pages.favorite_pending = false;
-            let expected = self.favorite_session.take();
-            if let Some(error) = message.get("error") {
-                state.note(error["message"].as_str().unwrap_or("Favorite save failed"));
-                return;
-            }
-            let value = &message["result"];
-            if expected.as_deref() != value["session_id"].as_str()
-                || value["session_id"] != state.snapshot["session"]
-            {
-                return;
-            }
-            match serde_json::from_value::<spore_protocol::Page>(value["page"].clone()) {
-                Ok(page) if page.prompt_id == prompt_id && page.favorite == favorite => {
-                    if state.pages.prompt_id == Some(prompt_id) {
-                        state.pages.favorite = favorite;
-                    }
-                    if state.snapshot["page"]["prompt_id"] == prompt_id {
-                        state.snapshot["page"]["favorite"] = serde_json::json!(favorite);
-                    }
-                    state.command_note(if favorite {
-                        "Favorite saved."
-                    } else {
-                        "Favorite removed."
-                    });
+            return;
+        }
+        match serde_json::from_value::<spore_protocol::Page>(value["page"].clone()) {
+            Ok(page) if page.prompt_id == prompt_id && page.favorite == favorite => {
+                if state.pages.prompt_id == Some(prompt_id) {
+                    state.pages.favorite = favorite;
                 }
-                _ => state.command_note("Invalid favorite confirmation; saved state is unknown."),
+                if state.snapshot["page"]["prompt_id"] == prompt_id {
+                    state.snapshot["page"]["favorite"] = serde_json::json!(favorite);
+                }
+                state.command_note(if favorite {
+                    "Favorite saved."
+                } else {
+                    "Favorite removed."
+                });
             }
+            _ => state.command_note("Invalid favorite confirmation; saved state is unknown."),
         }
     }
     fn receive_page(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
@@ -4509,82 +4510,79 @@ impl Interaction {
         }
     }
     fn receive_accounts(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
-        if matches!(
+        if !matches!(
             pending,
             Pending::Accounts | Pending::AccountSelect | Pending::AccountLogout
         ) {
-            let parsed = message["result"]["accounts"].as_array().and_then(|_| {
-                serde_json::from_value::<Vec<AccountSummary>>(message["result"]["accounts"].clone())
-                    .ok()
-            });
-            let accounts = match pending {
-                Pending::AccountLogout | Pending::AccountSelect => (!state.accounts.is_empty())
-                    .then(|| state.accounts.clone())
-                    .or(parsed),
-                _ => {
-                    parsed.or_else(|| (!state.accounts.is_empty()).then(|| state.accounts.clone()))
-                }
-            }
-            .unwrap_or_default();
-            if let Some(error) = message.get("error") {
-                state.note(
-                    error["message"]
-                        .as_str()
-                        .unwrap_or("Account request failed"),
-                );
-                if accounts.is_empty() && self.account_provider.is_none() {
-                    self.mode = Mode::Chat;
-                } else {
-                    self.mode =
-                        Mode::Picker(self.account_picker(&accounts, self.account_focus.as_ref()));
-                }
-                return;
-            }
-            if matches!(pending, Pending::AccountSelect) {
-                let provider = message["result"]["selected"]["provider"]
+            return;
+        }
+        let parsed = message["result"]["accounts"].as_array().and_then(|_| {
+            serde_json::from_value::<Vec<AccountSummary>>(message["result"]["accounts"].clone())
+                .ok()
+        });
+        let accounts = match pending {
+            Pending::AccountLogout | Pending::AccountSelect => (!state.accounts.is_empty())
+                .then(|| state.accounts.clone())
+                .or(parsed),
+            _ => parsed.or_else(|| (!state.accounts.is_empty()).then(|| state.accounts.clone())),
+        }
+        .unwrap_or_default();
+        if let Some(error) = message.get("error") {
+            state.note(
+                error["message"]
                     .as_str()
-                    .unwrap_or_default();
-                let account_id = message["result"]["selected"]["account_id"].as_str();
-                let label = accounts
-                    .iter()
-                    .find(|account| {
-                        account.provider == provider
-                            && account_id.is_some_and(|id| account.account_id == id)
-                    })
-                    .map(account_label);
-                state.command_note(match label {
-                    Some(label) => format!("Active account switched: {provider} · {label}"),
-                    None => format!("Active account switched: {provider}"),
-                });
-                self.account_focus = None;
-                self.mode = if self.account_provider.is_some() {
-                    Mode::Picker(self.account_picker(&accounts, None))
-                } else {
-                    Mode::Chat
-                };
-                return;
-            }
-            if matches!(pending, Pending::AccountLogout)
-                && let Some((provider, account_id)) = self.account_focus.as_ref()
-            {
-                let label = accounts
-                    .iter()
-                    .find(|account| {
-                        account.provider == *provider && account.account_id == *account_id
-                    })
-                    .map(account_label);
-                state.command_note(match label {
-                    Some(label) => format!("Logged out: {provider} · {label}"),
-                    None => format!("Logged out: {provider}"),
-                });
-            }
+                    .unwrap_or("Account request failed"),
+            );
             if accounts.is_empty() && self.account_provider.is_none() {
                 self.mode = Mode::Chat;
-                state.note("No accounts available.");
-                return;
+            } else {
+                self.mode =
+                    Mode::Picker(self.account_picker(&accounts, self.account_focus.as_ref()));
             }
-            self.mode = Mode::Picker(self.account_picker(&accounts, self.account_focus.as_ref()));
+            return;
         }
+        if matches!(pending, Pending::AccountSelect) {
+            let provider = message["result"]["selected"]["provider"]
+                .as_str()
+                .unwrap_or_default();
+            let account_id = message["result"]["selected"]["account_id"].as_str();
+            let label = accounts
+                .iter()
+                .find(|account| {
+                    account.provider == provider
+                        && account_id.is_some_and(|id| account.account_id == id)
+                })
+                .map(account_label);
+            state.command_note(match label {
+                Some(label) => format!("Active account switched: {provider} · {label}"),
+                None => format!("Active account switched: {provider}"),
+            });
+            self.account_focus = None;
+            self.mode = if self.account_provider.is_some() {
+                Mode::Picker(self.account_picker(&accounts, None))
+            } else {
+                Mode::Chat
+            };
+            return;
+        }
+        if matches!(pending, Pending::AccountLogout)
+            && let Some((provider, account_id)) = self.account_focus.as_ref()
+        {
+            let label = accounts
+                .iter()
+                .find(|account| account.provider == *provider && account.account_id == *account_id)
+                .map(account_label);
+            state.command_note(match label {
+                Some(label) => format!("Logged out: {provider} · {label}"),
+                None => format!("Logged out: {provider}"),
+            });
+        }
+        if accounts.is_empty() && self.account_provider.is_none() {
+            self.mode = Mode::Chat;
+            state.note("No accounts available.");
+            return;
+        }
+        self.mode = Mode::Picker(self.account_picker(&accounts, self.account_focus.as_ref()));
     }
     fn receive_delegate(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
         if matches!(pending, Pending::Delegate) {
@@ -4737,94 +4735,94 @@ impl Interaction {
         }
     }
     fn receive_job_output(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
-        if matches!(pending, Pending::JobOutput) {
-            if let Some(error) = message.get("error") {
-                state.note(
-                    error["message"]
-                        .as_str()
-                        .unwrap_or("Job output request failed"),
-                );
-                return;
-            }
-            let value = &message["result"];
-            // A refresh of the open view keeps its jobs panel and scroll.
-            let refreshed = self.agent_view.take().filter(|view| view.job);
-            let (panel, row) = match refreshed {
-                Some(view) => (
-                    view.back,
-                    Some((view.summary, view.scroll, view.follow, view.bottom)),
-                ),
-                None => (self.ops_panel.take(), None),
-            };
-            let selected = match (&row, &panel) {
-                (Some((summary, ..)), _) => Some(JobEntry {
-                    session_id: summary.session_id.clone(),
-                    id: summary.id.clone(),
-                    status: JobStatus::Running,
-                    command: summary.task.clone(),
-                    started_at: summary.started_at,
-                    finished_at: summary.finished_at,
-                }),
-                (None, Some(panel)) => panel.selected_row().and_then(|row| match row {
-                    OpsRow::Job(job) => Some(job.clone()),
-                    OpsRow::Agent(_) => None,
-                }),
-                (None, None) => None,
-            };
-            let Some(mut job) = selected else {
-                self.ops_panel = panel;
-                return;
-            };
-            // The server's summary is newer than the list row.
-            if let Ok(fresh) = serde_json::from_value::<JobStatus>(value["job"]["status"].clone()) {
-                job.status = fresh;
-            }
-            if let Some(finished) = value["job"]["finished_at"].as_u64() {
-                job.finished_at = finished;
-            }
-            let (scroll, follow, bottom) = row
-                .map(|(_, scroll, follow, bottom)| (scroll, follow, bottom))
-                .unwrap_or((0, true, std::cell::Cell::new(0)));
-            let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
-            let running = job.status == JobStatus::Running;
-            let (stdout, stderr) = (
-                text(&value["output"]["stdout"]),
-                text(&value["output"]["stderr"]),
-            );
-            let mut output = stdout;
-            if running && output.is_empty() {
-                output = "Running. No output yet.".into();
-            } else if output.is_empty() && stderr.is_empty() && value["error"].is_null() {
-                output = "(no output)".into();
-            }
-            let error = [stderr, text(&value["error"])]
-                .into_iter()
-                .filter(|part| !part.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n");
-            self.ops_hits.borrow_mut().clear();
-            self.agent_view = Some(AgentView {
-                summary: AgentSummary {
-                    session_id: job.session_id,
-                    id: job.id,
-                    task: job.command,
-                    status: format!("{:?}", job.status).to_lowercase(),
-                    started_at: job.started_at,
-                    finished_at: job.finished_at,
-                    output,
-                    output_truncated: value["output"]["truncated"].as_bool() == Some(true),
-                    error: (!error.is_empty()).then_some(error),
-                },
-                transcript: Vec::new(),
-                scroll,
-                job: true,
-                back: panel,
-                follow: running && follow,
-                bottom,
-            });
-            self.job_refresh_at =
-                running.then(|| Instant::now() + std::time::Duration::from_secs(1));
+        if !matches!(pending, Pending::JobOutput) {
+            return;
         }
+        if let Some(error) = message.get("error") {
+            state.note(
+                error["message"]
+                    .as_str()
+                    .unwrap_or("Job output request failed"),
+            );
+            return;
+        }
+        let value = &message["result"];
+        // A refresh of the open view keeps its jobs panel and scroll.
+        let refreshed = self.agent_view.take().filter(|view| view.job);
+        let (panel, row) = match refreshed {
+            Some(view) => (
+                view.back,
+                Some((view.summary, view.scroll, view.follow, view.bottom)),
+            ),
+            None => (self.ops_panel.take(), None),
+        };
+        let selected = match (&row, &panel) {
+            (Some((summary, ..)), _) => Some(JobEntry {
+                session_id: summary.session_id.clone(),
+                id: summary.id.clone(),
+                status: JobStatus::Running,
+                command: summary.task.clone(),
+                started_at: summary.started_at,
+                finished_at: summary.finished_at,
+            }),
+            (None, Some(panel)) => panel.selected_row().and_then(|row| match row {
+                OpsRow::Job(job) => Some(job.clone()),
+                OpsRow::Agent(_) => None,
+            }),
+            (None, None) => None,
+        };
+        let Some(mut job) = selected else {
+            self.ops_panel = panel;
+            return;
+        };
+        // The server's summary is newer than the list row.
+        if let Ok(fresh) = serde_json::from_value::<JobStatus>(value["job"]["status"].clone()) {
+            job.status = fresh;
+        }
+        if let Some(finished) = value["job"]["finished_at"].as_u64() {
+            job.finished_at = finished;
+        }
+        let (scroll, follow, bottom) = row
+            .map(|(_, scroll, follow, bottom)| (scroll, follow, bottom))
+            .unwrap_or((0, true, std::cell::Cell::new(0)));
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        let running = job.status == JobStatus::Running;
+        let (stdout, stderr) = (
+            text(&value["output"]["stdout"]),
+            text(&value["output"]["stderr"]),
+        );
+        let mut output = stdout;
+        if running && output.is_empty() {
+            output = "Running. No output yet.".into();
+        } else if output.is_empty() && stderr.is_empty() && value["error"].is_null() {
+            output = "(no output)".into();
+        }
+        let error = [stderr, text(&value["error"])]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.ops_hits.borrow_mut().clear();
+        self.agent_view = Some(AgentView {
+            summary: AgentSummary {
+                session_id: job.session_id,
+                id: job.id,
+                task: job.command,
+                status: format!("{:?}", job.status).to_lowercase(),
+                started_at: job.started_at,
+                finished_at: job.finished_at,
+                output,
+                output_truncated: value["output"]["truncated"].as_bool() == Some(true),
+                error: (!error.is_empty()).then_some(error),
+            },
+            transcript: Vec::new(),
+            scroll,
+            job: true,
+            back: panel,
+            follow: running && follow,
+            bottom,
+        });
+        self.job_refresh_at = running.then(|| Instant::now() + std::time::Duration::from_secs(1));
     }
     fn receive_agent_detail(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
         if matches!(pending, Pending::AgentDetail) {
@@ -4856,34 +4854,32 @@ impl Interaction {
             });
         }
     }
-    /// Handle the reply of a request that has no dedicated handler.
-    fn receive_result(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
-        if message.get("error").is_some() {
-            if self.btw_pending && matches!(pending, Pending::Turn) {
-                // No side page was written, so its origin must not attach to a
-                // later answer.
-                self.btw_pending = false;
-                state.pages.clear_pending_detached();
-            }
-            if matches!(pending, Pending::Login | Pending::Challenge) {
-                self.restore_account_picker();
-            }
-            if matches!(pending, Pending::Login) {
-                self.login_attempt = None;
-            }
-            if matches!(pending, Pending::State | Pending::Turn)
-                && state.busy
-                && state.active_turn.is_none()
-            {
-                // Only a failed turn the client alone owns ends the busy state.
-                // A rejected side request must not mark a running main turn done.
-                state.busy = false;
-                state.status = "Ready".into();
-            }
-            self.return_picker = None;
-            return;
+    fn result_failed(&mut self, state: &mut ClientState, pending: Pending) {
+        if self.btw_pending && matches!(pending, Pending::Turn) {
+            // No side page was written, so its origin must not attach to a
+            // later answer.
+            self.btw_pending = false;
+            state.pages.clear_pending_detached();
         }
-        let value = &message["result"];
+        if matches!(pending, Pending::Login | Pending::Challenge) {
+            self.restore_account_picker();
+        }
+        if matches!(pending, Pending::Login) {
+            self.login_attempt = None;
+        }
+        if matches!(pending, Pending::State | Pending::Turn)
+            && state.busy
+            && state.active_turn.is_none()
+        {
+            // Only a failed turn the client alone owns ends the busy state.
+            // A rejected side request must not mark a running main turn done.
+            state.busy = false;
+            state.status = "Ready".into();
+        }
+        self.return_picker = None;
+    }
+
+    fn receive_turn_identity(&mut self, value: &Value, state: &mut ClientState, pending: Pending) {
         let detached = value["detached"].as_bool() == Some(true);
         if detached && let Some(session) = value["session"].as_str().filter(|s| !s.is_empty()) {
             // The side answer lands in the session its own agent writes, so the
@@ -4921,6 +4917,16 @@ impl Interaction {
             // view; the side answer is read from its own page instead.
             state.side_turn = Some(turn_id.to_owned());
         }
+    }
+
+    /// Handle the reply of a request that has no dedicated handler.
+    fn receive_result(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
+        if message.get("error").is_some() {
+            self.result_failed(state, pending);
+            return;
+        }
+        let value = &message["result"];
+        self.receive_turn_identity(value, state, pending);
         let show_result = matches!(pending, Pending::Login | Pending::Model);
         match pending {
             Pending::State
