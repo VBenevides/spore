@@ -1084,18 +1084,8 @@ impl Tool for Builtin {
             edit = self
                 .begin_edit(&mut map, environment, &path, &receipt_path, &cancel)
                 .await?;
-        } else if self.0 == "read" {
-            read_event = self
-                .1
-                .lock()
-                .map_err(|_| ExecutionError::Denied("read receipt lock failed".into()))?
-                .begin_read(&receipt_path);
-        } else if self.0 == "write" {
-            let _ = self
-                .1
-                .lock()
-                .map_err(|_| ExecutionError::Denied("read receipt lock failed".into()))?
-                .begin_mutation(&receipt_path);
+        } else {
+            read_event = self.begin_plain_receipt(&receipt_path)?;
         }
         apply_defaults(self.0, &mut map);
         let reduce_output = if self.0 == "bash" {
@@ -1147,31 +1137,8 @@ impl Tool for Builtin {
         // receipts when the output is complete, or are redirected to `read`
         // when it is truncated. Probe before running so the denial path has no
         // side effects.
-        let shell_reads = match operation {
-            Operation::Shell { ref command, .. } => match simple_shell_reads(command) {
-                Some(reads) if readable_shell_paths(environment, &reads, &cancel).await => {
-                    Some(reads)
-                }
-                _ => None,
-            },
-            _ => None,
-        };
-        let operation = match operation {
-            Operation::Shell {
-                command,
-                timeout_ms,
-            } => match spore_policy::inspection::classify(&command) {
-                Some(command) => Operation::Inspect {
-                    command,
-                    timeout_ms,
-                },
-                None => Operation::Shell {
-                    command,
-                    timeout_ms,
-                },
-            },
-            operation => operation,
-        };
+        let shell_reads = probe_shell_reads(&operation, environment, &cancel).await;
+        let operation = classify_inspection(operation);
         let mut output = match environment.execute(operation, cancel.clone()).await {
             Ok(output) => output,
             Err(error) => {
@@ -1183,15 +1150,8 @@ impl Tool for Builtin {
                 });
             }
         };
-        if self.0 == "read"
-            && output.exit_code == 0
-            && let Some(receipt) = parse_read_receipt(&output.stdout)
-        {
-            let mut book = self
-                .1
-                .lock()
-                .map_err(|_| ExecutionError::Denied("read receipt lock failed".into()))?;
-            book.record_read(&receipt_path, receipt, read_event);
+        if self.0 == "read" && output.exit_code == 0 {
+            self.record_read_output(&receipt_path, &output.stdout, read_event)?;
         }
         if self.0 == "edit" && output.exit_code == 0 && edit.explicit {
             self.carry_receipts_forward(environment, &path, &receipt_path, &edit, &cancel)
@@ -1240,6 +1200,79 @@ impl Tool for Builtin {
             return Ok(output.stdout);
         }
         Ok(rendered)
+    }
+}
+
+impl Builtin {
+    /// Open the receipt event for a plain read or write call.
+    fn begin_plain_receipt(&self, receipt_path: &str) -> Result<u64, ExecutionError> {
+        if self.0 != "read" && self.0 != "write" {
+            return Ok(0);
+        }
+        let mut book = self
+            .1
+            .lock()
+            .map_err(|_| ExecutionError::Denied("read receipt lock failed".into()))?;
+        Ok(if self.0 == "read" {
+            book.begin_read(receipt_path)
+        } else {
+            let _ = book.begin_mutation(receipt_path);
+            0
+        })
+    }
+
+    /// Record the receipt of a complete read result.
+    fn record_read_output(
+        &self,
+        receipt_path: &str,
+        stdout: &str,
+        event: u64,
+    ) -> Result<(), ExecutionError> {
+        let Some(receipt) = parse_read_receipt(stdout) else {
+            return Ok(());
+        };
+        let mut book = self
+            .1
+            .lock()
+            .map_err(|_| ExecutionError::Denied("read receipt lock failed".into()))?;
+        book.record_read(receipt_path, receipt, event);
+        Ok(())
+    }
+}
+
+/// Find shell reads that the `read` tool can serve.
+async fn probe_shell_reads(
+    operation: &Operation,
+    environment: &dyn ExecutionEnvironment,
+    cancel: &CancellationToken,
+) -> Option<Vec<ShellRead>> {
+    let Operation::Shell { command, .. } = operation else {
+        return None;
+    };
+    let reads = simple_shell_reads(command)?;
+    readable_shell_paths(environment, &reads, cancel)
+        .await
+        .then_some(reads)
+}
+
+/// Route read-only shell commands to the inspection operation.
+fn classify_inspection(operation: Operation) -> Operation {
+    let Operation::Shell {
+        command,
+        timeout_ms,
+    } = operation
+    else {
+        return operation;
+    };
+    match spore_policy::inspection::classify(&command) {
+        Some(command) => Operation::Inspect {
+            command,
+            timeout_ms,
+        },
+        None => Operation::Shell {
+            command,
+            timeout_ms,
+        },
     }
 }
 
