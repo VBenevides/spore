@@ -722,11 +722,24 @@ fn goal_reported_step(
         _ => return Ok(None),
     }
     if complete {
+        let argument = clip_bytes(&argument, spore_harness::goals::MAX_OUTPUT_CHARS);
         goals.complete(std::slice::from_ref(&argument))?;
         return Ok(Some(GoalStep::Complete(argument)));
     }
+    // The goal store caps a stop reason at 200 bytes. A longer reason must not
+    // leave the goal active, or the idle fallback would restart it forever.
+    let argument = clip_bytes(&argument, 200);
     goals.stop(&argument)?;
     Ok(Some(GoalStep::Blocked(argument)))
+}
+
+/// The longest prefix of `text` that fits `limit` bytes and ends on a character boundary.
+fn clip_bytes(text: &str, limit: usize) -> String {
+    let mut end = text.len().min(limit);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].trim_end().to_owned()
 }
 
 /// The message that tells the user how a goal turn ended.
@@ -803,8 +816,12 @@ fn goal_follow(
         Ok(Some(GoalStep::Continue(prompt))) => (None, Some(prompt)),
         Ok(Some(step)) => (Some(goal_notice(step)), None),
         // A goal that cannot be advanced must say so, or the user sees a goal
-        // that quietly stops moving.
-        Err(error) => (Some(format!("Goal not advanced: {error}")), None),
+        // that quietly stops moving. It also pauses: an active goal would be
+        // restarted by the idle fallback and fail the same way again.
+        Err(error) => {
+            let _ = goals.pause();
+            (Some(format!("Goal not advanced and paused: {error}")), None)
+        }
         Ok(None) => (None, None),
     }
 }
@@ -3318,6 +3335,19 @@ mod auto_continue_tests {
 #[cfg(test)]
 mod goal_markers {
     use super::*;
+
+    #[test]
+    fn a_long_blocker_reason_stops_the_goal_instead_of_looping() {
+        let root = tempfile::tempdir().unwrap();
+        let goals = spore_harness::goals::Goals::new(root.path().to_path_buf());
+        goals.start("finish", Default::default(), None).unwrap();
+        let reason = "é".repeat(300);
+        let text = format!("stuck\nGOAL_BLOCKED: {reason}");
+        let step = goal_reported_step(&goals, &text).unwrap();
+        assert!(matches!(step, Some(GoalStep::Blocked(shown)) if shown.len() <= 200));
+        let goal = goals.load().unwrap().unwrap();
+        assert_eq!(goal.status, spore_harness::goals::Status::Stopped);
+    }
 
     #[test]
     fn only_a_terminal_marker_line_counts() {
