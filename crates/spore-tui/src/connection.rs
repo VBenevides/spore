@@ -88,6 +88,104 @@ async fn frame<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::Result<Option<Vec
         }
     }
 }
+async fn read_server<R: AsyncBufRead + Unpin>(
+    mut output: R,
+    events: mpsc::Sender<ServerMessage>,
+    startup: Arc<Mutex<(bool, String)>>,
+) {
+    loop {
+        match frame(&mut output).await {
+            Ok(Some(bytes)) => match serde_json::from_slice(&bytes) {
+                Ok(value) => {
+                    startup.lock().expect("startup diagnostics").0 = true;
+                    if events.send(ServerMessage::Frame(value)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    let _ = events
+                        .send(ServerMessage::Closed("invalid JSON from server".into()))
+                        .await;
+                    break;
+                }
+            },
+            Ok(None) => {
+                let _ = events
+                    .send(ServerMessage::Closed("server exited".into()))
+                    .await;
+                break;
+            }
+            Err(error) => {
+                let _ = events.send(ServerMessage::Closed(error.to_string())).await;
+                break;
+            }
+        }
+    }
+}
+
+async fn read_diagnostics<R: AsyncBufRead + Unpin>(
+    mut errors: R,
+    events: mpsc::Sender<ServerMessage>,
+    startup: Arc<Mutex<(bool, String)>>,
+    tail: Arc<Mutex<VecDeque<String>>>,
+) {
+    while let Ok(Some(bytes)) = frame(&mut errors).await {
+        {
+            let mut startup = startup.lock().expect("startup diagnostics");
+            if !startup.0 {
+                for c in String::from_utf8_lossy(&bytes).chars() {
+                    if startup.1.len() + c.len_utf8() > 8192 {
+                        break;
+                    }
+                    startup.1.push(c);
+                }
+            }
+        }
+        remember(
+            &mut tail.lock().expect("server diagnostics"),
+            &String::from_utf8_lossy(&bytes),
+        );
+        if events
+            .send(ServerMessage::Diagnostic(
+                String::from_utf8_lossy(&bytes).into_owned(),
+            ))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+}
+
+async fn write_requests(
+    mut input: tokio::process::ChildStdin,
+    mut outgoing: mpsc::Receiver<Value>,
+    events: mpsc::Sender<ServerMessage>,
+) -> io::Result<()> {
+    while let Some(value) = outgoing.recv().await {
+        let mut bytes = serde_json::to_vec(&value).map_err(io::Error::other)?;
+        bytes.push(b'\n');
+        if bytes.len() > MAX_FRAME_BYTES {
+            return Err(io::Error::other("client request exceeds size limit"));
+        }
+        let result = tokio::time::timeout(Duration::from_secs(3), async {
+            input.write_all(&bytes).await?;
+            input.flush().await
+        })
+        .await;
+        match result {
+            Ok(Ok(())) => {}
+            _ => {
+                let _ = events
+                    .send(ServerMessage::Closed("cannot write to server".into()))
+                    .await;
+                return Err(io::Error::other("server input failed"));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Connection {
     pub fn spawn(
         program: &Path,
@@ -123,102 +221,21 @@ impl Connection {
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()?;
-        let mut input = child.stdin.take().expect("child stdin");
-        let mut output = BufReader::new(child.stdout.take().expect("child stdout"));
-        let mut errors = BufReader::new(child.stderr.take().expect("child stderr"));
+        let input = child.stdin.take().expect("child stdin");
+        let output = BufReader::new(child.stdout.take().expect("child stdout"));
+        let errors = BufReader::new(child.stderr.take().expect("child stderr"));
         let (events, rx) = mpsc::channel(64);
         let startup = Arc::new(Mutex::new((false, String::new())));
         let tail: Arc<Mutex<VecDeque<String>>> = Arc::default();
-        let reader_startup = startup.clone();
-        let diagnostic_startup = startup.clone();
-        let diagnostic_tail = tail.clone();
-        let out_events = events.clone();
-        let reader = tokio::spawn(async move {
-            loop {
-                match frame(&mut output).await {
-                    Ok(Some(bytes)) => match serde_json::from_slice(&bytes) {
-                        Ok(value) => {
-                            reader_startup.lock().expect("startup diagnostics").0 = true;
-                            if out_events.send(ServerMessage::Frame(value)).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(_) => {
-                            let _ = out_events
-                                .send(ServerMessage::Closed("invalid JSON from server".into()))
-                                .await;
-                            break;
-                        }
-                    },
-                    Ok(None) => {
-                        let _ = out_events
-                            .send(ServerMessage::Closed("server exited".into()))
-                            .await;
-                        break;
-                    }
-                    Err(error) => {
-                        let _ = out_events
-                            .send(ServerMessage::Closed(error.to_string()))
-                            .await;
-                        break;
-                    }
-                }
-            }
-        });
-        let diagnostic_events = events.clone();
-        let diagnostics = tokio::spawn(async move {
-            while let Ok(Some(bytes)) = frame(&mut errors).await {
-                {
-                    let mut startup = diagnostic_startup.lock().expect("startup diagnostics");
-                    if !startup.0 {
-                        for c in String::from_utf8_lossy(&bytes).chars() {
-                            if startup.1.len() + c.len_utf8() > 8192 {
-                                break;
-                            }
-                            startup.1.push(c);
-                        }
-                    }
-                }
-                remember(
-                    &mut diagnostic_tail.lock().expect("server diagnostics"),
-                    &String::from_utf8_lossy(&bytes),
-                );
-                if diagnostic_events
-                    .send(ServerMessage::Diagnostic(
-                        String::from_utf8_lossy(&bytes).into_owned(),
-                    ))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
-        let (tx, mut outgoing) = mpsc::channel::<Value>(64);
-        let writer = tokio::spawn(async move {
-            while let Some(value) = outgoing.recv().await {
-                let mut bytes = serde_json::to_vec(&value).map_err(io::Error::other)?;
-                bytes.push(b'\n');
-                if bytes.len() > MAX_FRAME_BYTES {
-                    return Err(io::Error::other("client request exceeds size limit"));
-                }
-                let result = tokio::time::timeout(Duration::from_secs(3), async {
-                    input.write_all(&bytes).await?;
-                    input.flush().await
-                })
-                .await;
-                match result {
-                    Ok(Ok(())) => {}
-                    _ => {
-                        let _ = events
-                            .send(ServerMessage::Closed("cannot write to server".into()))
-                            .await;
-                        return Err(io::Error::other("server input failed"));
-                    }
-                }
-            }
-            Ok(())
-        });
+        let reader = tokio::spawn(read_server(output, events.clone(), startup.clone()));
+        let diagnostics = tokio::spawn(read_diagnostics(
+            errors,
+            events.clone(),
+            startup.clone(),
+            tail.clone(),
+        ));
+        let (tx, outgoing) = mpsc::channel::<Value>(64);
+        let writer = tokio::spawn(write_requests(input, outgoing, events));
         Ok((
             Self {
                 tx: Some(tx),
@@ -287,6 +304,57 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn server_reader_marks_startup_and_reports_eof() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let startup = Arc::new(Mutex::new((false, String::new())));
+        read_server(&b"{\"ready\":true}\n"[..], tx, startup.clone()).await;
+        assert!(startup.lock().unwrap().0);
+        assert!(
+            matches!(rx.recv().await, Some(ServerMessage::Frame(value)) if value["ready"] == true)
+        );
+        assert!(
+            matches!(rx.recv().await, Some(ServerMessage::Closed(reason)) if reason == "server exited")
+        );
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn invalid_server_json_stops_before_the_next_frame() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let startup = Arc::new(Mutex::new((false, String::new())));
+        read_server(&b"invalid\n{}\n"[..], tx, startup.clone()).await;
+        assert!(!startup.lock().unwrap().0);
+        assert!(
+            matches!(rx.recv().await, Some(ServerMessage::Closed(reason)) if reason == "invalid JSON from server")
+        );
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn diagnostic_capture_bounds_unicode_and_stops_at_startup() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let startup = Arc::new(Mutex::new((false, String::new())));
+        let tail = Arc::new(Mutex::new(VecDeque::new()));
+        let text = format!("{}\n", "é".repeat(5000));
+        read_diagnostics(text.as_bytes(), tx, startup.clone(), tail.clone()).await;
+        assert_eq!(startup.lock().unwrap().1.len(), 8192);
+        assert_eq!(
+            tail.lock().unwrap().back().unwrap().chars().count(),
+            TAIL_LINE_CHARS
+        );
+        assert!(matches!(rx.recv().await, Some(ServerMessage::Diagnostic(value)) if value == text));
+        startup.lock().unwrap().0 = true;
+        let (tx, mut rx) = mpsc::channel(4);
+        read_diagnostics(&b"after startup\n"[..], tx, startup.clone(), tail.clone()).await;
+        assert_eq!(startup.lock().unwrap().1.len(), 8192);
+        assert_eq!(tail.lock().unwrap().back().unwrap(), "after startup");
+        assert!(
+            matches!(rx.recv().await, Some(ServerMessage::Diagnostic(value)) if value == "after startup\n")
+        );
+    }
+
     #[test]
     fn the_newest_stderr_lines_explain_the_exit() {
         let mut tail = VecDeque::new();
