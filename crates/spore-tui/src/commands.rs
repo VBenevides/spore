@@ -3183,19 +3183,108 @@ impl Interaction {
         }
         let parsed = parse_trailing_commands(text);
         if parsed.directives.is_empty() {
-            if has_skill_token(trimmed) {
-                return self.send_prompt(text, state);
-            }
-            // Unknown slash input is ordinary prompt text, matching pig/OpenCode:
-            // only known commands execute. `//` was handled as an escape above.
-            let first = trimmed.split_whitespace().next().unwrap_or_default();
-            if trimmed.starts_with('/') && command_spec(first).is_none() {
-                return self.send_prompt(text, state);
-            }
-            return self.submit_core(text, state);
+            return self.submit_without_directives(text, state);
         }
         self.submit_directives(parsed, state)
     }
+    fn submit_without_directives(
+        &mut self,
+        text: &str,
+        state: &mut ClientState,
+    ) -> Result<Option<Action>, String> {
+        let trimmed = text.trim();
+        if has_skill_token(trimmed) {
+            return self.send_prompt(text, state);
+        }
+        // Unknown slash input is ordinary prompt text. Known commands still execute.
+        let first = trimmed.split_whitespace().next().unwrap_or_default();
+        if trimmed.starts_with('/') && command_spec(first).is_none() {
+            return self.send_prompt(text, state);
+        }
+        self.submit_core(text, state)
+    }
+
+    fn validate_directive_prompt(parsed: &ParsedInput) -> Result<(), String> {
+        if parsed.prompt.is_empty() {
+            return Ok(());
+        }
+        for directive in &parsed.directives {
+            let Some(spec) = directive.split_whitespace().next().and_then(command_spec) else {
+                continue;
+            };
+            if requires_solo_prompt(spec.kind) {
+                return Err(format!(
+                    "{} must be sent alone; the prompt was retained.",
+                    spec.name
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn submit_bare_directive(
+        &mut self,
+        spec: &CommandSpec,
+        directive: &str,
+        prompt: &str,
+        state: &mut ClientState,
+    ) -> Result<Option<Action>, String> {
+        if !prompt.is_empty() {
+            return Ok(None);
+        }
+        if !matches!(
+            spec.kind,
+            CommandKind::Btw | CommandKind::Request | CommandKind::Exec
+        ) {
+            self.ensure_command_allowed(spec, state)?;
+        }
+        self.submit_core(directive, state)
+    }
+
+    fn send_mode_directive(
+        &mut self,
+        spec: &CommandSpec,
+        directive: &str,
+        prompt: &str,
+        state: &mut ClientState,
+    ) -> Result<(), String> {
+        if directive.split_whitespace().nth(1).is_some() || prompt.trim().is_empty() {
+            let _ = self.submit_core(directive, state)?;
+        } else {
+            self.queue_once = spec.kind == CommandKind::SendQueue;
+            self.steer_once = spec.kind == CommandKind::SendSteer;
+        }
+        Ok(())
+    }
+
+    fn finish_directives(
+        &mut self,
+        prompt: String,
+        clear: bool,
+        replacement: Option<String>,
+        action: Option<Action>,
+        state: &mut ClientState,
+    ) -> Result<Option<Action>, String> {
+        if clear {
+            self.clear_composer = true;
+            return Ok(None);
+        }
+        if let Some(action) = action {
+            if !prompt.trim().is_empty() {
+                self.deferred_prompt = Some(prompt);
+            }
+            return Ok(Some(action));
+        }
+        if let Some(replacement) = replacement {
+            self.composer_replacement = Some(replacement);
+            return Ok(None);
+        }
+        if prompt.trim().is_empty() {
+            return Ok(None);
+        }
+        self.send_prompt(&prompt, state)
+    }
+
     /// Run the directives that trail or lead a prompt, then send what is left
     /// of the prompt.
     fn submit_directives(
@@ -3203,20 +3292,8 @@ impl Interaction {
         parsed: ParsedInput,
         state: &mut ClientState,
     ) -> Result<Option<Action>, String> {
+        Self::validate_directive_prompt(&parsed)?;
         let mut prompt = parsed.prompt;
-        if !prompt.is_empty() {
-            for directive in &parsed.directives {
-                let Some(spec) = directive.split_whitespace().next().and_then(command_spec) else {
-                    continue;
-                };
-                if requires_solo_prompt(spec.kind) {
-                    return Err(format!(
-                        "{} must be sent alone; the prompt was retained.",
-                        spec.name
-                    ));
-                }
-            }
-        }
         let mut clear = false;
         let mut replacement = None;
         let mut action = None;
@@ -3252,12 +3329,7 @@ impl Interaction {
                     let _ = self.submit_core(&directive, state)?;
                 }
                 CommandKind::SendQueue | CommandKind::SendSteer => {
-                    if directive.split_whitespace().nth(1).is_some() || prompt.trim().is_empty() {
-                        let _ = self.submit_core(&directive, state)?;
-                    } else {
-                        self.queue_once = spec.kind == CommandKind::SendQueue;
-                        self.steer_once = spec.kind == CommandKind::SendSteer;
-                    }
+                    self.send_mode_directive(spec, &directive, &prompt, state)?;
                 }
                 CommandKind::New
                 | CommandKind::Resume
@@ -3284,38 +3356,15 @@ impl Interaction {
                 | CommandKind::Goal => {
                     // A remainder was rejected above. A bare interactive
                     // directive is a normal command and opens its menu.
-                    if prompt.is_empty() {
-                        if !matches!(
-                            spec.kind,
-                            CommandKind::Btw | CommandKind::Request | CommandKind::Exec
-                        ) {
-                            self.ensure_command_allowed(spec, state)?;
-                        }
-                        if let Some(result) = self.submit_core(&directive, state)? {
-                            return Ok(Some(result));
-                        }
+                    if let Some(result) =
+                        self.submit_bare_directive(spec, &directive, &prompt, state)?
+                    {
+                        return Ok(Some(result));
                     }
                 }
             }
         }
-        if clear {
-            self.clear_composer = true;
-            return Ok(None);
-        }
-        if let Some(action) = action {
-            if !prompt.trim().is_empty() {
-                self.deferred_prompt = Some(prompt);
-            }
-            return Ok(Some(action));
-        }
-        if let Some(replacement) = replacement {
-            self.composer_replacement = Some(replacement);
-            return Ok(None);
-        }
-        if prompt.trim().is_empty() {
-            return Ok(None);
-        }
-        self.send_prompt(&prompt, state)
+        self.finish_directives(prompt, clear, replacement, action, state)
     }
     /// Submit an automatic queued main follow-up. It keeps the one-shot queue
     /// override and stays on the main session even when the reader is on a
@@ -3482,6 +3531,23 @@ impl Interaction {
             pending: Pending::Turn,
         }))
     }
+    fn add_model_input(provider: &str, text: &str) -> Result<Option<Action>, String> {
+        let model = text.trim();
+        if model.is_empty()
+            || model.len() > 256
+            || model.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err("Enter a model identifier without spaces (at most 256 bytes).".into());
+        }
+        Ok(Some(Action {
+            command: Command::AddModel {
+                provider: provider.into(),
+                model: model.into(),
+            },
+            pending: Pending::Models,
+        }))
+    }
+
     fn submit_core(
         &mut self,
         text: &str,
@@ -3491,20 +3557,7 @@ impl Interaction {
             return Err("Wait for the command to finish, or press Esc.".into());
         }
         if let Mode::ModelInput { provider } = &self.mode {
-            let model = text.trim();
-            if model.is_empty()
-                || model.len() > 256
-                || model.chars().any(|c| c.is_whitespace() || c.is_control())
-            {
-                return Err("Enter a model identifier without spaces (at most 256 bytes).".into());
-            }
-            return Ok(Some(Action {
-                command: Command::AddModel {
-                    provider: provider.clone(),
-                    model: model.into(),
-                },
-                pending: Pending::Models,
-            }));
+            return Self::add_model_input(provider, text);
         }
         if let Mode::Login {
             user_code: Some(_), ..
@@ -3914,6 +3967,121 @@ impl Interaction {
         };
         self.finish_command(spec, command, pending, state)
     }
+    fn set_send_mode(
+        &mut self,
+        spec: &CommandSpec,
+        words: &[&str],
+        state: &mut ClientState,
+    ) -> Result<(), String> {
+        match words {
+            [_] => {
+                return Err(format!(
+                    "Add {} after a message, or use {} always to change the send mode.",
+                    spec.name, spec.name,
+                ));
+            }
+            [_, "always"] => {}
+            _ => return Err(format!("Usage: {}", spec.usage)),
+        }
+        self.send_mode = if spec.kind == CommandKind::SendQueue {
+            state.command_note("Send mode: queue.");
+            SendMode::Queue
+        } else {
+            state.command_note("Send mode: steer (Enter steers the active turn).");
+            SendMode::Steer
+        };
+        Ok(())
+    }
+
+    fn submit_accounts(
+        &mut self,
+        spec: &CommandSpec,
+        words: &[&str],
+        state: &mut ClientState,
+    ) -> Result<Option<Action>, String> {
+        let provider = match words {
+            [_] => None,
+            [_, provider] if spore_protocol::providers::is_known(provider) => {
+                Some((*provider).to_owned())
+            }
+            _ => return Err(format!("Usage: {}", spec.usage)),
+        };
+        if provider.is_none() {
+            self.settings = Some(crate::settings::Window::default());
+            self.settings_tab = Some(crate::settings::TAB_AUTH);
+            self.settings_section = Some("Providers");
+            return Ok(Some(Action {
+                command: Command::GetSettings,
+                pending: Pending::Settings,
+            }));
+        }
+        self.account_provider = provider.clone();
+        self.finish_command(
+            spec,
+            Command::ListAccounts { provider },
+            Pending::Accounts,
+            state,
+        )
+    }
+
+    fn submit_branch(
+        &mut self,
+        spec: &CommandSpec,
+        trimmed: &str,
+        state: &mut ClientState,
+    ) -> Result<Option<Action>, String> {
+        if state.pages.detached {
+            state.note("Detached pages cannot be branched; open a prompt page first.");
+            return Ok(None);
+        }
+        let Some(session) = session_id(state) else {
+            state.note("Session is not ready; no branch was created.");
+            return Ok(None);
+        };
+        let Some(page) = current_page(state) else {
+            state.note("No confirmed page is selected; no branch was created.");
+            return Ok(None);
+        };
+        let name = trimmed.strip_prefix(spec.name).unwrap_or_default().trim();
+        if !name.is_empty() && !valid_branch_label(name) {
+            return Err("Branch name must be 1-80 printable characters without / or \\.".into());
+        }
+        self.finish_command(
+            spec,
+            Command::BranchSession {
+                session,
+                page,
+                name: (!name.is_empty()).then(|| name.to_owned()),
+            },
+            Pending::Branch,
+            state,
+        )
+    }
+
+    fn submit_rewind(
+        &mut self,
+        spec: &CommandSpec,
+        trimmed: &str,
+        state: &mut ClientState,
+    ) -> Result<Option<Action>, String> {
+        let Some(session) = session_id(state) else {
+            state.note("Session is not ready; no rewind was started.");
+            return Ok(None);
+        };
+        let page = trimmed.strip_prefix(spec.name).unwrap_or_default().trim();
+        let (command, pending) = if page.is_empty() {
+            (Command::SessionTree { session }, Pending::RewindPicker)
+        } else {
+            let page = page
+                .parse::<u64>()
+                .ok()
+                .filter(|page| *page > 0)
+                .ok_or_else(|| format!("Usage: {}", spec.usage))?;
+            (Command::RewindSession { session, page }, Pending::Rewind)
+        };
+        self.finish_command(spec, command, pending, state)
+    }
+
     fn submit_c(
         &mut self,
         spec: &'static CommandSpec,
@@ -3980,90 +4148,11 @@ impl Interaction {
                 _ => return Err(format!("Usage: {}", spec.usage)),
             },
             CommandKind::SendQueue | CommandKind::SendSteer => {
-                match words.as_slice() {
-                    [_] => {
-                        return Err(format!(
-                            "Add {} after a message, or use {} always to change the send mode.",
-                            spec.name, spec.name
-                        ));
-                    }
-                    [_, "always"] => {}
-                    _ => return Err(format!("Usage: {}", spec.usage)),
-                }
-                self.send_mode = if spec.kind == CommandKind::SendQueue {
-                    state.command_note("Send mode: queue.");
-                    SendMode::Queue
-                } else {
-                    state.command_note("Send mode: steer (Enter steers the active turn).");
-                    SendMode::Steer
-                };
-                return Ok(None);
+                return self.set_send_mode(spec, &words, state).map(|()| None);
             }
-            CommandKind::Accounts => {
-                let provider = match words.as_slice() {
-                    [_] => None,
-                    [_, provider] if spore_protocol::providers::is_known(provider) => {
-                        Some((*provider).to_owned())
-                    }
-                    _ => return Err(format!("Usage: {}", spec.usage)),
-                };
-                if provider.is_none() {
-                    self.settings = Some(crate::settings::Window::default());
-                    self.settings_tab = Some(crate::settings::TAB_AUTH);
-                    self.settings_section = Some("Providers");
-                    return Ok(Some(Action {
-                        command: Command::GetSettings,
-                        pending: Pending::Settings,
-                    }));
-                }
-                self.account_provider = provider.clone();
-                (Command::ListAccounts { provider }, Pending::Accounts)
-            }
-            CommandKind::Branch => {
-                if state.pages.detached {
-                    state.note("Detached pages cannot be branched; open a prompt page first.");
-                    return Ok(None);
-                }
-                let Some(session) = session_id(state) else {
-                    state.note("Session is not ready; no branch was created.");
-                    return Ok(None);
-                };
-                let Some(page) = current_page(state) else {
-                    state.note("No confirmed page is selected; no branch was created.");
-                    return Ok(None);
-                };
-                let name = trimmed.strip_prefix(spec.name).unwrap_or_default().trim();
-                if !name.is_empty() && !valid_branch_label(name) {
-                    return Err(
-                        "Branch name must be 1-80 printable characters without / or \\.".into(),
-                    );
-                }
-                (
-                    Command::BranchSession {
-                        session,
-                        page,
-                        name: (!name.is_empty()).then(|| name.to_owned()),
-                    },
-                    Pending::Branch,
-                )
-            }
-            CommandKind::Rewind => {
-                let Some(session) = session_id(state) else {
-                    state.note("Session is not ready; no rewind was started.");
-                    return Ok(None);
-                };
-                let page = trimmed.strip_prefix(spec.name).unwrap_or_default().trim();
-                if page.is_empty() {
-                    (Command::SessionTree { session }, Pending::RewindPicker)
-                } else {
-                    let page = page
-                        .parse::<u64>()
-                        .ok()
-                        .filter(|page| *page > 0)
-                        .ok_or_else(|| format!("Usage: {}", spec.usage))?;
-                    (Command::RewindSession { session, page }, Pending::Rewind)
-                }
-            }
+            CommandKind::Accounts => return self.submit_accounts(spec, &words, state),
+            CommandKind::Branch => return self.submit_branch(spec, trimmed, state),
+            CommandKind::Rewind => return self.submit_rewind(spec, trimmed, state),
             CommandKind::Tree => {
                 if words.len() != 1 {
                     return Err(format!("Usage: {}", spec.usage));
