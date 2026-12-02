@@ -932,6 +932,9 @@ pub enum EventKind {
         role: Option<String>,
         /// Thinking level the new route runs with.
         thinking: Option<String>,
+        /// Context window of the route now serving the turn.
+        #[serde(default)]
+        context_tokens: Option<u64>,
     },
     RequestActivity {
         activity: RequestActivity,

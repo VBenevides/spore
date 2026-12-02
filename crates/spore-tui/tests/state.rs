@@ -719,6 +719,7 @@ fn an_automatic_route_switch_names_the_move_and_the_new_model() {
                 model: "deepseek-v4.1-flash".into(),
                 role: Some("secondary".into()),
                 thinking: Some("max".into()),
+                context_tokens: Some(1_000_000),
             },
         })
         .unwrap();

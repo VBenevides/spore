@@ -69,6 +69,8 @@ pub enum AgentEvent {
         role: Option<String>,
         /// Thinking level the new route runs with.
         thinking: Option<String>,
+        /// Context window of the route now serving the turn.
+        context_tokens: Option<u64>,
     },
     RequestActivity {
         activity: spore_models::RequestActivity,
@@ -665,6 +667,7 @@ impl Agent {
                 model,
                 role,
                 thinking,
+                context_tokens,
             } => {
                 emit(
                     events,
@@ -673,6 +676,7 @@ impl Agent {
                         model,
                         role,
                         thinking: thinking.map(|level| level.as_str().to_string()),
+                        context_tokens: Some(context_tokens as u64),
                     },
                 )
                 .await?;

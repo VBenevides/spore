@@ -72,9 +72,9 @@ A context-limit rejection, cancellation, validation error, or tool failure never
 causes a same-turn route retry. A retry is safe only before any model output or
 tool effect is committed. Spore never replays a partial stream. Route changes
 preserve the conversation and reset an explicit endpoint when the provider changes.
-The footer and model metadata name the active route. The context budget reserves
-the smallest limits of all available routes so a quota fallback cannot overflow
-the next model.
+The footer and model metadata follow the active route. A quota fallback skips a
+route whose context or output limit cannot hold the prepared request, so the
+active model window is not reduced to the smallest route in the chain.
 
 Explicit `--provider` or `--model` launch flags override the session route without
 changing the saved defaults. `/model` changes only the current session and does

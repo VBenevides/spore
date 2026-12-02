@@ -1858,8 +1858,9 @@ impl Application {
         let prompt_tokens = input_tokens
             .saturating_add(cache_read_tokens)
             .saturating_add(cache_write_tokens);
+        let active_model = self.provider.model();
         let context_limit =
-            (self.model.context_tokens > 0).then_some(self.model.context_tokens as u64);
+            (active_model.context_tokens > 0).then_some(active_model.context_tokens as u64);
         let compact_limit = self.context.compaction_limit();
         let context_used = last_context_size(self.session.records());
         let history_bytes = serde_json::to_vec(&self.history).map_or(0, |bytes| bytes.len());

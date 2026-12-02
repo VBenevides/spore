@@ -1394,6 +1394,7 @@ impl ClientState {
         model: String,
         role: Option<String>,
         thinking: Option<String>,
+        context_tokens: Option<u64>,
     ) {
         let from = self
             .snapshot
@@ -1424,6 +1425,9 @@ impl ClientState {
         }
         if thinking.is_some() {
             self.snapshot["reasoning_effort"] = json!(thinking);
+        }
+        if let Some(tokens) = context_tokens.filter(|tokens| *tokens > 0) {
+            self.snapshot["context_limit"] = json!(tokens);
         }
     }
 
@@ -1630,7 +1634,8 @@ impl ClientState {
                 model,
                 role,
                 thinking,
-            } => self.on_route(provider, model, role, thinking),
+                context_tokens,
+            } => self.on_route(provider, model, role, thinking, context_tokens),
             EventKind::TurnStarted => self.on_turn_started(turn),
             EventKind::TextDelta { text } => self.on_text_delta(&turn, &text),
             EventKind::ReasoningDelta { text } => self.on_reasoning_delta(turn, text),

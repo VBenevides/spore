@@ -63,6 +63,14 @@ impl QuotaFallbackProvider {
     }
 }
 
+fn fits_route(route: &dyn Provider, request: &Request) -> bool {
+    let model = route.model();
+    let needed = request
+        .estimated_tokens()
+        .saturating_add(request.max_output_tokens);
+    model.context_tokens == 0 || needed <= model.context_tokens
+}
+
 #[async_trait]
 impl Provider for QuotaFallbackProvider {
     fn model(&self) -> ModelInfo {
@@ -70,21 +78,6 @@ impl Provider for QuotaFallbackProvider {
         self.routes
             .get(index)
             .map_or_else(|| self.routes[0].model(), |route| route.model())
-    }
-
-    /// Keep the context budget inside every route the chain may switch to.
-    /// The active route's window is reported separately by [`Self::model`].
-    fn context_model(&self) -> ModelInfo {
-        self.routes
-            .iter()
-            .skip(1)
-            .fold(self.routes[0].model(), |mut info, route| {
-                let next = route.model();
-                info.context_tokens = info.context_tokens.min(next.context_tokens);
-                info.output_tokens = info.output_tokens.min(next.output_tokens);
-                info.tools &= next.tools;
-                info
-            })
     }
 
     fn supports_images(&self) -> bool {
@@ -109,6 +102,10 @@ impl Provider for QuotaFallbackProvider {
             .collect::<Vec<_>>();
         while let Some(route) = self.routes.get(index) {
             let mut routed = request.clone();
+            let model = route.model();
+            if model.output_tokens > 0 {
+                routed.max_output_tokens = routed.max_output_tokens.min(model.output_tokens);
+            }
             if !route.supports_images() {
                 routed.strip_images();
             }
@@ -122,6 +119,7 @@ impl Provider for QuotaFallbackProvider {
                         self.provider_ids
                             .get(*next)
                             .is_none_or(|provider| !exhausted.contains(provider))
+                            && fits_route(self.routes[*next].as_ref(), &request)
                     }) else {
                         return Err(error);
                     };
@@ -144,6 +142,7 @@ impl Provider for QuotaFallbackProvider {
                             model: self.routes[index].model().id,
                             role: self.roles.get(index).map(|role| (*role).to_string()),
                             thinking: self.thinkings.get(index).copied().flatten(),
+                            context_tokens: self.routes[index].model().context_tokens,
                         })
                         .await;
                 }
@@ -244,7 +243,7 @@ mod tests {
                 Arc::new(Self {
                     info: ModelInfo {
                         id: id.into(),
-                        context_tokens: 100,
+                        context_tokens: 1_000,
                         output_tokens: 20,
                         tools: true,
                     },
@@ -555,6 +554,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fallback_skips_a_route_that_cannot_hold_the_request() {
+        let (primary, _) = MockProvider::provider("primary", 100, 20, true, Outcome::Quota);
+        let (small, small_calls) = MockProvider::provider("small", 5, 20, true, Outcome::Quota);
+        let (large, large_calls) =
+            MockProvider::provider("large", 100, 20, true, Outcome::Reply("large reply"));
+        let (chain, _) = QuotaFallbackProvider::chain(vec![primary, small, large]);
+
+        assert_eq!(
+            run(&chain, CancellationToken::new()).await.unwrap().text,
+            "large reply"
+        );
+        assert_eq!(small_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(large_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(chain.model().context_tokens, 100);
+    }
+
+    #[tokio::test]
     async fn all_seven_routes_are_ordered_and_the_successful_route_stays_active() {
         let mut routes = vec![];
         let mut calls = vec![];
@@ -656,7 +672,7 @@ mod tests {
     }
 
     #[test]
-    fn model_metadata_names_the_active_route_and_budget_keeps_the_minimum() {
+    fn model_metadata_names_the_active_route() {
         let (primary, _) = MockProvider::provider("primary", 100, 10, true, Outcome::Quota);
         let (secondary, _) = MockProvider::provider("secondary", 50, 20, false, Outcome::Quota);
         let (fallback, _) = QuotaFallbackProvider::new(primary, secondary);
@@ -666,10 +682,5 @@ mod tests {
         assert_eq!(model.context_tokens, 100);
         assert_eq!(model.output_tokens, 10);
         assert!(model.tools);
-
-        let budget = fallback.context_model();
-        assert_eq!(budget.context_tokens, 50);
-        assert_eq!(budget.output_tokens, 10);
-        assert!(!budget.tools);
     }
 }

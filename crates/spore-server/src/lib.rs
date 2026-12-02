@@ -919,11 +919,13 @@ async fn forward(
             model,
             role,
             thinking,
+            context_tokens,
         } => EventKind::Route {
             provider,
             model,
             role,
             thinking,
+            context_tokens,
         },
         AgentEvent::RequestActivity { activity } => EventKind::RequestActivity {
             activity: protocol_activity(activity),
