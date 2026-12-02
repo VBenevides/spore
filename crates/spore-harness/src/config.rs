@@ -791,30 +791,7 @@ impl Config {
         spore_policy::validate_shell_environment(&self.shell_environment)
             .map_err(|error| format!("invalid shell environment: {error}"))?;
         if let Some(home) = &self.shell_home {
-            let bytes = home.as_os_str().as_encoded_bytes();
-            if !home.is_absolute() {
-                return Err("shell home must be an absolute path".into());
-            }
-            if bytes.len() > MAX_SHELL_HOME_LENGTH {
-                return Err(format!(
-                    "shell home must be at most {MAX_SHELL_HOME_LENGTH} bytes"
-                ));
-            }
-            if bytes.contains(&0) {
-                return Err("shell home must not contain NUL".into());
-            }
-            match std::fs::symlink_metadata(home) {
-                Ok(metadata) => {
-                    if metadata.file_type().is_symlink() {
-                        return Err("shell home must not be a symlink".into());
-                    }
-                    if !metadata.is_dir() {
-                        return Err("shell home must be a directory".into());
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(format!("cannot inspect shell home: {error}")),
-            }
+            validate_shell_home(home)?;
         }
         Ok(())
     }
@@ -899,42 +876,19 @@ impl Config {
         Ok(())
     }
     fn validate_checks(&self) -> Result<(), String> {
+        let has_all = |names: &[&str]| {
+            names
+                .iter()
+                .all(|name| self.tools.iter().any(|tool| tool == name))
+        };
         if self.background_checks.len() > 8
-            || (!self.background_checks.is_empty()
-                && !["checks", "jobs", "bash"]
-                    .iter()
-                    .all(|name| self.tools.iter().any(|tool| tool == name)))
-            || (self.tools.iter().any(|tool| tool == "checks")
-                && !["jobs", "bash"]
-                    .iter()
-                    .all(|name| self.tools.iter().any(|tool| tool == name)))
+            || (!self.background_checks.is_empty() && !has_all(&["checks", "jobs", "bash"]))
+            || (self.tools.iter().any(|tool| tool == "checks") && !has_all(&["jobs", "bash"]))
         {
             return Err("background checks require enabled checks, jobs, bash and at most eight configurations".into());
         }
         for (name, check) in &self.background_checks {
-            if name.is_empty()
-                || name.len() > 12
-                || !name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-                || check.inputs.is_empty()
-                || check.inputs.len() > 32
-                || !(1..=110_000).contains(&check.timeout_ms)
-                || check.command.is_empty()
-                || check.command.len() > 128
-                || check.configuration.is_empty()
-                || check.configuration.len() > 1024
-                || !Path::new(&check.configuration)
-                    .components()
-                    .all(|part| matches!(part, std::path::Component::Normal(_)))
-                || check.inputs.iter().any(|input| {
-                    input.is_empty()
-                        || input.len() > 1024
-                        || !Path::new(input)
-                            .components()
-                            .all(|part| matches!(part, std::path::Component::Normal(_)))
-                })
-            {
+            if !valid_background_check(name, check) {
                 return Err("invalid bounded background-check configuration".into());
             }
         }
@@ -948,19 +902,7 @@ impl Config {
             );
         }
         for (extension, server) in &self.post_edit_diagnostics {
-            if extension.is_empty()
-                || extension.len() > 16
-                || !extension.bytes().all(|byte| byte.is_ascii_alphanumeric())
-                || server.server.is_empty()
-                || server.server.len() > 128
-                || server.language.is_empty()
-                || server.language.len() > 128
-                || server.configuration.len() > 1024
-                || server.configuration.is_empty()
-                || !Path::new(&server.configuration)
-                    .components()
-                    .all(|part| matches!(part, std::path::Component::Normal(_)))
-            {
+            if !valid_diagnostic_mapping(extension, server) {
                 return Err("invalid post-edit diagnostic mapping".into());
             }
         }
@@ -1264,6 +1206,69 @@ impl Config {
                 self.reasoning_effort,
             );
         }
+    }
+}
+
+fn valid_normal_path(path: &str) -> bool {
+    Path::new(path)
+        .components()
+        .all(|part| matches!(part, std::path::Component::Normal(_)))
+}
+
+fn valid_background_check(name: &str, check: &crate::checks::Check) -> bool {
+    !name.is_empty()
+        && name.len() <= 12
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        && !check.inputs.is_empty()
+        && check.inputs.len() <= 32
+        && (1..=110_000).contains(&check.timeout_ms)
+        && !check.command.is_empty()
+        && check.command.len() <= 128
+        && !check.configuration.is_empty()
+        && check.configuration.len() <= 1024
+        && valid_normal_path(&check.configuration)
+        && check
+            .inputs
+            .iter()
+            .all(|input| !input.is_empty() && input.len() <= 1024 && valid_normal_path(input))
+}
+
+fn valid_diagnostic_mapping(extension: &str, server: &crate::diagnostics::Server) -> bool {
+    !extension.is_empty()
+        && extension.len() <= 16
+        && extension.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        && !server.server.is_empty()
+        && server.server.len() <= 128
+        && !server.language.is_empty()
+        && server.language.len() <= 128
+        && !server.configuration.is_empty()
+        && server.configuration.len() <= 1024
+        && valid_normal_path(&server.configuration)
+}
+
+fn validate_shell_home(home: &Path) -> Result<(), String> {
+    let bytes = home.as_os_str().as_encoded_bytes();
+    if !home.is_absolute() {
+        return Err("shell home must be an absolute path".into());
+    }
+    if bytes.len() > MAX_SHELL_HOME_LENGTH {
+        return Err(format!(
+            "shell home must be at most {MAX_SHELL_HOME_LENGTH} bytes"
+        ));
+    }
+    if bytes.contains(&0) {
+        return Err("shell home must not contain NUL".into());
+    }
+    match std::fs::symlink_metadata(home) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            Err("shell home must not be a symlink".into())
+        }
+        Ok(metadata) if !metadata.is_dir() => Err("shell home must be a directory".into()),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("cannot inspect shell home: {error}")),
     }
 }
 
