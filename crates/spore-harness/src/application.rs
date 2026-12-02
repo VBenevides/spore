@@ -2500,6 +2500,49 @@ impl Application {
             }
         }
     }
+    fn configure_new_session_route(&self, config: &mut Config) {
+        let defaults = self.config.effective_default_models();
+        if let Some((_, route)) = defaults
+            .routes()
+            .find(|(_, route)| route_available(route.provider, &config.state_dir))
+            .or_else(|| defaults.routes().next())
+        {
+            config.provider = Some(route.provider);
+            config.model = Some(route.model.clone());
+            config.reasoning_effort = route.thinking;
+            config.default_model_override = false;
+        }
+        config.endpoint = if config.provider == self.primary_provider {
+            self.primary_endpoint.clone()
+        } else {
+            None
+        };
+    }
+
+    async fn select_session_tools(&mut self, selected: &str) -> Result<(), AppError> {
+        let task_transition = self
+            .tasks
+            .as_ref()
+            .map(|tasks| tasks.prepare(selected))
+            .transpose()?;
+        if let Some(jobs) = &self.jobs {
+            jobs.select(selected).await?;
+        }
+        if let Some(workers) = &self.workers {
+            workers.shutdown().await;
+        }
+        if let Some(delegation) = &self.delegation {
+            delegation.select_session(selected).await?;
+        }
+        if let (Some(tasks), Some(next)) = (&self.tasks, task_transition) {
+            tasks.commit(next)?;
+        }
+        self.questions.select(selected)?;
+        self.approvals.select(selected)?;
+        self.agent.reset_tool_session();
+        Ok(())
+    }
+
     pub async fn switch_session(&mut self, id: Option<&str>) -> Result<(), AppError> {
         let (selected, mut session) = match id {
             Some(id) => {
@@ -2531,22 +2574,7 @@ impl Application {
         base.mode = self.default_mode;
         let mut config = interaction::session_config(&base, session.records())?;
         if id.is_none() && config.script.is_none() {
-            let defaults = self.config.effective_default_models();
-            if let Some((_, route)) = defaults
-                .routes()
-                .find(|(_, route)| route_available(route.provider, &config.state_dir))
-                .or_else(|| defaults.routes().next())
-            {
-                config.provider = Some(route.provider);
-                config.model = Some(route.model.clone());
-                config.reasoning_effort = route.thinking;
-                config.default_model_override = false;
-            }
-            config.endpoint = if config.provider == self.primary_provider {
-                self.primary_endpoint.clone()
-            } else {
-                None
-            };
+            self.configure_new_session_route(&mut config);
         }
         config.resolve_reasoning();
         let (provider, fallback_used, fallback_routes) = provider(&config)?;
@@ -2557,26 +2585,7 @@ impl Application {
             }))?;
         }
         let context = context_manager(provider.clone(), &config);
-        let task_transition = self
-            .tasks
-            .as_ref()
-            .map(|tasks| tasks.prepare(&selected))
-            .transpose()?;
-        if let Some(jobs) = &self.jobs {
-            jobs.select(&selected).await?;
-        }
-        if let Some(workers) = &self.workers {
-            workers.shutdown().await;
-        }
-        if let Some(delegation) = &self.delegation {
-            delegation.select_session(&selected).await?;
-        }
-        if let (Some(tasks), Some(next)) = (&self.tasks, task_transition) {
-            tasks.commit(next)?;
-        }
-        self.questions.select(&selected)?;
-        self.approvals.select(&selected)?;
-        self.agent.reset_tool_session();
+        self.select_session_tools(&selected).await?;
         self.session = session;
         self.session_id = selected;
         self.history = history;
