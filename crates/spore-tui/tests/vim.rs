@@ -19,6 +19,9 @@ fn keys(vim: &mut Vim, editor: &mut Editor, text: &str) {
 fn esc(vim: &mut Vim, editor: &mut Editor) -> bool {
     vim.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), editor)
 }
+fn arrow(vim: &mut Vim, editor: &mut Editor, code: KeyCode) -> bool {
+    vim.key(KeyEvent::new(code, KeyModifiers::NONE), editor)
+}
 #[test]
 fn unicode_and_large_paste_payloads_survive_vim_undo() {
     let (mut vim, mut editor) = setup("世界 word");
@@ -135,6 +138,109 @@ fn at(text: &str, cursor: usize) -> (Vim, Editor) {
         editor.right();
     }
     (vim, editor)
+}
+
+#[test]
+fn insert_mode_arrows_browse_history_at_line_boundaries() {
+    let mut editor = Editor::default();
+    editor.load_history(vec!["first\nentry".to_owned(), "second".to_owned()]);
+    for c in "draft\nline".chars() {
+        editor.insert(c);
+    }
+    editor.buffer_start();
+    let mut vim = Vim::default();
+    keys(&mut vim, &mut editor, "i");
+    assert_eq!(vim.mode, Mode::Insert);
+
+    assert!(arrow(&mut vim, &mut editor, KeyCode::Up));
+    assert_eq!(editor.text(), "second");
+    assert_eq!(editor.before_cursor(), "second");
+    assert!(arrow(&mut vim, &mut editor, KeyCode::Up));
+    assert_eq!(editor.text(), "first\nentry");
+    assert_eq!(editor.before_cursor(), "first\nentry");
+
+    assert!(arrow(&mut vim, &mut editor, KeyCode::Down));
+    assert_eq!(editor.text(), "second");
+    assert!(arrow(&mut vim, &mut editor, KeyCode::Down));
+    assert_eq!(editor.text(), "draft\nline");
+    assert_eq!(editor.before_cursor(), "draft\nline");
+    assert_eq!(vim.mode, Mode::Insert, "recall stays in Insert mode");
+}
+
+#[test]
+fn insert_mode_arrows_move_within_multiline_draft_before_history() {
+    let mut editor = Editor::default();
+    editor.load_history(vec!["older".to_owned()]);
+    for c in "abc\ndef\nghi".chars() {
+        editor.insert(c);
+    }
+    editor.buffer_start();
+    editor.right();
+    editor.right();
+    let mut vim = Vim::default();
+    keys(&mut vim, &mut editor, "i");
+
+    assert!(arrow(&mut vim, &mut editor, KeyCode::Down));
+    assert_eq!(editor.before_cursor(), "abc\nde", "column is preserved");
+    assert_eq!(editor.text(), "abc\ndef\nghi");
+    assert!(arrow(&mut vim, &mut editor, KeyCode::Down));
+    assert_eq!(editor.before_cursor(), "abc\ndef\ngh");
+    assert_eq!(
+        editor.text(),
+        "abc\ndef\nghi",
+        "history waits for the last line"
+    );
+    assert!(arrow(&mut vim, &mut editor, KeyCode::Up));
+    assert_eq!(editor.before_cursor(), "abc\nde");
+    assert!(arrow(&mut vim, &mut editor, KeyCode::Up));
+    assert_eq!(editor.before_cursor(), "ab");
+    assert_eq!(editor.text(), "abc\ndef\nghi");
+    assert!(arrow(&mut vim, &mut editor, KeyCode::Up));
+    assert_eq!(
+        editor.text(),
+        "older",
+        "Up on the first line browses history"
+    );
+}
+
+#[test]
+fn normal_mode_k_and_j_never_browse_history() {
+    let mut editor = Editor::default();
+    editor.load_history(vec!["older".to_owned()]);
+    for c in "ab\ncd".chars() {
+        editor.insert(c);
+    }
+    editor.buffer_start();
+    let mut vim = Vim::default();
+    keys(&mut vim, &mut editor, "kjj");
+    assert_eq!(editor.text(), "ab\ncd");
+    assert_eq!(vim.mode, Mode::Normal);
+}
+
+#[test]
+fn normal_mode_arrows_move_within_a_multiline_draft() {
+    let mut editor = Editor::default();
+    editor.load_history(vec!["older".to_owned()]);
+    for c in "abc\ndef\nghi".chars() {
+        editor.insert(c);
+    }
+    editor.buffer_start();
+    editor.right();
+    editor.right();
+    let mut vim = Vim::default();
+
+    assert_eq!(vim.mode, Mode::Normal);
+    assert!(arrow(&mut vim, &mut editor, KeyCode::Down));
+    assert_eq!(editor.before_cursor(), "abc\nde", "column is preserved");
+    assert!(arrow(&mut vim, &mut editor, KeyCode::Down));
+    assert_eq!(editor.before_cursor(), "abc\ndef\ngh");
+    assert_eq!(editor.text(), "abc\ndef\nghi");
+    assert!(arrow(&mut vim, &mut editor, KeyCode::Up));
+    assert_eq!(editor.before_cursor(), "abc\nde");
+    assert!(arrow(&mut vim, &mut editor, KeyCode::Up));
+    assert_eq!(editor.before_cursor(), "ab");
+    assert_eq!(editor.text(), "abc\ndef\nghi", "history stays untouched");
+    assert_eq!(vim.mode, Mode::Normal);
 }
 
 #[test]

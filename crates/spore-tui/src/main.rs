@@ -1518,7 +1518,7 @@ async fn interactive(
                         apply_login_action(action,&interaction,&mut state).await?;
                         continue;
                     }
-                    let multiline_arrows=editor.multiline() && !completion.is_open() && matches!(key.code,KeyCode::Up|KeyCode::Down);
+                    let multiline_arrows=!vim_enabled && editor.multiline() && !completion.is_open() && matches!(key.code,KeyCode::Up|KeyCode::Down);
                     if !multiline_arrows && completion.handle_key(*key, &mut editor) {
                         redraw.input_changed();
                         continue;
