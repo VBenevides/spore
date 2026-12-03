@@ -19,6 +19,18 @@ pub struct Saved {
 pub struct Store {
     path: PathBuf,
 }
+
+/// Release the lock explicitly before closing its descriptor. A subprocess can
+/// briefly inherit the open file description between fork and exec, so closing
+/// only the parent's file does not necessarily release the lock.
+struct SettingsLock(File);
+
+impl Drop for SettingsLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
@@ -113,7 +125,7 @@ impl Store {
             Err(error) => Err(error),
         }
     }
-    fn lock(&self) -> io::Result<File> {
+    fn lock(&self) -> io::Result<SettingsLock> {
         let parent = self.parent()?;
         if !parent.exists() {
             use std::os::unix::fs::DirBuilderExt;
@@ -129,7 +141,7 @@ impl Store {
         let lock = options.open(self.path.with_extension("lock"))?;
         lock.try_lock()
             .map_err(|_| invalid("settings are busy; try again"))?;
-        Ok(lock)
+        Ok(SettingsLock(lock))
     }
     fn read(&self) -> io::Result<Saved> {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -451,4 +463,58 @@ pub fn apply_defaults(config: &mut Config, args: &[String]) -> io::Result<()> {
     config.default_model_override = explicit_route;
     config.resolve_reasoning();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_duplicated_descriptor_does_not_keep_a_completed_settings_operation_locked() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path().join("settings.json"));
+        let lock = store.lock().unwrap();
+        // A duplicate shares the open file description, as an inherited
+        // descriptor does before a forked child completes exec.
+        let inherited = lock.0.try_clone().unwrap();
+        assert!(
+            store.load().is_err(),
+            "the active owner still excludes readers"
+        );
+        drop(lock);
+        assert!(
+            store.load().is_ok(),
+            "a completed operation must release its lock"
+        );
+        // Keep the duplicate alive through the next operation.
+        assert!(inherited.metadata().unwrap().is_file());
+    }
+
+    #[test]
+    fn a_live_settings_operation_still_excludes_a_separate_store() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        let first = Store::new(path.clone());
+        let second = Store::new(path);
+        let lock = first.lock().unwrap();
+        assert!(second.load().is_err());
+        assert!(
+            second
+                .apply(&Update {
+                    revision: 0,
+                    changes: BTreeMap::from([("interface.colors".into(), Value::Bool(false))]),
+                })
+                .is_err()
+        );
+        drop(lock);
+        assert!(
+            second
+                .apply(&Update {
+                    revision: 0,
+                    changes: BTreeMap::from([("interface.colors".into(), Value::Bool(false))]),
+                })
+                .is_ok()
+        );
+        assert_eq!(second.load().unwrap().revision, 1);
+    }
 }

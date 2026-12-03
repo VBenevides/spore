@@ -19,9 +19,16 @@ class ReleaseInstallerTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.repo = self.root / "repo"
         (self.repo / "scripts").mkdir(parents=True)
-        for name in ("generate_release.sh", "install_release.sh"):
+        for name in (
+            "generate_release.sh",
+            "install_release.sh",
+            "sync_version.sh",
+        ):
             shutil.copy2(ROOT / "scripts" / name, self.repo / "scripts" / name)
         (self.repo / "VERSION").write_text("1.2.3\n")
+        (self.repo / "Cargo.toml").write_text(
+            '[workspace]\nmembers = []\n\n[workspace.package]\nversion = "1.2.3"\n'
+        )
         (self.repo / "CHANGELOG.md").write_text("## [1.2.3] - 2026-11-30\n")
         (self.repo / ".gitignore").write_text("/target/\n")
         skill = self.repo / "skills" / "example"
@@ -182,6 +189,17 @@ done
         (self.repo / "CHANGELOG.md").write_text("## [1.2.3]\n")
         self.assertNotEqual(self.generate().returncode, 0)
         self.assertEqual(self.git("tag", "--list").stdout, "")
+
+    def test_cargo_version_mismatch_stops_before_build_and_tag(self):
+        (self.repo / "Cargo.toml").write_text(
+            '[workspace]\nmembers = []\n\n[workspace.package]\nversion = "1.2.2"\n'
+        )
+        self.commit()
+        result = self.generate()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Cargo version differs from VERSION", result.stderr)
+        self.assertEqual(self.git("tag", "--list").stdout, "")
+        self.assertFalse((self.repo / "target").exists())
 
     def test_dynamic_binary_creates_no_tag(self):
         self.tool(
