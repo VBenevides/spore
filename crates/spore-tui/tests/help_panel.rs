@@ -10,7 +10,6 @@ fn long_command_results_stay_in_the_transcript() {
     let mut state = ClientState::default();
     state.preferences.colors = true;
     state.command_note("First line\nSecond line");
-    assert!(state.command_panel.is_none());
     assert!(state.help_scroll.is_none());
     assert_eq!(state.entries.len(), 1);
     assert_eq!(state.entries[0].role, "command");

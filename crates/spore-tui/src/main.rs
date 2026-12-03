@@ -974,7 +974,7 @@ async fn interactive(
                                 }
                             }
                         } else { match key.code {
-                            KeyCode::Char('/') if state.command_panel.is_none() => state.help_search = Some(String::new()),
+                            KeyCode::Char('/') => state.help_search = Some(String::new()),
                             KeyCode::Char(ch @ ('n' | 'N')) if state.help_match.is_some() => {
                                 let size = terminal.size()?;
                                 let rows = spore_tui::components::wrap_lines(spore_tui::help::TEXT, usize::from(size.width.saturating_sub(3).max(1)));

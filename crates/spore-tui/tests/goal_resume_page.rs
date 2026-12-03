@@ -63,5 +63,14 @@ fn goal_status_and_failed_resume_do_not_open_pages() {
         reply["id"] = json!("goal");
         ui.receive(&reply, &mut state);
         assert!(!state.goal_resume_page);
+        assert!(state.help_scroll.is_none());
+        let command = state
+            .entries
+            .iter()
+            .rev()
+            .find(|entry| entry.role == "command");
+        if command.is_some() {
+            assert!(state.command_note.is_none());
+        }
     }
 }

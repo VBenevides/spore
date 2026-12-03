@@ -789,23 +789,8 @@ fn render(
         use ratatui::widgets::{
             Block, Borders, Clear, Scrollbar, ScrollbarOrientation, ScrollbarState,
         };
-        let mut area = frame.area();
-        if state.command_panel.is_some() {
-            let width = area.width.min(100);
-            let rows = crate::components::wrap_lines(
-                state.command_panel.as_deref().unwrap_or_default(),
-                usize::from(width.saturating_sub(3).max(1)),
-            )
-            .len();
-            let height = area
-                .height
-                .min((rows.saturating_add(2).clamp(5, 18)) as u16);
-            area.x += (area.width - width) / 2;
-            area.y += (area.height - height) / 2;
-            area.width = width;
-            area.height = height;
-        }
-        let text = state.command_panel.as_deref().unwrap_or(crate::help::TEXT);
+        let area = frame.area();
+        let text = crate::help::TEXT;
         frame.render_widget(Clear, area);
         let block = Block::default()
             .borders(Borders::ALL)
@@ -814,13 +799,7 @@ fn render(
                     .help_search
                     .as_ref()
                     .map(|query| format!("Help · /{query} · Enter finish · Esc cancel"))
-                    .unwrap_or_else(|| {
-                        if state.command_panel.is_some() {
-                            "Command result · Wheel/Up/Down scroll · Esc close".into()
-                        } else {
-                            "Help · / find · Wheel/Up/Down scroll · Esc close".into()
-                        }
-                    }),
+                    .unwrap_or("Help · / find · Wheel/Up/Down scroll · Esc close".into()),
             )
             .style(theme.canvas());
         let mut inner = block.inner(area);
@@ -835,7 +814,6 @@ fn render(
             .help_search
             .as_ref()
             .or(state.help_match.as_ref())
-            .filter(|_| state.command_panel.is_none())
             .map(|q| q.chars().collect())
             .unwrap_or_default();
         let lines: Vec<ratatui::text::Line> = rows

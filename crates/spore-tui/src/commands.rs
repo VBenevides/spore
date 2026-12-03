@@ -4073,7 +4073,6 @@ impl Interaction {
                 return Ok(None);
             }
             CommandKind::Help => {
-                state.command_panel = None;
                 state.help_search = None;
                 state.help_match = None;
                 state.help_scroll = Some(0);
