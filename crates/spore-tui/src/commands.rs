@@ -1733,6 +1733,31 @@ enum ChoiceAction {
     },
     Close,
 }
+/// Format one goal reply for the command result area.
+pub fn goal_result_note(message: &Value) -> Option<String> {
+    if let Some(reason) = message["error"]["message"].as_str()
+        && !reason.is_empty()
+    {
+        return Some(reason.into());
+    }
+    let value = if message.get("result").is_some() {
+        &message["result"]
+    } else {
+        message
+    };
+    if value.is_null() {
+        return Some("No goal is recorded.".into());
+    }
+    let status = value["status"].as_str()?;
+    let objective = value["objective"].as_str().unwrap_or("");
+    let turns = value["turns"].as_u64().unwrap_or(0);
+    let tokens = value["tokens"].as_u64().unwrap_or(0);
+    let max_tokens = value["budget"]["max_tokens"].as_u64().unwrap_or(0);
+    Some(format!(
+        "Goal {status} · {turns} turns · {tokens}/{max_tokens} tokens · {objective}"
+    ))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SendMode {
     /// Hold follow-ups until the current turn finishes, then send them as new prompts.
@@ -3268,6 +3293,23 @@ impl Interaction {
             usage: None,
             expanded: false,
         });
+    }
+
+    /// True while a goal command reply is expected.
+    pub fn pending_is_goal(&self) -> bool {
+        matches!(
+            self.pending.as_ref(),
+            Some((
+                _,
+                Pending::Goal { .. }
+                    | Pending::GoalList
+                    | Pending::GoalManage
+                    | Pending::GoalEdit
+                    | Pending::GoalSave
+                    | Pending::GoalUpdate
+                    | Pending::GoalDelete
+            ))
+        )
     }
 
     pub fn submit(
@@ -5348,13 +5390,9 @@ impl Interaction {
             return;
         };
         let objective = value["objective"].as_str().unwrap_or("");
-        let turns = value["turns"].as_u64().unwrap_or(0);
-        let tokens = value["tokens"].as_u64().unwrap_or(0);
-        let max_tokens = value["budget"]["max_tokens"].as_u64().unwrap_or(0);
         state.goal = Some(value.clone());
-        state.command_note(format!(
-            "Goal {status} · {turns} turns · {tokens}/{max_tokens} tokens · {objective}"
-        ));
+        let note = goal_result_note(value).unwrap_or_else(|| "Invalid goal response.".into());
+        state.command_note(note);
         if set && status == "active" {
             self.deferred_prompt = Some(format!(
                 "{objective}\n\n<goal-controller>\nContinue working autonomously until the objective is complete or a real blocker prevents progress. Do not ask for confirmation between steps and do not end the turn after one item. When the objective is complete, end your final response with exactly `GOAL_COMPLETE: <durable output>`. If a real blocker prevents progress, end with exactly `GOAL_BLOCKED: <short reason>`.\n</goal-controller>"

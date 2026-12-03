@@ -667,6 +667,10 @@ async fn receive_frame(
         return Ok(());
     }
     let accounts_state = value["method"] == "event" && value["params"]["event"] == "accounts_state";
+    let goal_reply = interaction.pending_is_goal();
+    let goal_fallback = goal_reply
+        .then(|| spore_tui::commands::goal_result_note(&value))
+        .flatten();
     interaction.receive(&value, state);
     if let Some(text) = interaction.take_pending_composer() {
         editor.clear();
@@ -676,6 +680,16 @@ async fn receive_frame(
     }
     let observed = interaction.ops_panel.is_some().then(|| value.clone());
     let finished = state.handle(value).map_err(io::Error::other)?.is_some();
+    if let Some(note) = goal_fallback {
+        let shown = state.command_note.is_some()
+            || state
+                .entries
+                .last()
+                .is_some_and(|entry| entry.role == "command");
+        if !shown {
+            state.command_note(note);
+        }
+    }
     finish_startup(state, interaction, startup);
     if state.reinitialize && !state.ready {
         state.reinitialize = false;
