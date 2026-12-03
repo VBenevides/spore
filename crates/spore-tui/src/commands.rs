@@ -5082,7 +5082,23 @@ impl Interaction {
             });
         }
     }
-    fn result_failed(&mut self, state: &mut ClientState, pending: Pending) {
+    fn result_failed(&mut self, state: &mut ClientState, pending: Pending, message: &Value) {
+        if matches!(
+            pending,
+            Pending::Goal { .. }
+                | Pending::GoalList
+                | Pending::GoalManage
+                | Pending::GoalEdit
+                | Pending::GoalSave
+                | Pending::GoalUpdate
+                | Pending::GoalDelete
+        ) {
+            let reason = message["error"]["message"]
+                .as_str()
+                .filter(|text| !text.is_empty())
+                .unwrap_or("Goal request failed.");
+            state.command_note(reason);
+        }
         if self.btw_pending && matches!(pending, Pending::Turn) {
             // No side page was written, so its origin must not attach to a
             // later answer.
@@ -5150,7 +5166,7 @@ impl Interaction {
     /// Handle the reply of a request that has no dedicated handler.
     fn receive_result(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
         if message.get("error").is_some() {
-            self.result_failed(state, pending);
+            self.result_failed(state, pending, message);
             return;
         }
         let value = &message["result"];

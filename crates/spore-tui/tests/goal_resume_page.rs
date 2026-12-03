@@ -76,6 +76,36 @@ fn goal_status_and_failed_resume_do_not_open_pages() {
 }
 
 #[test]
+fn empty_goal_status_is_shown_as_a_command_result() {
+    let mut ui = Interaction::default();
+    let mut state = ClientState::default();
+    let action = ui.submit("/goal status", &mut state).unwrap().unwrap();
+    ui.track("goal".into(), action.pending);
+    ui.receive(&json!({"id":"goal","result":null}), &mut state);
+    assert_eq!(state.command_note.as_deref(), Some("No goal is recorded."));
+}
+
+#[test]
+fn goal_status_error_is_shown_as_a_command_result() {
+    let mut ui = Interaction::default();
+    let mut state = ClientState::default();
+    let action = ui.submit("/goal status", &mut state).unwrap().unwrap();
+    ui.track("goal".into(), action.pending);
+    ui.receive(
+        &json!({"id":"goal","error":{"code":-32000,"message":"compaction is in progress; cancel or wait"}}),
+        &mut state,
+    );
+    let output = state
+        .command_note
+        .clone()
+        .or_else(|| state.entries.last().map(|entry| entry.text.clone()));
+    assert_eq!(
+        output.as_deref(),
+        Some("compaction is in progress; cancel or wait")
+    );
+}
+
+#[test]
 fn long_goal_status_renders_in_the_live_transcript() {
     let mut ui = Interaction::default();
     let mut state = ClientState::default();
@@ -98,13 +128,7 @@ fn long_goal_status_renders_in_the_live_transcript() {
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
     terminal
         .draw(|frame| {
-            spore_tui::ui::draw_interactive(
-                frame,
-                &state,
-                &spore_tui::Editor::default(),
-                0,
-                &ui,
-            );
+            spore_tui::ui::draw_interactive(frame, &state, &spore_tui::Editor::default(), 0, &ui);
         })
         .unwrap();
     let screen = terminal
