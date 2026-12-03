@@ -211,5 +211,6 @@ pub(super) fn tree_picker(tree: &Value, rows: TreeRows) -> Picker {
         rail: Rail::default(),
         focus: RailFocus::Models,
         usage: None,
+        expanded: false,
     }
 }

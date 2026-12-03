@@ -37,7 +37,7 @@ Only one goal is open per session. Starting, pausing, resuming, completing, or c
 
 ## Built-in templates
 
-The `AI Capabilities` settings group includes a `Goals` row. Enter opens the template menu; `Enter` selects, `a` saves the current goal, `e` edits a custom objective, and `d` deletes a custom template after confirmation. The same menu opens with bare `/goal select`. Four templates are built in and read-only:
+The `AI Capabilities` settings group includes a `Goals` row. Enter opens the template menu; `Enter` selects, `Space` expands the selected objective, `a` saves the current goal, `e` edits a custom objective, and `d` deletes a custom template after confirmation. The same menu opens with bare `/goal select`. Four templates are built in and read-only:
 
 | Name | Purpose |
 |---|---|

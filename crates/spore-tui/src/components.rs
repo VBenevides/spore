@@ -762,6 +762,29 @@ fn draw_picker_body(
 ) -> (String, &'static str) {
     if p.kind == PickerKind::Models {
         draw_model_picker(frame, rows[0], p, theme);
+    } else if p.kind == PickerKind::Goals && p.expanded {
+        let panes = Layout::vertical([
+            Constraint::Percentage(55),
+            Constraint::Length(1),
+            Constraint::Min(1),
+        ])
+        .split(rows[0]);
+        frame.render_widget(
+            Paragraph::new(picker_rows(p, usize::from(panes[0].height), theme)),
+            panes[0],
+        );
+        if let Some(objective) = p
+            .visible()
+            .get(p.selected)
+            .and_then(|index| p.items[*index].goal_objective())
+        {
+            frame.render_widget(
+                Paragraph::new(format!("Objective: {}", sanitize(objective)))
+                    .wrap(Wrap { trim: false })
+                    .style(theme.style(Token::Muted)),
+                panes[2],
+            );
+        }
     } else if p.kind == PickerKind::Profiling && rows[0].width >= 76 {
         let columns = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
             .split(rows[0]);
@@ -795,7 +818,9 @@ fn picker_hint(kind: PickerKind, width: u16) -> &'static str {
         PickerKind::Profiling => "Up/Down select · Enter show all timings · Esc close",
         PickerKind::Accounts => "Enter switch · Alt+Up/Down reorder · X logout · Esc back",
         PickerKind::Tree | PickerKind::Rewind => "Up/Down · Enter switch/resume · Esc close",
-        PickerKind::Goals => "Enter select · a save current · e edit · d delete · Esc back",
+        PickerKind::Goals => {
+            "Enter select · Space expand · a save current · e edit · d delete · Esc back"
+        }
         PickerKind::Models if width >= 73 => {
             "←/→ providers · ↑↓ models · Enter select · / search · a add · Esc back"
         }

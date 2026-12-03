@@ -1451,6 +1451,8 @@ pub struct Picker {
     pub focus: RailFocus,
     /// All-account dashboard rows. Present only for `PickerKind::Usage`.
     pub usage: Option<UsagePanel>,
+    /// Show the selected goal objective below the goals list.
+    pub expanded: bool,
 }
 impl Picker {
     /// Provider rows are derived from the full model list, not the filtered
@@ -1708,6 +1710,13 @@ impl Choice {
             _ => None,
         }
     }
+    /// Full objective text for one goal-template row.
+    pub fn goal_objective(&self) -> Option<&str> {
+        match &self.action {
+            ChoiceAction::Goal { objective, .. } => Some(objective),
+            _ => None,
+        }
+    }
 }
 #[derive(Clone)]
 enum ChoiceAction {
@@ -1717,7 +1726,11 @@ enum ChoiceAction {
     LoginCategory(LoginCategory),
     DefaultModel(String, Value),
     StartupProfile(crate::profiling::Profile),
-    Goal { name: String, builtin: bool },
+    Goal {
+        name: String,
+        builtin: bool,
+        objective: String,
+    },
     Close,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2304,6 +2317,7 @@ impl Interaction {
             rail: Rail::default(),
             focus: RailFocus::Models,
             usage: None,
+            expanded: false,
             items,
         });
     }
@@ -3001,6 +3015,7 @@ impl Interaction {
             rail: Rail::default(),
             focus: RailFocus::Models,
             usage: None,
+            expanded: false,
         });
         None
     }
@@ -3056,6 +3071,7 @@ impl Interaction {
             rail: Rail::default(),
             focus: RailFocus::Models,
             usage: None,
+            expanded: false,
         });
         None
     }
@@ -3110,6 +3126,7 @@ impl Interaction {
                     rail: Rail::default(),
                     focus: RailFocus::Models,
                     usage: None,
+                    expanded: false,
                 });
                 None
             }
@@ -3155,9 +3172,21 @@ impl Interaction {
         }
         let index = *picker.visible().get(picker.selected)?;
         match &picker.items.get(index)?.action {
-            ChoiceAction::Goal { name, builtin } => Some((name.clone(), *builtin)),
+            ChoiceAction::Goal { name, builtin, .. } => Some((name.clone(), *builtin)),
             _ => None,
         }
+    }
+
+    /// Expand or collapse the selected goal objective. Search keeps spaces.
+    pub fn toggle_goal_expansion(&mut self) -> bool {
+        let Mode::Picker(picker) = &mut self.mode else {
+            return false;
+        };
+        if picker.kind != PickerKind::Goals || picker.searching {
+            return false;
+        }
+        picker.expanded = !picker.expanded;
+        true
     }
 
     /// Ask for the selected custom template text, then prefill the composer for
@@ -3211,6 +3240,7 @@ impl Interaction {
                 let name = goal["name"].as_str()?.to_owned();
                 let title = goal["title"].as_str().unwrap_or(&name);
                 let builtin = goal["builtin"].as_bool().unwrap_or(false);
+                let objective = goal["objective"].as_str().unwrap_or("").to_owned();
                 Some(Choice {
                     label: format!(
                         "{} {name} · {}",
@@ -3221,6 +3251,7 @@ impl Interaction {
                     action: ChoiceAction::Goal {
                         name: name.clone(),
                         builtin,
+                        objective,
                     },
                 })
             })
@@ -3235,6 +3266,7 @@ impl Interaction {
             rail: Rail::default(),
             focus: RailFocus::Models,
             usage: None,
+            expanded: false,
         });
     }
 
@@ -3900,6 +3932,7 @@ impl Interaction {
                         rail: Rail::default(),
                         focus: RailFocus::Models,
                         usage: None,
+                        expanded: false,
                         items: login_category_choices(),
                     });
                     return Ok(None);
@@ -4035,6 +4068,7 @@ impl Interaction {
                     rail: Rail::default(),
                     focus: RailFocus::Models,
                     usage: None,
+                    expanded: false,
                 });
                 return Ok(None);
             }
@@ -4670,6 +4704,7 @@ impl Interaction {
                 rail: Rail::default(),
                 focus: RailFocus::Models,
                 usage: Some(UsagePanel::from_accounts(&accounts)),
+                expanded: false,
             });
         }
     }
@@ -5410,6 +5445,7 @@ impl Interaction {
             rail: Rail::default(),
             focus: RailFocus::Models,
             usage: None,
+            expanded: false,
         });
     }
     /// Public instructions only; never include entered codes or API keys.

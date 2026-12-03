@@ -1497,6 +1497,9 @@ async fn interactive(
                             KeyCode::Char('x'|'X') if matches!(&interaction.mode,Mode::Picker(p) if p.kind==PickerKind::Accounts)=> {
                                 if let Some(action)=interaction.logout_selected(){dispatch(action,&mut state,&mut interaction,connection).await?;}
                             },
+                            KeyCode::Char(' ') if matches!(&interaction.mode,Mode::Picker(p) if p.kind==PickerKind::Goals && !p.searching)=> {
+                                interaction.toggle_goal_expansion();
+                            },
                             KeyCode::Char(' ') if matches!(&interaction.mode,Mode::Picker(p) if p.kind==PickerKind::Usage)=> {
                                 interaction.toggle_usage_detail();
                             },

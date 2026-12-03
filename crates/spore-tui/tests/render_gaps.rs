@@ -578,6 +578,7 @@ fn modal_overlays_keep_page_chrome_and_native_greeting_below_the_panel() {
         rail: Default::default(),
         focus: Default::default(),
         usage: None,
+        expanded: false,
     });
     let mut settings = Interaction::default();
     settings.settings = Some(Window::default());

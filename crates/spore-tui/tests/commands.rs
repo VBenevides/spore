@@ -2234,6 +2234,23 @@ fn goal_picker_selects_edits_and_deletes_templates() {
     ui.track("goals".into(), action.pending);
     ui.receive(&goals, &mut state);
     assert!(matches!(&ui.mode, Mode::Picker(picker) if picker.kind == PickerKind::Goals));
+    assert!(!matches!(&ui.mode, Mode::Picker(picker) if picker.expanded));
+    assert!(ui.toggle_goal_expansion());
+    assert!(matches!(&ui.mode, Mode::Picker(picker) if picker.expanded));
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| spore_tui::components::draw(frame, &ui, &Editor::default(), &state))
+        .unwrap();
+    let text = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(text.contains("Finish."), "{text}");
+    assert!(ui.toggle_goal_expansion());
+    assert!(!matches!(&ui.mode, Mode::Picker(picker) if picker.expanded));
 
     assert!(ui.edit_selected_goal().is_err());
     assert!(ui.delete_selected_goal().is_err());
