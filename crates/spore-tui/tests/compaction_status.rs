@@ -146,6 +146,50 @@ fn compaction_stage_is_visible_and_cleared() {
 }
 
 #[test]
+fn compaction_stage_renders_at_narrow_and_ascii_widths() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let editor = spore_tui::Editor::default();
+    for (width, colors) in [(40, false), (100, true)] {
+        let mut state = ClientState::default();
+        state.preferences.colors = colors;
+        apply(&mut state, 1, "main", EventKind::TurnStarted);
+        apply(
+            &mut state,
+            2,
+            "main",
+            EventKind::ContextCompaction {
+                active: true,
+                stage: Some("preparing".into()),
+            },
+        );
+        let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+        terminal
+            .draw(|frame| spore_tui::ui::draw(frame, &state, &editor, 0))
+            .unwrap();
+        if width < 60 {
+            assert!(
+                state
+                    .working_status(std::time::Instant::now())
+                    .contains("Compacting Context (preparing)")
+            );
+            continue;
+        }
+        let text = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert_eq!(
+            text.matches("Compacting Context (preparing)").count(),
+            1,
+            "width {width}: {text}"
+        );
+    }
+}
+
+#[test]
 fn manual_compaction_renders_a_live_strip_without_starting_a_turn() {
     use ratatui::{Terminal, backend::TestBackend};
     use std::time::{Duration, Instant};
