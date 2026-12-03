@@ -1670,7 +1670,7 @@ mod tests {
     }
 
     #[test]
-    fn notices_and_command_results_never_become_transcript_rows() {
+    fn short_notices_and_long_command_results_use_different_rows() {
         let mut state = ClientState::default();
         state.entries.push(Entry {
             role: "assistant".into(),
@@ -1680,39 +1680,44 @@ mod tests {
             images: Vec::new(),
         });
         state.note("system notice");
-        state.command_note("command result");
+        state.command_note("short result");
         let sections = state.sections();
         assert_eq!(sections.len(), 1);
         assert_eq!(sections[0].text, "answer");
         let display = state.display();
         assert!(display.contains("answer"));
         assert!(!display.contains("system notice"));
-        assert!(!display.contains("command result"));
+        assert!(!display.contains("short result"));
+
+        state.command_note("long result\nsecond line");
+        let sections = state.sections();
+        assert_eq!(sections.len(), 2);
+        assert_eq!(sections[1].kind, sections::Kind::Command);
+        assert_eq!(sections[1].text, "long result\nsecond line");
+        assert!(state.display().contains("long result"));
     }
 
     #[test]
-    fn command_note_replaces_the_previous_value_and_stays_on_one_line() {
+    fn short_command_note_replaces_the_previous_value() {
         let mut state = ClientState::default();
         state.command_note("first");
         assert_eq!(state.command_note.as_deref(), Some("first"));
-        state.command_note("second\nline\twith   spaces");
-        assert_eq!(
-            state.command_note.as_deref(),
-            Some("second line with spaces")
-        );
+        state.command_note("second");
+        assert_eq!(state.command_note.as_deref(), Some("second"));
         state.command_note("latest");
         assert_eq!(state.command_note.as_deref(), Some("latest"));
         assert_eq!(state.notes.len(), 0, "command results are not queued");
+        assert!(state.entries.is_empty());
     }
 
     #[test]
-    fn command_note_is_bounded_and_hard_notices_supersede_it() {
+    fn long_command_output_keeps_its_text_and_hard_notices_supersede_short_notes() {
         let mut state = ClientState::default();
-        state.command_note("x".repeat(MAX_COMMAND_NOTE_CHARS + 100));
-        let note = state.command_note.as_deref().unwrap();
-        assert_eq!(note.chars().count(), MAX_COMMAND_NOTE_CHARS);
-        assert!(note.ends_with('…'));
-        assert!(!note.chars().any(char::is_control));
+        let long = "x".repeat(MAX_COMMAND_NOTE_CHARS + 100);
+        state.command_note(&long);
+        assert!(state.command_note.is_none());
+        assert_eq!(state.entries.last().unwrap().text, long);
+        assert!(!long.chars().any(char::is_control));
 
         state.command_note("Saving favorite...");
         state.note("disk full");

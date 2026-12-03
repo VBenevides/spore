@@ -142,6 +142,7 @@ impl ClientState {
                         "skill" => Kind::Skill,
                         "thinking" => Kind::Thinking,
                         "timer" => Kind::Timer,
+                        "command" => Kind::Command,
                         _ => Kind::Assistant,
                     },
                     text: if entry.role == "thinking" {
@@ -205,6 +206,7 @@ fn role_name(kind: sections::Kind) -> &'static str {
         sections::Kind::Notice => "notice",
         sections::Kind::Timer => "timer",
         sections::Kind::Exec => "exec",
+        sections::Kind::Command => "command",
     }
 }
 

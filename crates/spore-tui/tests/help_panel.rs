@@ -1,15 +1,20 @@
 use ratatui::{Terminal, backend::TestBackend};
-use spore_tui::{ClientState, Editor, commands::Interaction};
+use spore_tui::{
+    ClientState, Editor,
+    commands::Interaction,
+    theme::{Theme, Token},
+};
 
 #[test]
-fn command_results_open_a_modal_and_help_replaces_it() {
+fn long_command_results_stay_in_the_transcript() {
     let mut state = ClientState::default();
+    state.preferences.colors = true;
     state.command_note("First line\nSecond line");
-    assert_eq!(
-        state.command_panel.as_deref(),
-        Some("First line\nSecond line")
-    );
-    assert_eq!(state.help_scroll, Some(0));
+    assert!(state.command_panel.is_none());
+    assert!(state.help_scroll.is_none());
+    assert_eq!(state.entries.len(), 1);
+    assert_eq!(state.entries[0].role, "command");
+    assert_eq!(state.entries[0].text, "First line\nSecond line");
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
     terminal
         .draw(|frame| {
@@ -29,10 +34,18 @@ fn command_results_open_a_modal_and_help_replaces_it() {
         .iter()
         .map(|cell| cell.symbol())
         .collect::<String>();
-    assert!(screen.contains("Command result"));
-    assert!(screen.contains("Second line"));
-    Interaction::default().submit("/help", &mut state).unwrap();
-    assert!(state.command_panel.is_none());
+    assert!(screen.contains("Second line"), "{screen}");
+    assert!(!screen.contains("Command result"), "{screen}");
+    let blue = Theme::current(true).color(Token::Blue);
+    assert!(
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .any(|cell| cell.bg == blue),
+        "the command block must use the blue background"
+    );
 }
 
 #[test]

@@ -805,6 +805,7 @@ pub enum Kind {
     Notice,
     Timer,
     Exec,
+    Command,
 }
 
 impl Kind {
@@ -1261,6 +1262,7 @@ fn kind_tag(kind: Kind) -> u8 {
         Kind::Notice => 6,
         Kind::Timer => 7,
         Kind::Exec => 8,
+        Kind::Command => 9,
     }
 }
 
@@ -1802,6 +1804,7 @@ fn plain_body_token(kind: Kind, diff_body: bool, body: &str) -> Token {
         match kind {
             Kind::Thinking => Token::Grey,
             Kind::Assistant => Token::TextBright,
+            Kind::Command => Token::Bg,
             _ => Token::Text,
         }
     }
@@ -1972,6 +1975,7 @@ pub(crate) fn block_background(kind: Kind) -> Token {
         Kind::Thinking => Token::Bg,
         Kind::Timer => Token::TimerBlock,
         Kind::Notice => Token::Surface,
+        Kind::Command => Token::Blue,
     }
 }
 
@@ -1986,6 +1990,7 @@ fn gutter_token(kind: Kind) -> Token {
         Kind::Thinking => Token::Bg,
         Kind::Timer => Token::Pink,
         Kind::Notice => Token::Muted,
+        Kind::Command => Token::Cyan,
     }
 }
 

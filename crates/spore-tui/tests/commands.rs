@@ -11,6 +11,17 @@ use spore_tui::{
 };
 use std::collections::HashSet;
 
+fn command_output(state: &ClientState) -> Option<String> {
+    state.command_note.clone().or_else(|| {
+        state
+            .entries
+            .iter()
+            .rev()
+            .find(|entry| entry.role == "command")
+            .map(|entry| entry.text.clone())
+    })
+}
+
 #[test]
 fn a_setting_saved_during_a_turn_does_not_change_the_displayed_value() {
     for (input, reply) in [
@@ -934,19 +945,9 @@ fn all_advertised_aliases_resolve_and_dispatch() {
     ui.submit("/?", &mut state).unwrap();
     assert_eq!(state.help_scroll, Some(0), "the help alias opens the panel");
     ui.submit("/keys", &mut state).unwrap();
-    assert!(
-        state
-            .command_note
-            .as_deref()
-            .is_some_and(|note| note.starts_with("Keys:"))
-    );
+    assert!(command_output(&state).is_some_and(|note| note.starts_with("Keys:")));
     ui.submit("/status", &mut state).unwrap();
-    assert!(
-        state
-            .command_note
-            .as_deref()
-            .is_some_and(|note| note.contains("Session:"))
-    );
+    assert!(command_output(&state).is_some_and(|note| note.contains("Session:")));
     assert!(state.notes.is_empty());
 }
 
@@ -978,14 +979,10 @@ fn hotkeys_are_derived_from_the_implemented_bindings() {
     let mut ui = Interaction::default();
     let mut state = ClientState::default();
     assert!(ui.submit("/hotkeys", &mut state).unwrap().is_none());
-    let text = state
-        .command_note
-        .as_deref()
-        .expect("hotkeys command result");
+    let text = command_output(&state).expect("hotkeys command result");
     assert!(state.notes.is_empty());
     assert!(text.starts_with("Keys:"));
-    assert!(!text.contains('\n'));
-    assert!(text.chars().count() <= 512);
+    assert!(text.chars().count() <= 4096);
     let full = hotkeys();
     for spec in &HOTKEYS {
         assert!(
@@ -1044,7 +1041,9 @@ fn session_summary_omits_credentials_and_endpoints() {
     let mut ui = Interaction::default();
     assert!(ui.submit("/session", &mut state).unwrap().is_none());
     let expected = summary.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert_eq!(state.command_note.as_deref(), Some(expected.as_str()));
+    let actual = command_output(&state).expect("session command result");
+    let actual = actual.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(actual, expected);
     assert!(state.notes.is_empty());
     assert!(ui.submit("/session extra", &mut state).is_err());
 }

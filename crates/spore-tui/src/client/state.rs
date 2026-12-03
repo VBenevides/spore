@@ -853,16 +853,26 @@ impl ClientState {
         self.notes.clear();
         true
     }
-    /// Replace the latest command result with a sanitized, single-line value.
-    /// The previous result is discarded; command output is never a history.
+    /// Replace the latest command result with a sanitized value. Multi-line or
+    /// long reports become local transcript rows; short acknowledgements stay
+    /// in the bottom strip.
     pub fn command_note(&mut self, text: impl Into<String>) {
         let text = sanitize(&text.into());
-        // Short acknowledgements stay inline; only long reports need a modal.
         if text.lines().count() > 1 || text.chars().count() > 160 {
-            self.command_panel = Some(text.clone());
-            self.help_scroll = Some(0);
+            self.command_panel = None;
+            self.help_scroll = None;
             self.help_search = None;
-        } else if self.command_panel.take().is_some() {
+            self.command_note = None;
+            self.entries.push(Entry {
+                role: "command".into(),
+                text,
+                turn: None,
+                tool_id: None,
+                images: Vec::new(),
+            });
+            return;
+        }
+        if self.command_panel.take().is_some() {
             self.help_scroll = None;
         }
         let mut note = text.split_whitespace().collect::<Vec<_>>().join(" ");
