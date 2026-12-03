@@ -385,6 +385,21 @@ struct PreparedCall {
     tool: Arc<dyn Tool>,
 }
 
+/// Result of policy and approval checks before a tool starts.
+enum Preflight {
+    Ready(Arc<dyn Tool>),
+    /// The deterministic guard refused this call. Report it to the model as an
+    /// unavailable tool result so the turn can continue without execution.
+    Denied(String),
+}
+
+/// How one attempted group ended. A denial stops later groups because the
+/// remaining calls have not been checked or run.
+enum GroupOutcome {
+    Completed,
+    Denied { call_id: String, reason: String },
+}
+
 /// Only an explicit opt-in on a read-only tool may run concurrently with
 /// adjacent calls from the same assistant turn. Mutations and tools without
 /// the opt-in are ordering barriers.
@@ -1391,7 +1406,7 @@ impl Agent {
         turn: &mut Turn<'_>,
         events: &mpsc::Sender<AgentEvent>,
         cancel: &CancellationToken,
-    ) -> Result<Arc<dyn Tool>, AgentError> {
+    ) -> Result<Preflight, AgentError> {
         if cancel.is_cancelled() {
             return Err(AgentError::Stopped("cancelled".into()));
         }
@@ -1412,9 +1427,7 @@ impl Agent {
         match policy.guard_decision(&call.name, &call.arguments) {
             None | Some(GuardDecision::Allow) => {}
             Some(GuardDecision::Deny(reason)) => {
-                return Err(AgentError::Stopped(format!(
-                    "guard denied tool call: {reason}"
-                )));
+                return Ok(Preflight::Denied(reason));
             }
             Some(GuardDecision::Ask(ask)) => {
                 let gate = self.approvals.as_ref().ok_or_else(|| {
@@ -1458,7 +1471,7 @@ impl Agent {
         for hook in hooks {
             hook.before_tool_call(call).await?;
         }
-        Ok(tool)
+        Ok(Preflight::Ready(tool))
     }
     /// Run one prepared call, reusing an early start when one exists.
     async fn run_single_call(
@@ -1534,9 +1547,9 @@ impl Agent {
         events: &mpsc::Sender<AgentEvent>,
         cancel: &CancellationToken,
         early: &mut EarlyStarts,
-    ) -> Result<(), AgentError> {
+    ) -> Result<GroupOutcome, AgentError> {
         if calls.is_empty() {
-            return Ok(());
+            return Ok(GroupOutcome::Completed);
         }
         if cancel.is_cancelled() {
             return Err(AgentError::Stopped("cancelled".into()));
@@ -1547,10 +1560,16 @@ impl Agent {
                 .preflight_call(call, tools, policy, seen, turn, events, cancel)
                 .await
             {
-                Ok(tool) => prepared.push(PreparedCall {
+                Ok(Preflight::Ready(tool)) => prepared.push(PreparedCall {
                     call: call.clone(),
                     tool,
                 }),
+                Ok(Preflight::Denied(reason)) => {
+                    return Ok(GroupOutcome::Denied {
+                        call_id: call.id.clone(),
+                        reason,
+                    });
+                }
                 Err(error) => {
                     record_unstarted_calls(calls, &error, turn)?;
                     return Err(error);
@@ -1567,7 +1586,7 @@ impl Agent {
             self.execute_concurrent_group(prepared, turn, events, cancel, early)
                 .await?;
         }
-        Ok(())
+        Ok(GroupOutcome::Completed)
     }
     /// Run a fully preflighted parallel-safe group. Results are collected by
     /// completion but finalized strictly in call order. Cancellation aborts
@@ -1723,7 +1742,7 @@ impl Agent {
         };
         let tools = self.tools.read().expect("tools").clone();
         let policy = self.policy.read().expect("policy").clone();
-        let tool = self
+        let tool = match self
             .preflight_call(
                 &call,
                 &tools,
@@ -1733,7 +1752,15 @@ impl Agent {
                 events,
                 &cancel,
             )
-            .await?;
+            .await?
+        {
+            Preflight::Ready(tool) => tool,
+            Preflight::Denied(reason) => {
+                return Err(AgentError::Stopped(format!(
+                    "guard denied tool call: {reason}"
+                )));
+            }
+        };
         turn.store
             .append(json!({"type":"exec_intent","id":call.id,"command":command}))?;
         let outcome = tool
@@ -1907,17 +1934,22 @@ impl Agent {
         while start < calls.len() {
             let end = tool_group_end(context.tools, calls, start);
             let tool_messages = turn.history.len();
-            self.execute_tool_group(
-                &calls[start..end],
-                context.tools,
-                context.policy,
-                &mut progress.seen,
-                turn,
-                events,
-                cancel,
-                &mut progress.early,
-            )
-            .await?;
+            let outcome = self
+                .execute_tool_group(
+                    &calls[start..end],
+                    context.tools,
+                    context.policy,
+                    &mut progress.seen,
+                    turn,
+                    events,
+                    cancel,
+                    &mut progress.early,
+                )
+                .await?;
+            if let GroupOutcome::Denied { call_id, reason } = outcome {
+                record_blocked_calls(&calls[start..], &call_id, &reason, turn)?;
+                return Ok(());
+            }
             track_mutations(
                 &calls[start..end],
                 &turn.history[tool_messages..],
@@ -2122,6 +2154,39 @@ fn record_unstarted_calls(
             continue;
         }
         let message = Message::tool(&call.id, &text, true);
+        turn.store.append(json!({
+            "type":"tool_outcome",
+            "id":call.id,
+            "message":message,
+        }))?;
+        turn.history.push(message);
+    }
+    Ok(())
+}
+
+/// Record one blocked call and every call that was not checked after it.
+/// The next model request receives a complete set of tool results.
+fn record_blocked_calls(
+    calls: &[ToolCall],
+    denied_id: &str,
+    reason: &str,
+    turn: &mut Turn<'_>,
+) -> Result<(), AgentError> {
+    let denied = format!("tool call not executed: execution denied: {reason}");
+    let skipped = format!(
+        "tool call not executed because another call in the same reply was denied: {reason}"
+    );
+    let mut recorded = HashSet::new();
+    for call in calls {
+        if call.id.is_empty() || !recorded.insert(call.id.clone()) {
+            continue;
+        }
+        let text = if call.id == denied_id {
+            &denied
+        } else {
+            &skipped
+        };
+        let message = Message::tool(&call.id, text, true);
         turn.store.append(json!({
             "type":"tool_outcome",
             "id":call.id,

@@ -194,6 +194,73 @@ fn guarded_policy() -> ToolPolicy {
     ToolPolicy::new(Mode::Act, ["bash"]).with_guard(PermissionMode::Guarded, Arc::new(guard))
 }
 #[tokio::test]
+async fn guard_denied_download_returns_a_tool_error_and_continues() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let guard = Guard::new(GuardPolicy::default()).unwrap();
+    guard.set_approval_policy(spore_policy::approval_policy::Mode::Off);
+    let policy =
+        ToolPolicy::new(Mode::Act, ["bash"]).with_guard(PermissionMode::Guarded, Arc::new(guard));
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        step(vec![ToolCall {
+            id: "download-1".into(),
+            name: "bash".into(),
+            arguments: json!({"command": "curl https://example.com/package.tgz"}),
+        }]),
+        Step {
+            reply: Reply {
+                text: "finished without the download".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    ]));
+    let agent = Agent::new(
+        provider.clone(),
+        vec![Arc::new(BashTool(count.clone()))],
+        Arc::new(FakeEnvironment::default()),
+        policy,
+    )
+    .unwrap();
+    let (tx, _rx) = mpsc::channel(64);
+    let mut history = vec![];
+    let mut store = Memory::default();
+    let text = agent
+        .run(
+            Turn {
+                system: "fixture",
+                prompt: "start the servers",
+                history: &mut history,
+                store: &mut store,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("a denied optional tool must not stop the turn");
+    assert_eq!(text, "finished without the download");
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    assert_eq!(provider.requests().len(), 2);
+    assert!(!store.0.iter().any(|record| record["type"] == "tool_intent"));
+    let outcome = store
+        .0
+        .iter()
+        .find(|record| record["type"] == "tool_outcome")
+        .unwrap();
+    assert_eq!(outcome["id"], "download-1");
+    assert_eq!(outcome["message"]["tool_call_id"], "download-1");
+    assert_eq!(outcome["message"]["is_error"], true);
+    assert!(
+        outcome["message"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("download tools are blocked while approvals are off")
+    );
+    assert!(provider.requests()[1].messages.iter().any(|message| {
+        message.role == "tool" && message.text.contains("download tools are blocked")
+    }));
+}
+
+#[tokio::test]
 async fn guard_hard_deny_becomes_an_ask_without_dispatch() {
     let count = Arc::new(AtomicUsize::new(0));
     let agent = Agent::new(
