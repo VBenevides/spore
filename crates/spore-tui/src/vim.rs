@@ -264,12 +264,18 @@ impl Vim {
             }
             return true;
         }
+        if matches!(key.code, KeyCode::Up | KeyCode::Down) {
+            if key.code == KeyCode::Up {
+                editor.up();
+            } else {
+                editor.down();
+            }
+            return true;
+        }
         let c = match key.code {
             KeyCode::Char(c) => c,
             KeyCode::Left => 'h',
             KeyCode::Right => 'l',
-            KeyCode::Up => 'k',
-            KeyCode::Down => 'j',
             _ => return false,
         };
         if let Some(around) = self.text_object.take() {

@@ -218,7 +218,7 @@ fn normal_mode_k_and_j_never_browse_history() {
 }
 
 #[test]
-fn normal_mode_arrows_move_within_a_multiline_draft() {
+fn normal_mode_arrows_move_within_a_multiline_draft_and_browse_at_edges() {
     let mut editor = Editor::default();
     editor.load_history(vec!["older".to_owned()]);
     for c in "abc\ndef\nghi".chars() {
@@ -239,7 +239,29 @@ fn normal_mode_arrows_move_within_a_multiline_draft() {
     assert_eq!(editor.before_cursor(), "abc\nde");
     assert!(arrow(&mut vim, &mut editor, KeyCode::Up));
     assert_eq!(editor.before_cursor(), "ab");
-    assert_eq!(editor.text(), "abc\ndef\nghi", "history stays untouched");
+    assert_eq!(editor.text(), "abc\ndef\nghi");
+    assert!(arrow(&mut vim, &mut editor, KeyCode::Down));
+    assert_eq!(editor.before_cursor(), "abc\nde");
+    assert!(arrow(&mut vim, &mut editor, KeyCode::Down));
+    assert_eq!(editor.before_cursor(), "abc\ndef\ngh");
+    assert_eq!(
+        editor.text(),
+        "abc\ndef\nghi",
+        "the multiline draft is kept"
+    );
+    assert_eq!(vim.mode, Mode::Normal);
+}
+
+#[test]
+fn normal_mode_up_browses_history_from_the_first_line() {
+    let mut editor = Editor::default();
+    editor.load_history(vec!["older".to_owned()]);
+    for c in "draft".chars() {
+        editor.insert(c);
+    }
+    let mut vim = Vim::default();
+    assert!(arrow(&mut vim, &mut editor, KeyCode::Up));
+    assert_eq!(editor.text(), "older");
     assert_eq!(vim.mode, Mode::Normal);
 }
 
