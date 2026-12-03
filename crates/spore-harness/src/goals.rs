@@ -105,7 +105,7 @@ const BUILTINS: [(&str, &str, &str); 4] = [
     (
         "solve",
         "Solve the TODO",
-        "Use the todo-solver skill to complete every pending item in the active TODO file until every item is complete or blocked. Do not wait for user decisions. When a decision is required, choose the smallest safe default, record every decision and its reason in the active TODO.md, and continue. End with GOAL_COMPLETE or GOAL_BLOCKED.",
+        "Use /skill:todo-solver to complete every pending item in the active TODO file until every item is complete or blocked. Do not wait for user decisions. When a decision is required, choose the smallest safe default, record every decision and its reason in the active TODO.md, and continue. End with GOAL_COMPLETE or GOAL_BLOCKED.",
     ),
     (
         "quality",
@@ -702,6 +702,14 @@ mod tests {
             .map(|goal| goal.name)
             .collect();
         assert_eq!(names, vec!["solve", "quality", "review", "document"]);
+        assert!(
+            templates
+                .get("solve")
+                .unwrap()
+                .unwrap()
+                .objective
+                .contains("/skill:todo-solver")
+        );
 
         let saved = templates
             .save(
