@@ -5139,7 +5139,7 @@ impl Interaction {
                 .as_str()
                 .filter(|text| !text.is_empty())
                 .unwrap_or("Goal request failed.");
-            state.command_note(reason);
+            state.command_block(reason);
         }
         if self.btw_pending && matches!(pending, Pending::Turn) {
             // No side page was written, so its origin must not attach to a
@@ -5392,7 +5392,7 @@ impl Interaction {
         let objective = value["objective"].as_str().unwrap_or("");
         state.goal = Some(value.clone());
         let note = goal_result_note(value).unwrap_or_else(|| "Invalid goal response.".into());
-        state.command_note(note);
+        state.command_block(note);
         if set && status == "active" {
             self.deferred_prompt = Some(format!(
                 "{objective}\n\n<goal-controller>\nContinue working autonomously until the objective is complete or a real blocker prevents progress. Do not ask for confirmation between steps and do not end the turn after one item. When the objective is complete, end your final response with exactly `GOAL_COMPLETE: <durable output>`. If a real blocker prevents progress, end with exactly `GOAL_BLOCKED: <short reason>`.\n</goal-controller>"

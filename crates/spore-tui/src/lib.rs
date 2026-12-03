@@ -719,26 +719,23 @@ impl Editor {
         self.restore(snapshot);
         true
     }
-    /// Move up one hard line while preserving the column, or browse input
-    /// history when the composer has no newline.
+    /// Move up one hard line while preserving the column. On the first line,
+    /// browse input history instead. A multiline draft is stashed on the first
+    /// recall and restored when moving past the newest entry.
     pub fn up(&mut self) {
-        if !self.multiline() {
-            self.previous();
-            return;
-        }
         if let Some(index) = self.line_up_index() {
             self.move_to(index, false);
+        } else {
+            self.previous();
         }
     }
-    /// Move down one hard line while preserving the column, or browse input
-    /// history when the composer has no newline.
+    /// Move down one hard line while preserving the column. On the last line,
+    /// browse input history instead.
     pub fn down(&mut self) {
-        if !self.multiline() {
-            self.next_history();
-            return;
-        }
         if let Some(index) = self.line_down_index() {
             self.move_to(index, false);
+        } else {
+            self.next_history();
         }
     }
     /// Extend the selection one hard line up. History browsing is a shell
@@ -1550,6 +1547,61 @@ mod tests {
     }
 
     #[test]
+    fn multiline_up_and_down_browse_history_at_line_boundaries() {
+        let mut editor = Editor::default();
+        editor.load_history(vec!["first\nentry".to_owned(), "second".to_owned()]);
+        for character in "draft\nline".chars() {
+            editor.insert(character);
+        }
+        editor.buffer_start();
+        editor.up();
+        assert_eq!(editor.text(), "second");
+        assert_eq!(
+            editor.before_cursor(),
+            "second",
+            "a recall puts the caret at the end"
+        );
+        editor.up();
+        assert_eq!(editor.text(), "first\nentry");
+        assert_eq!(editor.before_cursor(), "first\nentry");
+        editor.down();
+        assert_eq!(editor.text(), "second");
+        editor.down();
+        assert_eq!(editor.text(), "draft\nline");
+        assert_eq!(editor.before_cursor(), "draft\nline");
+    }
+
+    #[test]
+    fn multiline_arrows_move_within_the_buffer_before_browsing_history() {
+        let mut editor = Editor::default();
+        editor.load_history(vec!["older".to_owned()]);
+        for character in "ab\ncd\nef".chars() {
+            editor.insert(character);
+        }
+        editor.buffer_start();
+        editor.down();
+        assert_eq!(editor.before_cursor(), "ab\n");
+        editor.down();
+        assert_eq!(editor.before_cursor(), "ab\ncd\n");
+        assert_eq!(
+            editor.text(),
+            "ab\ncd\nef",
+            "history waits for the last line"
+        );
+        editor.up();
+        assert_eq!(editor.before_cursor(), "ab\n");
+        editor.up();
+        assert_eq!(editor.before_cursor(), "");
+        assert_eq!(editor.text(), "ab\ncd\nef");
+        editor.up();
+        assert_eq!(
+            editor.text(),
+            "older",
+            "Up on the first line browses history"
+        );
+    }
+
+    #[test]
     fn up_and_down_browse_history_when_there_is_no_newline() {
         let mut editor = Editor::default();
         for text in ["one", "two"] {
@@ -1698,16 +1750,12 @@ mod tests {
     }
 
     #[test]
-    fn short_command_note_replaces_the_previous_value() {
+    fn command_block_enters_the_live_transcript() {
         let mut state = ClientState::default();
-        state.command_note("first");
-        assert_eq!(state.command_note.as_deref(), Some("first"));
-        state.command_note("second");
-        assert_eq!(state.command_note.as_deref(), Some("second"));
-        state.command_note("latest");
-        assert_eq!(state.command_note.as_deref(), Some("latest"));
-        assert_eq!(state.notes.len(), 0, "command results are not queued");
-        assert!(state.entries.is_empty());
+        state.command_block("Goal active · 0 turns");
+        assert_eq!(state.command_note.as_deref(), Some("Goal active · 0 turns"));
+        assert_eq!(state.entries.len(), 1);
+        assert!(state.entries.iter().all(|entry| entry.role == "command"));
     }
 
     #[test]

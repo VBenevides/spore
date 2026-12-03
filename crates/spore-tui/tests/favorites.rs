@@ -48,7 +48,7 @@ fn empty_and_unconfirmed_pages_cannot_be_favorited() {
 }
 
 #[test]
-fn favorite_result_renders_once_in_a_command_modal() {
+fn favorite_result_renders_once_in_the_footer() {
     let mut state = ClientState::default();
     state.command_note("Favorite saved.");
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();

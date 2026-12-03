@@ -70,7 +70,7 @@ fn goal_status_and_failed_resume_do_not_open_pages() {
             .rev()
             .find(|entry| entry.role == "command");
         if command.is_some() {
-            assert!(state.command_note.is_none());
+            assert!(state.command_note.is_some());
         }
     }
 }

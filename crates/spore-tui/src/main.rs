@@ -687,7 +687,7 @@ async fn receive_frame(
                 .last()
                 .is_some_and(|entry| entry.role == "command");
         if !shown {
-            state.command_note(note);
+            state.command_block(note);
         }
     }
     finish_startup(state, interaction, startup);

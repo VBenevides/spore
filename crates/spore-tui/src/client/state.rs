@@ -876,6 +876,20 @@ impl ClientState {
         }
         self.command_note = Some(note);
     }
+    /// Show a command result in the live transcript even when the text is short.
+    pub fn command_block(&mut self, text: impl Into<String>) {
+        let text = sanitize(&text.into());
+        self.help_scroll = None;
+        self.help_search = None;
+        self.entries.push(Entry {
+            role: "command".into(),
+            text: text.clone(),
+            turn: None,
+            tool_id: None,
+            images: Vec::new(),
+        });
+        self.command_note(text.split_whitespace().collect::<Vec<_>>().join(" "));
+    }
     pub fn submitted(&mut self, text: &str) {
         self.submitted_with(text, &[]);
     }
