@@ -289,12 +289,17 @@ async fn summary_exchange(
     request: Request,
     cancel: CancellationToken,
     events: Option<mpsc::Sender<AgentEvent>>,
+    fallback: bool,
 ) -> Result<Reply, ModelError> {
     if let Some(events) = &events {
         let _ = events
-            .send(AgentEvent::ContextCompaction { active: true })
+            .send(AgentEvent::ContextCompaction {
+                active: true,
+                stage: Some("preparing".into()),
+            })
             .await;
     }
+    let started = std::time::Instant::now();
     let (tx, mut rx) = mpsc::channel(16);
     let pending = provider.stream(request, tx, cancel.clone());
     tokio::pin!(pending);
@@ -306,8 +311,28 @@ async fn summary_exchange(
         }
     };
     if let Some(events) = &events {
+        if let Ok(reply) = &result {
+            let _ = events
+                .send(AgentEvent::CompactionReport {
+                    elapsed_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+                    input_tokens: reply.usage.input_tokens,
+                    output_tokens: reply.usage.output_tokens,
+                    cache_read_tokens: reply.usage.cache_read_tokens,
+                    reused: false,
+                    fallback,
+                    discarded: false,
+                })
+                .await;
+        }
         let _ = events
-            .send(AgentEvent::ContextCompaction { active: false })
+            .send(AgentEvent::ContextCompaction {
+                active: false,
+                stage: Some(if result.is_ok() {
+                    "summary complete".into()
+                } else {
+                    "summary failed".into()
+                }),
+            })
             .await;
     }
     result
@@ -468,6 +493,19 @@ impl ContextManager {
             };
             if let Some(current) = current {
                 current.handle.abort();
+                if let Some(events) = events {
+                    let _ = events
+                        .send(AgentEvent::CompactionReport {
+                            elapsed_ms: 0,
+                            input_tokens: 0,
+                            output_tokens: 0,
+                            cache_read_tokens: 0,
+                            reused: false,
+                            fallback: false,
+                            discarded: true,
+                        })
+                        .await;
+                }
             }
             let provider = self.provider.clone();
             let handle = tokio::spawn(summary_exchange(
@@ -475,6 +513,7 @@ impl ContextManager {
                 summary_request.request,
                 cancel,
                 events.cloned(),
+                false,
             ));
             *self.speculation_task.lock().expect("speculation task lock") = Some(SpeculationTask {
                 boundary: split,
@@ -485,7 +524,7 @@ impl ContextManager {
             return (Ok(Some(split)), usage);
         }
         match self
-            .summary_reply(summary_request.request, cancel, events)
+            .summary_reply(summary_request.request, cancel, events, false)
             .await
         {
             Ok(reply) => {
@@ -509,8 +548,16 @@ impl ContextManager {
         request: Request,
         cancel: CancellationToken,
         events: Option<&mpsc::Sender<AgentEvent>>,
+        fallback: bool,
     ) -> Result<Reply, ModelError> {
-        summary_exchange(self.provider.clone(), request, cancel, events.cloned()).await
+        summary_exchange(
+            self.provider.clone(),
+            request,
+            cancel,
+            events.cloned(),
+            fallback,
+        )
+        .await
     }
     /// A summary is accepted only when it is plain, non-empty text within the bound.
     fn validate_summary(reply: &Reply) -> Result<(), ModelError> {
@@ -886,7 +933,7 @@ impl ContextManager {
     ) -> Result<Reply, ModelError> {
         let use_prefix = summary.prefix;
         let reply = self
-            .summary_reply(summary.request, cancel.clone(), events)
+            .summary_reply(summary.request, cancel.clone(), events, false)
             .await?;
         usage.push(reply.usage.clone());
         match Self::validate_summary(&reply) {
@@ -894,7 +941,9 @@ impl ContextManager {
             Err(_) if use_prefix && !reply.tool_calls.is_empty() => {
                 let fallback =
                     self.standalone_summary_request(scope.original, scope.split, scope.split_turn)?;
-                let reply = self.summary_reply(fallback.request, cancel, events).await?;
+                let reply = self
+                    .summary_reply(fallback.request, cancel, events, true)
+                    .await?;
                 usage.push(reply.usage.clone());
                 Self::validate_summary(&reply)?;
                 Ok(reply)
@@ -918,6 +967,31 @@ impl ContextManager {
         if let Some(summary) =
             self.take_matching(&request.messages, split, &summary_request.request)
         {
+            if let Some(events) = events {
+                let _ = events
+                    .send(AgentEvent::ContextCompaction {
+                        active: true,
+                        stage: Some("applying".into()),
+                    })
+                    .await;
+                let _ = events
+                    .send(AgentEvent::CompactionReport {
+                        elapsed_ms: 0,
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        cache_read_tokens: 0,
+                        reused: true,
+                        fallback: false,
+                        discarded: false,
+                    })
+                    .await;
+                let _ = events
+                    .send(AgentEvent::ContextCompaction {
+                        active: false,
+                        stage: Some("checkpoint applied".into()),
+                    })
+                    .await;
+            }
             request.messages.splice(..split, [summary]);
             self.forget_measurement();
             return Ok(request);
@@ -967,7 +1041,24 @@ impl ContextManager {
             view.estimated_tokens()
         };
         let over_trigger = tokens > threshold;
-        usage.extend(self.poll_speculation(manual || over_trigger).await);
+        let wait = manual || over_trigger;
+        if wait
+            && let Some(events) = events
+            && self
+                .speculation_task
+                .lock()
+                .expect("speculation task lock")
+                .as_ref()
+                .is_some_and(|task| !task.handle.is_finished())
+        {
+            let _ = events
+                .send(AgentEvent::ContextCompaction {
+                    active: true,
+                    stage: Some("waiting for prepared summary".into()),
+                })
+                .await;
+        }
+        usage.extend(self.poll_speculation(wait).await);
         if !manual && !over_trigger {
             request.check_budget(&model)?;
             return Ok(request);
@@ -1288,6 +1379,57 @@ mod live_compaction_tests {
             tokio::task::yield_now().await;
         }
         panic!("the owned summary task was not aborted");
+    }
+
+    #[tokio::test]
+    async fn compaction_reports_timing_and_reported_usage() {
+        let provider = Arc::new(ScriptedProvider::new(vec![spore_models::scripted::Step {
+            reply: Reply {
+                text: "summary".into(),
+                usage: Usage {
+                    input_tokens: 120,
+                    output_tokens: 30,
+                    cache_read_tokens: 80,
+                    cache_write_tokens: 0,
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        }]));
+        let manager = ContextManager::new(provider);
+        let request = Request {
+            system: "system".into(),
+            messages: vec![Message::user("old"), Message::user("current")],
+            tools: vec![],
+            max_output_tokens: 100,
+        };
+        let (tx, mut rx) = mpsc::channel(16);
+        let (result, usage) = manager
+            .recover_with_events(request, CancellationToken::new(), tx)
+            .await;
+        assert!(result.unwrap().is_some());
+        assert_eq!(usage.len(), 1);
+        let mut report = None;
+        while let Ok(event) = rx.try_recv() {
+            if let AgentEvent::CompactionReport {
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                reused,
+                fallback,
+                ..
+            } = event
+            {
+                report = Some((
+                    input_tokens,
+                    output_tokens,
+                    cache_read_tokens,
+                    reused,
+                    fallback,
+                ));
+            }
+        }
+        assert_eq!(report, Some((120, 30, 80, false, false)));
     }
 
     #[test]

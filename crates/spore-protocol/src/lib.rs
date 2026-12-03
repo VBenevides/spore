@@ -965,6 +965,23 @@ pub enum EventKind {
     /// Transient activity while the host generates a context summary.
     ContextCompaction {
         active: bool,
+        /// Current phase: preparing, waiting, applying, or a final outcome.
+        #[serde(default)]
+        stage: Option<String>,
+    },
+    /// One completed summary attempt. Timing and usage are metadata; the event
+    /// carries no transcript text or credentials.
+    CompactionReport {
+        elapsed_ms: u64,
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_read_tokens: u64,
+        /// True when a prepared summary was applied without a new request.
+        reused: bool,
+        /// True when the bounded standalone fallback produced this summary.
+        fallback: bool,
+        /// True when a prepared result was discarded instead of applied.
+        discarded: bool,
     },
     /// Current context size. Estimates are replaced by regular provider usage.
     ContextSize {

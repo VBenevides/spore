@@ -335,6 +335,8 @@ pub struct ClientState {
     pub(crate) notice_deadline: Option<std::time::Instant>,
     /// Summary activity has its own clock, including manual compaction without a turn.
     pub(crate) compaction_started: Option<std::time::Instant>,
+    /// Current summary phase reported by the host.
+    pub(crate) compaction_stage: Option<String>,
     pub(crate) sequence: u64,
     /// Prompts submitted by this client. A page response captured before a
     /// later submission describes output the new turn already replaced.
@@ -701,6 +703,11 @@ impl ClientState {
         self.compaction_started.is_some()
     }
 
+    /// Current compaction phase reported by the host, when one is active.
+    pub fn compaction_stage(&self) -> Option<&str> {
+        self.compaction_stage.as_deref()
+    }
+
     pub fn working_status(&self, now: std::time::Instant) -> String {
         // The clock may not have started yet (turn start not received, or a
         // reattached turn); the phase still shows with a zero clock.
@@ -736,7 +743,12 @@ impl ClientState {
             let spinner = frames[((elapsed_or_wall(now, elapsed) / 250) % 4) as usize];
             let elapsed = crate::activity::format_elapsed(elapsed);
             let status = if phase == "Compacting Context" && self.is_compacting() {
-                format!("Compacting Context - {elapsed}")
+                let stage = self
+                    .compaction_stage
+                    .as_deref()
+                    .map(|stage| format!(" ({stage})"))
+                    .unwrap_or_default();
+                format!("Compacting Context{stage} - {elapsed}")
             } else if active && self.activity.started() {
                 format!("Working - {elapsed} - {phase}")
             } else if active {
@@ -1033,7 +1045,7 @@ impl ClientState {
         if let Some(active) = self.snapshot["compacting"].as_bool()
             && (active || self.is_compacting())
         {
-            self.on_context_compaction("", active);
+            self.on_context_compaction("", active, None);
         }
         self.track_cache_route();
     }
@@ -1480,7 +1492,7 @@ impl ClientState {
         Ok(())
     }
 
-    fn on_context_compaction(&mut self, turn: &str, active: bool) {
+    fn on_context_compaction(&mut self, turn: &str, active: bool, stage: Option<&str>) {
         // Side agents must not replace the primary turn's activity.
         if !turn.is_empty() && self.active_turn.as_deref() != Some(turn) {
             return;
@@ -1488,8 +1500,12 @@ impl ClientState {
         if active {
             self.compaction_started
                 .get_or_insert_with(std::time::Instant::now);
+            if let Some(stage) = stage {
+                self.compaction_stage = Some(stage.into());
+            }
         } else {
             self.compaction_started = None;
+            self.compaction_stage = None;
         }
         self.status = if active {
             "Compacting context"
@@ -1499,6 +1515,41 @@ impl ClientState {
             "Ready"
         }
         .into();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_compaction_report(
+        &mut self,
+        turn: &str,
+        elapsed_ms: u64,
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_read_tokens: u64,
+        reused: bool,
+        fallback: bool,
+        discarded: bool,
+    ) {
+        if !turn.is_empty() && self.active_turn.as_deref() != Some(turn) {
+            return;
+        }
+        if discarded {
+            self.note("Discarded a stale prepared context summary.");
+            return;
+        }
+        if reused {
+            self.note("Applied a prepared context summary.");
+            return;
+        }
+        let elapsed = crate::activity::format_elapsed(std::time::Duration::from_millis(elapsed_ms));
+        let cache = if cache_read_tokens > 0 {
+            format!(" · cache read {cache_read_tokens}")
+        } else {
+            String::new()
+        };
+        let fallback = if fallback { " · bounded fallback" } else { "" };
+        self.note(format!(
+            "Context summary {elapsed} · {input_tokens} in / {output_tokens} out{cache}{fallback}"
+        ));
     }
 
     fn on_steering_applied(&mut self, id: String, text: String) {
@@ -1621,7 +1672,27 @@ impl ClientState {
                 self.discard_response(&turn, text_bytes, reasoning_bytes);
             }
             EventKind::RequestActivity { activity } => self.on_request_activity(&turn, activity),
-            EventKind::ContextCompaction { active } => self.on_context_compaction(&turn, active),
+            EventKind::ContextCompaction { active, stage } => {
+                self.on_context_compaction(&turn, active, stage.as_deref())
+            }
+            EventKind::CompactionReport {
+                elapsed_ms,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                reused,
+                fallback,
+                discarded,
+            } => self.on_compaction_report(
+                &turn,
+                elapsed_ms,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                reused,
+                fallback,
+                discarded,
+            ),
             EventKind::ContextSize { tokens, estimated } => {
                 if turn.is_empty() || self.active_turn.as_deref() == Some(turn.as_str()) {
                     self.context_tokens = tokens;

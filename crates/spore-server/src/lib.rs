@@ -952,7 +952,26 @@ async fn forward(
         AgentEvent::RequestActivity { activity } => EventKind::RequestActivity {
             activity: protocol_activity(activity),
         },
-        AgentEvent::ContextCompaction { active } => EventKind::ContextCompaction { active },
+        AgentEvent::ContextCompaction { active, stage } => {
+            EventKind::ContextCompaction { active, stage }
+        }
+        AgentEvent::CompactionReport {
+            elapsed_ms,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            reused,
+            fallback,
+            discarded,
+        } => EventKind::CompactionReport {
+            elapsed_ms,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            reused,
+            fallback,
+            discarded,
+        },
         AgentEvent::ContextSize { tokens } => EventKind::ContextSize {
             tokens,
             estimated: true,
@@ -1939,7 +1958,7 @@ where
                 completed=async{match &mut state.compacting{Some(c)=>(&mut c.task).await,None=>std::future::pending().await}}=>{
                     state.compacting.take();
                     let (app,outcome)=completed.map_err(io::Error::other)?;
-                    notify(&out_tx,&mut sequence,EventKind::ContextCompaction{active:false}).await?;
+                    notify(&out_tx,&mut sequence,EventKind::ContextCompaction{active:false,stage:Some("complete".into())}).await?;
                     snapshot=app.snapshot();history_cache.replace(app.display_records());state.set_application(app);
                     publish_compaction_outcome(outcome,&snapshot,&out_tx,&mut sequence).await?;
                     if let Some(deferred)=deferred_turn.take() {
@@ -2124,7 +2143,7 @@ where
                             }
                             let mut app=match state.take_idle(){Ok(app)=>app,Err(reason)=>{send(&out_tx,spore_protocol::error(Some(&request.id),-32000,reason)).await?;continue;}};
                             sequence+=1;
-                            send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::ContextCompaction{active:true}})).await?;
+                            send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::ContextCompaction{active:true,stage:Some("preparing".into())}})).await?;
                             if app.config.compact_background {
                                 let cancel=CancellationToken::new();let task_cancel=cancel.clone();
                                 send(&out_tx,result(&request.id,json!({"accepted":true,"compacting":true}))).await?;
@@ -2135,7 +2154,7 @@ where
                             } else {
                                 let outcome=app.compact_now(CancellationToken::new()).await;
                                 sequence+=1;
-                                send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::ContextCompaction{active:false}})).await?;
+                                send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::ContextCompaction{active:false,stage:Some("complete".into())}})).await?;
                                 match outcome {
                                     Ok(CompactionOutcome::Compacted{through,active_from,..})=>{
                                         snapshot=app.snapshot();history_cache.replace(app.display_records());state.set_application(app);
@@ -3110,7 +3129,10 @@ mod usage_mapping_tests {
         for active in [true, false] {
             forward(
                 &tx,
-                AgentEvent::ContextCompaction { active },
+                AgentEvent::ContextCompaction {
+                    active,
+                    stage: None,
+                },
                 "turn-1",
                 &mut sequence,
             )

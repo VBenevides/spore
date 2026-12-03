@@ -472,6 +472,7 @@ async fn replay_metadata_does_not_trigger_startup_compaction() {
 async fn summary_activity_brackets_success_and_failure_without_transcript_notices() {
     for mode in ["prepare", "recover", "speculate"] {
         for outcome in [answer("summary", 10, 2), Outcome::ContextLimit] {
+            let succeeded = matches!(&outcome, Outcome::Reply(_));
             let provider = Arc::new(TypedProvider::new(vec![outcome]));
             let manager = ContextManager::new(provider).with_compact_reserve_tokens(0);
             let (tx, mut rx) = mpsc::channel(8);
@@ -499,18 +500,26 @@ async fn summary_activity_brackets_success_and_failure_without_transcript_notice
             assert!(
                 matches!(
                     rx.try_recv().unwrap(),
-                    AgentEvent::ContextCompaction { active: true }
+                    AgentEvent::ContextCompaction { active: true, .. }
                 ),
                 "{mode}"
             );
+            let mut rest = Vec::new();
+            while let Ok(event) = rx.try_recv() {
+                rest.push(event);
+            }
             assert!(
                 matches!(
-                    rx.try_recv().unwrap(),
-                    AgentEvent::ContextCompaction { active: false }
+                    rest.last(),
+                    Some(AgentEvent::ContextCompaction { active: false, .. })
                 ),
                 "{mode}"
             );
-            assert!(rx.try_recv().is_err());
+            let reports = rest
+                .iter()
+                .filter(|event| matches!(event, AgentEvent::CompactionReport { .. }))
+                .count();
+            assert_eq!(reports, usize::from(succeeded), "{mode}");
         }
     }
 }
@@ -539,7 +548,7 @@ async fn summary_activity_is_visible_while_the_provider_is_pending_and_stops_on_
         .unwrap();
     assert!(matches!(
         active,
-        AgentEvent::ContextCompaction { active: true }
+        AgentEvent::ContextCompaction { active: true, .. }
     ));
     assert!(!task.is_finished());
     cancel.cancel();
@@ -549,7 +558,7 @@ async fn summary_activity_is_visible_while_the_provider_is_pending_and_stops_on_
         .unwrap();
     assert!(matches!(
         stopped,
-        AgentEvent::ContextCompaction { active: false }
+        AgentEvent::ContextCompaction { active: false, .. }
     ));
     assert!(matches!(task.await.unwrap().0, Err(ModelError::Cancelled)));
 }

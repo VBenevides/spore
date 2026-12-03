@@ -24,7 +24,7 @@ The trigger and the footer meter share the same provider measurement. Cached pro
 
 Pruning runs before the pressure decision. If pruning brings the model view under the trigger, the turn skips compaction and keeps durable history unchanged. A request that remains above the trigger is compacted, but it is not refused locally for context size; the provider decides whether it fits. When nothing can be archived, the model view is reduced inside the running interaction instead.
 
-While a summary request runs, the TUI displays `Compacting context`. A transient `context_compaction` event marks the start and end; after it ends, a running turn returns to `Waiting for model`. Automatic, forced-recovery, speculative, and manual summaries report activity. These status events do not add transcript entries, and side-agent activity does not overwrite the primary turn's status.
+While a summary request runs, the TUI displays `Compacting Context` with the reported stage: `preparing`, `waiting for prepared summary`, `applying`, or a final outcome. A transient `context_compaction` event carries the active flag and optional stage; after it ends, a running turn returns to `Waiting for model`. A `compaction_report` event records elapsed summary time, reported input/output/cache tokens, bounded fallback use, and whether a prepared summary was applied. These status events do not add transcript entries, and side-agent activity does not overwrite the primary turn's status. The `~` context estimate remains until the next regular provider response supplies measured usage.
 
 ## Interaction boundaries
 
