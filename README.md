@@ -178,7 +178,7 @@ The terminal client provides a full-screen conversation view, colored prompt/too
 
 ## Configuration
 
-General settings live in `~/.spore/config.yml`. Interface-only preferences live in `~/.spore/settings.json`. An explicit `--config FILE` supplants the state config for launch, and explicit command-line flags override both. A workspace value saved in `config.yml` is ignored on launch; use the launch directory or `--workspace DIR`, which also determines the auto-resume workspace.
+General settings live in `~/.spore/config.yml`. Interface-only preferences live in `~/.spore/settings.json`. An explicit `--config FILE` supplants the state config for launch, and explicit command-line flags override both. A workspace value saved in `config.yml` is ignored on launch; use the launch directory or `--workspace DIR`, which also determines the auto-resume workspace. Git Name and Email overrides in `config.yml` apply to agent shell commands after a restart. Unset values inherit repository-local Git config before global config. Spore does not edit Git config files.
 
 ### Explicit launch
 

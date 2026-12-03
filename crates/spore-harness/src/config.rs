@@ -429,6 +429,10 @@ pub struct Config {
     /// never read from archived records, so only the page display is shortened.
     /// 0 keeps every archived output.
     pub archived_tool_limit_kb: u64,
+    /// Trusted Git author and committer identity for agent shell commands.
+    /// Explicit values override repository-local and global Git config.
+    #[serde(default)]
+    pub git: crate::git_identity::GitIdentity,
     /// Trusted, allowlisted environment overrides for shell commands. The
     /// provider process environment is never inherited. Set only through a
     /// trusted configuration file or explicit launch flags.
@@ -521,6 +525,7 @@ impl Default for Config {
             session_retention_days: spore_protocol::settings::DEFAULT_SESSION_RETENTION_DAYS,
             archived_tool_limit_kb: spore_protocol::settings::DEFAULT_ARCHIVED_TOOL_LIMIT_KB,
             shell_environment: BTreeMap::new(),
+            git: crate::git_identity::GitIdentity::default(),
             inherit_environment: true,
             shell_home: None,
             tools: spore_protocol::settings::DEFAULT_TOOLS
@@ -792,6 +797,7 @@ impl Config {
         self.validate_delegation()?;
         self.validate_backend()?;
         self.validate_tools()?;
+        self.git.validate()?;
         self.validate_identity()
     }
     fn validate_shell(&self) -> Result<(), String> {

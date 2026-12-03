@@ -226,6 +226,46 @@ fn the_general_tab_owns_storage_workspace_and_startup_keys() {
 }
 
 #[test]
+fn git_identity_settings_are_general_text_with_inherit_default() {
+    use spore_protocol::settings::{
+        GROUPS, RESETTABLE, default_value, group, kind, max_length, title,
+    };
+
+    for (key, name, max) in [("git.name", "Name", 256), ("git.email", "Email", 254)] {
+        assert_eq!(group(key), GROUPS[0]);
+        assert_eq!(kind(key), "text");
+        assert_eq!(title(key), name);
+        assert_eq!(max_length(key), max);
+        assert_eq!(default_value(key), json!(null));
+        assert!(RESETTABLE.contains(&key));
+    }
+    for changes in [
+        json!({"git.name":"Agent User"}),
+        json!({"git.email":"agent@example.test"}),
+        json!({"git.name":null}),
+        json!({"git.email":null}),
+    ] {
+        let update: Update =
+            serde_json::from_value(json!({"revision":1,"changes":changes.clone()})).unwrap();
+        update
+            .validate()
+            .unwrap_or_else(|error| panic!("{changes}: {error}"));
+    }
+    for changes in [
+        json!({"git.name":""}),
+        json!({"git.name":"bad\nname"}),
+        json!({"git.email":"missing-at"}),
+        json!({"git.email":"two@@example.test"}),
+        json!({"git.email":"space @example.test"}),
+        json!({"git.email":true}),
+    ] {
+        let update: Update =
+            serde_json::from_value(json!({"revision":1,"changes":changes.clone()})).unwrap();
+        assert!(update.validate().is_err(), "{changes}");
+    }
+}
+
+#[test]
 fn permission_mode_is_a_nullable_resettable_enum() {
     use spore_protocol::settings::{
         CONFIG_KEYS, GROUPS, RESETTABLE, choices, default_value, group, kind, title,

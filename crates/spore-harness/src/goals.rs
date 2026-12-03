@@ -110,12 +110,12 @@ const BUILTINS: [(&str, &str, &str); 4] = [
     (
         "quality",
         "Pass the quality gate",
-        "Use the ouro-quality skill when it is available. Run the Ouro quality gate with the deep stage and continue authorized remediation until the result is PASS. A PASS result is not sufficient by itself: require bugs = 0, vulnerabilities = 0, security issues = 0, and code smells <= 10. If any threshold is above the limit, continue remediation and rerun the same deep stage. Do not suppress warnings, weaken gates, change thresholds, or exclude code. If the skill or the ouro executable is unavailable, run the project's linters, formatters, and SAST tools, make the repository conform, and state that the SonarQube thresholds could not be verified. Do not claim unverified results.",
+        "Use the ouro-quality skill when it is available. Run the Ouro quality gate with the deep stage and continue authorized remediation until the result is PASS. A PASS result is not sufficient by itself: require bugs = 0, vulnerabilities = 0, and security issues = 0. Code smells do not block completion. If any threshold is above the limit, continue remediation and rerun the same deep stage. Do not suppress warnings, weaken gates, change thresholds, or exclude code. If the skill or the ouro executable is unavailable, run the project's linters, formatters, and SAST tools, make the repository conform, and state that the SonarQube thresholds could not be verified. Do not claim unverified results.",
     ),
     (
         "review",
         "Review the code",
-        "Use the code-analysis skill to find correctness, security, performance, and maintainability problems. Write the findings to a report with severity, evidence, and concrete improvement ideas. Do not modify product code unless the selected goal explicitly allows it.",
+        "Use the code-analysis skill to find correctness, security, performance, and maintainability problems. Identify hot paths and optimization opportunities, then implement safe, evidence-backed optimizations. Product code changes for these optimizations are explicitly authorized. Preserve behavior and security controls. Run the affected tests and measure performance before and after each optimization when feasible. Report measurement limits and do not claim unverified gains. Write the findings and implemented improvements to a report with severity, evidence, and verification results. Code smells do not block completion.",
     ),
     (
         "document",
@@ -775,6 +775,67 @@ mod tests {
         assert!(templates.update("missing", "Refused.").is_err());
         templates.delete("ship").unwrap();
         assert!(templates.get("ship").unwrap().is_none());
+    }
+
+    #[test]
+    fn review_authorizes_verified_hot_path_optimizations() {
+        let root = tempfile::tempdir().unwrap();
+        let templates = GoalTemplates::new(root.path().to_path_buf());
+        let review = templates.get("review").unwrap().unwrap();
+        assert!(review.builtin);
+        assert!(review.objective.contains("code-analysis"));
+        assert!(
+            review
+                .objective
+                .contains("Identify hot paths and optimization opportunities")
+        );
+        assert!(
+            review
+                .objective
+                .contains("implement safe, evidence-backed optimizations")
+        );
+        assert!(review.objective.contains("explicitly authorized"));
+        assert!(
+            review
+                .objective
+                .contains("Preserve behavior and security controls")
+        );
+        assert!(
+            review
+                .objective
+                .contains("measure performance before and after")
+        );
+        assert!(review.objective.contains("do not claim unverified gains"));
+        assert!(
+            review
+                .objective
+                .contains("Code smells do not block completion")
+        );
+        assert!(!review.objective.contains("Do not modify product code"));
+        assert!(review.objective.chars().count() <= MAX_OBJECTIVE_CHARS);
+    }
+
+    #[test]
+    fn quality_does_not_limit_code_smells_but_keeps_security_thresholds() {
+        let root = tempfile::tempdir().unwrap();
+        let quality = GoalTemplates::new(root.path().to_path_buf())
+            .get("quality")
+            .unwrap()
+            .unwrap();
+        assert!(quality.objective.contains("bugs = 0"));
+        assert!(quality.objective.contains("vulnerabilities = 0"));
+        assert!(quality.objective.contains("security issues = 0"));
+        assert!(
+            quality
+                .objective
+                .contains("Code smells do not block completion")
+        );
+        assert!(!quality.objective.contains("code smells <="));
+        assert!(
+            quality
+                .objective
+                .contains("Do not suppress warnings, weaken gates")
+        );
     }
 
     #[test]

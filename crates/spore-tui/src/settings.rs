@@ -167,6 +167,9 @@ fn choices_of(entry: &Setting) -> Vec<Value> {
 }
 
 fn setting_value_label(key: &str, value: &Value) -> String {
+    if key.starts_with("git.") && value.is_null() {
+        return "Inherit".into();
+    }
     if key == "compact_after_tokens"
         && let Some(tokens) = value.as_u64()
     {
@@ -258,6 +261,7 @@ fn section(key: &str) -> &'static str {
         k if spore_protocol::settings::DEFAULT_MODEL_KEYS.contains(&k) => "Default Models",
         k if spore_protocol::settings::STORAGE_KEYS.contains(&k) => STORAGE_SECTION,
         k if k.starts_with("interface.") => "Interface",
+        k if k.starts_with("git.") => "Git",
         k if k.starts_with("api_proxy.") => "API Proxy",
         k if k.starts_with("auth.") => "Providers",
         k if k.starts_with("skills.") => "Skills",

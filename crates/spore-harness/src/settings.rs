@@ -21,7 +21,7 @@ pub fn authorize(
     update.validate()
 }
 
-const EDITABLE_KEYS: [&str; 27] = [
+const EDITABLE_KEYS: [&str; 29] = [
     "provider",
     "pinned_model",
     "model",
@@ -48,6 +48,8 @@ const EDITABLE_KEYS: [&str; 27] = [
     "read_only_roots",
     "session_retention_days",
     "archived_tool_limit_kb",
+    "git.name",
+    "git.email",
     "quota",
 ];
 
@@ -333,6 +335,55 @@ fn push_skills(config: &Config, entries: &mut Vec<Setting>) {
     }
 }
 
+fn push_git(config: &Config, entries: &mut Vec<Setting>) {
+    use crate::git_identity::{self, Source};
+    let resolved = git_identity::resolve(&config.workspace, &config.git);
+    let source = |source: Option<Source>| match source {
+        Some(Source::Local) => "inherited from local",
+        Some(Source::Global) => "inherited from global",
+        None => "inherit (not configured)",
+    };
+    for (index, (key, value, origin, overridden)) in [
+        (
+            "git.name",
+            resolved.name.clone(),
+            resolved.name_inherited.as_ref().map(|v| v.source),
+            config.git.name.is_some(),
+        ),
+        (
+            "git.email",
+            resolved.email.clone(),
+            resolved.email_inherited.as_ref().map(|v| v.source),
+            config.git.email.is_some(),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        entries.push(Setting {
+            key: key.into(),
+            group: settings::GROUPS[0].into(),
+            value: value.map(Value::String).unwrap_or(Value::Null),
+            saved: None,
+            source: if overridden {
+                "agent override".into()
+            } else {
+                source(origin).into()
+            },
+            scope: "user default".into(),
+            application: "next agent shell restart".into(),
+            restriction: None,
+            choices: vec![],
+            kind: "text".into(),
+            description: settings::description(key).into(),
+            default: Value::Null,
+            max_length: settings::max_length(key),
+            order: index as u32,
+            confirmation: None,
+        });
+    }
+}
+
 fn push_interface(entries: &mut Vec<Setting>) {
     for key in settings::INTERFACE_KEYS {
         let default = settings::default_value(key);
@@ -360,8 +411,10 @@ pub fn inventory(config: &Config) -> Snapshot {
     let values = serde_json::to_value(config).expect("serializable configuration");
     let mut entries: Vec<Setting> = settings::CONFIG_KEYS
         .into_iter()
+        .filter(|key| !key.starts_with("git."))
         .map(|key| config_entry(config, &values, key))
         .collect();
+    push_git(config, &mut entries);
     push_default_models(config, &mut entries);
     push_proxy(config, &mut entries);
     push_skills(config, &mut entries);

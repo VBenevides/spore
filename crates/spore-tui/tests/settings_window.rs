@@ -158,6 +158,48 @@ fn the_general_tab_owns_storage_workspace_and_startup_rows() {
 }
 
 #[test]
+fn git_identity_has_a_general_section_with_name_and_email_rows() {
+    let mut w = Window::default();
+    w.load(Snapshot {
+        revision: 1,
+        entries: vec![
+            setting("git.name", GROUPS[0], json!("Agent User")),
+            setting("git.email", GROUPS[0], json!("agent@example.test")),
+        ],
+    });
+    assert_eq!(w.group, 0, "Git belongs to General");
+    assert_eq!(w.sections(), ["Git"]);
+    w.select_section("Git");
+    assert_eq!(
+        w.entries()
+            .iter()
+            .map(|entry| entry.key.as_str())
+            .collect::<Vec<_>>(),
+        ["git.name", "git.email"]
+    );
+    let text = render(&w, 110, 30);
+    assert!(text.contains("Git"), "{text}");
+    assert!(text.contains("Name"), "{text}");
+    assert!(text.contains("Email"), "{text}");
+    assert!(text.contains("Agent User"), "{text}");
+    assert!(text.contains("agent@example.test"), "{text}");
+    w.load(Snapshot {
+        revision: 2,
+        entries: vec![
+            setting("git.name", GROUPS[0], serde_json::Value::Null),
+            setting("git.email", GROUPS[0], serde_json::Value::Null),
+        ],
+    });
+    w.select_section("Git");
+    let text = render(&w, 110, 30);
+    assert!(
+        text.lines()
+            .any(|line| line.contains("Name") && line.contains("Inherit")),
+        "an unset value shows Inherit: {text}"
+    );
+}
+
+#[test]
 fn unsaved_title_marks_drafts() {
     let mut w = Window::default();
     w.load(snapshot());

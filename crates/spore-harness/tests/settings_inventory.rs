@@ -7,15 +7,16 @@ fn inventory_covers_every_config_field_and_six_groups() {
     let fields = value.as_object().unwrap();
     assert_eq!(
         fields.len(),
-        CONFIG_KEYS.len() + 3,
-        "permissions, api_proxy and skills are nested configuration"
+        CONFIG_KEYS.len() + 2,
+        "permissions, api_proxy, skills, and git are nested configuration"
     );
     for key in fields.keys() {
         assert!(
             CONFIG_KEYS.contains(&key.as_str())
                 || key == "permissions"
                 || key == "api_proxy"
-                || key == "skills",
+                || key == "skills"
+                || key == "git",
             "{key}"
         );
     }
@@ -48,7 +49,7 @@ fn inventory_covers_every_config_field_and_six_groups() {
             .iter()
             .all(|key| group(key) == GROUPS[5])
     );
-    assert_eq!(CONFIG_KEYS.len(), 55);
+    assert_eq!(CONFIG_KEYS.len(), 57);
     for key in [
         "compact_reserve_tokens",
         "compact_threshold_percent",
@@ -61,6 +62,11 @@ fn inventory_covers_every_config_field_and_six_groups() {
         assert_eq!(group(key), GROUPS[4], "{key}");
     }
     assert!(INTERFACE_KEYS.iter().all(|key| group(key) == GROUPS[3]));
+    for key in ["git.name", "git.email"] {
+        assert!(CONFIG_KEYS.contains(&key), "{key}");
+        assert_eq!(group(key), GROUPS[0]);
+        assert!(inventory.entries.iter().any(|entry| entry.key == key));
+    }
     for key in ["tools", "permission_mode", "backend", "sandbox_network"] {
         assert_eq!(group(key), GROUPS[2], "{key} joins the merged tab");
     }
@@ -148,7 +154,13 @@ fn every_entry_carries_typed_metadata_and_a_specific_description() {
             && !spore_protocol::settings::DEFAULT_MODEL_KEYS.contains(&entry.key.as_str())
             && !matches!(
                 entry.key.as_str(),
-                "reasoning_effort" | "permission_mode" | "fallback" | "provider" | "model"
+                "reasoning_effort"
+                    | "permission_mode"
+                    | "fallback"
+                    | "provider"
+                    | "model"
+                    | "git.name"
+                    | "git.email"
             )
         {
             assert!(

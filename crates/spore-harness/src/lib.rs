@@ -16,6 +16,7 @@ pub mod delegation;
 pub mod diagnostics;
 pub mod discovery;
 pub mod exec;
+pub mod git_identity;
 pub mod goals;
 pub mod instructions;
 pub mod jobs;

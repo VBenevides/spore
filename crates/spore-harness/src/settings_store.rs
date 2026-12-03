@@ -52,6 +52,19 @@ fn apply_change(
         } else {
             value.clone()
         };
+    } else if let Some(field) = key.strip_prefix("git.") {
+        if !matches!(field, "name" | "email") {
+            return Err(invalid("invalid Git identity setting"));
+        }
+        let value = value
+            .as_str()
+            .map(str::trim)
+            .map(|text| Value::String(text.into()))
+            .unwrap_or_else(|| value.clone());
+        let git = fields
+            .entry("git")
+            .or_insert_with(|| defaults["git"].clone());
+        git[field] = value;
     } else if let Some(slot) = key.strip_prefix("default_models.") {
         let routes = fields
             .entry("default_models")
@@ -342,6 +355,11 @@ fn saved_general_values(config: &Config) -> BTreeMap<String, Value> {
     for key in spore_protocol::api_proxy::KEYS {
         let field = key.strip_prefix("api_proxy.").expect("proxy key");
         values.insert(key.into(), raw["api_proxy"][field].clone());
+    }
+    for (field, value) in [("name", &config.git.name), ("email", &config.git.email)] {
+        if let Some(value) = value {
+            values.insert(format!("git.{field}"), Value::String(value.clone()));
+        }
     }
     for (name, preference) in &config.skills {
         values.insert(

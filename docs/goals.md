@@ -55,8 +55,8 @@ The `AI Capabilities` settings group includes a `Goals` row. Enter opens the tem
 | Name | Purpose |
 |---|---|
 | `solve` | Complete the active TODO, record decisions and reasons in it, and continue until done or blocked. |
-| `quality` | Run the Ouro deep quality gate; require 0 bugs, 0 vulnerabilities, 0 security issues, and at most 10 code smells. |
-| `review` | Run `code-analysis` and write a severity-ranked report with improvement ideas. |
+| `quality` | Run the Ouro deep quality gate. Require 0 bugs, 0 vulnerabilities, and 0 security issues. Code smells do not block completion. |
+| `review` | Run `code-analysis`, identify hot paths, and implement safe, evidence-backed optimizations. Preserve behavior and security controls. Report findings, checks, and before/after measurements when feasible. Code smells do not block completion. |
 | `document` | Run `update-changelog` and `update-docs` and update the required documentation. |
 
 Custom templates are stored in `goal_templates.json` in the private state directory. A custom name must use 1-64 letters, digits, `-`, or `_`. `/goal save` copies the current objective and token/retry budget; it does not copy turn progress.

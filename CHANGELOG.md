@@ -10,6 +10,7 @@ All notable changes to Spore are documented here.
 - Added `/approval-policy profile`. It shows the stored shell-command history shared by all sessions in the state directory. Every entry records what the `lax` and `strict` policies would decide, including while approvals are off. The history keeps the newest 1,000 commands.
 - Added the invoking slash command as a `$ /command arguments` first line in local command-result blocks. Headers persist with the result and use matched request IDs for server replies.
 - Added finite-argument completion after spaces, including goal subcommands, built-in and custom template names, supported thinking levels, and API proxy choices. Tab or Enter inserts a choice without executing it.
+- Added Git identification settings for agent commits. Name and Email inherit repository-local Git config before global config, and the resolved identity is exported to agent shell commands.
 
 ### Bugfixes
 

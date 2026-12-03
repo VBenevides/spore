@@ -710,13 +710,16 @@ fn execution_profile(config: &Config, session: Option<&str>) -> ExecutionProfile
     // Backend none already runs shell commands on the host, so file tools may
     // reach host paths too. Read-only host inspection stays confined.
     let host_paths = config.backend == "none" && !config.read_only_host();
-    let (environment, home) = if config.backend == "none" {
+    let (mut environment, home) = if config.backend == "none" {
         (config.shell_environment.clone(), config.shell_home.clone())
     } else {
         // Host shell paths are not mounted into sandbox backends, and each
         // sandbox backend keeps its own non-inherited environment policy.
         (BTreeMap::new(), None)
     };
+    for (key, value) in crate::git_identity::resolve(&config.workspace, &config.git).environment() {
+        environment.insert(key.into(), value);
+    }
     ExecutionProfile {
         workspace: config.workspace.clone(),
         read_only_roots: config.read_only_roots.clone(),
@@ -2755,6 +2758,10 @@ mod execution_profile_tests {
             delegation_enabled: false,
             inherit_environment: false,
             shell_home: Some(home.clone()),
+            git: crate::git_identity::GitIdentity {
+                name: Some("Agent User".into()),
+                email: Some("agent@example.test".into()),
+            },
             ..Default::default()
         };
         config
@@ -2764,7 +2771,13 @@ mod execution_profile_tests {
             .shell_environment
             .insert("GOPATH".into(), "/tmp/go".into());
         let profile = execution_profile(&config, None);
-        assert_eq!(profile.environment, config.shell_environment);
+        assert_eq!(profile.environment["PATH"], "/usr/bin");
+        assert_eq!(profile.environment["GOPATH"], "/tmp/go");
+        assert_eq!(profile.environment["GIT_AUTHOR_NAME"], "Agent User");
+        assert_eq!(
+            profile.environment["GIT_COMMITTER_EMAIL"],
+            "agent@example.test"
+        );
         assert!(!profile.inherit_environment);
         assert_eq!(profile.home, Some(home));
         // Inheritance is on by default for the host backend only.
@@ -2812,13 +2825,23 @@ mod execution_profile_tests {
             let mut config = Config {
                 backend: backend.into(),
                 shell_home: Some(PathBuf::from("/tmp/trusted-shell-home")),
+                git: crate::git_identity::GitIdentity {
+                    name: Some("Agent User".into()),
+                    email: Some("agent@example.test".into()),
+                },
                 ..Default::default()
             };
             config
                 .shell_environment
                 .insert("PATH".into(), "/usr/bin".into());
             let profile = execution_profile(&config, None);
-            assert!(profile.environment.is_empty(), "{backend}");
+            assert_eq!(profile.environment.len(), 4, "{backend}");
+            assert!(!profile.environment.contains_key("PATH"), "{backend}");
+            assert_eq!(profile.environment["GIT_AUTHOR_NAME"], "Agent User");
+            assert_eq!(
+                profile.environment["GIT_AUTHOR_EMAIL"],
+                "agent@example.test"
+            );
             assert!(!profile.inherit_environment, "{backend}");
             assert!(!profile.host_paths, "{backend}");
             assert!(profile.home.is_none(), "{backend}");

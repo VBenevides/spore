@@ -148,6 +148,44 @@ fn settings_symlinks_and_concurrent_writers_fail_closed() {
 }
 
 #[test]
+fn git_identity_persists_in_config_and_resets_to_inherit() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::new(root.path().join("settings.json"));
+    store
+        .apply(&update(
+            0,
+            json!({"git.name":" Agent User ","git.email":"agent@example.test"}),
+        ))
+        .unwrap();
+    let persisted = Config::load(&config_path(root.path())).unwrap();
+    assert_eq!(persisted.git.name.as_deref(), Some("Agent User"));
+    assert_eq!(persisted.git.email.as_deref(), Some("agent@example.test"));
+    let snapshot = store.snapshot(&persisted).unwrap();
+    for (key, value) in [
+        ("git.name", "Agent User"),
+        ("git.email", "agent@example.test"),
+    ] {
+        let entry = snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.key == key)
+            .unwrap();
+        assert_eq!(entry.value, value);
+        assert_eq!(
+            entry.saved.as_ref().and_then(|value| value.as_str()),
+            Some(value)
+        );
+        assert_eq!(entry.group, "General");
+    }
+    store
+        .apply(&update(1, json!({"git.name":null,"git.email":null})))
+        .unwrap();
+    let persisted = Config::load(&config_path(root.path())).unwrap();
+    assert!(persisted.git.name.is_none());
+    assert!(persisted.git.email.is_none());
+}
+
+#[test]
 fn general_settings_write_config_yml_and_reload_with_config_load() {
     let root = tempfile::tempdir().unwrap();
     let store = Store::new(root.path().join("settings.json"));
@@ -415,6 +453,10 @@ fn settings_have_no_project_scope() {
                     | "Built-in"
                     | "Global"
                     | "Workspace / configured"
+                    | "agent override"
+                    | "inherit (not configured)"
+                    | "inherited from local"
+                    | "inherited from global"
             ),
             "{}",
             entry.key

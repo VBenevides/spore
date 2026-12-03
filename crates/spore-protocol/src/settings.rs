@@ -92,7 +92,7 @@ pub const GROUPS: [&str; 6] = [
     "Compaction",
     "API Proxy",
 ];
-pub const RESETTABLE: [&str; 46] = [
+pub const RESETTABLE: [&str; 48] = [
     "interface.composer_mode",
     "interface.composer_line_numbers",
     "pinned_model",
@@ -139,6 +139,8 @@ pub const RESETTABLE: [&str; 46] = [
     "read_only_roots",
     "session_retention_days",
     "archived_tool_limit_kb",
+    "git.name",
+    "git.email",
 ];
 
 /// Default age at which an idle session journal becomes eligible for deletion.
@@ -164,7 +166,7 @@ pub const DEFAULT_MODEL_KEYS: [&str; 7] = [
     "default_models.septenary",
 ];
 
-pub const CONFIG_KEYS: [&str; 55] = [
+pub const CONFIG_KEYS: [&str; 57] = [
     "pinned_model",
     "workspace",
     "backend",
@@ -209,6 +211,8 @@ pub const CONFIG_KEYS: [&str; 55] = [
     "state_dir",
     "session_retention_days",
     "archived_tool_limit_kb",
+    "git.name",
+    "git.email",
     "tools",
     "delegation_enabled",
     "max_agents",
@@ -225,7 +229,9 @@ pub const CONFIG_KEYS: [&str; 55] = [
 /// takes effect in a fresh process, so the server restarts itself to apply it.
 /// `state_dir` is deliberately absent: the resumed session name does not exist in
 /// the new directory, so a restart would fail instead of applying the change.
-pub const RESTART_KEYS: [&str; 44] = [
+pub const RESTART_KEYS: [&str; 46] = [
+    "git.name",
+    "git.email",
     "pinned_model",
     "default_models",
     "workspace",
@@ -381,6 +387,8 @@ impl Update {
                         && !v.chars().any(char::is_control)
                 }),
                 "pinned_model" => valid_pinned_model(value),
+                "git.name" => valid_git_name(value),
+                "git.email" => valid_git_email(value),
                 "fallback" => valid_fallback(value),
                 "reasoning_effort" => value.as_str().is_some_and(|level| {
                     ["none", "minimal", "low", "medium", "high", "xhigh", "max"].contains(&level)
@@ -452,6 +460,27 @@ fn valid_skill_flag(key: &str, value: &Value) -> bool {
                 && ["enabled", "agent_visible", "user_visible"].contains(&field)
         })
         && value.is_boolean()
+}
+
+fn valid_git_name(value: &Value) -> bool {
+    value.as_str().is_some_and(|name| {
+        let name = name.trim();
+        !name.is_empty()
+            && name.len() <= 256
+            && !name.chars().any(char::is_control)
+            && !name.contains('\0')
+    })
+}
+
+fn valid_git_email(value: &Value) -> bool {
+    value.as_str().is_some_and(|email| {
+        let email = email.trim();
+        email.len() <= 254
+            && !email.chars().any(|c| c.is_whitespace() || c.is_control())
+            && email.split_once('@').is_some_and(|(local, domain)| {
+                !local.is_empty() && !domain.is_empty() && !domain.contains('@')
+            })
+    })
 }
 
 fn valid_pinned_model(value: &Value) -> bool {
@@ -626,6 +655,7 @@ pub fn kind(key: &str) -> &'static str {
         k if DEFAULT_MODEL_KEYS.contains(&k) => "model-route",
         "provider" | "backend" | "mode" | "permission_mode" | "reasoning_effort" => "enum",
         "model" | "fallback" => "text",
+        "git.name" | "git.email" => "text",
         "tools" => "list",
         "modules" => "list",
         "quota" => "quota",
@@ -697,6 +727,12 @@ pub fn description(key: &str) -> &'static str {
         }
         "archived_tool_limit_kb" => {
             "Tool output text in archived pages is truncated to this many kilobytes. 32 KB is the default; 0 keeps every archived output. Model context is never read from archived pages, so only the page display changes."
+        }
+        "git.name" => {
+            "Git author and committer name for agent shell commands. Inherit reads repository-local user.name first, then the global value. Reset to inherit."
+        }
+        "git.email" => {
+            "Git author and committer email for agent shell commands. Inherit reads repository-local user.email first, then the global value. Reset to inherit."
         }
         "mode" => "ASK restricts mutations. ACT permits the enabled write and execution tools.",
         "permission_mode" => {
@@ -831,6 +867,8 @@ pub fn title(key: &str) -> String {
         "state_dir" => Some("Session directory"),
         "session_retention_days" => Some("Keep sessions for (days)"),
         "archived_tool_limit_kb" => Some("Prune archived tools (KB)"),
+        "git.name" => Some("Name"),
+        "git.email" => Some("Email"),
         "read_only_roots" => Some("Read-only paths"),
         "shell_environment" => Some("Shell environment"),
         "shell_home" => Some("Shell home"),
@@ -874,6 +912,8 @@ pub fn max_length(key: &str) -> usize {
         "compact_reserve_tokens" | "compact_after_tokens" => 7,
         "session_retention_days" => 3,
         "archived_tool_limit_kb" => 4,
+        "git.name" => 256,
+        "git.email" => 254,
         "quota" => 96,
         _ => 128,
     }
@@ -929,7 +969,7 @@ pub fn default_value(key: &str) -> Value {
         "context_prune" => serde_json::json!({"enabled": true, "max_chars": 4_096}),
         "mode" => Value::String("act".into()),
         "backend" => Value::String("bubblewrap".into()),
-        "provider" | "model" | "permission_mode" => Value::Null,
+        "provider" | "model" | "permission_mode" | "git.name" | "git.email" => Value::Null,
         "tools" => Value::Array(vec![
             Value::String("read".into()),
             Value::String("write".into()),
@@ -976,6 +1016,7 @@ pub fn group(key: &str) -> &'static str {
         k if k.starts_with("skills.") => GROUPS[2],
         k if k.starts_with("api_proxy.") => GROUPS[5],
         k if STORAGE_KEYS.contains(&k) => GROUPS[0],
+        k if k.starts_with("git.") => GROUPS[0],
         "workspace" | "state_dir" | "auto_resume" | "profile" => GROUPS[0],
         "pinned_model" => GROUPS[1],
         k if DEFAULT_MODEL_KEYS.contains(&k) => GROUPS[1],
