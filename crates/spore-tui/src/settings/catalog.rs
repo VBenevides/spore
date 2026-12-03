@@ -89,6 +89,7 @@ impl Window {
         for c in text.chars() {
             editor.insert(c);
         }
+        self.message.clear();
         self.editing = Some((entry.key.clone(), editor));
         if entry.key == "read_only_roots" {
             self.refresh_path_suggestions();

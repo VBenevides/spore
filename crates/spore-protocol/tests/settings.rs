@@ -244,6 +244,9 @@ fn git_identity_settings_are_general_text_with_inherit_default() {
         json!({"git.email":"agent@example.test"}),
         json!({"git.name":null}),
         json!({"git.email":null}),
+        json!({"git.name":""}),
+        json!({"git.email":""}),
+        json!({"git.name":"Agent User", "git.email":""}),
     ] {
         let update: Update =
             serde_json::from_value(json!({"revision":1,"changes":changes.clone()})).unwrap();
@@ -252,7 +255,6 @@ fn git_identity_settings_are_general_text_with_inherit_default() {
             .unwrap_or_else(|error| panic!("{changes}: {error}"));
     }
     for changes in [
-        json!({"git.name":""}),
         json!({"git.name":"bad\nname"}),
         json!({"git.email":"missing-at"}),
         json!({"git.email":"two@@example.test"}),

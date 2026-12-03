@@ -152,7 +152,13 @@ fn kind_of(entry: &Setting) -> &str {
     }
 }
 fn choices_of(entry: &Setting) -> Vec<Value> {
-    if entry.key == "compact_after_tokens" {
+    if matches!(entry.key.as_str(), "git.name" | "git.email") {
+        vec![
+            Value::Null,
+            Value::String(String::new()),
+            Value::String("Custom".into()),
+        ]
+    } else if entry.key == "compact_after_tokens" {
         let mut values: Vec<Value> = [0, 64_000, 128_000, 256_000, 512_000]
             .into_iter()
             .map(Value::from)
@@ -167,8 +173,13 @@ fn choices_of(entry: &Setting) -> Vec<Value> {
 }
 
 fn setting_value_label(key: &str, value: &Value) -> String {
-    if key.starts_with("git.") && value.is_null() {
-        return "Inherit".into();
+    if matches!(key, "git.name" | "git.email") {
+        if value.is_null() {
+            return "Inherit (Default)".into();
+        }
+        if value.as_str() == Some("") {
+            return "Empty".into();
+        }
     }
     if key == "compact_after_tokens"
         && let Some(tokens) = value.as_u64()
@@ -1222,7 +1233,13 @@ impl Window {
         let current = choices
             .iter()
             .position(|choice| choice == value)
-            .or_else(|| (entry.key == "compact_after_tokens").then_some(choices.len() - 1));
+            .or_else(|| {
+                matches!(
+                    entry.key.as_str(),
+                    "compact_after_tokens" | "git.name" | "git.email"
+                )
+                .then_some(choices.len() - 1)
+            });
         self.menu = Some(ChoiceMenu {
             key: entry.key.clone(),
             title: format!("Select {}", label(&entry.key)),
@@ -1688,8 +1705,27 @@ impl Window {
         Effect::None
     }
     fn choose_menu_item(&mut self, menu: ChoiceMenu, choice: Value) -> Effect {
+        self.message.clear();
         if menu.key == "tools.profile" {
             return self.select_tool_profile(&choice);
+        }
+        if matches!(menu.key.as_str(), "git.name" | "git.email")
+            && choice.as_str() == Some("Custom")
+        {
+            let mut editor = Editor::default();
+            if let Some(value) = self
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.entries.iter().find(|entry| entry.key == menu.key))
+                .map(|entry| self.effective_value(entry))
+                .and_then(|value| value.as_str().map(str::to_owned))
+            {
+                for character in value.chars() {
+                    editor.insert(character);
+                }
+            }
+            self.editing = Some((menu.key, editor));
+            return Effect::None;
         }
         if menu.key == "compact_after_tokens" && choice.as_str() == Some("Custom") {
             let value = self
@@ -1748,7 +1784,12 @@ impl Window {
         .validate()
         .is_err()
         {
-            self.message = "Invalid value. Check allowed choices, tokens, and bounds.".into();
+            self.message = if name == "git.email" {
+                "Invalid email. Use name@example.com or choose Empty for <>."
+            } else {
+                "Invalid value. Check allowed choices, tokens, and bounds."
+            }
+            .into();
             return Effect::None;
         }
         self.drafts.insert(name, value);
@@ -1786,6 +1827,7 @@ impl Window {
         match key.code {
             KeyCode::Esc => {
                 self.editing = None;
+                self.message.clear();
                 self.path_suggestions.clear();
                 self.path_suggestion = 0;
             }
@@ -1801,9 +1843,11 @@ impl Window {
                     matches!(edit_kind.as_str(), "number" | "quota-number")
                         && name != "compact_after_tokens",
                     edit_limit,
-                ) && name == "read_only_roots"
-                {
-                    refresh_paths = true;
+                ) {
+                    self.message.clear();
+                    if name == "read_only_roots" {
+                        refresh_paths = true;
+                    }
                 }
             }
         }
@@ -2214,6 +2258,20 @@ fn setting_description(window: &Window, selected: Option<&Setting>) -> String {
     match selected {
         Some(entry) => {
             let mut text = entry.description.clone();
+            if entry.key.starts_with("git.")
+                && window
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snapshot| {
+                        snapshot
+                            .entries
+                            .iter()
+                            .find(|entry| entry.key == "git.name")
+                    })
+                    .is_some_and(|name| window.effective_value(name).as_str() == Some(""))
+            {
+                text = format!("Warning: Git name is empty. Git may reject commits. {text}");
+            }
             if window.changed(entry)
                 && let Some(confirmation) = &entry.confirmation
             {

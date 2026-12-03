@@ -266,6 +266,11 @@ impl Store {
                 }
             } else if let Some(general) = &general {
                 entry.saved = general.get(&entry.key).cloned();
+                if matches!(entry.key.as_str(), "git.name" | "git.email") && entry.saved.is_none() {
+                    // Removing an override means Inherit, even while the old
+                    // process is still using Empty/Custom before its restart.
+                    entry.value = Value::Null;
+                }
             } else {
                 // Legacy settings.json is still the only saved source before the
                 // state config is seeded.

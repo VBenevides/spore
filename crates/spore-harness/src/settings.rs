@@ -346,13 +346,13 @@ fn push_git(config: &Config, entries: &mut Vec<Setting>) {
     for (index, (key, value, origin, overridden)) in [
         (
             "git.name",
-            resolved.name.clone(),
+            config.git.name.clone(),
             resolved.name_inherited.as_ref().map(|v| v.source),
             config.git.name.is_some(),
         ),
         (
             "git.email",
-            resolved.email.clone(),
+            config.git.email.clone(),
             resolved.email_inherited.as_ref().map(|v| v.source),
             config.git.email.is_some(),
         ),
@@ -375,7 +375,17 @@ fn push_git(config: &Config, entries: &mut Vec<Setting>) {
             restriction: None,
             choices: vec![],
             kind: "text".into(),
-            description: settings::description(key).into(),
+            description: format!(
+                "{} Resolved value: {}.",
+                settings::description(key),
+                if key == "git.name" {
+                    resolved.name.as_deref()
+                } else {
+                    resolved.email.as_deref()
+                }
+                .filter(|value| !value.is_empty())
+                .unwrap_or("empty or unavailable")
+            ),
             default: Value::Null,
             max_length: settings::max_length(key),
             order: index as u32,

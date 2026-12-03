@@ -465,21 +465,19 @@ fn valid_skill_flag(key: &str, value: &Value) -> bool {
 fn valid_git_name(value: &Value) -> bool {
     value.as_str().is_some_and(|name| {
         let name = name.trim();
-        !name.is_empty()
-            && name.len() <= 256
-            && !name.chars().any(char::is_control)
-            && !name.contains('\0')
+        name.len() <= 256 && !name.chars().any(char::is_control) && !name.contains('\0')
     })
 }
 
 fn valid_git_email(value: &Value) -> bool {
     value.as_str().is_some_and(|email| {
         let email = email.trim();
-        email.len() <= 254
-            && !email.chars().any(|c| c.is_whitespace() || c.is_control())
-            && email.split_once('@').is_some_and(|(local, domain)| {
-                !local.is_empty() && !domain.is_empty() && !domain.contains('@')
-            })
+        email.is_empty()
+            || email.len() <= 254
+                && !email.chars().any(|c| c.is_whitespace() || c.is_control())
+                && email.split_once('@').is_some_and(|(local, domain)| {
+                    !local.is_empty() && !domain.is_empty() && !domain.contains('@')
+                })
     })
 }
 
@@ -729,10 +727,10 @@ pub fn description(key: &str) -> &'static str {
             "Tool output text in archived pages is truncated to this many kilobytes. 32 KB is the default; 0 keeps every archived output. Model context is never read from archived pages, so only the page display changes."
         }
         "git.name" => {
-            "Git author and committer name for agent shell commands. Inherit reads repository-local user.name first, then the global value. Reset to inherit."
+            "Git author and committer name. Inherit (Default) reads local user.name, then global. Empty disables inheritance and may prevent commits. Custom sets a name."
         }
         "git.email" => {
-            "Git author and committer email for agent shell commands. Inherit reads repository-local user.email first, then the global value. Reset to inherit."
+            "Git author and committer email. Inherit (Default) reads local user.email, then global. Empty exports an empty email. Custom sets an address. Name and Email are independent."
         }
         "mode" => "ASK restricts mutations. ACT permits the enabled write and execution tools.",
         "permission_mode" => {

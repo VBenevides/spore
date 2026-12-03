@@ -186,6 +186,108 @@ fn git_identity_persists_in_config_and_resets_to_inherit() {
 }
 
 #[test]
+fn empty_git_identity_values_persist_independently_from_inherit() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::new(root.path().join("settings.json"));
+    for (revision, changes, name, email) in [
+        (
+            0,
+            json!({"git.name":"Agent User", "git.email":""}),
+            Some("Agent User"),
+            Some(""),
+        ),
+        (
+            1,
+            json!({"git.name":"", "git.email":"agent@example.test"}),
+            Some(""),
+            Some("agent@example.test"),
+        ),
+        (2, json!({"git.name":null, "git.email":null}), None, None),
+    ] {
+        store.apply(&update(revision, changes)).unwrap();
+        let config = Config::load(&config_path(root.path())).unwrap();
+        assert_eq!(config.git.name.as_deref(), name);
+        assert_eq!(config.git.email.as_deref(), email);
+        let snapshot = store.snapshot(&config).unwrap();
+        for (key, expected) in [("git.name", name), ("git.email", email)] {
+            let entry = snapshot
+                .entries
+                .iter()
+                .find(|entry| entry.key == key)
+                .unwrap();
+            assert_eq!(entry.value.as_str(), expected);
+            assert_eq!(
+                entry.saved.as_ref().and_then(|value| value.as_str()),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn git_inherit_is_visible_in_the_first_save_reply_before_restart() {
+    for (key, current) in [
+        ("git.name", ""),
+        ("git.email", ""),
+        ("git.name", "Agent User"),
+        ("git.email", "agent@example.test"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path().join("settings.json"));
+        let mut initial = json!({"git.name":"Agent User", "git.email":"agent@example.test"});
+        initial[key] = json!(current);
+        store.apply(&update(0, initial)).unwrap();
+        let active = Config::load(&config_path(root.path())).unwrap();
+        let mut changes = serde_json::Map::new();
+        changes.insert(key.into(), serde_json::Value::Null);
+        store.apply(&update(1, changes.into())).unwrap();
+        // The server responds before restarting, using its still-active config.
+        let snapshot = store.snapshot(&active).unwrap();
+        let snapshot: spore_protocol::settings::Snapshot =
+            serde_json::from_value(serde_json::to_value(snapshot).unwrap()).unwrap();
+        let entry = snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.key == key)
+            .unwrap();
+        assert!(entry.value.is_null(), "{key}: {current:?}");
+        assert!(entry.saved.is_none());
+        let (active_value, other_key, other_value) = if key == "git.name" {
+            (
+                active.git.name.as_deref(),
+                "git.email",
+                "agent@example.test",
+            )
+        } else {
+            (active.git.email.as_deref(), "git.name", "Agent User")
+        };
+        assert_eq!(
+            active_value,
+            Some(current),
+            "the active turn must not change"
+        );
+        let other = snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.key == other_key)
+            .unwrap();
+        assert_eq!(
+            other.saved.as_ref().and_then(|value| value.as_str()),
+            Some(other_value)
+        );
+        let reloaded = Config::load(&config_path(root.path())).unwrap();
+        let after_restart = store.snapshot(&reloaded).unwrap();
+        let entry = after_restart
+            .entries
+            .iter()
+            .find(|entry| entry.key == key)
+            .unwrap();
+        assert!(entry.value.is_null());
+        assert!(entry.saved.is_none());
+    }
+}
+
+#[test]
 fn general_settings_write_config_yml_and_reload_with_config_load() {
     let root = tempfile::tempdir().unwrap();
     let store = Store::new(root.path().join("settings.json"));

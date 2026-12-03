@@ -11,7 +11,7 @@ use ratatui::{
     Frame,
     layout::Rect,
     text::{Line, Span},
-    widgets::{Block, Borders, Paragraph},
+    widgets::{Block, Borders, Paragraph, Wrap},
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -167,7 +167,19 @@ pub(super) fn draw_editor(
         Paragraph::new(hint).style(theme.style(Token::Muted)),
         Rect::new(inner.x, inner.bottom().saturating_sub(1), inner.width, 1),
     );
-    if key == "read_only_roots" && inner.height > 2 {
+    if !window.message.is_empty() && inner.height > 2 {
+        frame.render_widget(
+            Paragraph::new(sanitize(&window.message))
+                .style(theme.style(Token::Warning))
+                .wrap(Wrap { trim: false }),
+            Rect::new(
+                inner.x,
+                inner.y + 1,
+                inner.width,
+                inner.height.saturating_sub(2),
+            ),
+        );
+    } else if key == "read_only_roots" && inner.height > 2 {
         draw_path_suggestions(
             frame,
             window,
