@@ -10,6 +10,7 @@ TUI commands:
 /goal set OBJECTIVE
 /goal select [NAME]
 /goal save NAME
+/goal update NAME OBJECTIVE
 /goal delete NAME
 /goal list
 /goal status
@@ -17,7 +18,7 @@ TUI commands:
 /goal clear
 ```
 
-`set` creates the durable goal and submits its objective as a new turn with the goal-controller instructions. `select` lists the available templates or starts the named template. `save` stores the current session goal as a custom template; a built-in or existing name is refused. `delete` removes one custom template; built-ins cannot be deleted. `list` prints every template. `status` prints the current record, `resume` re-arms a paused or normally stopped goal, and `clear` removes it. The `/goal` commands must be sent alone. The server schedules the turns: see [Continuation](#continuation).
+`set` creates the durable goal and submits its objective as a new turn with the goal-controller instructions. `select` opens the goal-template menu; with `NAME`, it starts that template. `save` stores the current session goal as a custom template; a built-in or existing name is refused. `update` replaces the objective of an existing custom template; built-ins cannot be edited. `delete` removes one custom template; built-ins cannot be deleted. `list` prints every template. `status` prints the current record, `resume` re-arms a paused or normally stopped goal, and `clear` removes it. The `/goal` commands must be sent alone. The server schedules the turns: see [Continuation](#continuation).
 
 Server commands:
 
@@ -36,7 +37,7 @@ Only one goal is open per session. Starting, pausing, resuming, completing, or c
 
 ## Built-in templates
 
-The `AI Capabilities` settings group and `/goal select` expose four built-in templates. They are read-only:
+The `AI Capabilities` settings group includes a `Goals` row. Enter opens the template menu; `Enter` selects, `a` saves the current goal, `e` edits a custom objective, and `d` deletes a custom template after confirmation. The same menu opens with bare `/goal select`. Four templates are built in and read-only:
 
 | Name | Purpose |
 |---|---|

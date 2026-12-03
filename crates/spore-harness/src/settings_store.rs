@@ -294,6 +294,27 @@ impl Store {
                 order: 900,
             });
         }
+        let template_count = crate::goals::GoalTemplates::new(config.state_dir.clone())
+            .list()
+            .map(|goals| goals.len())
+            .unwrap_or(0);
+        snapshot.entries.push(spore_protocol::settings::Setting {
+            key: "goals.manage".into(),
+            group: spore_protocol::settings::GROUPS[2].into(),
+            value: Value::String(format!("{template_count} templates")),
+            saved: None,
+            source: "goal template store".into(),
+            scope: "user templates".into(),
+            application: "Goals menu".into(),
+            restriction: None,
+            choices: vec![],
+            confirmation: None,
+            kind: "action".into(),
+            description: "Select, save, edit, or delete goal templates.".into(),
+            default: Value::Null,
+            max_length: 0,
+            order: 950,
+        });
         Ok(snapshot)
     }
 }

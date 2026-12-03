@@ -243,6 +243,25 @@ impl GoalTemplates {
         Ok(template)
     }
 
+    /// Replace the objective text of one custom template. Built-in templates
+    /// and unknown names are refused.
+    pub fn update(&self, name: &str, objective: &str) -> io::Result<GoalTemplate> {
+        let name = validate_template_name(name)?;
+        let objective = validate_objective(objective)?;
+        if builtin_templates().iter().any(|goal| goal.name == name) {
+            return Err(invalid("built-in goals cannot be edited"));
+        }
+        let mut custom = self.read_custom()?;
+        let template = custom
+            .iter_mut()
+            .find(|goal| goal.name == name)
+            .ok_or_else(|| invalid("no custom goal with this name exists"))?;
+        template.objective = objective;
+        let updated = template.clone();
+        self.write_custom(&custom)?;
+        Ok(updated)
+    }
+
     pub fn delete(&self, name: &str) -> io::Result<()> {
         if builtin_templates().iter().any(|goal| goal.name == name) {
             return Err(invalid("built-in goals cannot be deleted"));
@@ -709,6 +728,11 @@ mod tests {
                 .is_err()
         );
         assert!(templates.delete("quality").is_err());
+        let updated = templates.update("ship", "Ship the docs too.").unwrap();
+        assert_eq!(updated.title, "Ship the change");
+        assert_eq!(updated.objective, "Ship the docs too.");
+        assert!(templates.update("quality", "Refused.").is_err());
+        assert!(templates.update("missing", "Refused.").is_err());
         templates.delete("ship").unwrap();
         assert!(templates.get("ship").unwrap().is_none());
     }

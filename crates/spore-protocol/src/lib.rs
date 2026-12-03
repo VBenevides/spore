@@ -76,6 +76,11 @@ pub enum Command {
     GoalSelect {
         name: String,
     },
+    /// Replace the objective text of one custom template.
+    GoalUpdate {
+        name: String,
+        objective: String,
+    },
     /// Delete one custom template. Built-ins are refused by the host.
     GoalDelete {
         name: String,
@@ -261,6 +266,7 @@ pub const ALL_COMMAND_METHODS: &[&str] = &[
     "goal_list",
     "goal_save",
     "goal_select",
+    "goal_update",
     "goal_delete",
     "state",
     "new_session",

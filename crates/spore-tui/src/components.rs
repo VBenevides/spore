@@ -795,6 +795,7 @@ fn picker_hint(kind: PickerKind, width: u16) -> &'static str {
         PickerKind::Profiling => "Up/Down select · Enter show all timings · Esc close",
         PickerKind::Accounts => "Enter switch · Alt+Up/Down reorder · X logout · Esc back",
         PickerKind::Tree | PickerKind::Rewind => "Up/Down · Enter switch/resume · Esc close",
+        PickerKind::Goals => "Enter select · a save current · e edit · d delete · Esc back",
         PickerKind::Models if width >= 73 => {
             "←/→ providers · ↑↓ models · Enter select · / search · a add · Esc back"
         }

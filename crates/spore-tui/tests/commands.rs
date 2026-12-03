@@ -2206,6 +2206,60 @@ fn goal_commands_parse_set_status_resume_and_clear() {
         Command::GoalDelete { ref name } if name == "ship"
     ));
     assert!(matches!(action.pending, Pending::GoalDelete));
+    let action = interaction
+        .submit("/goal update ship ship the docs", &mut state)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        action.command,
+        Command::GoalUpdate { ref name, ref objective }
+            if name == "ship" && objective == "ship the docs"
+    ));
+    assert!(matches!(action.pending, Pending::GoalUpdate));
+}
+
+#[test]
+fn goal_picker_selects_edits_and_deletes_templates() {
+    let mut ui = Interaction::default();
+    let mut state = ClientState::default();
+    let goals = json!({
+        "id": "goals",
+        "result": {"goals": [
+            {"name": "solve", "title": "Solve", "objective": "Finish.", "builtin": true},
+            {"name": "ship", "title": "Ship", "objective": "Ship it.", "builtin": false},
+        ]}
+    });
+    let action = ui.submit("/goal select", &mut state).unwrap().unwrap();
+    assert!(matches!(action.pending, Pending::GoalManage));
+    ui.track("goals".into(), action.pending);
+    ui.receive(&goals, &mut state);
+    assert!(matches!(&ui.mode, Mode::Picker(picker) if picker.kind == PickerKind::Goals));
+
+    assert!(ui.edit_selected_goal().is_err());
+    assert!(ui.delete_selected_goal().is_err());
+    ui.move_selection(1);
+    let action = ui.edit_selected_goal().unwrap();
+    assert!(matches!(action.pending, Pending::GoalEdit));
+    ui.track("goals".into(), action.pending);
+    ui.receive(&goals, &mut state);
+    assert_eq!(
+        ui.take_pending_composer().as_deref(),
+        Some("/goal update ship Ship it.")
+    );
+
+    let action = ui.submit("/goal select", &mut state).unwrap().unwrap();
+    ui.track("goals".into(), action.pending);
+    ui.receive(&goals, &mut state);
+    assert!(ui.create_goal().is_some());
+
+    let action = ui.submit("/goal select", &mut state).unwrap().unwrap();
+    ui.track("goals".into(), action.pending);
+    ui.receive(&goals, &mut state);
+    ui.move_selection(1);
+    assert!(ui.delete_selected_goal().is_ok());
+    assert!(ui.confirming());
+    let action = ui.confirm(true).unwrap();
+    assert!(matches!(action.command, Command::GoalDelete { ref name } if name == "ship"));
 }
 
 #[test]

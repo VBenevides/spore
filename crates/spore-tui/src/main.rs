@@ -668,6 +668,12 @@ async fn receive_frame(
     }
     let accounts_state = value["method"] == "event" && value["params"]["event"] == "accounts_state";
     interaction.receive(&value, state);
+    if let Some(text) = interaction.take_pending_composer() {
+        editor.clear();
+        for character in text.chars() {
+            editor.insert(character);
+        }
+    }
     let observed = interaction.ops_panel.is_some().then(|| value.clone());
     let finished = state.handle(value).map_err(io::Error::other)?.is_some();
     finish_startup(state, interaction, startup);
@@ -1242,7 +1248,7 @@ async fn interactive(
                             KeyCode::Esc | KeyCode::Char('n')
                                 if interaction.confirm(false).is_none() =>
                             {
-                                state.note("Branch cancelled; the current session is unchanged.");
+                                state.note("Action cancelled; the current session is unchanged.");
                             }
                             _ => {}
                         }
@@ -1424,6 +1430,7 @@ async fn interactive(
                                 match interaction.submit(&command,&mut state){Ok(Some(action))=>dispatch(action,&mut state,&mut interaction,connection).await?,Ok(None)=>{},Err(error)=>state.note(error)}
                             },
                             spore_tui::settings::Effect::Usage=>{dispatch(Action{command:Command::Usage,pending:spore_tui::commands::Pending::AuthUsage},&mut state,&mut interaction,connection).await?;},
+                            spore_tui::settings::Effect::Goals=>{dispatch(Action{command:Command::GoalList,pending:spore_tui::commands::Pending::GoalManage},&mut state,&mut interaction,connection).await?;},
                             spore_tui::settings::Effect::None=>{},
                         }
                         continue;
@@ -1460,6 +1467,26 @@ async fn interactive(
                                 }
                                 editor.clear();
                             },
+                            KeyCode::Char('a') if !control && matches!(&interaction.mode, Mode::Picker(p) if p.kind == PickerKind::Goals) => {
+                                if let Some(text) = interaction.create_goal() {
+                                    editor.clear();
+                                    for character in text.chars() {
+                                        editor.insert(character);
+                                    }
+                                    state.note("Type a name for the current goal, then press Enter.");
+                                }
+                            }
+                            KeyCode::Char('e') if !control && matches!(&interaction.mode, Mode::Picker(p) if p.kind == PickerKind::Goals) => {
+                                match interaction.edit_selected_goal() {
+                                    Ok(action) => dispatch(action, &mut state, &mut interaction, connection).await?,
+                                    Err(note) => state.note(note),
+                                }
+                            }
+                            KeyCode::Char('d') if !control && matches!(&interaction.mode, Mode::Picker(p) if p.kind == PickerKind::Goals) => {
+                                if let Err(note) = interaction.delete_selected_goal() {
+                                    state.note(note);
+                                }
+                            }
                             KeyCode::Char('a') if !control && interaction.can_add_model()=>interaction.add_model_form(),
                             KeyCode::Char('a') if !control && interaction.can_add_account()=>{
                                 if let Some(action)=interaction.add_account(){dispatch(action,&mut state,&mut interaction,connection).await?;}
@@ -1801,6 +1828,7 @@ async fn interactive(
                                 }
                             }
                             spore_tui::settings::Effect::Usage => dispatch(Action { command: Command::Usage, pending: spore_tui::commands::Pending::AuthUsage }, &mut state, &mut interaction, connection).await?,
+                            spore_tui::settings::Effect::Goals => dispatch(Action { command: Command::GoalList, pending: spore_tui::commands::Pending::GoalManage }, &mut state, &mut interaction, connection).await?,
                             spore_tui::settings::Effect::None => {}
                         }
                         if repaint { redraw.changed(); }

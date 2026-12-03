@@ -37,6 +37,9 @@ impl Row<'_> {
 
 impl Window {
     pub(super) fn activate_entry(&mut self, entry: Setting) -> Effect {
+        if entry.key == "goals.manage" {
+            return Effect::Goals;
+        }
         if entry.key.starts_with("auth.") {
             if let Some(provider) = entry
                 .key

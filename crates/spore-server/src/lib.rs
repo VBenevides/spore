@@ -2357,6 +2357,12 @@ where
                             match goals.start(&template.objective,template.budget,None){Ok(goal)=>send(&out_tx,result(&request.id,json!(goal))).await?,Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?}
                             continue;
                         }
+                        Command::GoalUpdate{name,objective}=>{
+                            if host_is_read_only(state.application(),&snapshot){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"read-only host inspection does not allow goal writes")).await?;continue;}
+                            let templates=spore_harness::goals::GoalTemplates::new(state_dir.clone());
+                            match templates.update(&name,&objective){Ok(goal)=>send(&out_tx,result(&request.id,json!(goal))).await?,Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?}
+                            continue;
+                        }
                         Command::GoalDelete{name}=>{
                             if host_is_read_only(state.application(),&snapshot){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"read-only host inspection does not allow goal writes")).await?;continue;}
                             let templates=spore_harness::goals::GoalTemplates::new(state_dir.clone());
@@ -3633,9 +3639,9 @@ mod command_contract_tests {
             | "read_interaction" | "read_favorite" | "session_tree" | "jobs" | "list_jobs"
             | "job_output" | "list_agents" | "agent_detail" | "usage" | "list_accounts"
             | "goal_status" | "goal_set" | "goal_clear" | "goal_pause" | "goal_list"
-            | "goal_save" | "goal_select" | "goal_delete" | "btw" | "exec" | "list_sessions"
-            | "list_models" | "get_settings" | "set_favorite" | "clean_storage" | "login"
-            | "login_complete" | "api_proxy" => DuringTurn::Runs,
+            | "goal_save" | "goal_select" | "goal_update" | "goal_delete" | "btw" | "exec"
+            | "list_sessions" | "list_models" | "get_settings" | "set_favorite"
+            | "clean_storage" | "login" | "login_complete" | "api_proxy" => DuringTurn::Runs,
             // Saved now, applied when the turn or the next interaction ends.
             "apply_settings"
             | "select_model"

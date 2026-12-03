@@ -344,8 +344,8 @@ pub const COMMAND_SPECS: [CommandSpec; 33] = [
     CommandSpec {
         kind: CommandKind::Goal,
         name: "/goal",
-        usage: "/goal [set OBJECTIVE|select [NAME]|save NAME|delete NAME|list|status|pause|resume|clear]",
-        description: "Start, select, save, list, pause, resume, or clear durable goals",
+        usage: "/goal [set OBJECTIVE|select [NAME]|save NAME|update NAME OBJECTIVE|delete NAME|list|status|pause|resume|clear]",
+        description: "Start, select, save, edit, list, pause, resume, or clear durable goals",
         context: CommandContext::Chat,
         aliases: &[],
     },
@@ -1351,6 +1351,8 @@ pub struct Interaction {
     pub agent_view: Option<AgentView>,
     /// Destructive branch/rewind action awaiting explicit confirmation.
     pub confirmation: Option<Confirmation>,
+    /// Template name fetched by a goal edit request.
+    goal_edit_name: Option<String>,
     pending: Option<(String, Pending)>,
     pending_window_at: Option<Instant>,
     login_attempt: Option<String>,
@@ -1402,6 +1404,8 @@ pub struct Interaction {
     /// One-shot text inserted into the composer after a successful local
     /// command, such as the marker for a newly attached image.
     composer_insert: Option<String>,
+    /// Composer text filled after an asynchronous goal-template lookup.
+    pending_composer: Option<String>,
     /// Prompt retained while a server-backed trailing directive runs.
     deferred_prompt: Option<String>,
     /// Provider whose account windows the status line last requested.
@@ -1713,6 +1717,7 @@ enum ChoiceAction {
     LoginCategory(LoginCategory),
     DefaultModel(String, Value),
     StartupProfile(crate::profiling::Profile),
+    Goal { name: String, builtin: bool },
     Close,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1772,7 +1777,10 @@ pub enum Pending {
         resume: bool,
     },
     GoalList,
+    GoalManage,
+    GoalEdit,
     GoalSave,
+    GoalUpdate,
     GoalDelete,
     Delegate,
     Steer,
@@ -1815,6 +1823,10 @@ impl Interaction {
     /// Consume one-shot text for the composer, such as an `/attach` marker.
     pub fn take_composer_insert(&mut self) -> Option<String> {
         self.composer_insert.take()
+    }
+    /// Consume composer text produced by an asynchronous response.
+    pub fn take_pending_composer(&mut self) -> Option<String> {
+        self.pending_composer.take()
     }
     /// Consume a prompt that waited for a server-backed trailing directive.
     pub fn take_deferred_prompt(&mut self) -> Option<String> {
@@ -2161,7 +2173,9 @@ impl Interaction {
         if accept {
             Some(confirmation.action)
         } else {
-            self.mode = Mode::Chat;
+            if !matches!(self.mode, Mode::Picker(_)) {
+                self.mode = Mode::Chat;
+            }
             None
         }
     }
@@ -2688,6 +2702,8 @@ impl Interaction {
                 | Pending::Mode
                 | Pending::ApprovalPolicy
                 | Pending::Goal { .. }
+                | Pending::GoalManage
+                | Pending::GoalEdit
         ) {
             self.wait("Please wait…");
         }
@@ -3114,12 +3130,114 @@ impl Interaction {
                 self.mode = Mode::Picker(picker);
                 None
             }
+            ChoiceAction::Goal { name, .. } => {
+                self.mode = Mode::Chat;
+                Some(Action {
+                    command: Command::GoalSelect { name },
+                    pending: Pending::Goal {
+                        set: true,
+                        resume: false,
+                    },
+                })
+            }
             ChoiceAction::Close => {
                 self.mode = Mode::Chat;
                 None
             }
         }
     }
+    fn selected_goal(&self) -> Option<(String, bool)> {
+        let Mode::Picker(picker) = &self.mode else {
+            return None;
+        };
+        if picker.kind != PickerKind::Goals {
+            return None;
+        }
+        let index = *picker.visible().get(picker.selected)?;
+        match &picker.items.get(index)?.action {
+            ChoiceAction::Goal { name, builtin } => Some((name.clone(), *builtin)),
+            _ => None,
+        }
+    }
+
+    /// Ask for the selected custom template text, then prefill the composer for
+    /// an edit. Built-in templates are read-only.
+    pub fn edit_selected_goal(&mut self) -> Result<Action, &'static str> {
+        let (name, builtin) = self
+            .selected_goal()
+            .ok_or("No goal template is selected.")?;
+        if builtin {
+            return Err("Built-in goal templates cannot be edited.");
+        }
+        self.goal_edit_name = Some(name);
+        self.mode = Mode::Chat;
+        Ok(Action {
+            command: Command::GoalList,
+            pending: Pending::GoalEdit,
+        })
+    }
+
+    /// Delete the selected custom template after explicit confirmation.
+    pub fn delete_selected_goal(&mut self) -> Result<(), &'static str> {
+        let (name, builtin) = self
+            .selected_goal()
+            .ok_or("No goal template is selected.")?;
+        if builtin {
+            return Err("Built-in goal templates cannot be deleted.");
+        }
+        self.confirmation = Some(Confirmation {
+            prompt: format!("Delete the custom goal template '{name}'?"),
+            action: Action {
+                command: Command::GoalDelete { name },
+                pending: Pending::GoalDelete,
+            },
+        });
+        Ok(())
+    }
+
+    /// Close the goals menu and return the save command for the active goal.
+    pub fn create_goal(&mut self) -> Option<String> {
+        if !matches!(&self.mode, Mode::Picker(picker) if picker.kind == PickerKind::Goals) {
+            return None;
+        }
+        self.mode = Mode::Chat;
+        Some("/goal save ".into())
+    }
+
+    fn open_goal_picker(&mut self, goals: &[Value]) {
+        let items = goals
+            .iter()
+            .filter_map(|goal| {
+                let name = goal["name"].as_str()?.to_owned();
+                let title = goal["title"].as_str().unwrap_or(&name);
+                let builtin = goal["builtin"].as_bool().unwrap_or(false);
+                Some(Choice {
+                    label: format!(
+                        "{} {name} · {}",
+                        if builtin { "★" } else { "·" },
+                        sanitize(title)
+                    ),
+                    model: None,
+                    action: ChoiceAction::Goal {
+                        name: name.clone(),
+                        builtin,
+                    },
+                })
+            })
+            .collect();
+        self.mode = Mode::Picker(Picker {
+            title: format!("Goals · {} templates", goals.len()),
+            items,
+            selected: 0,
+            kind: PickerKind::Goals,
+            filter: String::new(),
+            searching: false,
+            rail: Rail::default(),
+            focus: RailFocus::Models,
+            usage: None,
+        });
+    }
+
     pub fn submit(
         &mut self,
         text: &str,
@@ -4126,7 +4244,7 @@ impl Interaction {
                 },
                 Pending::GoalSave,
             ),
-            [_, "select"] => (Command::GoalList, Pending::GoalList),
+            [_, "select"] => (Command::GoalList, Pending::GoalManage),
             [_, "select", name] => (
                 Command::GoalSelect {
                     name: (*name).into(),
@@ -4135,6 +4253,13 @@ impl Interaction {
                     set: true,
                     resume: false,
                 },
+            ),
+            [_, "update", name, objective @ ..] if !objective.is_empty() => (
+                Command::GoalUpdate {
+                    name: (*name).into(),
+                    objective: objective.join(" "),
+                },
+                Pending::GoalUpdate,
             ),
             [_, "delete", name] => (
                 Command::GoalDelete {
@@ -5054,9 +5179,36 @@ impl Interaction {
                     format!("Goal templates: {names}")
                 });
             }
+            Pending::GoalManage => {
+                let goals = value["goals"].as_array().cloned().unwrap_or_default();
+                self.open_goal_picker(&goals);
+            }
+            Pending::GoalEdit => {
+                let name = self.goal_edit_name.take();
+                let goal = name.as_deref().and_then(|name| {
+                    value["goals"]
+                        .as_array()?
+                        .iter()
+                        .find(|goal| goal["name"].as_str() == Some(name))
+                });
+                match (name, goal.and_then(|goal| goal["objective"].as_str())) {
+                    (Some(name), Some(objective)) => {
+                        self.mode = Mode::Chat;
+                        self.pending_composer = Some(format!("/goal update {name} {objective}"));
+                        state.command_note(
+                            "Edit the objective text, then press Enter to save the template.",
+                        );
+                    }
+                    _ => state.command_note("No editable goal template with this name exists."),
+                }
+            }
             Pending::GoalSave => {
                 let name = value["name"].as_str().unwrap_or("goal");
                 state.command_note(format!("Goal template saved: {name}"));
+            }
+            Pending::GoalUpdate => {
+                let name = value["name"].as_str().unwrap_or("goal");
+                state.command_note(format!("Goal template updated: {name}"));
             }
             Pending::GoalDelete => {
                 let name = value["deleted"].as_str().unwrap_or("goal");

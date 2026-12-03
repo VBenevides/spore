@@ -5,6 +5,40 @@ use spore_tui::{
     settings::{Effect, Window},
 };
 #[test]
+fn goals_row_opens_the_goal_template_menu() {
+    let entry: spore_protocol::settings::Setting = serde_json::from_value(serde_json::json!({
+        "key": "goals.manage",
+        "group": "AI Capabilities",
+        "value": "4 templates",
+        "saved": null,
+        "source": "goal template store",
+        "scope": "user templates",
+        "application": "Goals menu",
+        "restriction": null,
+        "choices": [],
+        "kind": "action",
+        "description": "Select, save, edit, or delete goal templates.",
+        "default": null,
+        "max_length": 0,
+        "order": 950
+    }))
+    .unwrap();
+    let mut window = Window {
+        snapshot: Some(spore_protocol::settings::Snapshot {
+            revision: 0,
+            entries: vec![entry],
+        }),
+        ..Default::default()
+    };
+    window.open_group(2);
+    window.section = 0;
+    window.selected = 0;
+    assert!(matches!(
+        window.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        Effect::Goals
+    ));
+}
+#[test]
 fn shortcuts_open_the_same_window_groups_and_keep_configuration_drafts() {
     let mut state = ClientState::default();
     let mut ui = Interaction::default();

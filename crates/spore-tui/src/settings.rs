@@ -828,6 +828,7 @@ pub enum Effect {
     Close,
     Apply(Update),
     Models,
+    Goals,
     Login,
     Accounts(String),
     Usage,
