@@ -11,6 +11,7 @@ pub mod commands;
 pub mod completion;
 pub mod components;
 pub mod connection;
+pub mod draft_writer;
 pub mod execs;
 pub mod footer;
 pub mod graphics;

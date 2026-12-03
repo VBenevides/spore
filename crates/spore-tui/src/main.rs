@@ -12,6 +12,7 @@ use spore_tui::{
     completion::Completion,
     components::picker_mouse_index,
     connection::{Connection, ServerMessage},
+    draft_writer::{DraftDebounce, DraftWriter},
     persistable_composer,
     persistence::{Persistence, StateSearch},
     profiling::{self, Outcome, Startup},
@@ -463,19 +464,19 @@ async fn apply_login_action(
 /// Flush the composer once more on every normal exit path. Masked login input
 /// and non-chat editors are never written, even when they still hold text.
 fn save_before_exit(
-    persistence: &mut Persistence,
+    persistence: &mut DraftWriter,
     editor: &Editor,
     interaction: &Interaction,
     last_saved: &mut String,
-) {
-    let text = editor.expanded_text();
-    if text == *last_saved {
-        return;
-    }
+) -> io::Result<()> {
     if persistable_composer(interaction) {
-        let _ = persistence.save_draft(&text);
+        let text = editor.expanded_text();
+        if text != *last_saved {
+            persistence.save_draft(&text)?;
+            *last_saved = text;
+        }
     }
-    *last_saved = text;
+    persistence.flush(Duration::from_secs(2))
 }
 /// Append each received key to the file named by `SPORE_KEY_TRACE`. Some
 /// terminals swallow chords before they reach the app; the trace shows exactly
@@ -711,23 +712,26 @@ async fn receive_frame(
 }
 
 fn save_draft_when_due(
-    persistence: &mut Persistence,
+    persistence: &mut DraftWriter,
     editor: &Editor,
     interaction: &Interaction,
     last_saved: &mut String,
     save_at: &mut Option<std::time::Instant>,
+    debounce: &mut DraftDebounce,
 ) {
-    let draft = editor.expanded_text();
-    if !persistable_composer(interaction) || draft == *last_saved {
+    if !persistable_composer(interaction) {
         *save_at = None;
+        debounce.reset();
         return;
     }
+    let draft = editor.expanded_text();
     let now = std::time::Instant::now();
-    let due = *save_at.get_or_insert(now + std::time::Duration::from_millis(200));
-    if now >= due {
+    *save_at = debounce.deadline(&draft, last_saved, now);
+    if save_at.is_some_and(|due| now >= due) {
         let _ = persistence.save_draft(&draft);
         *last_saved = draft;
         *save_at = None;
+        debounce.reset();
     }
 }
 
@@ -836,7 +840,7 @@ async fn interactive(
     startup: &mut Startup,
 ) -> io::Result<()> {
     let _restore = Restore;
-    let mut persistence = Persistence::load();
+    let mut persistence = DraftWriter::new(Persistence::load())?;
     let mut terminal = setup_terminal(workspace)?;
     let mut keys = spore_tui::terminal_events::TerminalEvents::new(EventStream::new());
     let mut redraw = spore_tui::redraw::Redraw::default();
@@ -855,6 +859,7 @@ async fn interactive(
     }
     let mut last_saved_draft = editor.expanded_text();
     let mut draft_save_at = None;
+    let mut draft_debounce = DraftDebounce::default();
     let mut completion = Completion::default();
     let mut interaction = Interaction::default();
     let mut quit = QuitGuard::default();
@@ -924,9 +929,15 @@ async fn interactive(
             &interaction,
             &mut last_saved_draft,
             &mut draft_save_at,
+            &mut draft_debounce,
         );
+        if persistence.take_error() {
+            state.note("Composer draft could not be saved");
+            redraw.changed();
+        }
         let deadline = [
             draft_save_at,
+            persistence.deadline(),
             state.footer_git_deadline(),
             redraw.deadline(std::time::Instant::now(), active),
             state.notice_deadline(),
@@ -946,17 +957,17 @@ async fn interactive(
                 }
                 Some(ServerMessage::Diagnostic(text))=>{state.note(text.trim());redraw.changed();},
                 Some(ServerMessage::Closed(text))=>{
-                    save_before_exit(&mut persistence,&editor,&interaction,&mut last_saved_draft);
+                    save_before_exit(&mut persistence,&editor,&interaction,&mut last_saved_draft)?;
                     state.disconnected();return Err(io::Error::other(text));
                 },
                 None=>{
-                    save_before_exit(&mut persistence,&editor,&interaction,&mut last_saved_draft);
+                    save_before_exit(&mut persistence,&editor,&interaction,&mut last_saved_draft)?;
                     state.disconnected();return Err(io::Error::other("server disconnected"));
                 },
             },
             key=keys.next()=>{
                 let Some(key)=key else{
-                    save_before_exit(&mut persistence,&editor,&interaction,&mut last_saved_draft);
+                    save_before_exit(&mut persistence,&editor,&interaction,&mut last_saved_draft)?;
                     return Ok(());
                 };
                 let event = key?;
@@ -1169,7 +1180,7 @@ async fn interactive(
                         && interaction.ops_panel.is_none()
                         && interaction.agent_view.is_none()
                     {
-                        save_before_exit(&mut persistence,&editor,&interaction,&mut last_saved_draft);
+                        save_before_exit(&mut persistence,&editor,&interaction,&mut last_saved_draft)?;
                         return Ok(());
                     }
                     if let Some(approval) = &state.approval {
@@ -1552,7 +1563,7 @@ async fn interactive(
                             else {
                                 match quit.press(quit_clock.elapsed().as_millis() as u64) {
                                     QuitAction::Quit=>{
-                                        save_before_exit(&mut persistence,&editor,&interaction,&mut last_saved_draft);
+                                        save_before_exit(&mut persistence,&editor,&interaction,&mut last_saved_draft)?;
                                         return Ok(());
                                     },
                                     action=>{if let Some(note)=action.note(){state.note(note);}}
