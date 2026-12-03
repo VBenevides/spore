@@ -389,6 +389,206 @@ async fn bundled_references_work_offline_without_path_traversal_or_local_fallbac
     );
 }
 
+fn local_reference(config: &Config, name: &str, relative: &str, text: &str) -> std::path::PathBuf {
+    let path = config.state_dir.join("skills").join(name).join(relative);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, text).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            path.parent().unwrap(),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    path
+}
+
+#[tokio::test]
+async fn installed_format_commit_explains_its_source_and_loads_its_own_reference() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = config(root.path());
+    local_skill(
+        &config,
+        "format-commit",
+        include_str!("../../../skills/format-commit/SKILL.md"),
+    );
+    let path = local_reference(
+        &config,
+        "format-commit",
+        "references/STE_WRITING.md",
+        "LOCAL WRITING RULES",
+    );
+    let (prompt, loaded) =
+        spore_harness::resources::expand_mentions(&config, "/skill:format-commit");
+    assert_eq!(loaded.len(), 1);
+    assert!(
+        prompt.contains("global-skills is a source label, not a filesystem path"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("action=reference, name=format-commit/<relative path>"),
+        "{prompt}"
+    );
+    assert!(!prompt.contains(config.state_dir.to_str().unwrap()));
+    let resources = Resources::new(config.clone());
+    let environment = FakeEnvironment::default();
+    let request = json!({"action":"reference", "name":"format-commit/references/STE_WRITING.md"});
+    let output = resources
+        .execute(request.clone(), &environment, CancellationToken::new())
+        .await
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(value["text"], "LOCAL WRITING RULES");
+    assert_eq!(value["untrusted_reference_text"], true);
+    assert!(!output.contains(config.state_dir.to_str().unwrap()));
+    std::fs::write(&path, "UPDATED LOCAL RULES").unwrap();
+    let output = resources
+        .execute(request, &environment, CancellationToken::new())
+        .await
+        .unwrap();
+    let updated: serde_json::Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(updated["text"], "UPDATED LOCAL RULES");
+    assert_ne!(updated["sha256"], value["sha256"]);
+    config.skills.insert(
+        "format-commit".into(),
+        SkillPreference {
+            enabled: true,
+            agent_visible: true,
+            user_visible: true,
+        },
+    );
+    let output = Resources::new(config)
+        .execute(
+            json!({"action":"load", "name":"format-commit"}),
+            &environment,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let loaded: serde_json::Value = serde_json::from_str(&output).unwrap();
+    assert!(
+        loaded["reference_help"]
+            .as_str()
+            .unwrap()
+            .contains("not a filesystem path")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn installed_references_reject_traversal_symlinks_and_public_files() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    local_skill(
+        &config,
+        "format-commit",
+        include_str!("../../../skills/format-commit/SKILL.md"),
+    );
+    let reference = local_reference(
+        &config,
+        "format-commit",
+        "references/STE_WRITING.md",
+        "LOCAL RULES",
+    );
+    let environment = FakeEnvironment::default();
+    let resources = Resources::new(config.clone());
+    for path in [
+        "../format-commit/references/STE_WRITING.md",
+        "format-commit/../outside.md",
+        "format-commit/references/../../other/secret.md",
+        "format-commit//etc/passwd",
+        "format-commit/SKILL.md",
+        "format-commit/references/MISSING.md",
+    ] {
+        assert!(
+            resources
+                .execute(
+                    json!({"action":"reference", "name":path}),
+                    &environment,
+                    CancellationToken::new()
+                )
+                .await
+                .is_err(),
+            "{path}"
+        );
+    }
+    let request = json!({"action":"reference", "name":"format-commit/references/STE_WRITING.md"});
+    std::fs::set_permissions(&reference, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(
+        resources
+            .execute(request.clone(), &environment, CancellationToken::new())
+            .await
+            .is_err()
+    );
+    std::fs::remove_file(&reference).unwrap();
+    let outside = root.path().join("outside.md");
+    std::fs::write(&outside, "PRIVATE OUTSIDE TEXT").unwrap();
+    symlink(&outside, &reference).unwrap();
+    assert!(
+        resources
+            .execute(request.clone(), &environment, CancellationToken::new())
+            .await
+            .is_err()
+    );
+    std::fs::remove_file(&reference).unwrap();
+    std::fs::remove_dir(reference.parent().unwrap()).unwrap();
+    symlink(root.path(), reference.parent().unwrap()).unwrap();
+    assert!(
+        resources
+            .execute(request, &environment, CancellationToken::new())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn installed_references_keep_text_limits_and_inactive_skills_closed() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = config(root.path());
+    local_skill(
+        &config,
+        "format-commit",
+        include_str!("../../../skills/format-commit/SKILL.md"),
+    );
+    let reference = local_reference(
+        &config,
+        "format-commit",
+        "references/STE_WRITING.md",
+        "LOCAL RULES",
+    );
+    let resources = Resources::new(config.clone());
+    let environment = FakeEnvironment::default();
+    let request = json!({"action":"reference", "name":"format-commit/references/STE_WRITING.md"});
+    for bytes in [vec![b'x'; 16_001], vec![0], vec![0xff]] {
+        std::fs::write(&reference, bytes).unwrap();
+        assert!(
+            resources
+                .execute(request.clone(), &environment, CancellationToken::new())
+                .await
+                .is_err()
+        );
+    }
+    std::fs::write(&reference, "LOCAL RULES").unwrap();
+    config.skills.insert(
+        "format-commit".into(),
+        SkillPreference {
+            enabled: false,
+            agent_visible: true,
+            user_visible: true,
+        },
+    );
+    assert!(
+        Resources::new(config)
+            .execute(request, &environment, CancellationToken::new())
+            .await
+            .is_err()
+    );
+}
+
 #[test]
 fn a_global_bundled_copy_takes_priority_over_the_workspace_copy() {
     let root = tempfile::tempdir().unwrap();

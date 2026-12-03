@@ -767,7 +767,9 @@ impl Agent {
             ModelEvent::TextDelta(text) => {
                 partial.thinking = false;
                 *streamed_bytes = streamed_bytes.saturating_add(text.len());
-                if *streamed_bytes > MAX_REPLY_BYTES {
+                if *streamed_bytes > MAX_REPLY_BYTES
+                    || partial.text.len().saturating_add(text.len()) > MAX_REPLY_BYTES
+                {
                     return Err(AgentError::Stopped("provider output limit exceeded".into()));
                 }
                 partial.text.push_str(&text);
@@ -800,7 +802,7 @@ impl Agent {
     }
     async fn stream_reply(
         &self,
-        request: Request,
+        mut request: Request,
         events: &mpsc::Sender<AgentEvent>,
         cancel: &CancellationToken,
         purpose: &str,
@@ -823,8 +825,12 @@ impl Agent {
         .await?;
         let mut first_response_ms = None;
         let mut attempt = 0;
+        // Only idle recovery keeps partial text. Other retries still discard the
+        // failed attempt, without discarding text already used for continuation.
+        let mut kept_text = String::new();
+        let mut kept_reasoning = String::new();
         let result = loop {
-            let result = self
+            let mut result = self
                 .stream_reply_inner(
                     request.clone(),
                     events,
@@ -844,6 +850,33 @@ impl Agent {
                 }
                 _ => None,
             };
+            if let Ok(reply) = &mut result {
+                reply.text.insert_str(0, &kept_text);
+                reply.reasoning.insert_str(0, &kept_reasoning);
+                // Responses routes replay native items instead of message.text.
+                // Keep the interrupted text there too, without dropping the final
+                // response's reasoning items or complete tool calls.
+                if !kept_text.is_empty()
+                    && let Some(data) = reply.provider_data.as_mut()
+                {
+                    let items = match data {
+                        Value::Array(items) => Some(items),
+                        Value::Object(object) => {
+                            object.get_mut("items").and_then(Value::as_array_mut)
+                        }
+                        _ => None,
+                    };
+                    if let Some(items) = items {
+                        items.insert(
+                            0,
+                            json!({
+                                "role":"assistant",
+                                "content":[{"type":"output_text","text":kept_text}],
+                            }),
+                        );
+                    }
+                }
+            }
             if delay.is_none() || cancel.is_cancelled() {
                 break result;
             }
@@ -857,16 +890,54 @@ impl Agent {
                     other => other,
                 });
             }
-            emit(
-                events,
-                AgentEvent::ResponseDiscarded {
-                    text_bytes: partial.text.len(),
-                    reasoning_bytes: partial.reasoning.len(),
-                },
-            )
-            .await?;
-            partial = PartialReply::default();
+            if matches!(
+                &result,
+                Err(AgentError::Model(ModelError::StreamIdleTimeout))
+            ) {
+                // Never adopt incomplete tool calls. Completed tool outcomes are
+                // already in the request; only confirmed text is added here.
+                let text = &partial.text[kept_text.len()..];
+                if !text.is_empty() {
+                    request
+                        .messages
+                        .push(Message::assistant_text(text.to_owned()));
+                }
+                request.messages.push(Message::user(
+                    "The previous response was interrupted. Continue the interaction from where it stopped. Do not repeat completed actions.",
+                ));
+                if let Err(error) = request.check_budget(&self.provider.model()) {
+                    persist_partial(store, &partial, purpose)?;
+                    break Err(error.into());
+                }
+                kept_text = partial.text.clone();
+                kept_reasoning = partial.reasoning.clone();
+                emit(
+                    events,
+                    AgentEvent::Notice {
+                        message: format!(
+                            "No response data for 2 minutes; continuing interaction (recovery {}/{})",
+                            attempt + 1, self.retries,
+                        ),
+                    },
+                )
+                .await?;
+            } else {
+                emit(
+                    events,
+                    AgentEvent::ResponseDiscarded {
+                        text_bytes: partial.text.len() - kept_text.len(),
+                        reasoning_bytes: partial.reasoning.len() - kept_reasoning.len(),
+                    },
+                )
+                .await?;
+                partial = PartialReply {
+                    text: kept_text.clone(),
+                    reasoning: kept_reasoning.clone(),
+                    thinking: false,
+                };
+            }
             early = EarlyStarts::new();
+            partial.thinking = false;
             emit(
                 events,
                 AgentEvent::RequestActivity {
@@ -876,7 +947,12 @@ impl Agent {
             .await?;
             tokio::select! {
                 biased;
-                _ = cancel.cancelled() => break Err(ModelError::Cancelled.into()),
+                _ = cancel.cancelled() => {
+                    if !kept_text.is_empty() || !kept_reasoning.is_empty() {
+                        persist_partial(store, &partial, purpose)?;
+                    }
+                    break Err(ModelError::Cancelled.into());
+                }
                 _ = tokio::time::sleep(delay.expect("retryable error")) => {}
             }
             attempt += 1;

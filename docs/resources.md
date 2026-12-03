@@ -43,6 +43,22 @@ A symlinked or non-directory state directory or global `skills/` root fails the 
 
 Identical duplicate skill files across roots (same name, same bytes, both skills) are deduplicated, keeping the first discovered copy. A skill whose name conflicts with a configured entry, a different kind, or another skill with different content fails the whole catalog closed with `duplicate skill name across catalog or skill roots`. Configured entries do not silently shadow native defaults, and workspace and global roots do not silently shadow each other. Discovery order is configured catalog, workspace root, then global root, and any conflicting duplicate encountered fails the entire catalog, so no root wins by precedence.
 
+## Reference files and model-visible locations
+
+`global-skills` is a source label, not a directory. The host does not send the absolute state path to the model. A manual skill envelope includes the verified body and instructions for reference access. A model-facing `load` response includes the same instructions in `reference_help`.
+
+For an installed global skill or a bundled skill, load a linked reference through the `resources` tool. Resolve the link relative to the skill's `SKILL.md`:
+
+```json
+{"action":"reference","name":"format-commit/references/STE_WRITING.md"}
+```
+
+If `resources` is deferred, obtain its schema through `discover_tools`. If the tool is disabled or unavailable, report the limitation. Do not guess paths such as `~/.spore/global-skills`.
+
+The host selects the skill from the verified catalog. For a global skill, it reads the reference from that skill's directory, not from the embedded bundle. Missing or invalid local references fail without a bundled fallback. Reads reject traversal, absolute paths, symlinks, public files, invalid UTF-8, NUL, oversized content, and inactive skills. Each successful read returns text, its SHA-256, and the untrusted-reference label. References are never executed or expanded recursively.
+
+Workspace and explicitly configured skills keep their existing workspace-relative locations and file-trust rules. The `reference` action does not add a read exception for them.
+
 ## Configured skill roots
 
 A `skill_root` entry scans one explicitly host-selected workspace-relative directory. It does not scan the repository, home directory, or any path not named in the host configuration. Each immediate child directory containing `SKILL.md` is a candidate, as is a `SKILL.md` directly in the root. Nested directories are not followed.
@@ -65,7 +81,7 @@ Every configured loaded file requires a host `project_trust` approval binding it
 
 Model-facing `list` returns only `name`, `kind`, and `description`; it never includes a filesystem path or file body. Model-facing `load` returns the bounded body text, hash, normalized frontmatter, and reference-data labels, but omits the filesystem path. The host-only `Resources::skills()` and `Resources::invoke_manual()` results retain a workspace-relative path for workspace roots and an absolute path for global state roots. Snapshot skill metadata is limited to name, description, and `model_invocable`.
 
-Metadata comes from host configuration and validated SKILL.md frontmatter, not arbitrary file text. Markdown references, imports, and self-references are not followed. This prevents recursive activation and implicit access to adjacent files. Select and approve referenced resources individually if required.
+Metadata comes from host configuration and validated SKILL.md frontmatter, not arbitrary file text. Markdown references, imports, and self-references are not followed automatically. This prevents recursive activation and implicit access to adjacent files. The explicit `reference` action reads only the selected global skill's files or an exact bundled reference. Other configured references retain their normal file-trust requirements.
 
 Limits are 32 entries, 8 skill roots, 64 scanned entries and skill candidates per root, 4,096 frontmatter bytes or 64 frontmatter lines, 64-byte names, 256-byte descriptions and relative paths, 16,000 file bytes, and 24,000 encoded output bytes. Conflicting duplicate names or kinds, traversal, symlinks, nonregular files, public global state permissions, invalid UTF-8, NUL, unknown kinds, extra metadata fields, and oversized output fail closed.
 
