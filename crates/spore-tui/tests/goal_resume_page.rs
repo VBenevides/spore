@@ -74,3 +74,46 @@ fn goal_status_and_failed_resume_do_not_open_pages() {
         }
     }
 }
+
+#[test]
+fn long_goal_status_renders_in_the_live_transcript() {
+    let mut ui = Interaction::default();
+    let mut state = ClientState::default();
+    state.ready = true;
+    let objective = "Use /skill:todo-solver to complete every pending item in the active TODO file until every item is complete or blocked. Do not wait for user decisions.";
+    let action = ui.submit("/goal status", &mut state).unwrap().unwrap();
+    ui.track("goal".into(), action.pending);
+    ui.receive(
+        &json!({"id":"goal","result":{"status":"paused","turns":0,"tokens":0,"budget":{"max_tokens":50_000_000},"objective":objective}}),
+        &mut state,
+    );
+    let entry = state
+        .entries
+        .last()
+        .filter(|entry| entry.role == "command")
+        .expect("goal status must append a command block");
+    assert!(entry.text.contains("Goal paused"), "{}", entry.text);
+    assert!(entry.text.contains(objective), "{}", entry.text);
+    assert!(state.command_note.is_none());
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+    terminal
+        .draw(|frame| {
+            spore_tui::ui::draw_interactive(
+                frame,
+                &state,
+                &spore_tui::Editor::default(),
+                0,
+                &ui,
+            );
+        })
+        .unwrap();
+    let screen = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(screen.contains("Goal paused"), "{screen}");
+    assert!(!screen.contains("Command result"), "{screen}");
+}
