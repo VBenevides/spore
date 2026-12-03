@@ -728,9 +728,8 @@ fn quote_path(path: &str) -> String {
     format!("\"{escaped}\"")
 }
 
-/// Rank completion items for a query. Prefix matches come first, then
-/// case-insensitive subsequence matches. Commands precede skills so a
-/// line-start slash menu keeps its familiar order.
+/// Rank names and aliases by exact match, literal prefix, word prefix, then
+/// case-insensitive fuzzy match. Commands precede skills only within a tier.
 pub fn rank(query: &str, trigger: Trigger, skills: &[SkillSpec]) -> Vec<CompletionItem> {
     let mut items = Vec::new();
     if trigger != Trigger::Skill {
@@ -778,7 +777,12 @@ fn command_items(query: &str, trigger: Trigger) -> Vec<CompletionItem> {
                 insert.push(' ');
             }
             let name_lower = name.to_lowercase();
-            let priority = name_tier(&name_lower, &lower);
+            let priority = spec
+                .aliases
+                .iter()
+                .fold(name_tier(&name_lower, &lower), |priority, alias| {
+                    priority.min(name_tier(alias.trim_start_matches('/'), &lower))
+                });
             CompletionItem {
                 label: name.to_owned(),
                 insert,
@@ -809,13 +813,8 @@ fn skill_items(query: &str, skills: &[SkillSpec]) -> Vec<CompletionItem> {
         .chain(fuzzy.into_iter().map(|(_, skill)| skill))
         .map(|skill| {
             let name = skill.name.to_lowercase();
-            let priority = if name.starts_with(&lower) {
-                0
-            } else if format!("skill:{name}").starts_with(&lower) {
-                1
-            } else {
-                name_tier(&name, &lower)
-            };
+            let priority =
+                name_tier(&name, &lower).min(name_tier(&format!("skill:{name}"), &lower));
             CompletionItem {
                 label: format!("skill:{}", skill.name),
                 insert: format!("/skill:{}", skill.name),

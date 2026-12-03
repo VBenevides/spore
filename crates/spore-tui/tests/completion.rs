@@ -225,6 +225,103 @@ fn rank_puts_prefix_matches_before_fuzzy_matches() {
 }
 
 #[test]
+fn literal_prefixes_outrank_skills_and_fuzzy_matches() {
+    let skills = [
+        skill("module-extra", "mod", true),
+        skill("todo-mod", "mod", true),
+        skill("other", "mod in the description", true),
+    ];
+    for prefix in ["/", "//", "draft //"] {
+        for query in ["mod", "MOD"] {
+            let (completion, _) = opened_with(&format!("{prefix}{query}"), &skills);
+            let names = labels(&completion);
+            assert_eq!(&names[..2], ["model", "mode"], "{prefix}{query}: {names:?}");
+            if prefix == "/" {
+                let module = names
+                    .iter()
+                    .position(|name| *name == "skill:module-extra")
+                    .unwrap();
+                let word = names
+                    .iter()
+                    .position(|name| *name == "skill:todo-mod")
+                    .unwrap();
+                let fuzzy = names
+                    .iter()
+                    .position(|name| *name == "skill:other")
+                    .unwrap();
+                assert!(module < word && word < fuzzy, "{names:?}");
+            } else {
+                assert!(completion.matches().iter().all(|item| !item.is_skill));
+            }
+        }
+    }
+}
+
+#[test]
+fn exact_skill_names_outrank_longer_prefixes() {
+    let skills = [
+        skill("review-extra", "Review more", true),
+        skill("review", "Review", true),
+        skill("todo-review", "Review a TODO", true),
+    ];
+    for input in [
+        "/review",
+        "/skill:review",
+        "draft /review",
+        "draft /skill:review",
+        "/REVIEW",
+    ] {
+        let (completion, _) = opened_with(input, &skills);
+        let names = labels(&completion);
+        assert_eq!(names[0], "skill:review", "{input}: {names:?}");
+        let longer = names
+            .iter()
+            .position(|name| *name == "skill:review-extra")
+            .unwrap();
+        assert!(longer > 0, "{input}: {names:?}");
+    }
+}
+
+#[test]
+fn command_alias_prefixes_outrank_skill_prefixes() {
+    let skills = [
+        skill("keys-helper", "Keyboard help", true),
+        skill("status-helper", "Status", true),
+    ];
+    for (query, expected) in [
+        ("keys", "hotkeys"),
+        ("KEYS", "hotkeys"),
+        ("status", "session"),
+        ("ke", "hotkeys"),
+    ] {
+        for prefix in ["/", "//", "draft //"] {
+            let (completion, _) = opened_with(&format!("{prefix}{query}"), &skills);
+            assert_eq!(completion.matches()[0].label, expected, "{prefix}{query}");
+        }
+    }
+}
+
+#[test]
+fn exact_names_outrank_prefixes_across_commands_and_skills() {
+    let skills = [
+        skill("mode-extra", "More modes", true),
+        skill("model", "Model skill", true),
+    ];
+    let (completion, _) = opened_with("/mode", &skills);
+    assert_eq!(completion.matches()[0].label, "mode");
+    let (completion, _) = opened_with("/model", &skills);
+    assert_eq!(
+        completion.matches()[0].label,
+        "model",
+        "commands win exact-name ties"
+    );
+    assert_eq!(completion.matches()[1].label, "skill:model");
+    let (completion, _) = opened_with("/mod", &[skill("mod", "Exact skill name", true)]);
+    assert_eq!(completion.matches()[0].label, "skill:mod");
+    assert_eq!(completion.matches()[1].label, "model");
+}
+
+#[test]
 fn a_skill_word_match_outranks_a_scattered_command_match() {
     let skills = [skill(
         "todo-solver",
