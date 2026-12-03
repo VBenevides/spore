@@ -21,6 +21,8 @@ pub(crate) struct CommandOutput {
 #[derive(Serialize, Deserialize)]
 struct SavedBlock {
     text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    command: Option<String>,
     page: Option<Page>,
     submission: u64,
     anchor: u64,
@@ -105,6 +107,12 @@ impl ClientState {
         let blocks = self.section_blocks_shared();
         let block = SavedBlock {
             text: persistence::bounded_text(text, MAX_TEXT_BYTES),
+            command: self.command_source.as_ref().map(|command| {
+                persistence::bounded_text(
+                    &command.split_whitespace().collect::<Vec<_>>().join(" "),
+                    16 * 1024,
+                )
+            }),
             page: self.command_page(),
             submission: self.submissions,
             anchor: blocks.last().map_or(0, |block| block.content),
@@ -159,6 +167,7 @@ impl ClientState {
         let mut hash = DefaultHasher::new();
         for block in self.view_commands() {
             block.text.hash(&mut hash);
+            block.command.hash(&mut hash);
             block.anchor.hash(&mut hash);
             block.after.hash(&mut hash);
         }
@@ -174,7 +183,10 @@ impl ClientState {
         for saved in self.view_commands() {
             let section = sections::Section {
                 kind: sections::Kind::Command,
-                text: saved.text.clone(),
+                text: match &saved.command {
+                    Some(command) => format!("$ {command}\n{}", saved.text),
+                    None => saved.text.clone(),
+                },
                 images: Vec::new(),
             };
             let at = blocks

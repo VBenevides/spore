@@ -553,22 +553,34 @@ fn agent_detail_replaces_chat_and_shows_sub_agent_header() {
 }
 
 #[test]
-fn command_results_render_once_in_a_modal_and_replace_each_other() {
+fn explicit_command_results_render_once_and_keep_previous_output() {
     let mut state = ClientState::default();
     let editor = Editor::default();
     let ui = Interaction::default();
-    state.command_note("Saving favorite...");
-    state.command_note("Favorite saved.");
+    state.command_note("Tool mode: ACT.");
+    state.command_note("Goal cleared.");
     let rows = render_rows(100, 24, &state, &editor, &ui);
     assert_eq!(
         rows.iter()
-            .filter(|row| row.contains("Favorite saved."))
+            .filter(|row| row.contains("Goal cleared."))
             .count(),
         1
     );
-    assert!(!rows.iter().any(|row| row.contains("Saving favorite...")));
-    assert!(!state.display().contains("Favorite saved."));
-    assert!(!state.sections().iter().any(|s| s.text.contains("Favorite")));
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.contains("Tool mode: ACT."))
+            .count(),
+        1
+    );
+    assert!(state.display().contains("Goal cleared."));
+    assert_eq!(
+        state
+            .sections()
+            .iter()
+            .filter(|s| s.kind == spore_tui::sections::Kind::Command)
+            .count(),
+        2
+    );
 }
 
 #[test]
@@ -588,7 +600,7 @@ fn system_notices_fall_back_to_the_notice_strip() {
 }
 
 #[test]
-fn narrow_widths_truncate_command_and_notice_strips() {
+fn narrow_widths_wrap_command_results_and_clip_notice_strips() {
     let editor = Editor::default();
     let ui = Interaction::default();
     let mut state = ClientState::default();
@@ -598,8 +610,9 @@ fn narrow_widths_truncate_command_and_notice_strips() {
         assert_eq!(rows.len(), 24);
     }
     let rows = render_rows(12, 24, &state, &editor, &ui);
-    assert!(rows.iter().any(|row| row.contains("[command]")), "{rows:?}");
-    assert!(!rows.iter().any(|row| row.contains("Favorite saved.")));
+    assert!(rows.iter().any(|row| row.contains("Favorite")), "{rows:?}");
+    assert!(rows.iter().any(|row| row.contains("saved.")), "{rows:?}");
+    assert!(!rows.iter().any(|row| row.contains("[command]")));
 
     let mut state = ClientState::default();
     state.note("Approval pending for bash");

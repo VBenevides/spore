@@ -7,7 +7,10 @@ fn save_waits_for_confirmation_and_rejects_repeats_and_stale_replies() {
     state.accept_snapshot(json!({"session":"one","messages":[],"page_count":1,"page":{"index":0,"prompt_id":2,"archived":false,"favorite":false}}));
     let mut ui = Interaction::default();
     let action = ui.favorite_action(&mut state).unwrap();
-    assert_eq!(state.command_note.as_deref(), Some("Saving favorite..."));
+    assert_eq!(
+        state.notes.back().map(String::as_str),
+        Some("Saving favorite...")
+    );
     assert!(state.entries.is_empty());
     ui.track("save".into(), action.pending);
     assert!(!state.pages.favorite);
@@ -16,7 +19,10 @@ fn save_waits_for_confirmation_and_rejects_repeats_and_stale_replies() {
     ui.receive(&json!({"id":"save","result":{"session_id":"one","page":{"index":0,"prompt_id":2,"archived":false,"favorite":true}}}),&mut state);
     assert!(state.pages.favorite);
     assert!(!state.pages.favorite_pending);
-    assert_eq!(state.command_note.as_deref(), Some("Favorite saved."));
+    assert_eq!(
+        state.notes.back().map(String::as_str),
+        Some("Favorite saved.")
+    );
     assert!(state.entries.is_empty());
     let action = ui.favorite_action(&mut state).unwrap();
     ui.track("remove".into(), action.pending);
@@ -48,9 +54,9 @@ fn empty_and_unconfirmed_pages_cannot_be_favorited() {
 }
 
 #[test]
-fn favorite_result_renders_once_in_the_footer() {
+fn favorite_feedback_renders_once_above_the_composer() {
     let mut state = ClientState::default();
-    state.command_note("Favorite saved.");
+    state.note("Favorite saved.");
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
     terminal
         .draw(|frame| {
@@ -76,7 +82,15 @@ fn favorite_result_renders_once_in_the_footer() {
         .count();
     assert_eq!(command, 1);
     assert!(state.entries.is_empty());
-    assert!(state.notes.is_empty());
+    assert_eq!(state.notes.len(), 1);
+    let notice_row = rows
+        .iter()
+        .position(|row| row.contains("Favorite saved."))
+        .unwrap();
+    assert_eq!(
+        notice_row + 2,
+        usize::from(state.composer_area.get().unwrap().y)
+    );
     assert!(state.sections().is_empty());
     assert!(!state.display().contains("Favorite saved."));
 }

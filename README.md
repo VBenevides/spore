@@ -139,6 +139,10 @@ Interactive launches enable auto-resume by default. The server's own default is 
 
 Compaction preserves the current interaction while removing older prompts, answers, and tool content from active model requests. Archived pages remain readable through the TUI, subject to storage retention and archived-output pruning. Startup runs asynchronous cleanup. The defaults delete closed sessions untouched for seven days and cap archived tool output at 32 KB. Favorites do not exempt sessions. `/storage` opens the controls, and `/storage clean` runs cleanup immediately. Set either bound to `0` to disable it. See [state storage](docs/state.md).
 
+### Command results and choices
+
+Explicit TUI command results use blue output blocks, with `$ /command arguments` on the first line when the invocation is known. Automatic notices stay above the composer. A space after a command with finite arguments opens its choices, including template names after `/goal select `. Tab or Enter inserts a choice without executing it. See [TUI commands and results](docs/tui.md#commands).
+
 ### Detached work
 
 `/btw` and `/request` are explicit first-token commands. The command name must be the first non-whitespace token of the message, and everything after it is consumed literally as the question or request text, including other slash tokens and newlines. A closing `/btw` token instead sends the text before it, so `what changed /btw` asks `what changed`.

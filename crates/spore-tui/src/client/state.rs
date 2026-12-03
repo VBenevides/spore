@@ -213,6 +213,9 @@ pub struct ClientState {
     pub snapshot: Value,
     pub entries: Vec<Entry>,
     pub(crate) command_output: crate::command_output::CommandOutput,
+    pub(crate) command_source: Option<String>,
+    /// Non-secret goal template metadata used by argument completion.
+    pub goal_templates: Vec<serde_json::Value>,
     /// Reader-owned shell output. It never enters the transcript, the session
     /// journal, or a model turn, and each block stays on the page it ran on.
     pub execs: Vec<execs::ExecBlock>,
@@ -823,8 +826,7 @@ impl ClientState {
         });
     }
     pub fn note(&mut self, text: impl Into<String>) {
-        // A hard error or system notice supersedes a transient command result
-        // so the bottom strip never hides the newer notice.
+        // Automatic notices stay in the strip and never become command output.
         self.command_note = None;
         self.notes.push_back(sanitize(&text.into()));
         while self.notes.len() > 20 {
@@ -849,7 +851,8 @@ impl ClientState {
         self.notes.clear();
         true
     }
-    /// Save every command result as a blue local block, including short statuses.
+    /// Save an explicit user command result as a blue local block, even if short.
+    /// Use `note` for automatic notices and composer feedback instead.
     pub fn command_note(&mut self, text: impl Into<String>) {
         let text = sanitize(&text.into());
         self.help_scroll = None;
@@ -934,7 +937,7 @@ impl ClientState {
         self.submissions = self.submissions.saturating_add(1);
         self.cancel_prompt = false;
         self.cancellation_requested = false;
-        self.command_note("Continuing detached context...");
+        self.note("Continuing detached context...");
         self.clear_selection();
         self.interaction_output_start = self.output_tokens;
         self.interaction_context_start = self.context_tokens;
@@ -1347,7 +1350,7 @@ impl ClientState {
             if self.pages.detached_target().is_some() {
                 self.pages.read_detached_next();
                 if let Some((current, shown_total, ordinal)) = self.pages.latest_detached_label() {
-                    self.command_note(format!(
+                    self.note(format!(
                         "Side answer saved: Page {current}/{shown_total} - Detached [{ordinal}]."
                     ));
                 }

@@ -289,7 +289,7 @@ async fn dispatch(
                 // A continuation keeps the detached page and its context on
                 // screen; the answer is followed when its own page is saved.
                 if state.busy {
-                    state.command_note("Continuing detached context...");
+                    state.note("Continuing detached context...");
                 } else {
                     state.continuing_detached();
                 }
@@ -530,7 +530,7 @@ fn paste_clipboard_text(
                 if count > before {
                     editor.insert_attachment_marker(count);
                 }
-                state.command_note(format!("Image attached: {label}"));
+                state.note(format!("Image attached: {label}"));
                 return true;
             }
             Ok(None) => {}
@@ -602,6 +602,9 @@ async fn refresh_requests(
         dispatch(action, state, interaction, connection).await?;
     }
     if let Some(action) = interaction.quota_refresh(state) {
+        dispatch(action, state, interaction, connection).await?;
+    }
+    if let Some(action) = interaction.refresh_goal_completions(state) {
         dispatch(action, state, interaction, connection).await?;
     }
     if state.ready
@@ -758,10 +761,7 @@ impl FramePainter<'_> {
             && state.question.is_none()
             && !matches!(interaction.mode, Mode::Picker(_))
             && !matches!(interaction.mode, Mode::Login { .. });
-        let workspace = state.snapshot["workspace"]
-            .as_str()
-            .map(std::path::Path::new);
-        completion.refresh_with_workspace(editor, allowed, &state.skills, workspace);
+        completion.refresh_for_state(editor, allowed, state);
         let size = self.terminal.size()?;
         if spore_tui::redraw::resized(self.drawn_size, (size.width, size.height)) {
             self.graphics.invalidate(&mut io::stdout())?;
@@ -1042,7 +1042,7 @@ async fn interactive(
                         if let Some(text) = text {
                             copy_transcript_text(&mut state, &text).await;
                         } else {
-                            state.command_note("Select text before copying.");
+                            state.note("Select text before copying.");
                         }
                         continue;
                     }
@@ -1142,7 +1142,7 @@ async fn interactive(
                             copy_transcript_text(&mut state, &text).await;
                         }
                         if let Some(notice) = vim.take_notice() {
-                            state.command_note(notice);
+                            state.note(notice);
                         }
                         let shape = if vim.mode == spore_tui::vim::Mode::Insert {
                             crossterm::cursor::SetCursorStyle::SteadyBar
@@ -1369,7 +1369,7 @@ async fn interactive(
                                             if count > before {
                                                 editor.insert_attachment_marker(count);
                                             }
-                                            state.command_note(format!("Image attached: {label}"));
+                                            state.note(format!("Image attached: {label}"));
                                             redraw.changed();
                                         }
                                         Ok(None) => {}
@@ -1670,7 +1670,7 @@ async fn interactive(
                                     for character in queued.text.chars() {
                                         editor.insert(character);
                                     }
-                                    state.command_note("Recalled queued message for editing. Send it when ready.");
+                                    state.note("Recalled queued message for editing. Send it when ready.");
                                     redraw.changed();
                                 }
                             }
@@ -2165,7 +2165,7 @@ async fn copy_transcript_text(state: &mut ClientState, text: &str) -> bool {
                     return false;
                 }
             }
-            state.command_note(if sequence.is_some() {
+            state.note(if sequence.is_some() {
                 "Clipboard request sent; the terminal must allow OSC 52 writes."
             } else {
                 "Copied to clipboard."
@@ -2241,6 +2241,30 @@ fn selection_text(buffer: &ratatui::buffer::Buffer, start: (u16, u16), end: (u16
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pasted_image_feedback_is_a_notice_not_command_output() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("pasted.png");
+        image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 0, 255]))
+            .save(&path)
+            .unwrap();
+        let mut state = ClientState::default();
+        state.snapshot["workspace"] = serde_json::json!(root.path());
+        let mut interaction = Interaction::default();
+        let mut editor = Editor::default();
+        assert!(paste_clipboard_text(
+            &mut state,
+            &mut interaction,
+            &mut editor,
+            path.to_str().unwrap(),
+        ));
+        assert_eq!(interaction.pending_attachments().len(), 1);
+        assert!(state.notes.back().unwrap().starts_with("Image attached:"));
+        assert!(state.command_note.is_none());
+        assert!(state.entries.is_empty());
+        assert!(state.sections().is_empty());
+    }
 
     #[test]
     fn tab_inserts_a_literal_tab_outside_command_completion() {

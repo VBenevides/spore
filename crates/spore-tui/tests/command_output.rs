@@ -57,6 +57,113 @@ fn short_statuses_render_once_as_blue_blocks_not_in_the_status_strip() {
 }
 
 #[test]
+fn automatic_notices_do_not_enter_or_replace_explicit_command_output() {
+    let root = tempfile::tempdir().unwrap();
+    let identity = snapshot(root.path(), "session-a");
+    let mut state = ClientState::default();
+    state.accept_snapshot(identity.clone());
+    let mut ui = Interaction::default();
+    let action = ui.submit("/goal status", &mut state).unwrap().unwrap();
+    ui.track("goal".into(), action.pending);
+    ui.receive(&json!({"id":"goal", "result":null}), &mut state);
+    state.note("Applied a prepared context summary.");
+    assert_eq!(
+        command_texts(&state),
+        ["$ /goal status\nNo goal is recorded."]
+    );
+    assert_eq!(
+        state.notes.back().map(String::as_str),
+        Some("Applied a prepared context summary.")
+    );
+    let mut restored = ClientState::default();
+    restored.accept_snapshot(identity);
+    assert_eq!(
+        command_texts(&restored),
+        ["$ /goal status\nNo goal is recorded."]
+    );
+    assert!(restored.notes.is_empty());
+}
+
+#[test]
+fn command_headers_keep_local_aliases_and_correlate_remote_errors() {
+    let mut state = ClientState::default();
+    state.snapshot["mode"] = json!("act");
+    let mut ui = Interaction::default();
+    ui.submit("//mode", &mut state).unwrap();
+    assert_eq!(command_texts(&state), ["$ //mode\nTool mode: ACT"]);
+    let action = ui
+        .submit("/goal select solve", &mut state)
+        .unwrap()
+        .unwrap();
+    ui.track("select".into(), action.pending);
+    ui.receive(
+        &json!({"id":"stale", "error":{"message":"stale error"}}),
+        &mut state,
+    );
+    assert_eq!(command_texts(&state).len(), 1);
+    ui.receive(
+        &json!({"id":"select", "error":{"message":"a goal is already open"}}),
+        &mut state,
+    );
+    assert_eq!(
+        command_texts(&state)[1],
+        "$ /goal select solve\na goal is already open"
+    );
+    state.command_note("Unrelated result");
+    assert_eq!(command_texts(&state)[2], "Unrelated result");
+}
+
+#[test]
+fn background_goal_names_do_not_consume_a_command_reply_or_create_output() {
+    let mut state = ClientState::default();
+    state.ready = true;
+    let mut ui = Interaction::default();
+    let refresh = ui.refresh_goal_completions(&state).unwrap();
+    ui.track("names".into(), refresh.pending);
+    let action = ui.submit("/goal status", &mut state).unwrap().unwrap();
+    ui.track("status".into(), action.pending);
+    ui.receive(
+        &json!({"id":"names", "result":{"goals":[{"name":"custom","builtin":false}]}}),
+        &mut state,
+    );
+    assert_eq!(state.goal_templates[0]["name"], "custom");
+    assert!(command_texts(&state).is_empty());
+    assert!(state.notes.is_empty());
+    ui.receive(&json!({"id":"status", "result":null}), &mut state);
+    assert_eq!(
+        command_texts(&state),
+        ["$ /goal status\nNo goal is recorded."]
+    );
+    assert!(ui.refresh_goal_completions(&state).is_none());
+}
+
+#[test]
+fn hidden_login_input_never_becomes_a_command_header() {
+    let root = tempfile::tempdir().unwrap();
+    let mut state = ClientState::default();
+    state.accept_snapshot(snapshot(root.path(), "session-a"));
+    let mut ui = Interaction::default();
+    let login = ui.submit("/login openai", &mut state).unwrap().unwrap();
+    ui.track("login".into(), login.pending);
+    ui.receive(
+        &json!({"id":"login", "result":{"provider":"openai","method":"api_key"}}),
+        &mut state,
+    );
+    let secret = "fixture-private-key";
+    let complete = ui.submit(secret, &mut state).unwrap().unwrap();
+    ui.track("complete".into(), complete.pending);
+    ui.receive(
+        &json!({"id":"complete", "result":{"message":"Login saved"}}),
+        &mut state,
+    );
+    assert!(!state.display().contains(secret));
+    for entry in std::fs::read_dir(root.path().join("sessions/session-a")).unwrap() {
+        let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains(secret));
+    }
+}
+
+#[test]
 fn statuses_survive_snapshots_reload_and_session_switches() {
     let root = tempfile::tempdir().unwrap();
     let identity = snapshot(root.path(), "session-a");

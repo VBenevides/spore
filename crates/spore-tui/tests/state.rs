@@ -654,9 +654,11 @@ fn a_detached_page_state_keeps_the_main_total_and_the_view() {
     assert_eq!(state.pages.detached_target(), Some(("side-session", 0)));
     assert_eq!(state.pages.latest_detached_label(), Some((5, 5, 1)));
     assert_eq!(
-        state.command_note.as_deref(),
+        state.notes.back().map(String::as_str),
         Some("Side answer saved: Page 5/5 - Detached [1].")
     );
+    assert!(state.command_note.is_none());
+    assert!(!state.entries.iter().any(|entry| entry.role == "command"));
 
     // The reader opens the side page.
     state

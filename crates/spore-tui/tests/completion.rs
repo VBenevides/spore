@@ -317,6 +317,134 @@ fn unknown_prefix_opens_the_empty_state() {
 }
 
 #[test]
+fn spaces_open_all_finite_command_argument_lists() {
+    for (input, expected) in [
+        (
+            "/goal ",
+            vec![
+                "set", "select", "save", "update", "delete", "list", "status", "pause", "resume",
+                "clear",
+            ],
+        ),
+        ("/mode ", vec!["ask", "act"]),
+        (
+            "/approval-policy ",
+            vec!["status", "off", "lax", "strict", "profile"],
+        ),
+        ("/delegate ", vec!["on", "off", "status"]),
+        ("/adhd ", vec!["on", "off", "status"]),
+        ("/storage ", vec!["clean"]),
+        ("/send-queue ", vec!["always"]),
+        ("/send-steer ", vec!["always"]),
+        (
+            "/api-proxy ",
+            vec!["configure", "set", "status", "enable", "disable"],
+        ),
+        (
+            "/goal select ",
+            vec!["solve", "quality", "review", "document"],
+        ),
+    ] {
+        let (completion, _) = opened(input);
+        assert!(completion.is_open(), "{input}");
+        assert_eq!(completion.trigger(), Trigger::Argument, "{input}");
+        assert_eq!(labels(&completion), expected, "{input}");
+    }
+}
+
+#[test]
+fn selected_subcommands_open_the_next_slot_without_submission() {
+    let (mut completion, mut editor) = opened("/goal sel");
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
+    assert_eq!(editor.text(), "/goal select ");
+    completion.refresh(&editor, true, &[]);
+    assert_eq!(
+        labels(&completion),
+        ["solve", "quality", "review", "document"]
+    );
+    editor.insert('r');
+    completion.refresh(&editor, true, &[]);
+    assert_eq!(labels(&completion), ["review"]);
+    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert_eq!(editor.text(), "/goal select review ");
+    completion.refresh(&editor, true, &[]);
+    assert!(!completion.is_open());
+}
+
+#[test]
+fn argument_options_use_server_templates_and_supported_thinking_levels() {
+    let mut state = ClientState::default();
+    state.goal_templates = vec![
+        json!({"name":"solve", "builtin":true}),
+        json!({"name":"custom", "builtin":false}),
+    ];
+    state.snapshot["reasoning_efforts"] = json!(["none", "high"]);
+    for (input, expected) in [
+        ("/goal select ", vec!["solve", "custom"]),
+        ("/goal update ", vec!["custom"]),
+        ("/goal delete ", vec!["custom"]),
+        ("/thinking ", vec!["default", "none", "high", "off"]),
+    ] {
+        let mut completion = Completion::default();
+        completion.refresh_for_state(&editor(input), true, &state);
+        assert_eq!(labels(&completion), expected, "{input}");
+        completion.refresh_for_state(&editor(input), false, &state);
+        assert!(
+            !completion.is_open(),
+            "a covered composer must not open options"
+        );
+    }
+}
+
+#[test]
+fn argument_completion_preserves_drafts_suffixes_and_free_text() {
+    let (mut completion, mut editor) = opened_at("draft //mode ac rest", 15, &[]);
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
+    assert_eq!(editor.text(), "draft //mode act rest");
+    assert_eq!(editor.before_cursor(), "draft //mode act ");
+    for text in [
+        "/goal set objective ",
+        "/goal save new-name ",
+        "/btw question ",
+        "prose /mode ",
+        "/goal select solve ",
+    ] {
+        assert!(
+            !opened(text).0.is_open(),
+            "free text opened options: {text}"
+        );
+    }
+    let (mut completion, mut editor) = opened("/mode ");
+    assert!(completion.handle_key(key(KeyCode::Esc), &mut editor));
+    completion.refresh(&editor, true, &[]);
+    assert!(!completion.is_open());
+    editor.insert('a');
+    completion.refresh(&editor, true, &[]);
+    assert!(completion.is_open());
+}
+
+#[test]
+fn proxy_key_completion_keeps_equals_attached_and_offers_valid_values() {
+    let (mut completion, mut editor) = opened("/api-proxy set compatibility");
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
+    assert_eq!(editor.text(), "/api-proxy set compatibility=");
+    completion.refresh(&editor, true, &[]);
+    assert_eq!(
+        labels(&completion),
+        [
+            "compatibility=auto",
+            "compatibility=openai",
+            "compatibility=anthropic",
+            "compatibility=both"
+        ]
+    );
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
+    assert_eq!(editor.text(), "/api-proxy set compatibility=auto ");
+    completion.refresh(&editor, true, &[]);
+    assert!(!labels(&completion).contains(&"compatibility="));
+}
+
+#[test]
 fn line_start_slash_lists_commands_before_skills() {
     let skills = sample_skills();
     let (completion, _) = opened_with("/", &skills);

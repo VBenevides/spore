@@ -14,6 +14,7 @@ TUI commands:
 /goal delete NAME
 /goal list
 /goal status
+/goal pause
 /goal resume
 /goal clear
 ```
@@ -34,6 +35,14 @@ spore-server goal stop "reason" --session SESSION
 Every command prints one JSON object. `goal status` prints `null` when no goal is recorded. Every command needs `--state-dir DIR` and `--session SESSION`, like the other server commands.
 
 Only one goal is open per session. Starting, pausing, resuming, completing, or clearing a goal in one session does not change another session's goal. `goal start` is refused while a goal is active or paused in that session. A completed or stopped goal can be replaced by a new one.
+
+## TUI completion and results
+
+Type `/goal ` to show subcommands. After `/goal select `, the Options popup lists built-in and custom template names. Prefix text filters those names. Tab or Enter inserts the selected name without submitting the command. `/goal update ` and `/goal delete ` suggest only custom templates. `/goal save ` accepts a new name instead of a fixed choice.
+
+The existing template picker still opens when you submit bare `/goal select`.
+
+Goal command results appear as blue output blocks. Each captured invocation starts with `$ /goal ...` on its own first line. `/goal status` with no record shows `No goal is recorded.` below that header. A rejected goal command also keeps its matched invocation above the error. Automatic notices stay above the composer. See [TUI command results](tui.md#command-results-and-automatic-notices).
 
 ## Built-in templates
 

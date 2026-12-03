@@ -8,8 +8,13 @@ All notable changes to Spore are documented here.
 
 - Allowed users to save approval policy changes during read-only host inspection. Agent tools remain read-only, and the guard retains strict enforcement.
 - Added `/approval-policy profile`. It shows the stored shell-command history shared by all sessions in the state directory. Every entry records what the `lax` and `strict` policies would decide, including while approvals are off. The history keeps the newest 1,000 commands.
+- Added the invoking slash command as a `$ /command arguments` first line in local command-result blocks. Headers persist with the result and use matched request IDs for server replies.
+- Added finite-argument completion after spaces, including goal subcommands, built-in and custom template names, supported thinking levels, and API proxy choices. Tab or Enter inserts a choice without executing it.
 
 ### Bugfixes
+
+- Kept automatic notices and composer feedback above the composer instead of adding blue command-output blocks. Clipboard, pasted-image, queue, and side-answer feedback use the transient notice strip.
+- Kept hidden login input out of command headers and kept background template-list responses separate from explicit command output.
 
 - Resolved unavailable saved reasoning levels to the model's highest supported level instead of failing startup. Stored default routes, launch defaults, restored sessions, model switches, fallback routes, and settings saves now clear the preference when the model has no reasoning plan.
 - Reset footer context measurements when users create or switch sessions. Restored sessions show their own context usage.

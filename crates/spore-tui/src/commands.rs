@@ -1354,6 +1354,10 @@ pub struct Interaction {
     /// Template name fetched by a goal edit request.
     goal_edit_name: Option<String>,
     pending: Option<(String, Pending)>,
+    submitted_command: Option<String>,
+    pending_command: Option<(String, String)>,
+    goal_completion_pending: Option<String>,
+    goal_completion_requested: bool,
     pending_window_at: Option<Instant>,
     login_attempt: Option<String>,
     history_requested: bool,
@@ -1815,6 +1819,7 @@ pub enum Pending {
         resume: bool,
     },
     GoalList,
+    GoalCompletions,
     GoalManage,
     GoalEdit,
     GoalSave,
@@ -2511,7 +2516,7 @@ impl Interaction {
         let favorite = !state.pages.favorite;
         state.pages.favorite_pending = true;
         self.favorite_session = Some(session.clone());
-        state.command_note("Saving favorite...");
+        state.note("Saving favorite...");
         Ok(Action {
             command: Command::SetFavorite(spore_protocol::FavoriteUpdate {
                 session,
@@ -2577,6 +2582,19 @@ impl Interaction {
             },
         })
     }
+    /// Fetch template names without opening a picker or adding command output.
+    pub fn refresh_goal_completions(&mut self, state: &ClientState) -> Option<Action> {
+        if !state.ready || self.goal_completion_requested || self.goal_completion_pending.is_some()
+        {
+            return None;
+        }
+        self.goal_completion_requested = true;
+        Some(Action {
+            command: Command::GoalList,
+            pending: Pending::GoalCompletions,
+        })
+    }
+
     pub fn refresh_settings(&mut self) -> Option<Action> {
         if !matches!(self.mode, Mode::Chat) || self.pending.is_some() {
             return None;
@@ -2710,10 +2728,18 @@ impl Interaction {
     }
 
     pub fn track(&mut self, id: String, pending: Pending) {
+        if matches!(pending, Pending::GoalCompletions) {
+            self.goal_completion_pending = Some(id);
+            return;
+        }
         if matches!(pending, Pending::QuotaRefresh) {
             self.quota_pending = Some(id);
             return;
         }
+        self.pending_command = self
+            .submitted_command
+            .take()
+            .map(|command| (id.clone(), command));
         if matches!(pending, Pending::Models)
             && let Mode::Picker(picker) = &self.mode
         {
@@ -3317,6 +3343,24 @@ impl Interaction {
         text: &str,
         state: &mut ClientState,
     ) -> Result<Option<Action>, String> {
+        // Capture only a known command in chat, never hidden login/model input.
+        let first = text.split_whitespace().next().unwrap_or_default();
+        let known = command_spec(first).is_some()
+            || first
+                .strip_prefix('/')
+                .is_some_and(|name| command_spec(name).is_some());
+        let source = (matches!(self.mode, Mode::Chat) && known).then(|| sanitize(text.trim()));
+        let previous = std::mem::replace(&mut state.command_source, source);
+        let result = self.submit_input(text, state);
+        state.command_source = previous;
+        result
+    }
+
+    fn submit_input(
+        &mut self,
+        text: &str,
+        state: &mut ClientState,
+    ) -> Result<Option<Action>, String> {
         // Modal input (login, model entry) and an in-flight command keep the
         // original single-purpose submission path.
         if self.pending.is_some() || !matches!(self.mode, Mode::Chat) {
@@ -3665,7 +3709,7 @@ impl Interaction {
         // a later message while this one waits.
         let attachments = std::mem::take(&mut self.attachments);
         state.queued.push_back(QueuedPrompt::new(text, attachments));
-        state.command_note("Queued for after the current turn.");
+        state.note("Queued for after the current turn.");
         Ok(None)
     }
 
@@ -3745,6 +3789,33 @@ impl Interaction {
     }
 
     fn submit_core(
+        &mut self,
+        text: &str,
+        state: &mut ClientState,
+    ) -> Result<Option<Action>, String> {
+        let known = text
+            .split_whitespace()
+            .next()
+            .and_then(command_spec)
+            .is_some();
+        let source = (matches!(self.mode, Mode::Chat) && known).then(|| {
+            state
+                .command_source
+                .clone()
+                .unwrap_or_else(|| sanitize(text.trim()))
+        });
+        let previous = std::mem::replace(&mut state.command_source, source.clone());
+        let result = self.submit_core_inner(text, state);
+        state.command_source = previous;
+        self.submitted_command = if matches!(result, Ok(Some(_))) {
+            source
+        } else {
+            None
+        };
+        result
+    }
+
+    fn submit_core_inner(
         &mut self,
         text: &str,
         state: &mut ClientState,
@@ -4468,6 +4539,29 @@ impl Interaction {
     }
     /// Ignore stale replies after a menu has been dismissed.
     pub fn receive(&mut self, message: &Value, state: &mut ClientState) {
+        let source = self
+            .pending_command
+            .as_ref()
+            .filter(|(id, _)| message["id"].as_str() == Some(id.as_str()))
+            .map(|(_, command)| command.clone());
+        if source.is_some() {
+            self.pending_command = None;
+        }
+        let previous = std::mem::replace(&mut state.command_source, source);
+        self.receive_inner(message, state);
+        state.command_source = previous;
+    }
+
+    fn receive_inner(&mut self, message: &Value, state: &mut ClientState) {
+        if self.goal_completion_pending.is_some()
+            && message["id"].as_str() == self.goal_completion_pending.as_deref()
+        {
+            self.goal_completion_pending = None;
+            if let Some(goals) = message["result"]["goals"].as_array() {
+                state.goal_templates = goals.clone();
+            }
+            return;
+        }
         if self.quota_pending.is_some() && message["id"].as_str() == self.quota_pending.as_deref() {
             self.quota_pending = None;
             // Failed or malformed background replies leave the cache untouched.
@@ -4564,13 +4658,13 @@ impl Interaction {
                 if state.snapshot["page"]["prompt_id"] == prompt_id {
                     state.snapshot["page"]["favorite"] = serde_json::json!(favorite);
                 }
-                state.command_note(if favorite {
+                state.note(if favorite {
                     "Favorite saved."
                 } else {
                     "Favorite removed."
                 });
             }
-            _ => state.command_note("Invalid favorite confirmation; saved state is unknown."),
+            _ => state.note("Invalid favorite confirmation; saved state is unknown."),
         }
     }
     fn receive_page(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
@@ -5228,6 +5322,7 @@ impl Interaction {
             | Pending::Usage
             | Pending::AuthUsage
             | Pending::QuotaRefresh
+            | Pending::GoalCompletions
             | Pending::Compact
             | Pending::Delegate
             | Pending::Steer
@@ -5260,6 +5355,7 @@ impl Interaction {
             }
             Pending::GoalList => {
                 let goals = value["goals"].as_array().cloned().unwrap_or_default();
+                state.goal_templates = goals.clone();
                 let names = goals
                     .iter()
                     .filter_map(|goal| goal["name"].as_str())
@@ -5274,6 +5370,7 @@ impl Interaction {
             }
             Pending::GoalManage => {
                 let goals = value["goals"].as_array().cloned().unwrap_or_default();
+                state.goal_templates = goals.clone();
                 self.open_goal_picker(&goals);
             }
             Pending::GoalEdit => {
@@ -5296,14 +5393,17 @@ impl Interaction {
                 }
             }
             Pending::GoalSave => {
+                self.goal_completion_requested = false;
                 let name = value["name"].as_str().unwrap_or("goal");
                 state.command_note(format!("Goal template saved: {name}"));
             }
             Pending::GoalUpdate => {
+                self.goal_completion_requested = false;
                 let name = value["name"].as_str().unwrap_or("goal");
                 state.command_note(format!("Goal template updated: {name}"));
             }
             Pending::GoalDelete => {
+                self.goal_completion_requested = false;
                 let name = value["deleted"].as_str().unwrap_or("goal");
                 state.command_note(format!("Goal template deleted: {name}"));
             }

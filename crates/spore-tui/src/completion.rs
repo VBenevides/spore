@@ -21,6 +21,8 @@ use std::{
 };
 use unicode_width::UnicodeWidthStr;
 
+mod arguments;
+
 const MAX_HEIGHT: usize = 8;
 const PAGE: usize = 5;
 /// The popup never shows more than this many entries from one directory level.
@@ -47,6 +49,8 @@ pub struct SkillSpec {
 pub enum Trigger {
     /// `//` anywhere: commands only.
     Command,
+    /// Finite arguments after a known slash command.
+    Argument,
     /// `/` at the start of the composer: commands and skills.
     #[default]
     Combined,
@@ -74,6 +78,7 @@ enum PathScope {
 pub enum CompletionKind {
     #[default]
     Command,
+    Argument,
     Skill,
     FileSystem,
 }
@@ -83,6 +88,7 @@ impl CompletionKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::Command => "Command",
+            Self::Argument => "Option",
             Self::Skill => "Skill",
             Self::FileSystem => "FS",
         }
@@ -91,7 +97,7 @@ impl CompletionKind {
     /// Type color. Selected rows override it with the shared selection style.
     fn token(self) -> Token {
         match self {
-            Self::Command => Token::Cyan,
+            Self::Command | Self::Argument => Token::Cyan,
             Self::Skill => Token::Violet,
             Self::FileSystem => Token::Teal,
         }
@@ -136,6 +142,8 @@ pub struct Completion {
     token_start: usize,
     scope: Option<PathScope>,
     dismissed_text: Option<String>,
+    goal_templates: Vec<serde_json::Value>,
+    reasoning_efforts: Option<Vec<serde_json::Value>>,
 }
 
 impl Completion {
@@ -178,6 +186,19 @@ impl Completion {
     /// modal, overlay, or non-chat mode owns focus.
     pub fn refresh(&mut self, editor: &Editor, allowed: bool, skills: &[SkillSpec]) {
         self.refresh_with_workspace(editor, allowed, skills, None);
+    }
+
+    /// Refresh with server-owned template names and supported thinking levels.
+    pub fn refresh_for_state(
+        &mut self,
+        editor: &Editor,
+        allowed: bool,
+        state: &crate::ClientState,
+    ) {
+        self.goal_templates = state.goal_templates.clone();
+        self.reasoning_efforts = state.snapshot["reasoning_efforts"].as_array().cloned();
+        let workspace = state.snapshot["workspace"].as_str().map(Path::new);
+        self.refresh_with_workspace(editor, allowed, &state.skills, workspace);
     }
 
     /// Like [`Self::refresh`], but resolves `@`, `./`, `../`, and `~/` against
@@ -231,7 +252,13 @@ impl Completion {
         self.query = token.query.clone();
         self.trigger = token.trigger;
         self.scope = token.scope;
-        if matches!(token.trigger, Trigger::File | Trigger::Path) {
+        if token.trigger == Trigger::Argument {
+            self.matches = arguments::items(
+                &self.query,
+                &self.goal_templates,
+                self.reasoning_efforts.as_deref(),
+            );
+        } else if matches!(token.trigger, Trigger::File | Trigger::Path) {
             let Some(items) = file_items(&token, workspace, home) else {
                 self.matches.clear();
                 self.open = false;
@@ -320,7 +347,11 @@ impl Completion {
         let chars: Vec<char> = text.chars().collect();
         let mut insertion = item.insert;
         let mut suffix_start = cursor;
-        if matches!(item.kind, CompletionKind::Command | CompletionKind::Skill) {
+        if matches!(
+            item.kind,
+            CompletionKind::Command | CompletionKind::Argument | CompletionKind::Skill
+        ) && !insertion.ends_with('=')
+        {
             insertion.truncate(insertion.trim_end_matches(' ').len());
             let separator = chars.get(cursor).copied().filter(|c| c.is_whitespace());
             insertion.push(separator.unwrap_or(' '));
@@ -344,7 +375,15 @@ impl Completion {
             editor.before_cursor().chars().count(),
             start.saturating_add(inserted)
         );
-        self.dismissed_text = Some(editor.text());
+        // A completed subcommand can expose the next finite argument slot.
+        self.dismissed_text = if matches!(
+            item.kind,
+            CompletionKind::Command | CompletionKind::Argument
+        ) {
+            None
+        } else {
+            Some(editor.text())
+        };
         self.open = false;
         true
     }
@@ -370,6 +409,9 @@ fn token_at(text: &str, cursor: usize) -> Option<InputToken> {
     }
     let line_begin = line_begin(&chars, cursor);
     if let Some(token) = fs_token(&chars, cursor, line_begin) {
+        return Some(token);
+    }
+    if let Some(token) = arguments::token(&chars, cursor) {
         return Some(token);
     }
     let mut start = cursor;
@@ -849,6 +891,7 @@ pub fn popup_rect(area: Rect, composer: Rect, height: u16) -> Rect {
 fn title(trigger: Trigger) -> &'static str {
     match trigger {
         Trigger::Command => "Commands",
+        Trigger::Argument => "Options",
         Trigger::Combined => "Commands & skills",
         Trigger::Skill => "Skills",
         Trigger::File | Trigger::Path => "Files",
@@ -933,6 +976,7 @@ fn empty_line(completion: &Completion, theme: Theme) -> Line<'static> {
         Trigger::Skill => "No matching skills",
         Trigger::File | Trigger::Path => "No matching files",
         Trigger::Command | Trigger::Combined => "No matching commands",
+        Trigger::Argument => "No matching options",
     };
     Line::styled(empty, theme.style(Token::Muted))
 }
