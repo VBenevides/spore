@@ -429,6 +429,25 @@ mod tests {
         assert!(!headers.contains("oauth-refresh"));
     }
 
+    #[test]
+    fn bundled_hy4_flash_limits_apply_without_discovery_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().to_path_buf();
+        let config = Config {
+            provider: Some(Kind::OpenCodeGo),
+            model: Some("hy4-flash".into()),
+            reasoning_effort: Some(spore_models::ReasoningEffort::High),
+            state_dir: state.clone(),
+            ..Default::default()
+        };
+        let provider = ApiKeyProvider::new(config).unwrap();
+        let model = provider.model();
+        assert_eq!(model.id, "hy4-flash");
+        assert_eq!(model.context_tokens, 1_048_576);
+        assert_eq!(model.output_tokens, 65_536);
+        assert!(crate::model_discovery::limits(Kind::OpenCodeGo, &state, "hy4-flash").is_none());
+    }
+
     #[tokio::test]
     async fn cached_reasoning_plan_survives_discovery_invalidation_between_turns() {
         let _environment = Environment::clear();
@@ -475,11 +494,33 @@ mod tests {
             state_dir: state.clone(),
             ..Default::default()
         };
-        let provider = ApiKeyProvider::new(config).unwrap();
+        let provider = ApiKeyProvider::new(config.clone()).unwrap();
         // A completed Go turn invalidates the discovery cache. The selected
         // provider must keep its resolved plan instead of rejecting `high`.
         crate::model_discovery::invalidate(&state, Kind::OpenCodeGo).unwrap();
-        assert!(crate::model_discovery::load(&state).routes.is_empty());
+        let cache = crate::model_discovery::load(&state);
+        let entry = &cache.routes[Kind::OpenCodeGo.credential_id()];
+        assert_eq!(entry.fetched_at, 0);
+        assert!(!entry.fresh(now()));
+        assert_eq!(
+            crate::model_discovery::limits(Kind::OpenCodeGo, &state, "hy4-flash"),
+            Some((1_000_000, 65_536))
+        );
+        assert!(
+            crate::model_discovery::reasoning_plan(&Kind::OpenCodeGo, &state, "hy4-flash")
+                .is_some()
+        );
+        // Rebuilding the route after invalidation still reads the last-known
+        // limits, so the second turn does not fall back to 128k/4096.
+        let rebuilt = ApiKeyProvider::new(config.clone()).unwrap();
+        assert_eq!(rebuilt.model().context_tokens, 1_000_000);
+        assert_eq!(rebuilt.model().output_tokens, 65_536);
+        // Even if the stale cache is gone entirely, the bundled catalog keeps
+        // the same route at its real limits.
+        std::fs::remove_file(state.join("model-discovery.json")).unwrap();
+        let rebuilt_without_cache = ApiKeyProvider::new(config).unwrap();
+        assert_eq!(rebuilt_without_cache.model().context_tokens, 1_048_576);
+        assert_eq!(rebuilt_without_cache.model().output_tokens, 65_536);
         let headers = exchange(&provider, server).await;
         assert!(headers.contains("authorization: bearer fixture-key"));
     }

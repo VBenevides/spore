@@ -131,7 +131,6 @@ impl Record {
             || self.command_preview.chars().count() > 160
             || self.command_preview.contains('\0')
             || !(1..=MAX_JOB_TIMEOUT_MS).contains(&self.timeout_ms)
-            || self.sequence > 128
             || (self.status == Status::Running) != (self.sequence == 0)
             || (self.status == Status::Succeeded
                 && (self.error.is_some()

@@ -43,6 +43,7 @@ impl ClientState {
             }
         }
         self.feed_view_text(&mut hash);
+        hash.feed(&self.command_output_signature().to_string());
         // Shell blocks belong to a conversation position, not to the view, so
         // the page they were run on has to take part in the signature.
         for exec in self.view_execs() {
@@ -118,6 +119,7 @@ impl ClientState {
             let mut blocks = sections::blocks(&sections);
             let mut seen = BTreeMap::new();
             self.insert_exec_blocks(&mut blocks, &mut seen);
+            self.insert_command_blocks(&mut blocks, &mut seen);
             return blocks;
         }
         let start = self
@@ -132,6 +134,7 @@ impl ClientState {
             .iter()
             .skip(start)
             .take(self.transcript_window())
+            .filter(|entry| entry.role != "command")
             .map(|entry| {
                 let section = Section {
                     kind: match entry.role.as_str() {
@@ -171,6 +174,7 @@ impl ClientState {
             })
             .collect();
         self.insert_exec_blocks(&mut blocks, &mut seen);
+        self.insert_command_blocks(&mut blocks, &mut seen);
         blocks
     }
     pub fn sections(&self) -> Vec<sections::Section> {

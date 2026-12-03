@@ -33,6 +33,7 @@ pub struct Vim {
     operator_count: usize,
     g: bool,
     find: Option<char>,
+    replace: Option<usize>,
     register: String,
     linewise: bool,
     sequence: Vec<KeyEvent>,
@@ -143,6 +144,7 @@ impl Vim {
             && self.mode == Mode::Normal
             && self.operator.is_none()
             && self.command.is_none()
+            && self.replace.is_none()
         {
             let replay = self.last.clone();
             let count = self.count.max(1);
@@ -158,8 +160,10 @@ impl Vim {
         if self.sequence.len() < crate::EDIT_CAPACITY {
             self.sequence.push(key);
         }
+        let replacing = self.replace.is_some();
         let handled = self.process(key, editor);
-        let undo = self.mode == Mode::Normal
+        let undo = !replacing
+            && self.mode == Mode::Normal
             && (key.code == KeyCode::Char('u')
                 || (key.code == KeyCode::Char('r')
                     && key.modifiers.contains(KeyModifiers::CONTROL)));
@@ -167,6 +171,7 @@ impl Vim {
         if self.mode == Mode::Normal
             && self.operator.is_none()
             && self.find.is_none()
+            && self.replace.is_none()
             && !self.g
             && self.count == 0
         {
@@ -192,6 +197,7 @@ impl Vim {
         let consumed = self.mode != Mode::Normal
             || self.operator.is_some()
             || self.find.is_some()
+            || self.replace.is_some()
             || self.g
             || self.count > 0
             || self.command.is_some();
@@ -211,6 +217,7 @@ impl Vim {
         self.text_object = None;
         self.operator_count = 0;
         self.find = None;
+        self.replace = None;
         self.g = false;
         self.count = 0;
         consumed
@@ -219,6 +226,36 @@ impl Vim {
     fn process(&mut self, key: KeyEvent, editor: &mut Editor) -> bool {
         if key.code == KeyCode::Esc {
             return self.escape(editor);
+        }
+        if let Some(count) = self.replace.take() {
+            let character = match key.code {
+                KeyCode::Char(c)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                        && !c.is_control() =>
+                {
+                    c
+                }
+                KeyCode::Enter if key.modifiers.is_empty() => '\n',
+                KeyCode::Tab if key.modifiers.is_empty() => '\t',
+                _ => return true,
+            };
+            let start = editor.cursor;
+            if count > editor.line_end_at(start).saturating_sub(start) {
+                return true;
+            }
+            editor.record(false);
+            editor.anchor = None;
+            if character == '\n' {
+                editor.buffer.splice(start..start + count, ['\n']);
+                editor.cursor = start + 1;
+            } else {
+                editor.buffer[start..start + count].fill(character);
+                editor.cursor = start + count - 1;
+            }
+            self.dirty = true;
+            return true;
         }
         if key.modifiers.contains(KeyModifiers::ALT) {
             return false;
@@ -363,6 +400,10 @@ impl Vim {
         let start = editor.cursor;
         let mut target = start;
         match c {
+            'r' if self.mode == Mode::Normal && self.operator.is_none() => {
+                self.replace = Some(count);
+                return true;
+            }
             'h' => target = start.saturating_sub(count).max(editor.line_start_at(start)),
             'l' => {
                 target = start

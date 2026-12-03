@@ -160,12 +160,12 @@ async fn startup_resolves_an_unsupported_saved_default_route_thinking() {
     let root = tempfile::tempdir().unwrap();
     let mut config = config(root.path());
     config.provider = Some(Kind::OpenCodeGo);
-    config.model = Some("hy4-flash".into());
+    config.model = Some("gpt-6-luna-decision".into());
     config.reasoning_effort = Some(ReasoningEffort::High);
     config.default_models = Some(DefaultModels {
         primary: Some(DefaultModel {
             provider: Kind::OpenCodeGo,
-            model: "hy4-flash".into(),
+            model: "gpt-6-luna-decision".into(),
             thinking: Some(ReasoningEffort::High),
         }),
         ..Default::default()
@@ -177,7 +177,7 @@ async fn startup_resolves_an_unsupported_saved_default_route_thinking() {
         .await
         .unwrap();
     assert_eq!(app.config.provider, Some(Kind::OpenCodeGo));
-    assert_eq!(app.config.model_id(), "hy4-flash");
+    assert_eq!(app.config.model_id(), "gpt-6-luna-decision");
     assert_eq!(app.config.reasoning_effort, None);
     assert_eq!(app.snapshot()["reasoning_effort"], json!(null));
     app.shutdown().await.unwrap();

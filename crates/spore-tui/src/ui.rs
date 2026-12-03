@@ -510,18 +510,7 @@ fn draw_status_strip(
             strip[1],
         );
     }
-    if let Some(note) = state
-        .command_note
-        .as_ref()
-        .filter(|_| state.help_scroll.is_none())
-    {
-        let text = format!("[command] {note}");
-        let text = crate::components::ellipsize(&text, strip[2].width.max(1) as usize, theme.ascii);
-        frame.render_widget(
-            Paragraph::new(text).style(theme.style(Token::Cyan)),
-            strip[2],
-        );
-    } else if let Some(note) = state.notes.back() {
+    if let Some(note) = state.notes.back() {
         frame.render_widget(crate::components::notification(note, theme), strip[2]);
     }
 }

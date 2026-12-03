@@ -331,6 +331,8 @@ KEYS
     Vim composer (Settings > General > Interface > Composer mode)
         Choose vim for Normal, Insert, and Visual editing. Use i to edit and
         v to select. Counts, d/c/y motions, f/t/F/T, undo, and dot repeat work.
+        In Normal mode, r followed by a character replaces under the cursor;
+        3rX replaces three characters with X. Esc cancels a pending replacement.
         Esc leaves Insert or Visual without counting toward interruption.
         Entering Insert or Visual resets the interruption counter.
         Enter still sends. Shift+Enter inserts a newline.

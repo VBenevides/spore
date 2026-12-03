@@ -73,7 +73,18 @@ fn stored_reasoning_resolves_to_the_highest_supported_level() {
             ReasoningEffort::High,
             Some(ReasoningEffort::High),
         ),
-        (Kind::OpenCodeGo, "hy4-flash", ReasoningEffort::High, None),
+        (
+            Kind::OpenCodeGo,
+            "hy4-flash",
+            ReasoningEffort::High,
+            Some(ReasoningEffort::High),
+        ),
+        (
+            Kind::OpenCodeGo,
+            "gpt-6-luna-decision",
+            ReasoningEffort::High,
+            None,
+        ),
         (Kind::OpenAi, "gpt-4.1", ReasoningEffort::High, None),
     ] {
         let mut config = route_config(root.path(), provider, model, thinking);
@@ -101,11 +112,11 @@ fn unsupported_saved_default_route_loads_with_the_resolved_level() {
     let mut config = route_config(
         root.path(),
         Kind::OpenCodeGo,
-        "hy4-flash",
+        "gpt-6-luna-decision",
         ReasoningEffort::High,
     );
     config.provider = Some(Kind::OpenCodeGo);
-    config.model = Some("hy4-flash".into());
+    config.model = Some("gpt-6-luna-decision".into());
     config.save_yaml(&path).unwrap();
 
     let loaded = Config::load(&path).unwrap();

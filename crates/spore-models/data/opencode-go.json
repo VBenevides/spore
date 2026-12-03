@@ -263,6 +263,25 @@
     },
     {
       "provider": "opencode-go",
+      "id": "hy4-flash",
+      "name": "HY4 Flash",
+      "api": "openai-chat",
+      "context_tokens": 1048576,
+      "output_tokens": 65536,
+      "reasoning": true,
+      "thinking_level_map": {
+        "none": "none",
+        "minimal": null,
+        "low": null,
+        "medium": null,
+        "high": "high",
+        "xhigh": null,
+        "max": null
+      },
+      "supports_reasoning_effort": true
+    },
+    {
+      "provider": "opencode-go",
       "id": "hy4-flash-free",
       "name": "HY4 Flash Free",
       "api": "openai-chat",

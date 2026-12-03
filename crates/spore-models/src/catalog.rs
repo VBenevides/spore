@@ -125,13 +125,13 @@ mod tests {
                 assert!(entry.output_tokens > 0);
             }
         }
-        assert_eq!(models().len(), 125);
+        assert_eq!(models().len(), 126);
         assert_eq!(
             models()
                 .iter()
                 .filter(|model| model.provider == Kind::OpenCodeGo)
                 .count(),
-            32
+            33
         );
         assert!(find(Kind::Codex, "gpt-6.2-sol").is_some());
         assert!(find(Kind::Claude, "claude-opus-4-6").is_some());
@@ -147,6 +147,14 @@ mod tests {
             Some(Limits {
                 context_tokens: 1_000_000,
                 output_tokens: 384_000,
+                api: "openai-chat"
+            })
+        );
+        assert_eq!(
+            limits(Kind::OpenCodeGo, "hy4-flash"),
+            Some(Limits {
+                context_tokens: 1_048_576,
+                output_tokens: 65_536,
                 api: "openai-chat"
             })
         );

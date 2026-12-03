@@ -212,6 +212,7 @@ pub struct ClientState {
     pub preferences: settings::Preferences,
     pub snapshot: Value,
     pub entries: Vec<Entry>,
+    pub(crate) command_output: crate::command_output::CommandOutput,
     /// Reader-owned shell output. It never enters the transcript, the session
     /// journal, or a model turn, and each block stays on the page it ran on.
     pub execs: Vec<execs::ExecBlock>,
@@ -241,8 +242,8 @@ pub struct ClientState {
     pub goal_resume_page: bool,
     pub help_max_scroll: std::cell::Cell<u16>,
     pub notes: VecDeque<String>,
-    /// Latest slash-command result. Replaced by the next result, never queued
-    /// and never appended to the conversation.
+    /// Latest short slash-command acknowledgement, used to track responses.
+    /// Visible results live in the persisted command blocks, not the status strip.
     pub command_note: Option<String>,
     /// Latest `/api-proxy status` report shown in its overlay panel. The status
     /// is server-global, so a session identity change clears it.
@@ -848,22 +849,21 @@ impl ClientState {
         self.notes.clear();
         true
     }
-    /// Replace the latest command result with a sanitized value. Multi-line or
-    /// long reports become local transcript rows; short acknowledgements stay
-    /// in the bottom strip.
+    /// Save every command result as a blue local block, including short statuses.
     pub fn command_note(&mut self, text: impl Into<String>) {
         let text = sanitize(&text.into());
+        self.help_scroll = None;
+        self.help_search = None;
+        self.record_command_output(&text);
+        self.entries.push(Entry {
+            role: "command".into(),
+            text: text.clone(),
+            turn: None,
+            tool_id: None,
+            images: Vec::new(),
+        });
         if text.lines().count() > 1 || text.chars().count() > 160 {
-            self.help_scroll = None;
-            self.help_search = None;
             self.command_note = None;
-            self.entries.push(Entry {
-                role: "command".into(),
-                text,
-                turn: None,
-                tool_id: None,
-                images: Vec::new(),
-            });
             return;
         }
         let mut note = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -876,19 +876,9 @@ impl ClientState {
         }
         self.command_note = Some(note);
     }
-    /// Show a command result in the live transcript even when the text is short.
+    /// Show a command result in the local transcript.
     pub fn command_block(&mut self, text: impl Into<String>) {
-        let text = sanitize(&text.into());
-        self.help_scroll = None;
-        self.help_search = None;
-        self.entries.push(Entry {
-            role: "command".into(),
-            text: text.clone(),
-            turn: None,
-            tool_id: None,
-            images: Vec::new(),
-        });
-        self.command_note(text.split_whitespace().collect::<Vec<_>>().join(" "));
+        self.command_note(text);
     }
     pub fn submitted(&mut self, text: &str) {
         self.submitted_with(text, &[]);
@@ -899,6 +889,7 @@ impl ClientState {
         self.pages.detached = true;
     }
     pub fn submitted_with(&mut self, text: &str, images: &[String]) {
+        self.advance_live_commands();
         self.busy = true;
         self.submissions = self.submissions.saturating_add(1);
         self.cancel_prompt = false;
@@ -943,7 +934,7 @@ impl ClientState {
         self.submissions = self.submissions.saturating_add(1);
         self.cancel_prompt = false;
         self.cancellation_requested = false;
-        self.command_note = Some("Continuing detached context...".into());
+        self.command_note("Continuing detached context...");
         self.clear_selection();
         self.interaction_output_start = self.output_tokens;
         self.interaction_context_start = self.context_tokens;
@@ -1056,7 +1047,11 @@ impl ClientState {
             self.entries = entries;
         }
         self.accept_snapshot_pages(&snapshot);
+        let session_changed = self.snapshot["session"] != snapshot["session"];
         self.snapshot = snapshot;
+        if session_changed {
+            self.load_command_output();
+        }
         if let Some(active) = self.snapshot["compacting"].as_bool()
             && (active || self.is_compacting())
         {
@@ -1368,6 +1363,7 @@ impl ClientState {
             if self.pages.follow_latest {
                 self.pages.confirm(&page, total);
                 self.attach_live_execs();
+                self.attach_live_commands();
             }
         }
         Ok(())

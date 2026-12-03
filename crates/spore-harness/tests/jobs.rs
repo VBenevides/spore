@@ -784,6 +784,54 @@ fn now() -> u64 {
 }
 
 #[tokio::test]
+async fn running_job_restores_as_interrupted_past_the_retired_sequence_cap() {
+    let (_work, state, env) = setup().await;
+    let dir = state.path().join("jobs/session");
+    private_file(
+        &dir.join("finished.json"),
+        &seq(recent_job("session", "finished", 10, 11), 128),
+    );
+    private_file(
+        &dir.join("pending.json"),
+        &json!({"session_id":"session","id":"pending","command":"true","timeout_ms":1000,"status":"running","sequence":0,"output":null,"error":null}),
+    );
+    let manager = Manager::open(state.path().into(), "session", env.clone()).unwrap();
+    let restored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("pending.json")).unwrap()).unwrap();
+    assert_eq!(restored["status"], "interrupted");
+    assert_eq!(restored["sequence"], 129);
+    let result = manager
+        .handle()
+        .start("session", "pending", "true", 1000)
+        .await
+        .unwrap();
+    assert_eq!(result.status, JobStatus::Interrupted);
+    assert_eq!(result.sequence, 129);
+    manager.shutdown().await.unwrap();
+    env.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn completed_jobs_continue_past_the_retired_sequence_cap() {
+    let (_work, state, env) = setup().await;
+    private_file(
+        &state.path().join("jobs/session/finished.json"),
+        &seq(recent_job("session", "finished", 10, 11), 128),
+    );
+    let manager = Manager::open(state.path().into(), "session", env.clone()).unwrap();
+    let handle = manager.handle();
+    handle.start("session", "next", "true", 1000).await.unwrap();
+    let completed = handle
+        .wait("session", "next", 3000, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(completed.status, JobStatus::Succeeded);
+    assert_eq!(completed.sequence, 129);
+    manager.shutdown().await.unwrap();
+    env.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn jobs_older_than_a_day_are_deleted_when_listed_or_opened() {
     let (_work, state, env) = setup().await;
     let dir = state.path().join("jobs/session-one");

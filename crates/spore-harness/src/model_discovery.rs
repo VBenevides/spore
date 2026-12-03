@@ -65,11 +65,16 @@ pub fn configured(kind: Kind, state_dir: &Path, environment: Option<&str>) -> bo
             .is_some()
 }
 
-/// Drop one route's cached list so the next listing observes a new login or prompt.
+/// Mark one route's cached list stale so the next listing observes a new login
+/// or prompt. Keep the last-known models so provider construction can still
+/// resolve limits and reasoning metadata before that refresh completes.
 pub fn invalidate(state_dir: &Path, kind: Kind) -> Result<(), ModelError> {
     let route = kind.credential_id();
     let mut cache = load(state_dir);
-    if cache.routes.remove(route).is_some() {
+    if let Some(entry) = cache.routes.get_mut(route)
+        && entry.fetched_at != 0
+    {
+        entry.fetched_at = 0;
         save(state_dir, &cache)?;
     }
     Ok(())

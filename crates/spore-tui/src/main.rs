@@ -1042,7 +1042,7 @@ async fn interactive(
                         if let Some(text) = text {
                             copy_transcript_text(&mut state, &text).await;
                         } else {
-                            state.command_note = Some("Select text before copying.".into());
+                            state.command_note("Select text before copying.");
                         }
                         continue;
                     }
@@ -1142,7 +1142,7 @@ async fn interactive(
                             copy_transcript_text(&mut state, &text).await;
                         }
                         if let Some(notice) = vim.take_notice() {
-                            state.command_note = Some(notice);
+                            state.command_note(notice);
                         }
                         let shape = if vim.mode == spore_tui::vim::Mode::Insert {
                             crossterm::cursor::SetCursorStyle::SteadyBar
@@ -2165,10 +2165,10 @@ async fn copy_transcript_text(state: &mut ClientState, text: &str) -> bool {
                     return false;
                 }
             }
-            state.command_note = Some(if sequence.is_some() {
-                "Clipboard request sent; the terminal must allow OSC 52 writes.".into()
+            state.command_note(if sequence.is_some() {
+                "Clipboard request sent; the terminal must allow OSC 52 writes."
             } else {
-                "Copied to clipboard.".into()
+                "Copied to clipboard."
             });
             true
         }

@@ -94,6 +94,100 @@ fn insertion_change_visual_and_repeat_are_undoable() {
     assert_eq!(editor.text(), "helloabc");
 }
 #[test]
+fn normal_r_replaces_characters_with_counts_and_one_step_undo() {
+    for (text, command, expected, before) in [
+        ("abc", "rX", "Xbc", ""),
+        ("abc", "2rX", "XXc", "X"),
+        ("abc", "3r世", "世世世", "世世"),
+        ("世界!", "lr🙂", "世🙂!", "世"),
+        ("abc", "r ", " bc", ""),
+        ("abc", "r2", "2bc", ""),
+        ("abc", "rr", "rbc", ""),
+        ("abc", "r:", ":bc", ""),
+    ] {
+        let (mut vim, mut editor) = setup(text);
+        keys(&mut vim, &mut editor, command);
+        assert_eq!(editor.text(), expected, "{command}");
+        assert_eq!(editor.before_cursor(), before, "{command}");
+        assert_eq!(vim.mode, Mode::Normal);
+        assert!(vim.command_line().is_none());
+        keys(&mut vim, &mut editor, "u");
+        assert_eq!(editor.text(), text, "{command} must undo in one step");
+    }
+}
+
+#[test]
+fn replacement_is_repeatable_even_when_the_character_is_u_or_dot() {
+    for character in ['X', 'u', '.'] {
+        let (mut vim, mut editor) = setup("abc");
+        keys(&mut vim, &mut editor, &format!("r{character}l."));
+        assert_eq!(editor.text(), format!("{character}{character}c"));
+        keys(&mut vim, &mut editor, "u");
+        assert_eq!(editor.text(), format!("{character}bc"));
+    }
+    let (mut vim, mut editor) = setup("abcdef");
+    keys(&mut vim, &mut editor, "2rXl.");
+    assert_eq!(editor.text(), "XXXXef");
+}
+
+#[test]
+fn replacement_does_not_cross_line_boundaries_or_leave_pending_counts() {
+    for (text, command) in [
+        ("", "rX"),
+        ("\nabc", "rX"),
+        ("ab\ncd", "3rX"),
+        ("abc", "$2rX"),
+    ] {
+        let (mut vim, mut editor) = setup(text);
+        keys(&mut vim, &mut editor, command);
+        assert_eq!(editor.text(), text, "{command}");
+        keys(&mut vim, &mut editor, "0x");
+        assert_eq!(vim.mode, Mode::Normal);
+        assert!(!editor.text().contains('X'));
+    }
+    let (mut vim, mut editor) = setup("abc");
+    keys(&mut vim, &mut editor, "2r");
+    let mut cancel = spore_tui::CancelGuard::default();
+    assert!(vim.key_with_cancel(
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        &mut editor,
+        &mut cancel,
+    ));
+    assert!(
+        !cancel.press(0, Some("turn")),
+        "Esc cancels replace, not the turn"
+    );
+    assert_eq!(editor.text(), "abc");
+    keys(&mut vim, &mut editor, "x");
+    assert_eq!(editor.text(), "bc", "Esc clears the replacement count");
+}
+
+#[test]
+fn replacement_enter_and_tab_edit_instead_of_submitting_or_completing() {
+    let (mut vim, mut editor) = setup("abcd");
+    keys(&mut vim, &mut editor, "2r");
+    assert!(vim.key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &mut editor
+    ));
+    assert_eq!(editor.text(), "\ncd");
+    assert_eq!(editor.before_cursor(), "\n");
+    keys(&mut vim, &mut editor, "u2r");
+    assert!(vim.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &mut editor));
+    assert_eq!(editor.text(), "\t\tcd");
+    keys(&mut vim, &mut editor, "u");
+    assert_eq!(editor.text(), "abcd");
+}
+
+#[test]
+fn r_still_types_normally_in_insert_mode() {
+    let (mut vim, mut editor) = setup("abc");
+    keys(&mut vim, &mut editor, "ir");
+    assert_eq!(editor.text(), "rabc");
+    assert_eq!(vim.mode, Mode::Insert);
+}
+
+#[test]
 fn lines_and_yank_put() {
     let (mut vim, mut editor) = setup("one\ntwo\nthree");
     keys(&mut vim, &mut editor, "j");

@@ -5,6 +5,7 @@ pub mod attachment_graphics;
 pub mod attachment_preview;
 pub mod client;
 pub mod clipboard;
+mod command_output;
 pub mod commands;
 pub mod completion;
 pub mod components;
@@ -1722,7 +1723,7 @@ mod tests {
     }
 
     #[test]
-    fn short_notices_and_long_command_results_use_different_rows() {
+    fn short_and_long_command_results_are_transcript_blocks() {
         let mut state = ClientState::default();
         state.entries.push(Entry {
             role: "assistant".into(),
@@ -1734,18 +1735,20 @@ mod tests {
         state.note("system notice");
         state.command_note("short result");
         let sections = state.sections();
-        assert_eq!(sections.len(), 1);
+        assert_eq!(sections.len(), 2);
         assert_eq!(sections[0].text, "answer");
+        assert_eq!(sections[1].kind, sections::Kind::Command);
+        assert_eq!(sections[1].text, "short result");
         let display = state.display();
         assert!(display.contains("answer"));
         assert!(!display.contains("system notice"));
-        assert!(!display.contains("short result"));
+        assert!(display.contains("short result"));
 
         state.command_note("long result\nsecond line");
         let sections = state.sections();
-        assert_eq!(sections.len(), 2);
-        assert_eq!(sections[1].kind, sections::Kind::Command);
-        assert_eq!(sections[1].text, "long result\nsecond line");
+        assert_eq!(sections.len(), 3);
+        assert_eq!(sections[2].kind, sections::Kind::Command);
+        assert_eq!(sections[2].text, "long result\nsecond line");
         assert!(state.display().contains("long result"));
     }
 

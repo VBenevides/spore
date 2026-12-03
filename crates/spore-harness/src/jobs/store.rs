@@ -190,7 +190,7 @@ impl Store {
             .unwrap_or(0);
         for record in records {
             if record.status == Status::Running {
-                sequence += 1;
+                sequence = sequence.saturating_add(1);
                 record.sequence = sequence;
                 record.status = Status::Interrupted;
                 record.finished_at = super::unix_seconds();

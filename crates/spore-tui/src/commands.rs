@@ -4602,6 +4602,7 @@ impl Interaction {
                 // Shell output from the live transcript joins the page it was
                 // run on once that page is read back.
                 state.attach_live_execs();
+                state.attach_live_commands();
                 if let Some(notice) = message["result"]["notice"].as_str() {
                     state.note(notice);
                 }
