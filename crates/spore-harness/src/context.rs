@@ -224,56 +224,19 @@ pub fn compaction_limit(window: usize, reserve: usize, percent: usize, absolute:
 }
 
 /// Boundary for a summary: keep the complete current interaction and its tool groups.
-fn boundary(request: &Request, budget: usize) -> Option<(usize, bool)> {
+fn boundary(request: &Request, _budget: usize) -> Option<(usize, bool)> {
     let split = request
         .messages
         .iter()
         .rposition(|m| m.role == "user")
         .unwrap_or(0);
-    let tail = &request.messages[split..];
-    if let Some(index) = split_cut(tail, budget) {
-        return Some((split + index, true));
-    }
+    // Checkpoints and journal replay address user-prompt boundaries, not
+    // individual tool results. Never split the current interaction even when
+    // it exceeds the recent-context target.
     request.messages[..split]
         .iter()
         .any(|m| m.role == "user")
         .then_some((split, false))
-}
-
-/// Estimate recent agent and tool context inside one interaction.
-fn recent_tokens(messages: &[Message]) -> usize {
-    messages
-        .iter()
-        .filter(|message| matches!(message.role.as_str(), "assistant" | "tool"))
-        .map(|message| {
-            message.text.len().div_ceil(4)
-                + serde_json::to_string(&message.tool_calls)
-                    .map_or(usize::MAX, |text| text.len())
-                    .div_ceil(4)
-                + message.images.len() * 1_200
-        })
-        .fold(0, usize::saturating_add)
-}
-
-/// Start a cut inside one interaction when the retained tail exceeds its budget.
-fn split_cut(messages: &[Message], budget: usize) -> Option<usize> {
-    let first_user = messages.iter().position(|message| message.role == "user")?;
-    if recent_tokens(messages) <= budget {
-        return None;
-    }
-    let mut total: usize = 0;
-    let mut cut = None;
-    for index in (first_user + 1..messages.len()).rev() {
-        let message = &messages[index];
-        if message.role != "tool" || !complete_group(messages, index) {
-            continue;
-        }
-        total = total.saturating_add(message.text.len().div_ceil(4) + message.images.len() * 1_200);
-        if total >= budget {
-            cut = Some(index + 1);
-        }
-    }
-    cut.filter(|position| *position < messages.len())
 }
 
 fn summary_message(text: &str) -> Message {
