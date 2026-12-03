@@ -2173,6 +2173,39 @@ fn goal_commands_parse_set_status_resume_and_clear() {
         Command::GoalSet { ref objective } if objective == "fix the build"
     ));
     assert!(interaction.submit("/goal set", &mut state).is_err());
+    let action = interaction
+        .submit("/goal list", &mut state)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(action.command, Command::GoalList));
+    assert!(matches!(action.pending, Pending::GoalList));
+    let action = interaction
+        .submit("/goal save ship", &mut state)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        action.command,
+        Command::GoalSave { ref name } if name == "ship"
+    ));
+    assert!(matches!(action.pending, Pending::GoalSave));
+    let action = interaction
+        .submit("/goal select quality", &mut state)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        action.command,
+        Command::GoalSelect { ref name } if name == "quality"
+    ));
+    assert!(matches!(action.pending, Pending::Goal { set: true, .. }));
+    let action = interaction
+        .submit("/goal delete ship", &mut state)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        action.command,
+        Command::GoalDelete { ref name } if name == "ship"
+    ));
+    assert!(matches!(action.pending, Pending::GoalDelete));
 }
 
 #[test]

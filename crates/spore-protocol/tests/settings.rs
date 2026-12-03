@@ -222,7 +222,7 @@ fn the_general_tab_owns_storage_workspace_and_startup_keys() {
         GROUPS[2],
         "the sandbox joins the merged tab"
     );
-    assert_eq!(GROUPS[2], "Tools & Skills");
+    assert_eq!(GROUPS[2], "AI Capabilities");
 }
 
 #[test]

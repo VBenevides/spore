@@ -90,6 +90,204 @@ pub struct Goal {
     pub resume_forbidden: bool,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GoalTemplate {
+    pub name: String,
+    pub title: String,
+    pub objective: String,
+    pub budget: Budget,
+    /// Built-in templates cannot be edited or deleted.
+    pub builtin: bool,
+}
+
+const BUILTINS: [(&str, &str, &str); 4] = [
+    (
+        "solve",
+        "Solve the TODO",
+        "Use the todo-solver skill to complete every pending item in the active TODO file until every item is complete or blocked. Do not wait for user decisions. When a decision is required, choose the smallest safe default, record every decision and its reason in the active TODO.md, and continue. End with GOAL_COMPLETE or GOAL_BLOCKED.",
+    ),
+    (
+        "quality",
+        "Pass the quality gate",
+        "Use the ouro-quality skill when it is available. Run the Ouro quality gate with the deep stage and continue authorized remediation until the result is PASS. A PASS result is not sufficient by itself: require bugs = 0, vulnerabilities = 0, security issues = 0, and code smells <= 10. If any threshold is above the limit, continue remediation and rerun the same deep stage. Do not suppress warnings, weaken gates, change thresholds, or exclude code. If the skill or the ouro executable is unavailable, run the project's linters, formatters, and SAST tools, make the repository conform, and state that the SonarQube thresholds could not be verified. Do not claim unverified results.",
+    ),
+    (
+        "review",
+        "Review the code",
+        "Use the code-analysis skill to find correctness, security, performance, and maintainability problems. Write the findings to a report with severity, evidence, and concrete improvement ideas. Do not modify product code unless the selected goal explicitly allows it.",
+    ),
+    (
+        "document",
+        "Update the documentation",
+        "Use the update-changelog and update-docs skills. Analyze the code and the current changes, then create or update the required documentation and changelog entries. Do not invent behavior or claim unverified results.",
+    ),
+];
+
+fn builtin_templates() -> Vec<GoalTemplate> {
+    BUILTINS
+        .into_iter()
+        .map(|(name, title, objective)| GoalTemplate {
+            name: name.into(),
+            title: title.into(),
+            objective: objective.into(),
+            budget: Budget::default(),
+            builtin: true,
+        })
+        .collect()
+}
+
+/// Named reusable objectives. Built-ins are code constants; custom entries live
+/// in one owner-only file below the private state directory.
+pub struct GoalTemplates {
+    path: PathBuf,
+}
+
+impl GoalTemplates {
+    pub fn new(state_dir: PathBuf) -> Self {
+        Self {
+            path: state_dir.join("goal_templates.json"),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn read_custom(&self) -> io::Result<Vec<GoalTemplate>> {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = match options.open(&self.path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(error) => return Err(error),
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if file.metadata()?.permissions().mode() & 0o077 != 0 {
+                return Err(invalid("goal template file must be owner-only"));
+            }
+        }
+        if file.metadata()?.len() > 262_144 {
+            return Err(invalid("goal template file is too large"));
+        }
+        let mut bytes = Vec::new();
+        file.take(262_145).read_to_end(&mut bytes)?;
+        let mut templates: Vec<GoalTemplate> = serde_json::from_slice(&bytes)
+            .map_err(|_| invalid("goal template file has an invalid schema"))?;
+        for template in &mut templates {
+            template.builtin = false;
+        }
+        Ok(templates)
+    }
+
+    fn write_custom(&self, templates: &[GoalTemplate]) -> io::Result<()> {
+        let parent = self
+            .path
+            .parent()
+            .ok_or_else(|| invalid("goal template path needs a parent"))?;
+        private_directory(parent)?;
+        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+        temporary.write_all(
+            &serde_json::to_vec(templates)
+                .map_err(|_| invalid("goal template serialization failed"))?,
+        )?;
+        temporary.as_file().sync_all()?;
+        temporary.persist(&self.path).map_err(|error| error.error)?;
+        File::open(parent)?.sync_all()?;
+        Ok(())
+    }
+
+    pub fn list(&self) -> io::Result<Vec<GoalTemplate>> {
+        let mut templates = builtin_templates();
+        let mut custom = self.read_custom()?;
+        custom.sort_by(|left, right| left.name.cmp(&right.name));
+        templates.extend(custom);
+        Ok(templates)
+    }
+
+    pub fn get(&self, name: &str) -> io::Result<Option<GoalTemplate>> {
+        Ok(self.list()?.into_iter().find(|goal| goal.name == name))
+    }
+
+    pub fn save(
+        &self,
+        name: &str,
+        title: &str,
+        objective: &str,
+        budget: Budget,
+    ) -> io::Result<GoalTemplate> {
+        let name = validate_template_name(name)?;
+        let objective = validate_objective(objective)?;
+        let title = validate_title(title)?;
+        budget.validate()?;
+        if self.get(&name)?.is_some() {
+            return Err(invalid("a goal with this name already exists"));
+        }
+        let mut custom = self.read_custom()?;
+        let template = GoalTemplate {
+            name: name.clone(),
+            title,
+            objective,
+            budget,
+            builtin: false,
+        };
+        custom.push(template.clone());
+        self.write_custom(&custom)?;
+        Ok(template)
+    }
+
+    pub fn delete(&self, name: &str) -> io::Result<()> {
+        if builtin_templates().iter().any(|goal| goal.name == name) {
+            return Err(invalid("built-in goals cannot be deleted"));
+        }
+        let mut custom = self.read_custom()?;
+        let before = custom.len();
+        custom.retain(|goal| goal.name != name);
+        if custom.len() == before {
+            return Err(invalid("no custom goal with this name exists"));
+        }
+        self.write_custom(&custom)
+    }
+}
+
+fn validate_template_name(name: &str) -> io::Result<String> {
+    let name = name.trim();
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+    {
+        return Err(invalid(
+            "goal name must use 1-64 letters, digits, '-' or '_'",
+        ));
+    }
+    Ok(name.to_ascii_lowercase())
+}
+
+fn validate_objective(objective: &str) -> io::Result<String> {
+    let objective = objective.trim();
+    if objective.is_empty() || objective.chars().count() > MAX_OBJECTIVE_CHARS {
+        return Err(invalid("goal objective must contain 1 to 2000 characters"));
+    }
+    Ok(objective.into())
+}
+
+fn validate_title(title: &str) -> io::Result<String> {
+    let title = title.trim();
+    if title.is_empty() || title.chars().count() > 80 {
+        return Err(invalid("goal title must contain 1 to 80 characters"));
+    }
+    Ok(title.into())
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Saved {
@@ -472,6 +670,47 @@ mod tests {
         assert_eq!(first.load().unwrap().unwrap().objective, "first");
         assert_eq!(second.load().unwrap().unwrap().objective, "second");
         assert_ne!(first.path(), second.path());
+    }
+
+    #[test]
+    fn goal_templates_keep_builtins_and_custom_entries_separate() {
+        let root = tempfile::tempdir().unwrap();
+        let templates = GoalTemplates::new(root.path().to_path_buf());
+        let names: Vec<_> = templates
+            .list()
+            .unwrap()
+            .into_iter()
+            .map(|goal| goal.name)
+            .collect();
+        assert_eq!(names, vec!["solve", "quality", "review", "document"]);
+
+        let saved = templates
+            .save(
+                "ship",
+                "Ship the change",
+                "Finish the release checklist.",
+                Budget::default(),
+            )
+            .unwrap();
+        assert!(!saved.builtin);
+        assert!(
+            templates
+                .save("ship", "Duplicate", "Must be refused.", Budget::default())
+                .is_err()
+        );
+        assert!(
+            templates
+                .save(
+                    "quality",
+                    "Duplicate builtin",
+                    "Must be refused.",
+                    Budget::default()
+                )
+                .is_err()
+        );
+        assert!(templates.delete("quality").is_err());
+        templates.delete("ship").unwrap();
+        assert!(templates.get("ship").unwrap().is_none());
     }
 
     #[test]

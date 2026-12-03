@@ -8,12 +8,16 @@ TUI commands:
 
 ```text
 /goal set OBJECTIVE
+/goal select [NAME]
+/goal save NAME
+/goal delete NAME
+/goal list
 /goal status
 /goal resume
 /goal clear
 ```
 
-`set` creates the durable goal and submits its objective as a new turn with the goal-controller instructions, `status` prints the current record, `resume` re-arms a paused or normally stopped goal (or continues an active goal) and sends the user message `Continue your goal` as its next turn, and `clear` removes it. The `/goal` commands must be sent alone. The server schedules the turns: see [Continuation](#continuation).
+`set` creates the durable goal and submits its objective as a new turn with the goal-controller instructions. `select` lists the available templates or starts the named template. `save` stores the current session goal as a custom template; a built-in or existing name is refused. `delete` removes one custom template; built-ins cannot be deleted. `list` prints every template. `status` prints the current record, `resume` re-arms a paused or normally stopped goal, and `clear` removes it. The `/goal` commands must be sent alone. The server schedules the turns: see [Continuation](#continuation).
 
 Server commands:
 
@@ -29,6 +33,19 @@ spore-server goal stop "reason" --session SESSION
 Every command prints one JSON object. `goal status` prints `null` when no goal is recorded. Every command needs `--state-dir DIR` and `--session SESSION`, like the other server commands.
 
 Only one goal is open per session. Starting, pausing, resuming, completing, or clearing a goal in one session does not change another session's goal. `goal start` is refused while a goal is active or paused in that session. A completed or stopped goal can be replaced by a new one.
+
+## Built-in templates
+
+The `AI Capabilities` settings group and `/goal select` expose four built-in templates. They are read-only:
+
+| Name | Purpose |
+|---|---|
+| `solve` | Complete the active TODO, record decisions and reasons in it, and continue until done or blocked. |
+| `quality` | Run the Ouro deep quality gate; require 0 bugs, 0 vulnerabilities, 0 security issues, and at most 10 code smells. |
+| `review` | Run `code-analysis` and write a severity-ranked report with improvement ideas. |
+| `document` | Run `update-changelog` and `update-docs` and update the required documentation. |
+
+Custom templates are stored in `goal_templates.json` in the private state directory. A custom name must use 1-64 letters, digits, `-`, or `_`. `/goal save` copies the current objective and token/retry budget; it does not copy turn progress.
 
 ## Storage
 

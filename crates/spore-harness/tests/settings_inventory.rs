@@ -40,7 +40,7 @@ fn inventory_covers_every_config_field_and_six_groups() {
     assert_eq!(GROUPS[0], "General");
     assert_eq!(GROUPS[1], "Auth & Models", "model and auth share one tab");
     assert_eq!(
-        GROUPS[2], "Tools & Skills",
+        GROUPS[2], "AI Capabilities",
         "one tab owns tools and execution"
     );
     assert!(

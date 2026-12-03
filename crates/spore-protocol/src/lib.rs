@@ -67,6 +67,19 @@ pub enum Command {
         objective: String,
     },
     GoalClear,
+    GoalList,
+    /// Save the active session goal as a reusable template.
+    GoalSave {
+        name: String,
+    },
+    /// Start a goal from a named template.
+    GoalSelect {
+        name: String,
+    },
+    /// Delete one custom template. Built-ins are refused by the host.
+    GoalDelete {
+        name: String,
+    },
     /// Continue an unfinished goal, subject to safety and budget checks.
     /// Send "Continue your goal" when idle,
     /// or use the current running turn.
@@ -245,6 +258,10 @@ pub const ALL_COMMAND_METHODS: &[&str] = &[
     "goal_clear",
     "goal_resume",
     "goal_pause",
+    "goal_list",
+    "goal_save",
+    "goal_select",
+    "goal_delete",
     "state",
     "new_session",
     "resume",

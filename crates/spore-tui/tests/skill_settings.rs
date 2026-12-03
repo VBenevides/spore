@@ -13,7 +13,7 @@ fn skills_have_a_section_and_independent_boolean_controls() {
     .into_iter()
     .map(|(field, value)| Setting {
         key: format!("skills.todo-solver.{field}"),
-        group: "Tools & Skills".into(),
+        group: "AI Capabilities".into(),
         value: json!(value),
         saved: None,
         source: "Built-in".into(),
@@ -35,7 +35,7 @@ fn skills_have_a_section_and_independent_boolean_controls() {
         entries,
     });
     window.open_group(2);
-    assert_eq!(TAB_LABELS[2], "Tools & Skills");
+    assert_eq!(TAB_LABELS[2], "AI Capabilities");
     assert_eq!(window.sections(), ["Skills"]);
     window.select_section("Skills");
     window.focus = Focus::Fields;

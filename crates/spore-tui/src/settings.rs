@@ -22,7 +22,7 @@ mod store;
 use editors::draw_editor;
 
 /// Display tabs are independent of the stable protocol groups.
-pub const TAB_LABELS: [&str; 4] = ["General", "Auth & Models", "Tools & Skills", "API Proxy"];
+pub const TAB_LABELS: [&str; 4] = ["General", "Auth & Models", "AI Capabilities", "API Proxy"];
 /// General contains the Interface section and its live preview.
 pub const TAB_INTERFACE: usize = 0;
 /// The merged tab owns provider and usage sections and model shortcuts.

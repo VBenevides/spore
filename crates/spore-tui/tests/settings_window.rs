@@ -91,7 +91,7 @@ fn full_screen_sheet_renders_tab_bar_section_rail_and_value_pane() {
         "General",
         "Auth & Models",
         "Auth & Models",
-        "Tools & Skills",
+        "AI Capabilities",
         "API Proxy",
     ] {
         assert!(text.contains(tab), "tab bar shows {tab}");
@@ -263,7 +263,7 @@ fn interface_window() -> Window {
 fn interface_keys_stay_in_general_with_a_conflicting_server_group() {
     let mut window = Window::default();
     let mut entry = interface_setting("interface.theme", "enum", json!("dark"), vec![]);
-    entry.group = "Tools & Skills".into();
+    entry.group = "AI Capabilities".into();
     window.load(Snapshot {
         revision: 1,
         entries: vec![entry],

@@ -87,7 +87,7 @@ fn mcp_tool(name: &str) -> bool {
 pub const GROUPS: [&str; 6] = [
     "General",
     "Auth & Models",
-    "Tools & Skills",
+    "AI Capabilities",
     "Interface",
     "Compaction",
     "API Proxy",

@@ -344,8 +344,8 @@ pub const COMMAND_SPECS: [CommandSpec; 33] = [
     CommandSpec {
         kind: CommandKind::Goal,
         name: "/goal",
-        usage: "/goal [set OBJECTIVE|status|pause|resume|clear]",
-        description: "Start, show, pause, resume, or clear the durable goal",
+        usage: "/goal [set OBJECTIVE|select [NAME]|save NAME|delete NAME|list|status|pause|resume|clear]",
+        description: "Start, select, save, list, pause, resume, or clear durable goals",
         context: CommandContext::Chat,
         aliases: &[],
     },
@@ -1771,6 +1771,9 @@ pub enum Pending {
         set: bool,
         resume: bool,
     },
+    GoalList,
+    GoalSave,
+    GoalDelete,
     Delegate,
     Steer,
     Mode,
@@ -4116,6 +4119,29 @@ impl Interaction {
                     resume: false,
                 },
             ),
+            [_, "list"] => (Command::GoalList, Pending::GoalList),
+            [_, "save", name] => (
+                Command::GoalSave {
+                    name: (*name).into(),
+                },
+                Pending::GoalSave,
+            ),
+            [_, "select"] => (Command::GoalList, Pending::GoalList),
+            [_, "select", name] => (
+                Command::GoalSelect {
+                    name: (*name).into(),
+                },
+                Pending::Goal {
+                    set: true,
+                    resume: false,
+                },
+            ),
+            [_, "delete", name] => (
+                Command::GoalDelete {
+                    name: (*name).into(),
+                },
+                Pending::GoalDelete,
+            ),
             [_, "set", objective @ ..] if !objective.is_empty() => (
                 Command::GoalSet {
                     objective: objective.join(" "),
@@ -5013,6 +5039,28 @@ impl Interaction {
                 if resume && value["status"] == "active" {
                     state.goal_resume_page = true;
                 }
+            }
+            Pending::GoalList => {
+                let goals = value["goals"].as_array().cloned().unwrap_or_default();
+                let names = goals
+                    .iter()
+                    .filter_map(|goal| goal["name"].as_str())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                state.command_note(if names.is_empty() {
+                    "No goal templates.".into()
+                } else {
+                    format!("Goal templates: {names}")
+                });
+            }
+            Pending::GoalSave => {
+                let name = value["name"].as_str().unwrap_or("goal");
+                state.command_note(format!("Goal template saved: {name}"));
+            }
+            Pending::GoalDelete => {
+                let name = value["deleted"].as_str().unwrap_or("goal");
+                state.command_note(format!("Goal template deleted: {name}"));
             }
             Pending::Branch | Pending::Rewind => {
                 self.history_requested = false;

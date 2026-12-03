@@ -139,7 +139,7 @@ fn tab_bar_uses_short_labels_and_left_right_switch_tabs() {
         "General",
         "Auth & Models",
         "Auth & Models",
-        "Tools & Skills",
+        "AI Capabilities",
         "API Proxy",
     ] {
         assert!(text.contains(label), "tab bar shows {label}");
@@ -196,7 +196,7 @@ fn tools_tab_lists_compaction_thresholds_and_edits_apply_typed_updates() {
     ]);
     window.open_group(2);
     window.select_section("Compaction");
-    assert_eq!(window.group, 2, "Compaction belongs to Tools & Skills");
+    assert_eq!(window.group, 2, "Compaction belongs to AI Capabilities");
     assert_eq!(window.sections(), vec!["Compaction"]);
     assert_eq!(window.entries().len(), 4);
     let text = render(&window, 110, 32);
@@ -422,7 +422,7 @@ fn printable_characters_start_search_counts_tab_jump_and_enter_selects() {
     assert_eq!(window.search_matches(), Some(1));
     assert_eq!(window.search_counts()[2], 1);
     let text = render(&window, 120, 32);
-    assert!(text.contains("Tools & Skills (1)"));
+    assert!(text.contains("AI Capabilities (1)"));
 
     window.key(key(KeyCode::Tab));
     assert_eq!(window.group, 2, "Tab jumps to the tab with matches");

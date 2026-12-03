@@ -297,7 +297,7 @@ fn settings_expose_two_checkboxes_and_persist_preferences() {
             .unwrap();
         assert_eq!(entry.kind, "boolean");
         assert_eq!(entry.source, "Built-in");
-        assert_eq!(entry.group, "Tools & Skills");
+        assert_eq!(entry.group, "AI Capabilities");
     }
     let update = spore_protocol::settings::Update {
         revision: snapshot.revision,
