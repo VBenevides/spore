@@ -2043,6 +2043,11 @@ where
                         }
                         send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"compaction is in progress; cancel or wait")).await?;continue;
                     }
+                    if matches!(&request.command, Command::GoalSet { .. } | Command::GoalSelect { .. })
+                        && state.running().is_some()
+                    {
+                        send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"a turn is active; cancel or wait before changing the goal")).await?;continue;
+                    }
                     if matches!(&request.command, Command::SelectModel { .. } | Command::SelectAccount { .. })
                         && (state.running().is_some() || !pending_selections.is_empty())
                     {
@@ -2351,7 +2356,7 @@ where
                         Command::GoalSet{objective}=>{
                             if host_is_read_only(state.application(),&snapshot){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"read-only host inspection does not allow goal writes")).await?;continue;}
                             let goals=match session_goals(&state_dir,&snapshot){Ok(goals)=>goals,Err(error)=>{send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?;continue;}};
-                            match goals.start(&objective,spore_harness::goals::Budget::default(),None){Ok(goal)=>send(&out_tx,result(&request.id,json!(goal))).await?,Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?}
+                            match goals.replace(&objective,spore_harness::goals::Budget::default(),None){Ok(goal)=>send(&out_tx,result(&request.id,json!(goal))).await?,Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?}
                             continue;
                         }
                         Command::GoalList=>{
@@ -2373,7 +2378,7 @@ where
                             let templates=spore_harness::goals::GoalTemplates::new(state_dir.clone());
                             let template=match templates.get(&name){Ok(Some(goal))=>goal,Ok(None)=>{send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"no goal template with this name exists")).await?;continue;},Err(error)=>{send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?;continue;}};
                             let goals=match session_goals(&state_dir,&snapshot){Ok(goals)=>goals,Err(error)=>{send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?;continue;}};
-                            match goals.start(&template.objective,template.budget,None){Ok(goal)=>send(&out_tx,result(&request.id,json!(goal))).await?,Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?}
+                            match goals.replace(&template.objective,template.budget,None){Ok(goal)=>send(&out_tx,result(&request.id,json!(goal))).await?,Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?}
                             continue;
                         }
                         Command::GoalUpdate{name,objective}=>{

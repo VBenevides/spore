@@ -1757,9 +1757,16 @@ pub fn goal_result_note(message: &Value) -> Option<String> {
     let turns = value["turns"].as_u64().unwrap_or(0);
     let tokens = value["tokens"].as_u64().unwrap_or(0);
     let max_tokens = value["budget"]["max_tokens"].as_u64().unwrap_or(0);
-    Some(format!(
-        "Goal {status} · {turns} turns · {tokens}/{max_tokens} tokens · {objective}"
-    ))
+    let current =
+        format!("Goal {status} · {turns} turns · {tokens}/{max_tokens} tokens · {objective}");
+    if let Some(previous_status) = value["previous_goal"]["status"].as_str() {
+        let previous_objective = value["previous_goal"]["objective"].as_str().unwrap_or("");
+        Some(format!(
+            "Previous goal ({previous_status}) · {previous_objective}\nNew goal:\n{current}"
+        ))
+    } else {
+        Some(current)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

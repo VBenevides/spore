@@ -106,6 +106,91 @@ fn goal_status_error_is_shown_as_a_command_result() {
 }
 
 #[test]
+fn changing_a_goal_shows_the_previous_status_and_the_new_objective() {
+    for command in ["/goal set new objective", "/goal select solve"] {
+        for status in ["active", "paused", "stopped", "completed"] {
+            let mut ui = Interaction::default();
+            let mut state = ClientState::default();
+            state.ready = true;
+            state.goal = Some(json!({"objective":"stale cached objective", "status":"paused"}));
+            let action = ui.submit(command, &mut state).unwrap().unwrap();
+            ui.track("change".into(), action.pending);
+            let reply = json!({"id":"change", "result":{
+                "id":"new-id", "status":"active", "objective":"new objective",
+                "turns":0, "tokens":0, "budget":{"max_tokens":50_000_000},
+                "previous_goal":{"id":"old-id", "status":status, "objective":"old objective"}
+            }});
+            ui.receive(&reply, &mut state);
+            assert_eq!(state.goal.as_ref().unwrap()["id"], "new-id");
+            assert_eq!(state.goal.as_ref().unwrap()["objective"], "new objective");
+            let output = state
+                .sections()
+                .into_iter()
+                .find(|section| section.kind == spore_tui::sections::Kind::Command)
+                .unwrap()
+                .text;
+            assert!(
+                output.starts_with(&format!(
+                    "$ {command}\nPrevious goal ({status}) · old objective\nNew goal:\nGoal active"
+                )),
+                "{output}"
+            );
+            assert!(output.ends_with("new objective"), "{output}");
+            assert!(!output.contains("stale cached objective"));
+            let prompt = ui.take_deferred_prompt().unwrap();
+            assert!(prompt.starts_with("new objective\n"));
+            assert!(!prompt.contains("old objective"));
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+            terminal
+                .draw(|frame| {
+                    spore_tui::ui::draw_interactive(
+                        frame,
+                        &state,
+                        &spore_tui::Editor::default(),
+                        0,
+                        &ui,
+                    )
+                })
+                .unwrap();
+            let screen = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>();
+            assert!(
+                screen.contains(&format!("Previous goal ({status})")),
+                "{screen}"
+            );
+            assert!(screen.contains("old objective"), "{screen}");
+            assert!(screen.contains("New goal:"), "{screen}");
+            assert!(screen.contains("new objective"), "{screen}");
+        }
+    }
+}
+
+#[test]
+fn a_failed_goal_change_keeps_the_old_goal_and_sends_no_new_prompt() {
+    let mut ui = Interaction::default();
+    let mut state = ClientState::default();
+    let previous = json!({"id":"old-id", "objective":"keep me", "status":"paused"});
+    state.goal = Some(previous.clone());
+    let action = ui
+        .submit("/goal select missing", &mut state)
+        .unwrap()
+        .unwrap();
+    ui.track("change".into(), action.pending);
+    ui.receive(
+        &json!({"id":"change", "error":{"message":"no goal template with this name exists"}}),
+        &mut state,
+    );
+    assert_eq!(state.goal, Some(previous));
+    assert!(ui.take_deferred_prompt().is_none());
+}
+
+#[test]
 fn long_goal_status_renders_in_the_live_transcript() {
     let mut ui = Interaction::default();
     let mut state = ClientState::default();

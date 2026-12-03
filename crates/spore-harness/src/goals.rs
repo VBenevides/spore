@@ -337,6 +337,14 @@ fn private_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// A new goal and the previous record captured before its atomic replacement.
+#[derive(Debug, Serialize)]
+pub struct GoalChange {
+    #[serde(flatten)]
+    pub goal: Goal,
+    pub previous_goal: Option<Goal>,
+}
+
 /// One durable goal per state directory. Writes are atomic and owner-only.
 pub struct Goals {
     path: PathBuf,
@@ -427,6 +435,26 @@ impl Goals {
         budget: Budget,
         task_digest: Option<String>,
     ) -> io::Result<Goal> {
+        self.start_inner(objective, budget, task_digest, false)
+            .map(|change| change.goal)
+    }
+    /// Explicitly replace a goal, retaining its old status in the reply.
+    /// Validation and the atomic write must succeed before the replacement is reported.
+    pub fn replace(
+        &self,
+        objective: &str,
+        budget: Budget,
+        task_digest: Option<String>,
+    ) -> io::Result<GoalChange> {
+        self.start_inner(objective, budget, task_digest, true)
+    }
+    fn start_inner(
+        &self,
+        objective: &str,
+        budget: Budget,
+        task_digest: Option<String>,
+        replace: bool,
+    ) -> io::Result<GoalChange> {
         let objective = objective.trim();
         if objective.is_empty()
             || objective.chars().count() > MAX_OBJECTIVE_CHARS
@@ -436,10 +464,11 @@ impl Goals {
         }
         budget.validate()?;
         let mut saved = self.read()?;
-        if saved
-            .goal
-            .as_ref()
-            .is_some_and(|goal| matches!(goal.status, Status::Active | Status::Paused))
+        if !replace
+            && saved
+                .goal
+                .as_ref()
+                .is_some_and(|goal| matches!(goal.status, Status::Active | Status::Paused))
         {
             return Err(invalid(
                 "a goal is already open; stop it before starting another",
@@ -459,9 +488,12 @@ impl Goals {
             stop_reason: None,
             resume_forbidden: false,
         };
-        saved.goal = Some(goal.clone());
+        let previous_goal = saved.goal.replace(goal.clone());
         self.write(&saved)?;
-        Ok(goal)
+        Ok(GoalChange {
+            goal,
+            previous_goal,
+        })
     }
     fn update(&self, change: impl FnOnce(&mut Goal) -> io::Result<()>) -> io::Result<Goal> {
         let mut saved = self.read()?;

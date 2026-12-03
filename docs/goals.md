@@ -42,6 +42,10 @@ Type `/goal ` to show subcommands. After `/goal select `, the Options popup list
 
 The existing template picker still opens when you submit bare `/goal select`.
 
+`/goal set OBJECTIVE` and `/goal select NAME` replace the session goal, including an active or paused record, between turns. Selecting a template in the picker uses the same replacement path. A running turn must finish or be cancelled first. The new goal has a new identity and fresh progress counters. Invalid input leaves the previous goal unchanged. The standalone `spore-server goal start` command retains its refusal to overwrite an active or paused goal.
+
+A successful replacement shows `Previous goal (STATUS)` with the previous objective, followed by `New goal:` and the new active goal. The previous status comes from the stored record, not the client's cached goal. The response includes `previous_goal` beside the new goal fields. That field is `null` when there was no previous record.
+
 Goal command results appear as blue output blocks. Each captured invocation starts with `$ /goal ...` on its own first line. `/goal status` with no record shows `No goal is recorded.` below that header. A rejected goal command also keeps its matched invocation above the error. Automatic notices stay above the composer. See [TUI command results](tui.md#command-results-and-automatic-notices).
 
 ## Built-in templates
