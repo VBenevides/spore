@@ -3065,6 +3065,33 @@ mod worker_lifecycle_tests {
         );
     }
 
+    #[tokio::test]
+    async fn session_switch_replaces_and_releases_the_owned_context_manager() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("work");
+        std::fs::create_dir(&workspace).unwrap();
+        let config = Config {
+            workspace,
+            state_dir: root.path().join("state"),
+            backend: "none".into(),
+            delegation_enabled: false,
+            ..Default::default()
+        };
+        let mut app = Application::open(config, std::env::current_exe().unwrap(), None)
+            .await
+            .unwrap();
+        let previous = app.context.clone();
+        let released = Arc::downgrade(&previous);
+        app.switch_session(None).await.unwrap();
+        assert!(!Arc::ptr_eq(&previous, &app.context));
+        drop(previous);
+        assert!(
+            released.upgrade().is_none(),
+            "the replaced context manager must not survive the session switch"
+        );
+        app.shutdown().await.unwrap();
+    }
+
     /// Build a message for snapshot window tests.
     fn snapshot_message(role: &str, text: &str) -> Message {
         Message {

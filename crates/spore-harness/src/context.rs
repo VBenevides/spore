@@ -1010,6 +1010,19 @@ impl ContextManager {
     }
 }
 
+impl Drop for ContextManager {
+    fn drop(&mut self) {
+        if let Some(task) = self
+            .speculation_task
+            .get_mut()
+            .expect("speculation task lock")
+            .take()
+        {
+            task.handle.abort();
+        }
+    }
+}
+
 #[async_trait]
 impl ContextPass for ContextManager {
     /// Remember the context the answered request left behind. Provider usage is
@@ -1200,6 +1213,81 @@ mod live_compaction_tests {
         assert_eq!(result.unwrap(), Some(1));
         assert!(usage.is_empty());
         manager.discard_speculation();
+    }
+
+    struct DropSignalProvider {
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+        entered: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for DropSignalProvider {
+        fn model(&self) -> ModelInfo {
+            ModelInfo {
+                id: "drop-signal".into(),
+                context_tokens: 32_000,
+                output_tokens: 4_096,
+                tools: true,
+            }
+        }
+
+        async fn stream(
+            &self,
+            _request: Request,
+            _events: mpsc::Sender<spore_models::ModelEvent>,
+            _cancel: CancellationToken,
+        ) -> Result<Reply, ModelError> {
+            struct Signal(Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for Signal {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+            let _signal = Signal(self.dropped.clone());
+            self.entered.store(true, Ordering::Release);
+            std::future::pending::<()>().await;
+            Err(ModelError::Invalid("unused test provider".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_the_manager_aborts_the_owned_summary_task() {
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let manager = ContextManager::new(Arc::new(DropSignalProvider {
+            dropped: dropped.clone(),
+            entered: entered.clone(),
+        }));
+        manager.observe(&spore_models::Usage {
+            input_tokens: 14_000,
+            ..Default::default()
+        });
+        let request = Request {
+            system: "system".into(),
+            messages: vec![Message::user("old"), Message::user("current")],
+            tools: vec![],
+            max_output_tokens: 100,
+        };
+        let (result, _) = manager.speculate(&request, CancellationToken::new()).await;
+        assert_eq!(result.unwrap(), Some(1));
+        for _ in 0..50 {
+            if entered.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            entered.load(Ordering::Acquire),
+            "the summary task did not start"
+        );
+        drop(manager);
+        for _ in 0..50 {
+            if dropped.load(Ordering::Acquire) {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("the owned summary task was not aborted");
     }
 
     #[test]
