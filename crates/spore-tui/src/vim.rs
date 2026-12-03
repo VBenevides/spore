@@ -40,6 +40,8 @@ pub struct Vim {
     last: Vec<KeyEvent>,
     dirty: bool,
     insert_undo: Option<usize>,
+    composer_width: Option<usize>,
+    visual_column: Option<usize>,
 }
 
 fn class(c: char) -> u8 {
@@ -53,6 +55,15 @@ fn class(c: char) -> u8 {
 }
 
 impl Vim {
+    /// Use the rendered text area, excluding the gutter and scrollbar.
+    pub fn set_composer_width(&mut self, width: usize) {
+        let width = Some(width.max(1));
+        if self.composer_width != width {
+            self.visual_column = None;
+        }
+        self.composer_width = width;
+    }
+
     pub fn command_line(&self) -> Option<&str> {
         self.command.as_deref()
     }
@@ -140,6 +151,9 @@ impl Vim {
 
     /// Return false only for host shortcuts or Esc in Normal mode.
     pub fn key(&mut self, key: KeyEvent, editor: &mut Editor) -> bool {
+        if !matches!(key.code, KeyCode::Up | KeyCode::Down) {
+            self.visual_column = None;
+        }
         if key.code == KeyCode::Char('.')
             && self.mode == Mode::Normal
             && self.operator.is_none()
@@ -298,6 +312,25 @@ impl Vim {
                 KeyCode::Home => editor.home(),
                 KeyCode::End => editor.end(),
                 _ => return false,
+            }
+            return true;
+        }
+        if self.mode == Mode::Visual
+            && matches!(
+                key.code,
+                KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down
+            )
+        {
+            let count = self.take_count();
+            match key.code {
+                KeyCode::Left => editor.cursor = editor.cursor.saturating_sub(count),
+                KeyCode::Right => {
+                    editor.cursor = editor
+                        .cursor
+                        .saturating_add(count)
+                        .min(editor.buffer.len().saturating_sub(1).max(editor.cursor));
+                }
+                _ => self.visual_vertical(editor, key.code == KeyCode::Down, count),
             }
             return true;
         }
@@ -573,6 +606,30 @@ impl Vim {
             index = (editor.line_end_at(index) + 1).min(editor.buffer.len());
         }
         index
+    }
+
+    fn visual_vertical(&mut self, editor: &mut Editor, down: bool, count: usize) {
+        let Some(width) = self.composer_width else {
+            for _ in 0..count {
+                self.vertical(editor, if down { 1 } else { -1 });
+            }
+            return;
+        };
+        // Match the renderer and mouse hit testing, including tabs and Unicode.
+        let (row, column) =
+            crate::components::caret_position(&crate::sanitize(&editor.before_cursor()), width);
+        let column = *self.visual_column.get_or_insert(column);
+        let last_row = crate::components::caret_position(&crate::sanitize(&editor.text()), width).0;
+        let target_row = if down {
+            row.saturating_add(count).min(last_row)
+        } else {
+            row.saturating_sub(count)
+        };
+        if target_row != row {
+            let anchor = editor.anchor;
+            editor.place_caret(target_row, column, width);
+            editor.anchor = anchor;
+        }
     }
 
     fn vertical(&self, editor: &mut Editor, delta: i32) {

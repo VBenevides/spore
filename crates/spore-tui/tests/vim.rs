@@ -511,6 +511,127 @@ fn visual_yanks_request_clipboard_copy_and_keep_the_local_register() {
 }
 
 #[test]
+fn visual_vertical_arrows_keep_the_anchor_and_never_recall_history() {
+    let original = "abc\ndef\nghi";
+    let (mut vim, mut editor) = setup(original);
+    editor.load_history(vec!["older message".into()]);
+    keys(&mut vim, &mut editor, "Glv");
+    assert!(arrow(&mut vim, &mut editor, KeyCode::Up));
+    assert_eq!(editor.before_cursor(), "abc\nd");
+    assert_eq!(vim.mode, Mode::Visual);
+    assert!(arrow(&mut vim, &mut editor, KeyCode::Up));
+    assert_eq!(editor.before_cursor(), "a");
+    assert!(arrow(&mut vim, &mut editor, KeyCode::Up));
+    assert_eq!(editor.before_cursor(), "a");
+    assert_eq!(editor.text(), original);
+    keys(&mut vim, &mut editor, "y");
+    assert_eq!(vim.take_clipboard_yank().as_deref(), Some("bc\ndef\ngh"));
+
+    let (mut vim, mut editor) = setup(original);
+    keys(&mut vim, &mut editor, "lv");
+    for _ in 0..3 {
+        assert!(arrow(&mut vim, &mut editor, KeyCode::Down));
+    }
+    assert_eq!(editor.before_cursor(), "abc\ndef\ng");
+    keys(&mut vim, &mut editor, "y");
+    assert_eq!(vim.take_clipboard_yank().as_deref(), Some("bc\ndef\ngh"));
+}
+
+#[test]
+fn visual_horizontal_arrows_cross_newlines_in_both_directions() {
+    let original = "ab\n\n世界";
+    let (mut vim, mut editor) = setup(original);
+    keys(&mut vim, &mut editor, "v");
+    for _ in 0..20 {
+        assert!(arrow(&mut vim, &mut editor, KeyCode::Right));
+    }
+    assert_eq!(editor.before_cursor(), "ab\n\n世");
+    keys(&mut vim, &mut editor, "y");
+    assert_eq!(vim.take_clipboard_yank().as_deref(), Some(original));
+    let (mut vim, mut editor) = setup(original);
+    keys(&mut vim, &mut editor, "G$v");
+    for _ in 0..20 {
+        assert!(arrow(&mut vim, &mut editor, KeyCode::Left));
+    }
+    assert_eq!(editor.before_cursor(), "");
+    keys(&mut vim, &mut editor, "y");
+    assert_eq!(vim.take_clipboard_yank().as_deref(), Some(original));
+}
+
+#[test]
+fn visual_arrows_follow_wrapped_rows_and_keep_the_preferred_column() {
+    let original = "abcdefghij\nxy\nklmnopqrst";
+    let (mut vim, mut editor) = setup(original);
+    vim.set_composer_width(5);
+    keys(&mut vim, &mut editor, "lllv");
+    for expected in [
+        "abcdefgh",
+        "abcdefghij\nxy",
+        "abcdefghij\nxy\nklm",
+        "abcdefghij\nxy\nklmnopqr",
+    ] {
+        assert!(arrow(&mut vim, &mut editor, KeyCode::Down));
+        assert_eq!(editor.before_cursor(), expected);
+    }
+    for expected in ["abcdefghij\nxy\nklm", "abcdefghij\nxy", "abcdefgh", "abc"] {
+        assert!(arrow(&mut vim, &mut editor, KeyCode::Up));
+        assert_eq!(editor.before_cursor(), expected);
+    }
+    keys(&mut vim, &mut editor, "y");
+    assert_eq!(vim.take_clipboard_yank().as_deref(), Some("d"));
+    assert_eq!(editor.text(), original);
+}
+
+#[test]
+fn visual_arrows_use_the_rendered_composer_width_with_unicode_and_tabs() {
+    let original = format!("{}\nlast", "ab\t世界 words ".repeat(12));
+    for width in [24, 40, 80] {
+        let (mut vim, mut editor) = setup(&original);
+        keys(&mut vim, &mut editor, "llv");
+        let mut state = spore_tui::ClientState::default();
+        state.preferences.vim = true;
+        state.preferences.composer_line_numbers = true;
+        state.vim_mode.set(vim.mode);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 24)).unwrap();
+        terminal
+            .draw(|frame| {
+                spore_tui::ui::draw_interactive(
+                    frame,
+                    &state,
+                    &editor,
+                    0,
+                    &spore_tui::commands::Interaction::default(),
+                );
+            })
+            .unwrap();
+        let text_width = usize::from(state.composer_area.get().unwrap().width);
+        assert!(text_width < usize::from(width));
+        vim.set_composer_width(text_width);
+        let anchor = editor.before_cursor().chars().count();
+        let (row, _) = spore_tui::components::caret_position(&editor.before_cursor(), text_width);
+        keys(&mut vim, &mut editor, "2");
+        assert!(arrow(&mut vim, &mut editor, KeyCode::Down));
+        assert_eq!(
+            spore_tui::components::caret_position(&editor.before_cursor(), text_width).0,
+            row + 2
+        );
+        let end = editor.before_cursor().chars().count();
+        let expected: String = original
+            .chars()
+            .skip(anchor)
+            .take(end + 1 - anchor)
+            .collect();
+        keys(&mut vim, &mut editor, "y");
+        assert_eq!(
+            vim.take_clipboard_yank().as_deref(),
+            Some(expected.as_str())
+        );
+        assert_eq!(editor.text(), original);
+    }
+}
+
+#[test]
 fn visual_yanks_expand_complete_long_paste_markers() {
     let (mut vim, mut editor) = setup("");
     let payload = "Unicode 世界\n".repeat(500);

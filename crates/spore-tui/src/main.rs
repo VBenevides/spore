@@ -1135,6 +1135,9 @@ async fn interactive(
                         && state.proxy_status.is_none() && !state.transcript_focused
                         && (!completion.is_open() || key.code == KeyCode::Esc)
                     {
+                        if let Some(area) = state.composer_area.get() {
+                            vim.set_composer_width(usize::from(area.width));
+                        }
                         let handled = vim.key_with_cancel(*key, &mut editor, &mut cancel);
                         state.vim_mode.set(vim.mode);
                         state.vim_command = vim.command_line().map(str::to_owned);
