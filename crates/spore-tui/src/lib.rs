@@ -3,6 +3,7 @@ use serde_json::Value;
 pub mod activity;
 pub mod attachment_graphics;
 pub mod attachment_preview;
+mod background;
 pub mod client;
 pub mod clipboard;
 mod command_output;

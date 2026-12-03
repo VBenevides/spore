@@ -211,6 +211,7 @@ pub struct ClientState {
     pub pages: pages::Pager,
     pub preferences: settings::Preferences,
     pub snapshot: Value,
+    pub(crate) footer_git: RefCell<crate::footer::GitRefresh>,
     pub entries: Vec<Entry>,
     pub(crate) command_output: crate::command_output::CommandOutput,
     pub(crate) command_source: Option<String>,

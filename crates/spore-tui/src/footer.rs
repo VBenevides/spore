@@ -41,6 +41,40 @@ const MAX_CHANGE_FILES: usize = 2048;
 const MAX_CHANGE_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_CHANGES_CACHE: usize = 64;
 
+struct GitSnapshot {
+    status: Option<GitStatus>,
+    changes: Option<GitChanges>,
+}
+pub(crate) struct GitRefresh(crate::background::Latest<PathBuf, GitSnapshot>);
+impl Default for GitRefresh {
+    fn default() -> Self {
+        Self(crate::background::Latest::new(|workspace: PathBuf| {
+            let status = git_status_uncached(&workspace);
+            let changes = status
+                .as_ref()
+                .and_then(|_| git_changes_uncached(&workspace));
+            GitSnapshot { status, changes }
+        }))
+    }
+}
+impl ClientState {
+    /// Poll a bounded footer worker. No subprocess or filesystem read runs here.
+    pub fn refresh_footer_git(&self) -> bool {
+        let mut worker = self.footer_git.borrow_mut();
+        if let Some(workspace) = self.snapshot["workspace"].as_str() {
+            worker
+                .0
+                .update(PathBuf::from(workspace), GIT_CHANGES_TTL, Instant::now())
+        } else {
+            worker.0.clear();
+            worker.0.poll(Instant::now())
+        }
+    }
+    pub fn footer_git_deadline(&self) -> Option<Instant> {
+        self.footer_git.borrow().0.deadline(Instant::now())
+    }
+}
+
 fn separator(ascii: bool) -> &'static str {
     if ascii { ASCII_SEPARATOR } else { SEPARATOR }
 }
@@ -921,12 +955,11 @@ impl LocationParts {
     fn gather(state: &ClientState) -> Self {
         let snapshot = &state.snapshot;
         let workspace_path = snapshot["workspace"].as_str().map(Path::new);
-        let status = workspace_path.and_then(git_status);
-        let changes = if status.is_some() {
-            workspace_path.and_then(git_changes)
-        } else {
-            None
-        };
+        state.refresh_footer_git();
+        let cached =
+            workspace_path.and_then(|path| state.footer_git.borrow().0.value(&path.to_path_buf()));
+        let status = cached.as_ref().and_then(|value| value.status.as_ref());
+        let changes = cached.as_ref().and_then(|value| value.changes);
         let dirty = status.as_ref().is_some_and(|status| status.dirty)
             || changes.as_ref().is_some_and(|changes| changes.dirty);
         let branch =

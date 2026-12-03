@@ -884,6 +884,9 @@ async fn interactive(
         update_mouse_capture(&interaction, &mut mouse_captured)?;
         refresh_requests(&mut state, &mut interaction, connection).await?;
         let now = std::time::Instant::now();
+        if state.refresh_footer_git() {
+            redraw.changed();
+        }
         if startup.warn(now) {
             state.note("Session is taking too long to initialize");
             redraw.changed();
@@ -924,6 +927,7 @@ async fn interactive(
         );
         let deadline = [
             draft_save_at,
+            state.footer_git_deadline(),
             redraw.deadline(std::time::Instant::now(), active),
             state.notice_deadline(),
             interaction.pending_window_deadline(),

@@ -726,6 +726,12 @@ fn state_at(workspace: &Path) -> ClientState {
     state.output_tokens = 109;
     state.cache_read_tokens = 15000;
     state.cache_write_tokens = 2000;
+    // Wait for the worker outside rendering, not on the production key path.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !state.refresh_footer_git() {
+        assert!(Instant::now() < deadline, "footer worker did not finish");
+        std::thread::yield_now();
+    }
     state
 }
 
