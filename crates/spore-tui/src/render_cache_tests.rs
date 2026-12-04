@@ -57,7 +57,7 @@ fn streaming_revisions_replace_old_payloads_and_live_handles_remain_valid() {
             rows: 1,
             width: 1,
             height: 1,
-            rgba: vec![0; 8192],
+            rgba: vec![0; 8192].into(),
         }],
     };
     assert!(image.retained_bytes() >= 8192);

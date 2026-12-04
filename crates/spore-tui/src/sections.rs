@@ -875,7 +875,7 @@ pub struct NativeAttachment {
     pub rows: u16,
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    pub rgba: std::sync::Arc<[u8]>,
 }
 
 /// A rendered block plus any native placements whose cells it reserved.
@@ -931,7 +931,7 @@ impl RenderOutput {
         for image in &self.attachments {
             bytes = bytes
                 .saturating_add(image.key.capacity())
-                .saturating_add(image.rgba.capacity());
+                .saturating_add(image.rgba.len());
         }
         for link in &self.links {
             bytes = bytes.saturating_add(link.target.capacity());

@@ -892,6 +892,9 @@ async fn interactive(
         if state.refresh_footer_git() {
             redraw.changed();
         }
+        if state.refresh_pending_preview() {
+            redraw.changed();
+        }
         if startup.warn(now) {
             state.note("Session is taking too long to initialize");
             redraw.changed();
@@ -939,6 +942,7 @@ async fn interactive(
             draft_save_at,
             persistence.deadline(),
             state.footer_git_deadline(),
+            state.pending_preview_deadline(),
             redraw.deadline(std::time::Instant::now(), active),
             state.notice_deadline(),
             interaction.pending_window_deadline(),

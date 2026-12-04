@@ -29,7 +29,7 @@ pub struct NativeImage {
     /// Uploaded pixel height.
     pub height: u32,
     /// Tightly packed RGBA8 pixels, `width * height * 4` bytes.
-    pub rgba: Vec<u8>,
+    pub rgba: std::sync::Arc<[u8]>,
 }
 
 struct Placement {
@@ -348,7 +348,7 @@ mod tests {
             area,
             width: 2,
             height: 2,
-            rgba: vec![seed; 2 * 2 * 4],
+            rgba: vec![seed; 2 * 2 * 4].into(),
         }
     }
 
@@ -444,7 +444,10 @@ mod tests {
             chunks += 1;
         }
         assert!(chunks > 1, "a large payload uses continuation chunks");
-        assert_eq!(STANDARD.decode(encoded).unwrap(), image.rgba);
+        assert_eq!(
+            STANDARD.decode(encoded).unwrap().as_slice(),
+            image.rgba.as_ref()
+        );
     }
 
     #[test]

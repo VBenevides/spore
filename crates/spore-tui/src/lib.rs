@@ -21,6 +21,7 @@ pub mod help;
 pub mod links;
 pub mod navigation;
 pub mod pages;
+mod pending_preview;
 pub mod persistence;
 pub mod profiling;
 pub mod proxy_panel;

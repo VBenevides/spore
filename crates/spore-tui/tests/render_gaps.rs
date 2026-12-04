@@ -415,6 +415,30 @@ fn pending_attachments_use_native_graphics_and_keep_the_portable_fallback() {
                     ));
                 })
                 .unwrap();
+            if native {
+                assert!(
+                    overlays.as_ref().unwrap().attachments.is_empty(),
+                    "first frame is a placeholder"
+                );
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while !state.refresh_pending_preview() {
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+                terminal
+                    .draw(|frame| {
+                        overlays = Some(spore_tui::ui::draw_with_completion_native(
+                            frame,
+                            &state,
+                            &editor,
+                            0,
+                            &interaction,
+                            &completion,
+                            native,
+                        ));
+                    })
+                    .unwrap();
+            }
             let overlays = overlays.unwrap();
             let text = terminal
                 .backend()

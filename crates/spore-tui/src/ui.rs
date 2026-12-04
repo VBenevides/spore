@@ -208,7 +208,7 @@ fn draw_pending_attachments(
     let max_rows = area.height.saturating_sub(1).min(10) as usize;
     if native
         && let Some(workspace) = workspace
-        && let Some(preview) = crate::attachment_preview::native(
+        && let Some(preview) = state.pending_native_preview(
             workspace,
             session_images.as_deref(),
             label,
@@ -226,7 +226,8 @@ fn draw_pending_attachments(
             height: preview.height,
             rgba: preview.rgba,
         });
-    } else if let Some(workspace) = workspace
+    } else if !native
+        && let Some(workspace) = workspace
         && let Some(preview) = crate::attachment_preview::preview(
             workspace,
             session_images.as_deref(),
@@ -656,6 +657,9 @@ fn render(
     let footer_area = plan.footer_area;
     let hint_area = plan.hint_area;
     let native_attachments = native && !plan.overlay_active;
+    if preview_area.is_none() || !native_attachments {
+        state.clear_pending_preview();
+    }
     let alternate_view = plan.alternate_view;
     use crate::theme::Token;
     frame.render_widget(

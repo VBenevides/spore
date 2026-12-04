@@ -212,6 +212,7 @@ pub struct ClientState {
     pub preferences: settings::Preferences,
     pub snapshot: Value,
     pub(crate) footer_git: RefCell<crate::footer::GitRefresh>,
+    pub(crate) pending_preview: RefCell<crate::pending_preview::PendingPreview>,
     pub entries: Vec<Entry>,
     pub(crate) command_output: crate::command_output::CommandOutput,
     pub(crate) command_source: Option<String>,

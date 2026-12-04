@@ -71,6 +71,13 @@ impl<I: Clone + PartialEq + Send + 'static, O: Send + Sync + 'static> Latest<I, 
         }
         false
     }
+    pub fn refresh(&mut self, now: Instant) -> bool {
+        if let Some(input) = self.wanted.clone() {
+            self.update(input, self.ttl, now)
+        } else {
+            self.poll(now)
+        }
+    }
     pub fn value(&self, input: &I) -> Option<Arc<O>> {
         self.cached
             .as_ref()
