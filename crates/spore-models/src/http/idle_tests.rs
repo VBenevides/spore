@@ -49,12 +49,11 @@ async fn idle_body_closes_the_http_response() {
         tokio::spawn(async move { provider.stream(request, tx, CancellationToken::new()).await });
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            match rx.recv().await.expect("stream ended before partial text") {
-                ModelEvent::TextDelta(text) => {
-                    assert_eq!(text, "partial");
-                    break;
-                }
-                _ => {}
+            if let ModelEvent::TextDelta(text) =
+                rx.recv().await.expect("stream ended before partial text")
+            {
+                assert_eq!(text, "partial");
+                break;
             }
         }
     })

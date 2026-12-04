@@ -340,23 +340,25 @@ async fn idle_recovery_continues_with_partial_text_and_preserves_it_once() {
         .await
         .unwrap();
     assert_eq!(answer, "failed answer 🦀recovered");
-    let requests = provider.requests.lock().unwrap();
-    assert_eq!(requests.len(), 2);
-    let initial = &requests[0].messages;
-    let resumed = &requests[1].messages;
-    assert_eq!(
-        serde_json::to_value(&resumed[..initial.len()]).unwrap(),
-        serde_json::to_value(initial).unwrap()
-    );
-    assert_eq!(resumed[initial.len()].role, "assistant");
-    assert_eq!(resumed[initial.len()].text, "failed answer 🦀");
-    assert!(
-        resumed
-            .last()
-            .unwrap()
-            .text
-            .contains("Do not repeat completed actions")
-    );
+    {
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let initial = &requests[0].messages;
+        let resumed = &requests[1].messages;
+        assert_eq!(
+            serde_json::to_value(&resumed[..initial.len()]).unwrap(),
+            serde_json::to_value(initial).unwrap()
+        );
+        assert_eq!(resumed[initial.len()].role, "assistant");
+        assert_eq!(resumed[initial.len()].text, "failed answer 🦀");
+        assert!(
+            resumed
+                .last()
+                .unwrap()
+                .text
+                .contains("Do not repeat completed actions")
+        );
+    }
     assert_eq!(history.last().unwrap().text, answer);
     assert_eq!(
         store
