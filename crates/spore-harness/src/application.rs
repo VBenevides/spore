@@ -2263,9 +2263,6 @@ impl Application {
             Self::report_admission_failure(&events, NO_MODEL_SELECTED.into()).await;
             return Err(AppError::Config(NO_MODEL_SELECTED.into()));
         }
-        // Manual `/skill:<name>` mentions are expanded once into envelopes. The
-        // expanded prompt is both stored and sent; no second injection follows.
-        let (prompt, skills) = crate::resources::expand_mentions(&self.config, text);
         self.prepare_route(&events).await;
         let (mut history, mut system) = match self.session.history().and_then(|history| {
             crate::prompt::system_with_snapshot(&self.config, &self.project_snapshot)
@@ -2289,6 +2286,8 @@ impl Application {
                 })
                 .await;
         }
+        let (prompt, skills) =
+            crate::resources::expand_mentions_with_history(&self.config, text, &history);
         self.history = history;
         if self.config.delegation_enabled {
             system.push_str(&crate::delegation::instructions(self.config.max_agents));
@@ -2404,7 +2403,8 @@ impl Application {
                 )
                 .await?;
             }
-            let (prompt, skills) = crate::resources::expand_mentions(&self.config, text);
+            let (prompt, skills) =
+                crate::resources::expand_mentions_with_history(&self.config, text, &history);
             for skill in skills {
                 send_event(
                     &events,

@@ -617,8 +617,13 @@ fn required_native_references_arrive_without_resource_tools() {
         let (prompt, loaded) =
             spore_harness::resources::expand_mentions(&config, &format!("/skill:{name}"));
         assert_eq!(loaded.len(), 1, "{name}");
-        assert_eq!(loaded[0].references.len(), 1, "{name}");
-        let (path, text) = loaded[0].references.iter().next().unwrap();
+        let expected = if name == "todo-solver" { 3 } else { 1 };
+        assert_eq!(loaded[0].references.len(), expected, "{name}");
+        let (path, text) = loaded[0]
+            .references
+            .iter()
+            .find(|(path, _)| !path.starts_with("dependencies/"))
+            .unwrap();
         assert!(prompt.contains(path), "{name}");
         let encoded = serde_json::to_string(text).unwrap();
         assert!(prompt.contains(&encoded), "{name}");

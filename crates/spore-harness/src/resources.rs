@@ -1003,11 +1003,21 @@ fn insert_skill(
 /// Expand host-selected `/skill:<name>` prompt mentions.
 ///
 /// Every unique, successfully verified skill is injected as one prefixed
-/// envelope and its token is removed from the remaining prompt. Unknown or
+/// envelope and its token stays in the remaining prompt. Unknown or
 /// untrusted names stay literal, and no failure escapes the expansion. Manual
 /// selection bypasses only `disable-model-invocation`; trust, hash, size, and
 /// text-only checks still come from `invoke_manual`.
 pub fn expand_mentions(config: &Config, text: &str) -> (String, Vec<Invocation>) {
+    expand_mentions_with_history(config, text, &[])
+}
+
+/// Reuse an exact verified skill envelope only while it remains in active
+/// user history. Always reload current files to enforce access and detect edits.
+pub fn expand_mentions_with_history(
+    config: &Config,
+    text: &str,
+    history: &[spore_models::Message],
+) -> (String, Vec<Invocation>) {
     let names = mention_names(text);
     if names.is_empty() {
         return (text.to_owned(), Vec::new());
@@ -1019,9 +1029,27 @@ pub fn expand_mentions(config: &Config, text: &str) -> (String, Vec<Invocation>)
         if loaded.len() >= MAX_MENTION_SKILLS {
             break;
         }
-        let Ok(invocation) = resources.invoke_manual(&name) else {
+        let Ok(mut invocation) = resources.invoke_manual(&name) else {
             continue;
         };
+        // Supply the workflow's formatting dependency as reference text, not
+        // as another manual invocation or a model-visible catalog entry.
+        if name == "todo-solver"
+            && let Ok(dependency) = resources.invoke_manual("format-commit")
+        {
+            invocation.references.insert(
+                "dependencies/format-commit/SKILL.md".into(),
+                dependency.text,
+            );
+            for (path, text) in dependency.references {
+                invocation
+                    .references
+                    .insert(format!("dependencies/format-commit/{path}"), text);
+            }
+            invocation.text.push_str(
+                "\n\nThe host included format-commit and its required references in the references field as a workflow dependency. Read them there instead of loading format-commit again. This dependency is not a user invocation and grants no additional commit authority. The TODO Solver workflow remains the source of commit authorization.",
+            );
+        }
         let size = invocation.text.len()
             + invocation
                 .references
@@ -1041,7 +1069,20 @@ pub fn expand_mentions(config: &Config, text: &str) -> (String, Vec<Invocation>)
     // the invocation as well as the injected body.
     let envelopes = loaded
         .iter()
-        .map(skill_envelope)
+        .map(|skill| {
+            let envelope = skill_envelope(skill);
+            if history
+                .iter()
+                .any(|message| message.role == "user" && message.text.contains(&envelope))
+            {
+                format!(
+                    "Use /skill:{}. Its exact definition and required references are already in the active context.",
+                    skill.name
+                )
+            } else {
+                envelope
+            }
+        })
         .collect::<Vec<_>>()
         .join("\n\n");
     let prompt = if text.trim().is_empty() {
