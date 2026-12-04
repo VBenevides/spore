@@ -39,9 +39,16 @@ fn unchanged_input_reuses_the_directory_snapshot_until_an_explicit_refresh() {
     assert_eq!(completion.matches().len(), 1);
     fs::write(root.path().join("alpha-two.txt"), "x").unwrap();
     completion.refresh_with_workspace(&editor, true, &[], Some(root.path()));
-    assert_eq!(completion.matches().len(), 1, "no read without an input change");
+    assert_eq!(
+        completion.matches().len(),
+        1,
+        "no read without an input change"
+    );
     let mut refreshed = editor;
-    assert!(completion.handle_key(KeyEvent::new(KeyCode::Char('r'), M::CONTROL), &mut refreshed));
+    assert!(completion.handle_key(
+        KeyEvent::new(KeyCode::Char('r'), M::CONTROL),
+        &mut refreshed
+    ));
     completion.refresh_with_workspace(&refreshed, true, &[], Some(root.path()));
     assert_eq!(completion.matches().len(), 2, "Ctrl+R reads again");
     assert!(!completion.is_partial());
