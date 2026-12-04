@@ -18,6 +18,8 @@ fn discovered_config(mut config: Config) -> Config {
         "bug-analysis",
         "code-analysis",
         "format-commit",
+        "spec-planner",
+        "spec-solver",
         "ste-writing",
         "todo-planner",
         "todo-solver",

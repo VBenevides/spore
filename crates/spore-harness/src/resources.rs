@@ -1034,7 +1034,7 @@ pub fn expand_mentions_with_history(
         };
         // Supply the workflow's formatting dependency as reference text, not
         // as another manual invocation or a model-visible catalog entry.
-        if name == "todo-solver"
+        if matches!(name.as_str(), "todo-solver" | "spec-solver")
             && let Ok(dependency) = resources.invoke_manual("format-commit")
         {
             invocation.references.insert(
@@ -1047,7 +1047,7 @@ pub fn expand_mentions_with_history(
                     .insert(format!("dependencies/format-commit/{path}"), text);
             }
             invocation.text.push_str(
-                "\n\nThe host included format-commit and its required references in the references field as a workflow dependency. Read them there instead of loading format-commit again. This dependency is not a user invocation and grants no additional commit authority. The TODO Solver workflow remains the source of commit authorization.",
+                "\n\nThe host included format-commit and its required references in the references field as a workflow dependency. Read them there instead of loading format-commit again. This dependency is not a user invocation and grants no additional commit authority. The invoking workflow remains the source of commit authorization.",
             );
         }
         let size = invocation.text.len()

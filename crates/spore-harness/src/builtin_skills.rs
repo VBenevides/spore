@@ -16,6 +16,9 @@ pub const REFERENCES: &[(&str, &str)] = references![
     "code-analysis/references/REPORT_FORMAT.md",
     "code-analysis/references/STE_WRITING.md",
     "format-commit/references/STE_WRITING.md",
+    "spec-planner/references/STE_WRITING.md",
+    "spec-solver/references/parallel-subagents.md",
+    "spec-solver/references/STE_WRITING.md",
     "ste-writing/references/OUTPUT_RULES.md",
     "todo-planner/references/STE_WRITING.md",
     "todo-solver/references/commit-and-todo-format.md",
@@ -35,6 +38,8 @@ pub const REQUIRED_REFERENCES: &[(&str, &str)] = &[
     ("bug-analysis", "references/STE_WRITING.md"),
     ("code-analysis", "references/STE_WRITING.md"),
     ("format-commit", "references/STE_WRITING.md"),
+    ("spec-planner", "references/STE_WRITING.md"),
+    ("spec-solver", "references/STE_WRITING.md"),
     ("ste-writing", "references/OUTPUT_RULES.md"),
     ("todo-planner", "references/STE_WRITING.md"),
     ("todo-solver", "references/STE_WRITING.md"),
@@ -58,6 +63,14 @@ pub const SKILLS: &[(&str, &str)] = &[
     (
         "format-commit",
         include_str!("../../../skills/format-commit/SKILL.md"),
+    ),
+    (
+        "spec-planner",
+        include_str!("../../../skills/spec-planner/SKILL.md"),
+    ),
+    (
+        "spec-solver",
+        include_str!("../../../skills/spec-solver/SKILL.md"),
     ),
     (
         "ste-writing",

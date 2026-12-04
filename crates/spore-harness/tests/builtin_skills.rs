@@ -41,7 +41,7 @@ async fn bundle_is_available_without_installation_but_hidden_from_the_agent() {
     let root = tempfile::tempdir().unwrap();
     let resources = Resources::new(config(root.path()));
     let skills = resources.skills().unwrap();
-    assert_eq!(skills.len(), 9);
+    assert_eq!(skills.len(), 11);
     assert!(
         skills
             .iter()
@@ -608,6 +608,8 @@ fn required_native_references_arrive_without_resource_tools() {
         "bug-analysis",
         "code-analysis",
         "format-commit",
+        "spec-planner",
+        "spec-solver",
         "ste-writing",
         "todo-planner",
         "todo-solver",
@@ -617,7 +619,11 @@ fn required_native_references_arrive_without_resource_tools() {
         let (prompt, loaded) =
             spore_harness::resources::expand_mentions(&config, &format!("/skill:{name}"));
         assert_eq!(loaded.len(), 1, "{name}");
-        let expected = if name == "todo-solver" { 3 } else { 1 };
+        let expected = if matches!(name, "todo-solver" | "spec-solver") {
+            3
+        } else {
+            1
+        };
         assert_eq!(loaded[0].references.len(), expected, "{name}");
         let (path, text) = loaded[0]
             .references

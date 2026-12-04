@@ -12,27 +12,29 @@ fn config(root: &std::path::Path) -> Config {
 }
 
 #[test]
-fn todo_solver_receives_formatting_without_another_manual_invocation() {
+fn workflow_dependencies_receive_formatting_without_another_manual_invocation() {
     let root = tempfile::tempdir().unwrap();
     let config = config(root.path());
     let resources = Resources::new(config.clone());
     assert!(!resources.skill_preference("format-commit").agent_visible);
 
-    let (prompt, loaded) = expand_mentions(&config, "/skill:todo-solver");
-    assert_eq!(loaded.len(), 1);
-    assert_eq!(loaded[0].name, "todo-solver");
-    assert_eq!(loaded[0].invocation, "manual");
-    assert!(
-        loaded[0].references["dependencies/format-commit/SKILL.md"].contains("git commit -F -")
-    );
-    assert!(
-        loaded[0]
-            .references
-            .contains_key("dependencies/format-commit/references/STE_WRITING.md")
-    );
-    assert!(prompt.contains("grants no additional commit authority"));
-    assert!(!prompt.contains("<skill name=\"format-commit\""));
-    assert!(!resources.skill_preference("format-commit").agent_visible);
+    for name in ["todo-solver", "spec-solver"] {
+        let (prompt, loaded) = expand_mentions(&config, &format!("/skill:{name}"));
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, name);
+        assert_eq!(loaded[0].invocation, "manual");
+        assert!(
+            loaded[0].references["dependencies/format-commit/SKILL.md"].contains("git commit -F -")
+        );
+        assert!(
+            loaded[0]
+                .references
+                .contains_key("dependencies/format-commit/references/STE_WRITING.md")
+        );
+        assert!(prompt.contains("grants no additional commit authority"));
+        assert!(!prompt.contains("<skill name=\"format-commit\""));
+        assert!(!resources.skill_preference("format-commit").agent_visible);
+    }
 }
 
 #[test]

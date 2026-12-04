@@ -27,7 +27,7 @@ The model-facing `list` omits skills whose reviewed frontmatter sets `disable-mo
 
 Repeated manual invocations reuse an exact skill envelope already present in active user history. The new prompt keeps the invocation token and includes a short instruction to use that skill. The host still verifies the current skill and references on each invocation. If the envelope changed or left active context, the host includes the full definition again. A summary or partial definition does not count. This applies to normal prompts and side questions. The journal retains earlier full definitions, but subsequent prompts do not duplicate them while they remain active.
 
-An explicit `/skill:todo-solver` invocation also includes `format-commit` and its required references as workflow reference data. The host uses the verified manual loading path and preserves visibility, trust, and size checks. The dependency does not create another manual invocation or expose the skill in the agent catalog. It grants no additional commit authority. If the dependency cannot load, the host does not claim that it was included.
+An explicit `/skill:todo-solver` or `/skill:spec-solver` invocation also includes `format-commit` and its required references as workflow reference data. The host uses the verified manual loading path and preserves visibility, trust, and size checks. The dependency does not create another manual invocation or expose the skill in the agent catalog. It grants no additional commit authority. If the dependency cannot load, the host does not claim that it was included.
 
 ## Native default skill roots
 
