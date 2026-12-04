@@ -12,7 +12,7 @@ use spore_tui::{
     completion::Completion,
     components::picker_mouse_index,
     connection::{Connection, ServerMessage},
-    draft_writer::{DraftDebounce, DraftWriter},
+    draft_writer::{DraftDebounce, DraftSnapshot, DraftWriter},
     persistable_composer,
     persistence::{Persistence, StateSearch},
     profiling::{self, Outcome, Startup},
@@ -467,13 +467,13 @@ fn save_before_exit(
     persistence: &mut DraftWriter,
     editor: &Editor,
     interaction: &Interaction,
-    last_saved: &mut String,
+    snapshot: &mut DraftSnapshot,
 ) -> io::Result<()> {
     if persistable_composer(interaction) {
-        let text = editor.expanded_text();
-        if text != *last_saved {
+        let text = snapshot.text(editor).to_owned();
+        if text != snapshot.saved() {
             persistence.save_draft(&text)?;
-            *last_saved = text;
+            snapshot.mark_saved();
         }
     }
     persistence.flush(Duration::from_secs(2))
@@ -715,7 +715,7 @@ fn save_draft_when_due(
     persistence: &mut DraftWriter,
     editor: &Editor,
     interaction: &Interaction,
-    last_saved: &mut String,
+    snapshot: &mut DraftSnapshot,
     save_at: &mut Option<std::time::Instant>,
     debounce: &mut DraftDebounce,
 ) {
@@ -724,12 +724,15 @@ fn save_draft_when_due(
         debounce.reset();
         return;
     }
-    let draft = editor.expanded_text();
     let now = std::time::Instant::now();
-    *save_at = debounce.deadline(&draft, last_saved, now);
-    if save_at.is_some_and(|due| now >= due) {
-        let _ = persistence.save_draft(&draft);
-        *last_saved = draft;
+    // Cursor movement and server frames do not rebuild the expanded text.
+    let saved = snapshot.saved().to_owned();
+    let due = debounce.deadline(snapshot.text(editor), &saved, now);
+    *save_at = due;
+    if due.is_some_and(|due| now >= due) {
+        let text = snapshot.text(editor).to_owned();
+        let _ = persistence.save_draft(&text);
+        snapshot.mark_saved();
         *save_at = None;
         debounce.reset();
     }
@@ -882,7 +885,8 @@ async fn interactive(
     if let Some(draft) = persistence.set_workspace(workspace) {
         editor.restore_draft(&draft);
     }
-    let mut last_saved_draft = editor.expanded_text();
+    let mut last_saved_draft = DraftSnapshot::default();
+    last_saved_draft.text(&editor);
     let mut draft_save_at = None;
     let mut draft_debounce = DraftDebounce::default();
     let (paste_tx, mut paste_rx) = mpsc::channel::<ClipboardResult>(4);
@@ -1690,7 +1694,7 @@ async fn interactive(
                                 // Submission consumed the draft; persist the empty
                                 // state together with the newly remembered history.
                                 let _ = persistence.clear_draft();
-                                last_saved_draft.clear();
+                                last_saved_draft.reset();
                                 state.pages.scroll = 0;
                                 state.transcript_scroll = 0;
                             }

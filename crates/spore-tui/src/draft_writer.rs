@@ -1,11 +1,39 @@
 //! Ordered, coalescing composer persistence. Only the worker writes to disk.
-use crate::persistence::Persistence;
+use crate::{Editor, persistence::Persistence};
 use std::{
     io,
     path::Path,
     sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
 };
+
+#[derive(Default)]
+pub struct DraftSnapshot {
+    revision: Option<u64>,
+    text: String,
+    saved: String,
+}
+impl DraftSnapshot {
+    /// Expanded composer text, rebuilt only when the editor revision changes.
+    pub fn text(&mut self, editor: &Editor) -> &str {
+        if self.revision != Some(editor.revision()) {
+            self.text = editor.expanded_text();
+            self.revision = Some(editor.revision());
+        }
+        &self.text
+    }
+    pub fn saved(&self) -> &str {
+        &self.saved
+    }
+    pub fn mark_saved(&mut self) {
+        self.saved.clone_from(&self.text);
+    }
+    /// Forget the comparison after a submission clears the draft.
+    pub fn reset(&mut self) {
+        self.saved.clear();
+        self.revision = None;
+    }
+}
 
 #[derive(Default)]
 struct Queue {
@@ -162,6 +190,34 @@ impl DraftDebounce {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+    #[test]
+    fn expanded_text_is_rebuilt_only_for_an_editor_mutation() {
+        let mut editor = Editor::default();
+        editor.insert_paste(&format!("marker payload {}", "x".repeat(2048)));
+        let mut snapshot = DraftSnapshot::default();
+        let revision = editor.revision();
+        let first = snapshot.text(&editor).to_owned();
+        assert!(first.contains("x".repeat(2048).as_str()));
+        editor.left();
+        editor.right();
+        assert_eq!(editor.revision(), revision, "caret movement is not an edit");
+        assert_eq!(
+            snapshot.text(&editor),
+            first,
+            "cursor movement reuses the text"
+        );
+        snapshot.mark_saved();
+        assert_eq!(snapshot.saved(), first);
+        editor.insert('!');
+        let edited = snapshot.text(&editor).to_owned();
+        assert_ne!(edited, first, "an edit rebuilds it");
+        assert_ne!(snapshot.saved(), edited);
+        snapshot.mark_saved();
+        assert_eq!(snapshot.saved(), edited);
+        snapshot.reset();
+        assert_eq!(snapshot.saved(), "");
+        assert!(snapshot.text(&editor).ends_with('!'));
+    }
     #[test]
     fn quiet_period_restarts_but_continuous_edits_have_a_maximum_age() {
         let mut due = DraftDebounce::default();
