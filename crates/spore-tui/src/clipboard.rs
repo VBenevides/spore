@@ -79,9 +79,15 @@ pub fn desktop_command(program: &str) -> tokio::process::Command {
     }
     command
 }
-async fn write_command(program: &str, args: &[&str], url: &str) -> io::Result<()> {
-    let mut child = desktop_command(program)
-        .args(args)
+async fn write_command(program: &str, args: &[&str], text: &str) -> io::Result<()> {
+    write_clipboard_command(desktop_command(program).args(args), text).await
+}
+
+async fn write_clipboard_command(
+    command: &mut tokio::process::Command,
+    text: &str,
+) -> io::Result<()> {
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -91,7 +97,7 @@ async fn write_command(program: &str, args: &[&str], url: &str) -> io::Result<()
         .stdin
         .take()
         .ok_or_else(|| io::Error::other("Clipboard input unavailable."))?;
-    input.write_all(url.as_bytes()).await?;
+    input.write_all(text.as_bytes()).await?;
     input.shutdown().await?;
     drop(input);
     if child.wait().await?.success() {
@@ -166,6 +172,14 @@ fn selection_sequence(text: &str) -> io::Result<String> {
     Ok(format!("\x1b]52;c;{}\x07", STANDARD.encode(text)))
 }
 
+fn tmux_clipboard_command(socket: &std::ffi::OsStr) -> tokio::process::Command {
+    let mut command = desktop_command("tmux");
+    // Keep only the socket identity, not the rest of the parent environment.
+    command.env("TMUX", socket);
+    command.args(["load-buffer", "-w", "-b", "spore-clipboard", "-"]);
+    command
+}
+
 /// Copy selected terminal text. Unlike [`copy_text`], whitespace is expected.
 pub async fn copy_selection(text: &str) -> io::Result<Option<String>> {
     validate_selection(text)?;
@@ -190,10 +204,25 @@ pub async fn copy_selection(text: &str) -> io::Result<Option<String>> {
         tokio::time::timeout(Duration::from_secs(2), desktop).await,
         Ok(true)
     ) {
-        Ok(None)
-    } else {
-        selection_sequence(text).map(Some)
+        return Ok(None);
     }
+    // tmux's normal `set-clipboard external` policy ignores application OSC 52.
+    // An explicit copy can ask tmux itself to write the clipboard, without
+    // changing that policy or enabling terminal passthrough.
+    if let Some(socket) = std::env::var_os("TMUX") {
+        let mut command = tmux_clipboard_command(&socket);
+        if matches!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                write_clipboard_command(&mut command, text)
+            )
+            .await,
+            Ok(Ok(()))
+        ) {
+            return Ok(None);
+        }
+    }
+    selection_sequence(text).map(Some)
 }
 
 /// Clipboard image commands in preference order. The bytes are magic-sniffed
@@ -591,6 +620,35 @@ mod tests {
 #[cfg(test)]
 mod selection_tests {
     use super::*;
+
+    #[test]
+    fn tmux_copy_uses_an_explicit_named_buffer_and_the_current_socket() {
+        let command = tmux_clipboard_command(std::ffi::OsStr::new("/tmp/tmux-test,123,0"));
+        let command = command.as_std();
+        assert_eq!(command.get_program(), "tmux");
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            ["load-buffer", "-w", "-b", "spore-clipboard", "-"].map(std::ffi::OsStr::new)
+        );
+        assert!(command.get_envs().any(|(key, value)| key == "TMUX"
+            && value == Some(std::ffi::OsStr::new("/tmp/tmux-test,123,0"))));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn clipboard_command_receives_unicode_multiline_text_on_stdin_without_shell_expansion() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("clipboard");
+        let payload = "héllo 世界\n\t$(not-a-command)\n";
+        let mut command = desktop_command("sh");
+        command
+            .args(["-c", "cat > \"$1\"", "clipboard-test"])
+            .arg(&target);
+        write_clipboard_command(&mut command, payload)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(target).unwrap(), payload);
+    }
 
     #[test]
     fn selection_copy_allows_whitespace_and_uses_osc52_fallback() {

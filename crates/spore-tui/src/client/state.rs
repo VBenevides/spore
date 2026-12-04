@@ -38,6 +38,114 @@ struct DetachedFileIn {
     pages: Vec<Value>,
 }
 
+/// Close the running preview of an edit or write call with its outcome.
+fn finish_diff_entry(entry: &mut Entry, is_edit: bool, is_error: bool, output: &str) {
+    entry.text = entry.text.replacen(
+        " · running",
+        if is_error {
+            " · failed"
+        } else {
+            " · completed"
+        },
+        1,
+    );
+    if is_error {
+        spore_protocol::preview::append_error_output(&mut entry.text, output);
+        entry.role = "error".into();
+    } else if is_edit && let Some(ranges) = spore_protocol::preview::match_ranges(output) {
+        entry.text = spore_protocol::preview::number_preview(&entry.text, &ranges);
+    }
+}
+
+/// Convert the durable messages of a snapshot into transcript entries.
+fn snapshot_entries(snapshot: &Value) -> Vec<Entry> {
+    let mut entries = Vec::new();
+    for message in snapshot["messages"].as_array().into_iter().flatten() {
+        let role = if message["is_error"] == true {
+            "error"
+        } else {
+            message["role"].as_str().unwrap_or("message")
+        };
+        let text = message["text"].as_str().unwrap_or_default();
+        let images: Vec<String> = message["images"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|image| image.as_str())
+            .filter(|image| {
+                !image.is_empty()
+                    && image.len() <= 1024
+                    && !image.chars().any(char::is_control)
+                    && !image.starts_with('/')
+                    && !image.split('/').any(|part| part == "..")
+            })
+            .take(crate::commands::MAX_ATTACHMENTS)
+            .map(str::to_owned)
+            .collect();
+        if role == "user" {
+            push_user_entries(&mut entries, message, text, images);
+            continue;
+        }
+        entries.push(Entry {
+            role: role.into(),
+            text: text.into(),
+            turn: None,
+            tool_id: None,
+            images,
+        });
+    }
+    entries
+}
+
+/// A user message carries explicit skill records or wrapped skill text. Both
+/// become skill entries before the remaining prompt text.
+fn push_user_entries(entries: &mut Vec<Entry>, message: &Value, text: &str, images: Vec<String>) {
+    let explicit = message["skills"].as_array();
+    if let Some(explicit) = explicit.filter(|skills| !skills.is_empty()) {
+        for skill in explicit {
+            let (Some(name), Some(body)) = (skill["name"].as_str(), skill["text"].as_str()) else {
+                continue;
+            };
+            entries.push(Entry {
+                role: "skill".into(),
+                text: format!("{name}\n{body}"),
+                turn: None,
+                tool_id: None,
+                images: Vec::new(),
+            });
+        }
+        if !text.is_empty() {
+            entries.push(Entry {
+                role: "user".into(),
+                text: text.into(),
+                turn: None,
+                tool_id: None,
+                images,
+            });
+        }
+        return;
+    }
+    let (skills, remainder) = skill_envelopes(text);
+    for (name, body) in skills {
+        entries.push(Entry {
+            role: "skill".into(),
+            text: format!("{name}\n{body}"),
+            turn: None,
+            tool_id: None,
+            images: Vec::new(),
+        });
+    }
+    if !remainder.is_empty() {
+        entries.push(Entry {
+            role: "user".into(),
+            text: remainder,
+            turn: None,
+            tool_id: None,
+            images,
+        });
+    }
+}
+
 /// Restore only entries that still describe a readable side page. A malformed
 /// entry is skipped instead of discarding the rest of the registry.
 fn restored_detached_page(value: Value) -> Option<pages::DetachedPage> {
@@ -103,22 +211,53 @@ pub struct ClientState {
     pub pages: pages::Pager,
     pub preferences: settings::Preferences,
     pub snapshot: Value,
+    pub(crate) footer_git: RefCell<crate::footer::GitRefresh>,
+    pub(crate) pending_preview: RefCell<crate::pending_preview::PendingPreview>,
     pub entries: Vec<Entry>,
+    pub(crate) command_output: crate::command_output::CommandOutput,
+    pub(crate) command_source: Option<String>,
+    /// Non-secret goal template metadata used by argument completion.
+    pub goal_templates: Vec<serde_json::Value>,
     /// Reader-owned shell output. It never enters the transcript, the session
     /// journal, or a model turn, and each block stays on the page it ran on.
     pub execs: Vec<execs::ExecBlock>,
     /// Mouse selection in terminal cells. Rendered as a highlight and copied
     /// when the drag ends.
     pub selection: Option<((u16, u16), (u16, u16))>,
+    /// Mouse selection in transcript content cells: column counted from the
+    /// left of the transcript body, row from its first rendered row. Screen
+    /// cells cover other text as soon as the output scrolls, so the transcript
+    /// selection lives in the content and is converted on every frame.
+    pub transcript_selection: Option<((u16, usize), (u16, usize))>,
+    pub transcript_caret: Option<(u16, usize)>,
+    pub transcript_focused: bool,
+    pub composer_area: std::cell::Cell<Option<ratatui::layout::Rect>>,
+    pub composer_gutter: std::cell::Cell<u16>,
+    pub composer_scroll: std::cell::Cell<usize>,
+    pub composer_manual_scroll: std::cell::Cell<Option<usize>>,
+    pub composer_max_scroll: std::cell::Cell<usize>,
+    pub vim_mode: std::cell::Cell<crate::vim::Mode>,
+    pub vim_command: Option<String>,
+    /// Wrapped help scroll offset while the local help panel is open.
+    pub help_scroll: Option<u16>,
+    pub help_search: Option<String>,
+    pub help_match: Option<String>,
+    pub help_match_row: Option<usize>,
+    /// A successful goal resume opens a fresh live page on the next primary turn.
+    pub goal_resume_page: bool,
+    pub help_max_scroll: std::cell::Cell<u16>,
     pub notes: VecDeque<String>,
-    /// Latest slash-command result. Replaced by the next result, never queued
-    /// and never appended to the conversation.
+    /// Latest short slash-command acknowledgement, used to track responses.
+    /// Visible results live in the persisted command blocks, not the status strip.
     pub command_note: Option<String>,
     /// Latest `/api-proxy status` report shown in its overlay panel. The status
     /// is server-global, so a session identity change clears it.
     pub proxy_status: Option<serde_json::Value>,
     /// First visible row of the proxy status overlay.
     pub proxy_scroll: u16,
+    /// A background panel refresh, not a user command. It keeps the scroll
+    /// position and does not reopen a closed panel.
+    pub proxy_polling: bool,
     pub queued: VecDeque<QueuedPrompt>,
     pub question: Option<crate::question::Form>,
     /// Screen rectangle painted by the question form in the last frame.
@@ -159,6 +298,15 @@ pub struct ClientState {
     /// Rectangle the last frame painted the scroll hint in, when it painted one.
     /// A click there returns the reader to the last line.
     pub scroll_hint: std::cell::Cell<Option<ratatui::layout::Rect>>,
+    /// Transcript body painted by the last frame.
+    pub transcript_area: std::cell::Cell<Option<ratatui::layout::Rect>>,
+    /// Content rows scrolled off the top of the transcript body last frame.
+    pub transcript_view: std::cell::Cell<usize>,
+    /// Native-graphics flags the last transcript frame was painted with, so a
+    /// copy renders the same rows the reader saw.
+    pub transcript_native: std::cell::Cell<bool>,
+    pub transcript_native_attachments: std::cell::Cell<bool>,
+    pub transcript_alternate: std::cell::Cell<bool>,
     /// Copy-only Markdown targets refreshed on every frame.
     pub(crate) link_hits: RefCell<Vec<links::LinkHit>>,
     /// Cached block list keyed by a cheap transcript signature. Scrolling does
@@ -193,6 +341,10 @@ pub struct ClientState {
     pub(crate) transcript_window: usize,
     /// When the newest notice stops showing. Notices are transient by design.
     pub(crate) notice_deadline: Option<std::time::Instant>,
+    /// Summary activity has its own clock, including manual compaction without a turn.
+    pub(crate) compaction_started: Option<std::time::Instant>,
+    /// Current summary phase reported by the host.
+    pub(crate) compaction_stage: Option<String>,
     pub(crate) sequence: u64,
     /// Prompts submitted by this client. A page response captured before a
     /// later submission describes output the new turn already replaced.
@@ -297,6 +449,87 @@ impl ClientState {
     /// travel with it, so a recalled image is still attached.
     pub fn recall_queued(&mut self) -> Option<QueuedPrompt> {
         self.queued.pop_back()
+    }
+    /// Drop the mouse highlight. Terminal cells are screen positions, not
+    /// content: once rows scroll or text changes, the same cells cover other
+    /// text, so the highlight is dropped instead of staying put.
+    pub fn clear_selection(&mut self) {
+        self.selection = None;
+        self.transcript_selection = None;
+    }
+    pub fn move_transcript_caret(&mut self, dx: i16, dy: isize) {
+        let Some(area) = self.transcript_area.get().filter(|area| !area.is_empty()) else {
+            return;
+        };
+        let top = self.transcript_view.get();
+        let last = top + usize::from(area.height) - 1;
+        let (x, y) = self.transcript_caret.unwrap_or((0, top));
+        let x = x.saturating_add_signed(dx).min(area.width - 1);
+        let y = y.clamp(top, last).saturating_add_signed(dy);
+        let y = if y < top && self.scrolled_back() < self.max_scroll() {
+            self.scroll_up(1);
+            y
+        } else if y > last && self.scrolled_back() > 0 {
+            self.scroll_down(1);
+            y
+        } else {
+            y.clamp(top, last)
+        };
+        let point = (x, y);
+        self.transcript_caret = Some(point);
+        if let Some((_, end)) = &mut self.transcript_selection {
+            *end = point;
+        }
+    }
+
+    /// A click on the output focuses it and puts the caret under the pointer.
+    /// A click anywhere else returns focus to the composer.
+    pub fn focus_transcript_at(&mut self, column: u16, row: u16) -> Option<(u16, usize)> {
+        let cell = self.transcript_cell(column, row);
+        self.transcript_focused = cell.is_some();
+        if let Some(point) = cell {
+            self.transcript_caret = Some(point);
+        }
+        cell
+    }
+
+    /// Convert a screen cell inside the transcript body to a content cell.
+    pub fn transcript_cell(&self, column: u16, row: u16) -> Option<(u16, usize)> {
+        let area = self.transcript_area.get()?;
+        if column < area.x || column >= area.right() || row < area.y || row >= area.bottom() {
+            return None;
+        }
+        Some((
+            column - area.x,
+            self.transcript_view.get() + (row - area.y) as usize,
+        ))
+    }
+    /// Convert a transcript content cell to the screen cell that shows it.
+    /// `None` when the cell is scrolled out of the body.
+    pub fn transcript_screen(&self, cell: (u16, usize)) -> Option<(u16, u16)> {
+        let area = self.transcript_area.get()?;
+        let row = cell.1.checked_sub(self.transcript_view.get())?;
+        if row >= area.height as usize {
+            return None;
+        }
+        Some((
+            area.x.saturating_add(cell.0),
+            area.y.saturating_add(row as u16),
+        ))
+    }
+    /// Content cell under a screen point, clamped to the transcript body so a
+    /// drag past the edge keeps extending to the first or last visible row.
+    pub fn transcript_cell_clamped(&self, column: u16, row: u16) -> Option<(u16, usize)> {
+        let area = self.transcript_area.get()?;
+        if area.width == 0 || area.height == 0 {
+            return None;
+        }
+        if self.transcript_cell(column, row).is_some() {
+            return self.transcript_cell(column, row);
+        }
+        let column = column.clamp(area.x, area.right().saturating_sub(1)) - area.x;
+        let row = row.clamp(area.y, area.bottom().saturating_sub(1)) - area.y;
+        Some((column, self.transcript_view.get() + row as usize))
     }
     fn active_scroll_mut(&mut self) -> &mut u16 {
         if self.page_selected() {
@@ -451,11 +684,46 @@ impl ClientState {
         let default = self.preferences.tool_details;
         self.blocks.toggle_at(column, row, default)
     }
+    fn working_phase(&self) -> String {
+        if self.cancellation_requested {
+            return "Cancelling".into();
+        }
+        if self.approval.is_some() {
+            return "Waiting for Approval".into();
+        }
+        if let Some(tool) = self.status.strip_prefix("Running ") {
+            return format!("Running Tool ({tool})");
+        }
+        match self.status.as_str() {
+            "Model running" | "Waiting for model" | "Queued" => "Waiting for Model",
+            "Thinking" => "Thinking",
+            "Receiving model output" => "Responding",
+            "Tool completed" => "Tool Completed",
+            "Tool failed" => "Tool Failed",
+            "Skill loaded" => "Tool Completed (Skill Loaded)",
+            "Compacting context" => "Compacting Context",
+            other => other,
+        }
+        .to_owned()
+    }
+
+    pub fn is_compacting(&self) -> bool {
+        self.compaction_started.is_some()
+    }
+
+    /// Current compaction phase reported by the host, when one is active.
+    pub fn compaction_stage(&self) -> Option<&str> {
+        self.compaction_stage.as_deref()
+    }
+
     pub fn working_status(&self, now: std::time::Instant) -> String {
         // The clock may not have started yet (turn start not received, or a
         // reattached turn); the phase still shows with a zero clock.
-        if self.busy {
-            let elapsed = self.activity.elapsed(now);
+        if self.busy || self.is_compacting() {
+            let elapsed = self.compaction_started.map_or_else(
+                || self.activity.elapsed(now),
+                |started| now.saturating_duration_since(started),
+            );
             let theme = crate::theme::Theme::current(self.preferences.colors);
             let frames = if theme.ascii {
                 ["|", "/", "-", "\\"]
@@ -467,25 +735,7 @@ impl ClientState {
             } else {
                 ""
             };
-            let phase = if self.cancellation_requested {
-                "Cancelling".into()
-            } else if self.approval.is_some() {
-                "Waiting for Approval".into()
-            } else if let Some(tool) = self.status.strip_prefix("Running ") {
-                format!("Running Tool ({tool})")
-            } else {
-                match self.status.as_str() {
-                    "Model running" | "Waiting for model" | "Queued" => "Waiting for Model",
-                    "Thinking" => "Thinking",
-                    "Receiving model output" => "Responding",
-                    "Tool completed" => "Tool Completed",
-                    "Tool failed" => "Tool Failed",
-                    "Skill loaded" => "Tool Completed (Skill Loaded)",
-                    "Compacting context" => "Compacting Context",
-                    other => other,
-                }
-                .to_owned()
-            };
+            let phase = self.working_phase();
             // "Working - " marks active model or tool work only. Waiting,
             // retry, approval, and cancel phases show the bare phase.
             let active = [
@@ -498,8 +748,16 @@ impl ClientState {
             ]
             .iter()
             .any(|name| phase.starts_with(name));
+            let spinner = frames[((elapsed_or_wall(now, elapsed) / 250) % 4) as usize];
             let elapsed = crate::activity::format_elapsed(elapsed);
-            let status = if active && self.activity.started() {
+            let status = if phase == "Compacting Context" && self.is_compacting() {
+                let stage = self
+                    .compaction_stage
+                    .as_deref()
+                    .map(|stage| format!(" ({stage})"))
+                    .unwrap_or_default();
+                format!("Compacting Context{stage} - {elapsed}")
+            } else if active && self.activity.started() {
                 format!("Working - {elapsed} - {phase}")
             } else if active {
                 format!("Working - {phase}")
@@ -508,10 +766,7 @@ impl ClientState {
             } else {
                 phase
             };
-            format!(
-                "{} {status}{hint}",
-                frames[((elapsed_or_wall(now, self.activity.elapsed(now)) / 250) % 4) as usize],
-            )
+            format!("{spinner} {status}{hint}")
         } else {
             self.status.clone()
         }
@@ -534,6 +789,7 @@ impl ClientState {
         self.status = "Cancellation requested".into();
     }
     pub fn disconnected(&mut self) {
+        self.compaction_started = None;
         self.activity.finish(std::time::Instant::now());
         self.busy = false;
         self.cancel_prompt = false;
@@ -575,8 +831,7 @@ impl ClientState {
         });
     }
     pub fn note(&mut self, text: impl Into<String>) {
-        // A hard error or system notice supersedes a transient command result
-        // so the bottom strip never hides the newer notice.
+        // Automatic notices stay in the strip and never become command output.
         self.command_note = None;
         self.notes.push_back(sanitize(&text.into()));
         while self.notes.len() > 20 {
@@ -601,10 +856,24 @@ impl ClientState {
         self.notes.clear();
         true
     }
-    /// Replace the latest command result with a sanitized, single-line value.
-    /// The previous result is discarded; command output is never a history.
+    /// Save an explicit user command result as a blue local block, even if short.
+    /// Use `note` for automatic notices and composer feedback instead.
     pub fn command_note(&mut self, text: impl Into<String>) {
         let text = sanitize(&text.into());
+        self.help_scroll = None;
+        self.help_search = None;
+        self.record_command_output(&text);
+        self.entries.push(Entry {
+            role: "command".into(),
+            text: text.clone(),
+            turn: None,
+            tool_id: None,
+            images: Vec::new(),
+        });
+        if text.lines().count() > 1 || text.chars().count() > 160 {
+            self.command_note = None;
+            return;
+        }
         let mut note = text.split_whitespace().collect::<Vec<_>>().join(" ");
         if note.chars().count() > MAX_COMMAND_NOTE_CHARS {
             note = note
@@ -615,6 +884,10 @@ impl ClientState {
         }
         self.command_note = Some(note);
     }
+    /// Show a command result in the local transcript.
+    pub fn command_block(&mut self, text: impl Into<String>) {
+        self.command_note(text);
+    }
     pub fn submitted(&mut self, text: &str) {
         self.submitted_with(text, &[]);
     }
@@ -624,12 +897,13 @@ impl ClientState {
         self.pages.detached = true;
     }
     pub fn submitted_with(&mut self, text: &str, images: &[String]) {
+        self.advance_live_commands();
         self.busy = true;
         self.submissions = self.submissions.saturating_add(1);
         self.cancel_prompt = false;
         self.cancellation_requested = false;
         self.command_note = None;
-        self.selection = None;
+        self.clear_selection();
         self.interaction_output_start = self.output_tokens;
         self.interaction_context_start = self.context_tokens;
         self.entries.clear();
@@ -668,14 +942,40 @@ impl ClientState {
         self.submissions = self.submissions.saturating_add(1);
         self.cancel_prompt = false;
         self.cancellation_requested = false;
-        self.command_note = Some("Continuing detached context...".into());
-        self.selection = None;
+        self.note("Continuing detached context...");
+        self.clear_selection();
         self.interaction_output_start = self.output_tokens;
         self.interaction_context_start = self.context_tokens;
         self.status = "Waiting for model".into();
         self.active_turn = None;
         self.activity = activity::Activity::default();
     }
+    fn accept_snapshot_pages(&mut self, snapshot: &Value) {
+        // A page another session owns is unreachable once the identity changes.
+        let session = snapshot["session"].as_str().unwrap_or_default();
+        if self.snapshot["session"].as_str().unwrap_or_default() != session {
+            self.pages.pending_detached = None;
+            self.pages.pending_detached_page = None;
+            self.pages.view_detached = None;
+            self.pages.session = None;
+            self.pages.origin = None;
+        }
+        let Some(total) = snapshot["page_count"].as_u64() else {
+            return;
+        };
+        let total = total as usize;
+        self.pages.main_total = total;
+        if self.pages.session.is_none() {
+            self.pages.total = total;
+            if self.pages.follow_latest
+                && let Ok(page) =
+                    serde_json::from_value::<spore_protocol::Page>(snapshot["page"].clone())
+            {
+                self.pages.confirm(&page, total);
+            }
+        }
+    }
+
     pub fn accept_snapshot(&mut self, snapshot: Value) {
         let session = snapshot["session"].as_str().unwrap_or_default();
         if snapshot["auto_resumed"] == true
@@ -700,6 +1000,9 @@ impl ClientState {
             ));
         }
         if self.snapshot["session"] != snapshot["session"] {
+            self.compaction_started = None;
+            self.context_tokens = 0;
+            self.interaction_context_start = 0;
             self.cache_route.clear();
             self.cache_base = (0, 0, 0);
             self.cache_reset = false;
@@ -724,9 +1027,7 @@ impl ClientState {
         self.cache_write_tokens = snapshot["usage"]["cache_write_tokens"]
             .as_u64()
             .unwrap_or(0);
-        if let Some(used) = snapshot["context_used"].as_u64() {
-            self.context_tokens = used;
-        }
+        self.context_tokens = snapshot["context_used"].as_u64().unwrap_or(0);
         self.agents = snapshot["delegation"]["agents"]
             .as_array()
             .into_iter()
@@ -744,87 +1045,7 @@ impl ClientState {
             self.show_agents = false;
         }
         self.skills = parse_skills(&snapshot);
-        let mut entries = Vec::new();
-        for message in snapshot["messages"].as_array().into_iter().flatten() {
-            let role = if message["is_error"] == true {
-                "error"
-            } else {
-                message["role"].as_str().unwrap_or("message")
-            };
-            let text = message["text"].as_str().unwrap_or_default();
-            let images: Vec<String> = message["images"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|image| image.as_str())
-                .filter(|image| {
-                    !image.is_empty()
-                        && image.len() <= 1024
-                        && !image.chars().any(char::is_control)
-                        && !image.starts_with('/')
-                        && !image.split('/').any(|part| part == "..")
-                })
-                .take(crate::commands::MAX_ATTACHMENTS)
-                .map(str::to_owned)
-                .collect();
-            if role == "user" {
-                let explicit = message["skills"].as_array();
-                if let Some(explicit) = explicit.filter(|skills| !skills.is_empty()) {
-                    for skill in explicit {
-                        let Some(name) = skill["name"].as_str() else {
-                            continue;
-                        };
-                        let Some(body) = skill["text"].as_str() else {
-                            continue;
-                        };
-                        entries.push(Entry {
-                            role: "skill".into(),
-                            text: format!("{name}\n{body}"),
-                            turn: None,
-                            tool_id: None,
-                            images: Vec::new(),
-                        });
-                    }
-                    if !text.is_empty() {
-                        entries.push(Entry {
-                            role: "user".into(),
-                            text: text.into(),
-                            turn: None,
-                            tool_id: None,
-                            images: images.clone(),
-                        });
-                    }
-                    continue;
-                }
-                let (skills, remainder) = skill_envelopes(text);
-                for (name, body) in skills {
-                    entries.push(Entry {
-                        role: "skill".into(),
-                        text: format!("{name}\n{body}"),
-                        turn: None,
-                        tool_id: None,
-                        images: Vec::new(),
-                    });
-                }
-                if !remainder.is_empty() {
-                    entries.push(Entry {
-                        role: "user".into(),
-                        text: remainder,
-                        turn: None,
-                        tool_id: None,
-                        images: images.clone(),
-                    });
-                }
-                continue;
-            }
-            entries.push(Entry {
-                role: role.into(),
-                text: text.into(),
-                turn: None,
-                tool_id: None,
-                images: images.clone(),
-            });
-        }
+        let entries = snapshot_entries(&snapshot);
         // A snapshot also arrives mid-turn, for operator changes such as the
         // mode, the approval policy, or applied settings. The live entries own
         // the streaming answer and its thinking blocks, and the durable history
@@ -833,30 +1054,17 @@ impl ClientState {
         if !self.busy {
             self.entries = entries;
         }
-        // A page another session owns is unreachable once the identity changes.
-        // The registry itself was just reset or restored with the Pager above.
-        let session = snapshot["session"].as_str().unwrap_or_default();
-        if self.snapshot["session"].as_str().unwrap_or_default() != session {
-            self.pages.pending_detached = None;
-            self.pages.pending_detached_page = None;
-            self.pages.view_detached = None;
-            self.pages.session = None;
-            self.pages.origin = None;
-        }
-        if let Some(total) = snapshot["page_count"].as_u64() {
-            let total = total as usize;
-            self.pages.main_total = total;
-            if self.pages.session.is_none() {
-                self.pages.total = total;
-                if self.pages.follow_latest
-                    && let Ok(page) =
-                        serde_json::from_value::<spore_protocol::Page>(snapshot["page"].clone())
-                {
-                    self.pages.confirm(&page, total);
-                }
-            }
-        }
+        self.accept_snapshot_pages(&snapshot);
+        let session_changed = self.snapshot["session"] != snapshot["session"];
         self.snapshot = snapshot;
+        if session_changed {
+            self.load_command_output();
+        }
+        if let Some(active) = self.snapshot["compacting"].as_bool()
+            && (active || self.is_compacting())
+        {
+            self.on_context_compaction("", active, None);
+        }
         self.track_cache_route();
     }
     /// Restart the cache-hit rate when the active provider or model changes.
@@ -879,27 +1087,251 @@ impl ClientState {
         }
         self.cache_route = route;
     }
-    pub fn apply(&mut self, event: Event) -> Result<Option<(String, String)>, String> {
-        if event.sequence <= self.sequence {
-            return Ok(None);
+    /// Move the turn's answer row to the end of the transcript.
+    fn move_answer_last(&mut self, turn: &str) {
+        if let Some(index) = self.entries.iter().position(|entry| {
+            entry.turn.as_deref() == Some(turn)
+                && matches!(entry.role.as_str(), "assistant" | "error")
+        }) && index + 1 < self.entries.len()
+        {
+            let answer = self.entries.remove(index);
+            self.entries.push(answer);
         }
-        if event.sequence != self.sequence + 1 {
-            return Err("server event sequence gap; reconnect and obtain state".into());
+    }
+    fn on_text_delta(&mut self, turn: &str, text: &str) {
+        if self.side_turn.as_deref() == Some(turn) {
+            return;
         }
-        self.sequence = event.sequence;
-        let turn = event.turn_id.unwrap_or_default();
+        self.status = "Receiving model output".into();
+        self.transcript.delta(turn, text);
+        // Move the turn-start answer placeholder when text arrives, rather than
+        // waiting until completion to put it below tools.
+        self.move_answer_last(turn);
+    }
+    fn on_reasoning_delta(&mut self, turn: String, text: String) {
+        if self.side_turn.as_deref() == Some(turn.as_str()) {
+            return;
+        }
+        self.status = "Thinking".into();
+        // Thinking belongs to the current phase. A tool call ends the phase, so
+        // later reasoning starts a fresh block after that tool instead of
+        // mutating the block above it.
+        if let Some(entry) = self.entries.last_mut().filter(|entry| {
+            entry.role == "thinking" && entry.turn.as_deref() == Some(turn.as_str())
+        }) {
+            entry.text.push_str(&text);
+        } else {
+            self.entries.push(Entry {
+                role: "thinking".into(),
+                text,
+                turn: Some(turn),
+                tool_id: None,
+                images: Vec::new(),
+            });
+        }
+    }
+    /// End a turn. Returns the final text and status for the caller.
+    fn on_turn_finished(
+        &mut self,
+        turn: String,
+        text: String,
+        status: String,
+        prompt_id: Option<u64>,
+        elapsed_ms: Option<u64>,
+    ) -> Option<(String, String)> {
+        if self.detached_turn.as_deref() == Some(turn.as_str()) {
+            self.detached_turn = None;
+        }
+        if self.side_turn.as_deref() == Some(turn.as_str()) {
+            // The detached answer now lives on its own page; nothing of it
+            // belongs in the live view of the primary turn. A failure has no
+            // page, so its reason has to surface here.
+            self.side_turn = None;
+            self.entries
+                .retain(|entry| entry.turn.as_deref() != Some(turn.as_str()));
+            if status != "completed" && !text.is_empty() {
+                self.note(format!("Side question failed: {text}"));
+            }
+            return Some((text, status));
+        }
+        self.transcript.finish(&turn, &text);
+        if self.active_turn.is_some() && self.active_turn.as_deref() != Some(turn.as_str()) {
+            // A detached side answer ended; the turn the composer reports is
+            // still running, so keep its busy state and status.
+            return Some((text, status));
+        }
+        self.approval = None;
+        self.compaction_started = None;
+        self.busy = false;
+        // A durable page fetched while the turn ran stops at the output it
+        // already had. Keep the live entries, which own the answer, until a
+        // later page load refreshes the durable view.
+        if self.pages.follow_latest {
+            self.pages.text = None;
+            self.pages.sections.clear();
+        }
+        self.cancel_prompt = false;
+        self.cancellation_requested = false;
+        self.active_turn = None;
+        self.activity.finish(std::time::Instant::now());
+        self.status = status.clone();
+        if status == "failed" {
+            self.show_failure(&turn, &text);
+        }
+        if let Some(index) = self.entries.iter().position(|e| {
+            e.turn.as_ref() == Some(&turn) && matches!(e.role.as_str(), "assistant" | "error")
+        }) {
+            let answer = self.entries.remove(index);
+            self.entries.push(answer);
+        }
+        if let (Some(prompt_id), Some(elapsed_ms)) = (prompt_id, elapsed_ms)
+            && (status == "failed" || self.snapshot["page"]["prompt_id"] == prompt_id)
+        {
+            self.push_timer(elapsed_ms);
+        }
+        Some((text, status))
+    }
+    /// A failed turn names its reason in its finish event, and the durable page
+    /// shows that reason in place of the streamed text. The live row must carry
+    /// the same text, or the view stops silently and only a page reload shows
+    /// why.
+    fn show_failure(&mut self, turn: &str, text: &str) {
+        let entry = self.entries.iter_mut().find(|entry| {
+            entry.turn.as_deref() == Some(turn)
+                && matches!(entry.role.as_str(), "assistant" | "error")
+        });
+        match entry {
+            Some(entry) => {
+                entry.role = "error".into();
+                if !text.trim().is_empty() {
+                    entry.text = text.to_owned();
+                }
+            }
+            None if !text.trim().is_empty() => self.entries.push(Entry {
+                role: "error".into(),
+                text: text.to_owned(),
+                turn: Some(turn.to_owned()),
+                tool_id: None,
+                images: Vec::new(),
+            }),
+            None => {}
+        }
+    }
+    fn push_timer(&mut self, elapsed_ms: u64) {
+        self.entries.push(Entry {
+            role: "timer".into(),
+            text: spore_protocol::timer::body(
+                elapsed_ms,
+                spore_protocol::timer::TimerTokens {
+                    output_tokens: self
+                        .output_tokens
+                        .saturating_sub(self.interaction_output_start),
+                    context_delta: self.context_tokens as i64
+                        - self.interaction_context_start as i64,
+                },
+            ),
+            turn: None,
+            tool_id: None,
+            images: Vec::new(),
+        });
+    }
+    fn on_tool_started(&mut self, id: String, name: String, arguments: &Value) {
+        self.status = format!("Running {name}");
+        self.track_tool(&id, &name);
+        let text = spore_protocol::preview::tool_preview(&name, arguments).unwrap_or_else(|| {
+            format!(
+                "{name}{} · running",
+                arguments["command"]
+                    .as_str()
+                    .map(|s| format!(" $ {s}"))
+                    .or_else(|| arguments["path"].as_str().map(|s| format!(" {s}")))
+                    .unwrap_or_default()
+            )
+        });
+        self.entries.push(Entry {
+            role: if name == "exec" { "exec" } else { "tool" }.into(),
+            text,
+            turn: None,
+            tool_id: Some(id),
+            images: Vec::new(),
+        });
+    }
+    fn on_tool_finished(&mut self, id: String, is_error: bool, output: String) {
+        let tracked = self.tool_names.remove(&id);
+        // A missing ToolStarted still recognizes a verified skill body, but a
+        // tracked non-resources tool never does.
+        let skill = if is_error || tracked.as_deref().is_some_and(|name| name != "resources") {
+            None
+        } else {
+            loaded_skill(&output)
+        };
+        if let Some((name, text)) = skill {
+            self.show_loaded_skill(id, format!("{name}\n{text}"));
+            return;
+        }
+        self.status = if is_error {
+            "Tool failed"
+        } else {
+            "Tool completed"
+        }
+        .into();
+        let diff_tool = matches!(tracked.as_deref(), Some("edit" | "write"));
+        let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.tool_id.as_ref() == Some(&id))
+        else {
+            return;
+        };
+        if diff_tool {
+            finish_diff_entry(entry, tracked.as_deref() == Some("edit"), is_error, &output);
+        } else {
+            let name = entry
+                .text
+                .strip_suffix(" · running")
+                .unwrap_or(&entry.text)
+                .to_owned();
+            entry.text = format!(
+                "{name} · {}\n{output}",
+                if is_error { "failed" } else { "completed" }
+            );
+            if is_error && entry.role != "exec" {
+                entry.role = "error".into();
+            }
+        }
+    }
+    fn show_loaded_skill(&mut self, id: String, content: String) {
+        self.status = "Skill loaded".into();
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.tool_id.as_ref() == Some(&id))
+        {
+            entry.role = "skill".into();
+            entry.text = content;
+        } else {
+            self.entries.push(Entry {
+                role: "skill".into(),
+                text: content,
+                turn: None,
+                tool_id: Some(id),
+                images: Vec::new(),
+            });
+        }
+    }
+    fn recover_turn_activity(&mut self, kind: &EventKind, turn: &str) {
         // Reattached clients can miss TurnStarted. Actual execution events,
         // unlike a locally queued draft, provide evidence to start the clock.
         let executing = matches!(
-            &event.kind,
+            kind,
             EventKind::ToolStarted { .. }
                 | EventKind::TextDelta { .. }
                 | EventKind::ReasoningDelta { .. }
                 | EventKind::TurnElapsed { .. }
-        ) || matches!(&event.kind, EventKind::RequestStarted { purpose, .. } if purpose == "main" || purpose == "continuation");
+        ) || matches!(kind, EventKind::RequestStarted { purpose, .. } if purpose == "main" || purpose == "continuation");
         if executing
             && !turn.is_empty()
-            && !self.transcript.is_finished(&turn)
+            && !self.transcript.is_finished(turn)
             && self
                 .active_turn
                 .as_deref()
@@ -912,55 +1344,349 @@ impl ClientState {
             if self.active_turn.is_none() || !self.activity.started() {
                 self.activity.start(std::time::Instant::now());
             }
-            self.active_turn = Some(turn.clone());
+            self.active_turn = Some(turn.to_owned());
         }
+    }
+
+    fn on_page_state(&mut self, page: spore_protocol::Page, total: usize) -> Result<(), String> {
+        if page.detached {
+            self.pages.designate(&page, total);
+            self.save_detached_pages();
+            if self.pages.detached_target().is_some() {
+                self.pages.read_detached_next();
+                if let Some((current, shown_total, ordinal)) = self.pages.latest_detached_label() {
+                    self.note(format!(
+                        "Side answer saved: Page {current}/{shown_total} - Detached [{ordinal}]."
+                    ));
+                }
+            }
+            return Ok(());
+        }
+        // Main counts change even while the reader shows a detached page.
+        self.pages.main_total = total;
+        if self.pages.session.is_none() {
+            self.snapshot["page_count"] = json!(total);
+            self.snapshot["page"] = serde_json::to_value(&page).map_err(|e| e.to_string())?;
+            self.pages.total = total;
+            if self.pages.follow_latest {
+                self.pages.confirm(&page, total);
+                self.attach_live_execs();
+                self.attach_live_commands();
+            }
+        }
+        Ok(())
+    }
+
+    fn discard_response(&mut self, turn: &str, text_bytes: usize, reasoning_bytes: usize) {
+        self.transcript.discard(turn, text_bytes);
+        let mut remaining = reasoning_bytes;
+        for entry in self
+            .entries
+            .iter_mut()
+            .rev()
+            .filter(|entry| entry.role == "thinking" && entry.turn.as_deref() == Some(turn))
+        {
+            if remaining == 0 {
+                break;
+            }
+            let removed = remaining.min(entry.text.len());
+            let mut keep = entry.text.len() - removed;
+            while !entry.text.is_char_boundary(keep) {
+                keep -= 1;
+            }
+            remaining = remaining.saturating_sub(entry.text.len() - keep);
+            entry.text.truncate(keep);
+        }
+        self.entries.retain(|entry| {
+            !(entry.role == "thinking"
+                && entry.turn.as_deref() == Some(turn)
+                && entry.text.is_empty())
+        });
+    }
+
+    fn on_approval_requested(&mut self, request: spore_protocol::ApprovalRequest) {
+        if request.session != self.snapshot["session"] {
+            return;
+        }
+        let context = approval_context(&request);
+        let name = if request.name.is_empty() {
+            "unknown"
+        } else {
+            &request.name
+        };
+        self.note(format!("Tool approval pending{context}. Review {name} arguments: {}. Up and Down move the highlight, Enter answers the highlighted choice: Allow once, Allow and remember, or Deny. Ctrl+Y allows this call once. Ctrl+A or Ctrl+Shift+Y always allows this exact command or path. Ctrl+N, Ctrl+C, or Escape denies. The prompt waits until you answer or cancel.", request.arguments));
+        self.approval_cursor = 0;
+        self.approval = Some(request);
+    }
+
+    fn on_route(
+        &mut self,
+        provider: Option<String>,
+        model: String,
+        role: Option<String>,
+        thinking: Option<String>,
+        context_tokens: Option<u64>,
+    ) {
+        let from = self
+            .snapshot
+            .get("route_role")
+            .and_then(|role| role.as_str())
+            .filter(|role| !role.is_empty() && *role != "none")
+            .map(str::to_owned);
+        let from_model = self
+            .snapshot
+            .get("model")
+            .and_then(|model| model.as_str())
+            .unwrap_or_default()
+            .to_owned();
+        let to = role.as_deref().unwrap_or("another route");
+        self.note(match from {
+            Some(from) => format!(
+                "Model moved from {from} ({from_model}) to {to} ({model}). The question was sent again."
+            ),
+            None => format!("Model moved to {to} ({model}). The question was sent again."),
+        });
+        self.snapshot["model"] = json!(model);
+        if let Some(provider) = provider {
+            self.snapshot["provider"] = json!(provider);
+        }
+        self.track_cache_route();
+        if role.is_some() {
+            self.snapshot["route_role"] = json!(role);
+        }
+        if thinking.is_some() {
+            self.snapshot["reasoning_effort"] = json!(thinking);
+        }
+        // A route event changes the window immediately, before another snapshot.
+        // Never leave the previous route's compaction hint next to the new one.
+        self.snapshot["compact_limit"] = Value::Null;
+        self.snapshot["context_limit"] = json!(context_tokens.filter(|tokens| *tokens > 0));
+        if let Some(window) = context_tokens.filter(|tokens| *tokens > 0) {
+            let policy = &self.snapshot["compact_policy"];
+            if let (Some(percent), Some(absolute), Some(reserve)) = (
+                policy["percent"].as_u64(),
+                policy["absolute"].as_u64(),
+                policy["reserve"].as_u64(),
+            ) {
+                let percent = if percent > 0 {
+                    window.saturating_mul(percent) / 100
+                } else {
+                    u64::MAX
+                };
+                let absolute = if absolute > 0 { absolute } else { u64::MAX };
+                let available = window.saturating_sub(reserve.min(window - 1));
+                self.snapshot["compact_limit"] = json!(percent.min(absolute).min(available));
+            }
+        }
+    }
+
+    fn on_turn_started(&mut self, turn: String) {
+        // A side turn never owns the composer, even after the primary turn ends.
+        if self.side_turn.as_deref() == Some(turn.as_str()) {
+            return;
+        }
+        let primary = self.active_turn.is_none();
+        if primary && self.goal_resume_page {
+            self.goal_resume_page = false;
+            self.submitted("Continue your goal");
+        }
+        self.busy = true;
+        if primary {
+            self.cancel_prompt = false;
+            self.active_turn = Some(turn.clone());
+            self.activity.start(std::time::Instant::now());
+            self.status = "Model running".into();
+        }
+        self.entries.push(Entry {
+            role: "assistant".into(),
+            text: String::new(),
+            turn: Some(turn),
+            tool_id: None,
+            images: Vec::new(),
+        });
+    }
+
+    fn on_question_state(
+        &mut self,
+        session_id: String,
+        question: Option<spore_protocol::Question>,
+    ) -> Result<(), String> {
+        if self.snapshot["session"] != session_id {
+            return Ok(());
+        }
+        if question
+            .as_ref()
+            .is_some_and(|question| question.session_id != session_id)
+        {
+            return Err("question session identity mismatch".into());
+        }
+        self.question = match question {
+            Some(question) => {
+                Some(crate::question::Form::new(question).map_err(|error| error.to_string())?)
+            }
+            None => None,
+        };
+        Ok(())
+    }
+
+    fn on_context_compaction(&mut self, turn: &str, active: bool, stage: Option<&str>) {
+        // Side agents must not replace the primary turn's activity.
+        if !turn.is_empty() && self.active_turn.as_deref() != Some(turn) {
+            return;
+        }
+        if active {
+            self.compaction_started
+                .get_or_insert_with(std::time::Instant::now);
+            if let Some(stage) = stage {
+                self.compaction_stage = Some(stage.into());
+            }
+        } else {
+            self.compaction_started = None;
+            self.compaction_stage = None;
+        }
+        self.status = if active {
+            "Compacting context"
+        } else if self.busy {
+            "Waiting for model"
+        } else {
+            "Ready"
+        }
+        .into();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_compaction_report(
+        &mut self,
+        turn: &str,
+        elapsed_ms: u64,
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_read_tokens: u64,
+        reused: bool,
+        fallback: bool,
+        discarded: bool,
+    ) {
+        if !turn.is_empty() && self.active_turn.as_deref() != Some(turn) {
+            return;
+        }
+        if discarded {
+            self.note("Discarded a stale prepared context summary.");
+            return;
+        }
+        if reused {
+            self.note("Applied a prepared context summary.");
+            return;
+        }
+        let elapsed = crate::activity::format_elapsed(std::time::Duration::from_millis(elapsed_ms));
+        let cache = if cache_read_tokens > 0 {
+            format!(" · cache read {cache_read_tokens}")
+        } else {
+            String::new()
+        };
+        let fallback = if fallback { " · bounded fallback" } else { "" };
+        self.note(format!(
+            "Context summary {elapsed} · {input_tokens} in / {output_tokens} out{cache}{fallback}"
+        ));
+    }
+
+    fn on_steering_applied(&mut self, id: String, text: String) {
+        self.note(format!("Steering {id} applied"));
+        // Replace the submitted composer entry instead of repeating its text.
+        let marker = steering_marker(&id);
+        match self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.tool_id.as_deref() == Some(marker.as_str()))
+        {
+            Some(entry) => entry.text = text,
+            None => self.entries.push(Entry {
+                role: "steering".into(),
+                text,
+                turn: None,
+                tool_id: None,
+                images: Vec::new(),
+            }),
+        }
+    }
+
+    fn on_steering_rejected(&mut self, id: String) {
+        let marker = steering_marker(&id);
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.tool_id.as_deref() == Some(marker.as_str()))
+        {
+            entry.role = "error".into();
+        }
+        self.note(format!(
+            "Steering {id} was not applied before the turn ended"
+        ));
+    }
+
+    fn on_request_activity(&mut self, turn: &str, activity: spore_protocol::RequestActivity) {
+        if self.active_turn.as_deref() != Some(turn) {
+            return;
+        }
+        self.status = match activity {
+            spore_protocol::RequestActivity::WaitingForModel => "Waiting for model",
+            spore_protocol::RequestActivity::Thinking => "Thinking",
+            spore_protocol::RequestActivity::Retrying => "Retrying",
+            spore_protocol::RequestActivity::SwitchingAccount => "Switching Account",
+            spore_protocol::RequestActivity::SwitchingModel => "Switching Model",
+        }
+        .into();
+    }
+
+    fn on_request_started(&mut self, turn: &str, purpose: &str) {
+        if self.busy && self.active_turn.as_deref() == Some(turn) {
+            self.status = if purpose == "context_retry" {
+                "Retrying"
+            } else {
+                "Waiting for model"
+            }
+            .into();
+        }
+    }
+
+    fn on_tasks_state(&mut self, board: spore_protocol::tasks::Board) -> Result<(), String> {
+        board.validate().map_err(|error| error.to_string())?;
+        if self.snapshot["session"] == board.session_id
+            && self
+                .tasks
+                .as_ref()
+                .is_none_or(|current| current.revision <= board.revision)
+        {
+            self.tasks = Some(board);
+        }
+        Ok(())
+    }
+
+    fn on_usage(&mut self, input: u64, output: u64, cache_read: u64, cache_write: u64) {
+        self.input_tokens = self.input_tokens.saturating_add(input);
+        self.output_tokens = self.output_tokens.saturating_add(output);
+        self.cache_read_tokens = self.cache_read_tokens.saturating_add(cache_read);
+        self.cache_write_tokens = self.cache_write_tokens.saturating_add(cache_write);
+        let prompt = input.saturating_add(cache_read).saturating_add(cache_write);
+        if prompt > 0 {
+            self.context_tokens = prompt;
+            self.snapshot["context_estimated"] = json!(false);
+        }
+    }
+
+    pub fn apply(&mut self, event: Event) -> Result<Option<(String, String)>, String> {
+        if event.sequence <= self.sequence {
+            return Ok(None);
+        }
+        if event.sequence != self.sequence + 1 {
+            return Err("server event sequence gap; reconnect and obtain state".into());
+        }
+        self.sequence = event.sequence;
+        let turn = event.turn_id.unwrap_or_default();
+        self.recover_turn_activity(&event.kind, &turn);
         match event.kind {
-            EventKind::ToolApprovalRequested { request } => {
-                if request.session == self.snapshot["session"] {
-                    let context = approval_context(&request);
-                    let name = if request.name.is_empty() {
-                        "unknown"
-                    } else {
-                        &request.name
-                    };
-                    self.note(format!("Tool approval pending{context}. Review {name} arguments: {}. Up and Down move the highlight, Enter answers the highlighted choice: Allow once, Allow and remember, or Deny. Ctrl+Y allows this call once. Ctrl+A or Ctrl+Shift+Y always allows this exact command or path. Ctrl+N, Ctrl+C, or Escape denies. The prompt waits until you answer or cancel.", request.arguments));
-                    self.approval_cursor = 0;
-                    self.approval = Some(request);
-                }
-            }
-            EventKind::SteeringApplied { id, text, .. } => {
-                self.note(format!("Steering {id} applied"));
-                // The composer already showed this text when it was submitted;
-                // update that entry instead of repeating it.
-                let marker = steering_marker(&id);
-                match self
-                    .entries
-                    .iter_mut()
-                    .find(|entry| entry.tool_id.as_deref() == Some(marker.as_str()))
-                {
-                    Some(entry) => entry.text = text,
-                    None => self.entries.push(Entry {
-                        role: "steering".into(),
-                        text,
-                        turn: None,
-                        tool_id: None,
-                        images: Vec::new(),
-                    }),
-                }
-            }
-            EventKind::SteeringRejected { id } => {
-                let marker = steering_marker(&id);
-                if let Some(entry) = self
-                    .entries
-                    .iter_mut()
-                    .find(|entry| entry.tool_id.as_deref() == Some(marker.as_str()))
-                {
-                    entry.role = "error".into();
-                }
-                self.note(format!(
-                    "Steering {id} was not applied before the turn ended"
-                ));
-            }
+            EventKind::ToolApprovalRequested { request } => self.on_approval_requested(request),
+            EventKind::SteeringApplied { id, text, .. } => self.on_steering_applied(id, text),
+            EventKind::SteeringRejected { id } => self.on_steering_rejected(id),
             EventKind::TurnElapsed { elapsed_ms } => {
                 if self.busy {
                     self.activity.sample(
@@ -975,296 +1701,59 @@ impl ClientState {
                     self.pages.archived = Some(true);
                 }
             }
-            EventKind::PageState { page, total } => {
-                if page.detached {
-                    // A detached agent writes its own page in its own session. Point
-                    // the reader at it and follow the side answer there instead of
-                    // leaving it off screen while the primary page keeps streaming.
-                    self.pages.designate(&page, total);
-                    // A continuation keeps the same index and grows the side
-                    // page, so save on every accepted side page state.
-                    self.save_detached_pages();
-                    if self.pages.detached_target().is_some() {
-                        self.pages.read_detached_next();
-                        if let Some((current, shown_total, ordinal)) =
-                            self.pages.latest_detached_label()
-                        {
-                            self.command_note(format!(
-                                "Side answer saved: Page {current}/{shown_total} - Detached [{ordinal}]."
-                            ));
-                        }
-                    }
-                } else {
-                    // The main count changes even while a detached page is read.
-                    self.pages.main_total = total;
-                    if self.pages.session.is_none() {
-                        self.snapshot["page_count"] = json!(total);
-                        self.snapshot["page"] =
-                            serde_json::to_value(&page).map_err(|e| e.to_string())?;
-                        self.pages.total = total;
-                        if self.pages.follow_latest {
-                            self.pages.confirm(&page, total);
-                            // Shell work done in the live transcript belongs to the
-                            // page this turn just saved.
-                            self.attach_live_execs();
-                        }
-                    }
-                }
-            }
+            EventKind::PageState { page, total } => self.on_page_state(page, total)?,
             EventKind::ResponseDiscarded {
                 text_bytes,
                 reasoning_bytes,
             } => {
-                self.transcript.discard(&turn, text_bytes);
-                let mut remaining = reasoning_bytes;
-                for entry in self.entries.iter_mut().rev().filter(|entry| {
-                    entry.role == "thinking" && entry.turn.as_deref() == Some(turn.as_str())
-                }) {
-                    if remaining == 0 {
-                        break;
-                    }
-                    let removed = remaining.min(entry.text.len());
-                    let mut keep = entry.text.len() - removed;
-                    while !entry.text.is_char_boundary(keep) {
-                        keep -= 1;
-                    }
-                    remaining = remaining.saturating_sub(entry.text.len() - keep);
-                    entry.text.truncate(keep);
-                }
-                self.entries.retain(|entry| {
-                    !(entry.role == "thinking"
-                        && entry.turn.as_deref() == Some(turn.as_str())
-                        && entry.text.is_empty())
-                });
+                self.discard_response(&turn, text_bytes, reasoning_bytes);
             }
-            EventKind::RequestActivity { activity } => {
-                if self.active_turn.as_deref() != Some(turn.as_str()) {
-                    return Ok(None);
-                }
-                self.status = match activity {
-                    spore_protocol::RequestActivity::WaitingForModel => "Waiting for model",
-                    spore_protocol::RequestActivity::Thinking => "Thinking",
-                    spore_protocol::RequestActivity::Retrying => "Retrying",
-                    spore_protocol::RequestActivity::SwitchingAccount => "Switching Account",
-                    spore_protocol::RequestActivity::SwitchingModel => "Switching Model",
-                }
-                .into();
+            EventKind::RequestActivity { activity } => self.on_request_activity(&turn, activity),
+            EventKind::ContextCompaction { active, stage } => {
+                self.on_context_compaction(&turn, active, stage.as_deref())
             }
-            EventKind::ContextCompaction { active } => {
-                // Side agents must not replace the primary turn's activity.
-                if !turn.is_empty() && self.active_turn.as_deref() != Some(turn.as_str()) {
-                    return Ok(None);
+            EventKind::CompactionReport {
+                elapsed_ms,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                reused,
+                fallback,
+                discarded,
+            } => self.on_compaction_report(
+                &turn,
+                elapsed_ms,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                reused,
+                fallback,
+                discarded,
+            ),
+            EventKind::ContextSize { tokens, estimated } => {
+                if turn.is_empty() || self.active_turn.as_deref() == Some(turn.as_str()) {
+                    self.context_tokens = tokens;
+                    self.snapshot["context_used"] = json!(tokens);
+                    self.snapshot["context_estimated"] = json!(estimated);
                 }
-                self.status = if active {
-                    "Compacting context"
-                } else if self.busy {
-                    "Waiting for model"
-                } else {
-                    "Ready"
-                }
-                .into();
             }
             EventKind::Route {
                 provider,
                 model,
                 role,
                 thinking,
-            } => {
-                // An automatic switch serves the running turn: stop naming the
-                // exhausted model, and say where the work went.
-                let from = self
-                    .snapshot
-                    .get("route_role")
-                    .and_then(|role| role.as_str())
-                    .filter(|role| !role.is_empty() && *role != "none")
-                    .map(str::to_owned);
-                let from_model = self
-                    .snapshot
-                    .get("model")
-                    .and_then(|model| model.as_str())
-                    .unwrap_or_default()
-                    .to_owned();
-                let to = role.as_deref().unwrap_or("another route");
-                self.note(match from {
-                    Some(from) => format!(
-                        "Model moved from {from} ({from_model}) to {to} ({model}). The question was sent again."
-                    ),
-                    None => format!(
-                        "Model moved to {to} ({model}). The question was sent again."
-                    ),
-                });
-                self.snapshot["model"] = serde_json::json!(model);
-                if let Some(provider) = provider {
-                    self.snapshot["provider"] = serde_json::json!(provider);
-                }
-                self.track_cache_route();
-                if role.is_some() {
-                    self.snapshot["route_role"] = serde_json::json!(role);
-                }
-                if thinking.is_some() {
-                    self.snapshot["reasoning_effort"] = serde_json::json!(thinking);
-                }
-            }
-            EventKind::TurnStarted => {
-                if self.side_turn.as_deref() == Some(turn.as_str()) {
-                    // The side turn never owns the composer, even if the primary
-                    // turn ended first; its answer is read from its own page.
-                    return Ok(None);
-                }
-                // A detached side question runs on its own agent. Its turn gets a
-                // transcript entry, but it never takes over the turn the composer
-                // reports, so the main turn keeps streaming into this view.
-                let primary = self.active_turn.is_none();
-                self.busy = true;
-                if primary {
-                    self.cancel_prompt = false;
-                    self.active_turn = Some(turn.clone());
-                    self.activity.start(std::time::Instant::now());
-                    self.status = "Model running".into();
-                }
-                self.entries.push(Entry {
-                    role: "assistant".into(),
-                    text: String::new(),
-                    turn: Some(turn),
-                    tool_id: None,
-                    images: Vec::new(),
-                });
-            }
-            EventKind::TextDelta { text } => {
-                if self.side_turn.as_deref() == Some(turn.as_str()) {
-                    return Ok(None);
-                }
-                self.status = "Receiving model output".into();
-                self.transcript.delta(&turn, &text);
-                // Move the turn-start answer placeholder when text arrives,
-                // rather than waiting until completion to put it below tools.
-                if let Some(index) = self.entries.iter().position(|entry| {
-                    entry.turn.as_ref() == Some(&turn)
-                        && matches!(entry.role.as_str(), "assistant" | "error")
-                }) && index + 1 < self.entries.len()
-                {
-                    let answer = self.entries.remove(index);
-                    self.entries.push(answer);
-                }
-            }
-            EventKind::ReasoningDelta { text } => {
-                if self.side_turn.as_deref() == Some(turn.as_str()) {
-                    return Ok(None);
-                }
-                self.status = "Thinking".into();
-                // Thinking belongs to the current phase. A tool call ends the
-                // phase, so later reasoning starts a fresh block after that
-                // tool instead of mutating the block above it.
-                if let Some(entry) = self.entries.last_mut().filter(|entry| {
-                    entry.role == "thinking" && entry.turn.as_deref() == Some(turn.as_str())
-                }) {
-                    entry.text.push_str(&text);
-                } else {
-                    self.entries.push(Entry {
-                        role: "thinking".into(),
-                        text,
-                        turn: Some(turn),
-                        tool_id: None,
-                        images: Vec::new(),
-                    });
-                }
-            }
+                context_tokens,
+            } => self.on_route(provider, model, role, thinking, context_tokens),
+            EventKind::TurnStarted => self.on_turn_started(turn),
+            EventKind::TextDelta { text } => self.on_text_delta(&turn, &text),
+            EventKind::ReasoningDelta { text } => self.on_reasoning_delta(turn, text),
             EventKind::TurnFinished {
                 text,
                 status,
                 prompt_id,
                 elapsed_ms,
             } => {
-                if self.detached_turn.as_deref() == Some(turn.as_str()) {
-                    self.detached_turn = None;
-                }
-                if self.side_turn.as_deref() == Some(turn.as_str()) {
-                    // The detached answer now lives on its own page; nothing of it
-                    // belongs in the live view of the primary turn. A failure has no
-                    // page, so its reason has to surface here.
-                    self.side_turn = None;
-                    self.entries
-                        .retain(|entry| entry.turn.as_deref() != Some(turn.as_str()));
-                    if status != "completed" && !text.is_empty() {
-                        self.note(format!("Side question failed: {text}"));
-                    }
-                    return Ok(Some((text, status)));
-                }
-                self.transcript.finish(&turn, &text);
-                if self.active_turn.is_some() && self.active_turn.as_deref() != Some(turn.as_str())
-                {
-                    // A detached side answer ended; the turn the composer reports
-                    // is still running, so keep its busy state and status.
-                    return Ok(Some((text, status)));
-                }
-                self.approval = None;
-                self.busy = false;
-                // A durable page fetched while the turn ran stops at the output
-                // it already had. Keep the live entries, which own the answer,
-                // until a later page load refreshes the durable view.
-                if self.pages.follow_latest {
-                    self.pages.text = None;
-                    self.pages.sections.clear();
-                }
-                self.cancel_prompt = false;
-                self.cancellation_requested = false;
-                self.active_turn = None;
-                self.activity.finish(std::time::Instant::now());
-                self.status = status.clone();
-                // A failed turn names its reason in this event, and the durable
-                // page shows that reason in place of the streamed text. The live
-                // row must carry the same text, or the view stops silently and
-                // only a page reload shows why.
-                if status == "failed" {
-                    let entry = self.entries.iter_mut().find(|entry| {
-                        entry.turn.as_ref() == Some(&turn)
-                            && matches!(entry.role.as_str(), "assistant" | "error")
-                    });
-                    match entry {
-                        Some(entry) => {
-                            entry.role = "error".into();
-                            if !text.trim().is_empty() {
-                                entry.text = text.clone();
-                            }
-                        }
-                        None if !text.trim().is_empty() => self.entries.push(Entry {
-                            role: "error".into(),
-                            text: text.clone(),
-                            turn: Some(turn.clone()),
-                            tool_id: None,
-                            images: Vec::new(),
-                        }),
-                        None => {}
-                    }
-                }
-                if let Some(index) = self.entries.iter().position(|e| {
-                    e.turn.as_ref() == Some(&turn)
-                        && matches!(e.role.as_str(), "assistant" | "error")
-                }) {
-                    let answer = self.entries.remove(index);
-                    self.entries.push(answer);
-                }
-                if let (Some(prompt_id), Some(elapsed_ms)) = (prompt_id, elapsed_ms)
-                    && self.snapshot["page"]["prompt_id"] == prompt_id
-                {
-                    self.entries.push(Entry {
-                        role: "timer".into(),
-                        text: spore_protocol::timer::body(
-                            elapsed_ms,
-                            spore_protocol::timer::TimerTokens {
-                                output_tokens: self
-                                    .output_tokens
-                                    .saturating_sub(self.interaction_output_start),
-                                context_delta: self.context_tokens as i64
-                                    - self.interaction_context_start as i64,
-                            },
-                        ),
-                        turn: None,
-                        tool_id: None,
-                        images: Vec::new(),
-                    });
-                }
-                return Ok(Some((text, status)));
+                return Ok(self.on_turn_finished(turn, text, status, prompt_id, elapsed_ms));
             }
             EventKind::ExecStarted { id, command } => self.start_exec(id, command),
             EventKind::ExecFinished {
@@ -1276,28 +1765,7 @@ impl ClientState {
                 id,
                 name,
                 arguments,
-            } => {
-                self.status = format!("Running {name}");
-                self.track_tool(&id, &name);
-                let text =
-                    spore_protocol::preview::tool_preview(&name, &arguments).unwrap_or_else(|| {
-                        format!(
-                            "{name}{} · running",
-                            arguments["command"]
-                                .as_str()
-                                .map(|s| format!(" $ {s}"))
-                                .or_else(|| arguments["path"].as_str().map(|s| format!(" {s}")))
-                                .unwrap_or_default()
-                        )
-                    });
-                self.entries.push(Entry {
-                    role: if name == "exec" { "exec" } else { "tool" }.into(),
-                    text,
-                    turn: None,
-                    tool_id: Some(id),
-                    images: Vec::new(),
-                });
-            }
+            } => self.on_tool_started(id, name, &arguments),
             EventKind::Skill { name, content } => self.entries.push(Entry {
                 role: "skill".into(),
                 text: format!("{name}\n{content}"),
@@ -1309,97 +1777,8 @@ impl ClientState {
                 id,
                 is_error,
                 output,
-            } => {
-                let tracked = self.tool_names.remove(&id);
-                // A missing ToolStarted still recognizes a verified skill body,
-                // but a tracked non-resources tool never does.
-                let skill =
-                    if is_error || tracked.as_deref().is_some_and(|name| name != "resources") {
-                        None
-                    } else {
-                        loaded_skill(&output)
-                    };
-                if let Some((name, text)) = skill {
-                    let content = format!("{name}\n{text}");
-                    self.status = "Skill loaded".into();
-                    if let Some(entry) = self
-                        .entries
-                        .iter_mut()
-                        .find(|entry| entry.tool_id.as_ref() == Some(&id))
-                    {
-                        entry.role = "skill".into();
-                        entry.text = content;
-                    } else {
-                        self.entries.push(Entry {
-                            role: "skill".into(),
-                            text: content,
-                            turn: None,
-                            tool_id: Some(id),
-                            images: Vec::new(),
-                        });
-                    }
-                } else {
-                    self.status = if is_error {
-                        "Tool failed"
-                    } else {
-                        "Tool completed"
-                    }
-                    .into();
-                    let diff_tool = matches!(tracked.as_deref(), Some("edit" | "write"));
-                    if let Some(entry) = self
-                        .entries
-                        .iter_mut()
-                        .find(|e| e.tool_id.as_ref() == Some(&id))
-                    {
-                        if diff_tool {
-                            entry.text = entry.text.replacen(
-                                " · running",
-                                if is_error {
-                                    " · failed"
-                                } else {
-                                    " · completed"
-                                },
-                                1,
-                            );
-                            if is_error {
-                                spore_protocol::preview::append_error_output(
-                                    &mut entry.text,
-                                    &output,
-                                );
-                                entry.role = "error".into();
-                            } else if tracked.as_deref() == Some("edit")
-                                && let Some(ranges) = spore_protocol::preview::match_ranges(&output)
-                            {
-                                entry.text =
-                                    spore_protocol::preview::number_preview(&entry.text, &ranges);
-                            }
-                        } else {
-                            let name = entry
-                                .text
-                                .strip_suffix(" · running")
-                                .unwrap_or(&entry.text)
-                                .to_owned();
-                            entry.text = format!(
-                                "{name} · {}\n{output}",
-                                if is_error { "failed" } else { "completed" }
-                            );
-                            if is_error && entry.role != "exec" {
-                                entry.role = "error".into();
-                            }
-                        }
-                    }
-                }
-            }
-            EventKind::RequestStarted { purpose, .. } => {
-                if self.busy && self.active_turn.as_deref() == Some(turn.as_str()) {
-                    self.status = if purpose == "context_retry" {
-                        "Retrying"
-                    } else {
-                        "Waiting for model"
-                    }
-                    .into();
-                }
-            }
+            } => self.on_tool_finished(id, is_error, output),
+            EventKind::RequestStarted { purpose, .. } => self.on_request_started(&turn, &purpose),
             EventKind::ToolTiming { .. }
             | EventKind::RequestSent { .. }
             | EventKind::RequestHeaders { .. }
@@ -1413,50 +1792,17 @@ impl ClientState {
                 output_tokens,
                 cache_read_tokens,
                 cache_write_tokens,
-            } => {
-                self.input_tokens = self.input_tokens.saturating_add(input_tokens);
-                self.output_tokens = self.output_tokens.saturating_add(output_tokens);
-                self.cache_read_tokens = self.cache_read_tokens.saturating_add(cache_read_tokens);
-                self.cache_write_tokens =
-                    self.cache_write_tokens.saturating_add(cache_write_tokens);
-                let prompt = input_tokens
-                    .saturating_add(cache_read_tokens)
-                    .saturating_add(cache_write_tokens);
-                if prompt > 0 {
-                    self.context_tokens = prompt;
-                }
-            }
-            EventKind::TasksState { board } => {
-                board.validate().map_err(|error| error.to_string())?;
-                if self.snapshot["session"] == board.session_id
-                    && self
-                        .tasks
-                        .as_ref()
-                        .is_none_or(|current| current.revision <= board.revision)
-                {
-                    self.tasks = Some(board);
-                }
-            }
+            } => self.on_usage(
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+            ),
+            EventKind::TasksState { board } => self.on_tasks_state(board)?,
             EventKind::QuestionState {
                 session_id,
                 question,
-            } => {
-                if self.snapshot["session"] == session_id {
-                    if question
-                        .as_ref()
-                        .is_some_and(|question| question.session_id != session_id)
-                    {
-                        return Err("question session identity mismatch".into());
-                    }
-                    self.question = match question {
-                        Some(question) => Some(
-                            crate::question::Form::new(question)
-                                .map_err(|error| error.to_string())?,
-                        ),
-                        None => None,
-                    };
-                }
-            }
+            } => self.on_question_state(session_id, question)?,
             EventKind::AccountsState { accounts } => self.accounts = accounts,
             EventKind::JobsState { .. } => {}
             EventKind::JobCompleted { job } => {
@@ -1499,6 +1845,30 @@ impl ClientState {
         }
         Ok(None)
     }
+    fn accept_initialization(&mut self, result: &Value) -> Result<(), String> {
+        let version = result.get("version").and_then(Value::as_u64);
+        if version != Some(u64::from(spore_protocol::VERSION)) {
+            return Err(match version {
+                Some(version) => format!(
+                    "Server speaks protocol version {version}; this client supports {}.",
+                    spore_protocol::VERSION
+                ),
+                None => "Server did not report a protocol version.".to_string(),
+            });
+        }
+        self.capabilities = result
+            .get("capabilities")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(())
+    }
+
     pub fn handle(&mut self, value: Value) -> Result<Option<(String, String)>, String> {
         if let Some(error) = value.get("error") {
             self.note(error["message"].as_str().unwrap_or("server error"));
@@ -1512,26 +1882,7 @@ impl ClientState {
         if let Some(result) = value.get("result") {
             if let Some(snapshot) = result.get("state") {
                 if !self.ready {
-                    let version = result.get("version").and_then(Value::as_u64);
-                    if version != Some(u64::from(spore_protocol::VERSION)) {
-                        return Err(match version {
-                            Some(version) => format!(
-                                "Server speaks protocol version {version}; this client supports {}.",
-                                spore_protocol::VERSION
-                            ),
-                            None => "Server did not report a protocol version.".to_string(),
-                        });
-                    }
-                    self.capabilities = result
-                        .get("capabilities")
-                        .and_then(Value::as_array)
-                        .map(|list| {
-                            list.iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_owned)
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                    self.accept_initialization(result)?;
                 }
                 self.accept_snapshot(snapshot.clone());
                 self.ready = true;

@@ -134,13 +134,12 @@ fn saves_each_slot_with_thinking_and_preserves_untouched_slots() {
 }
 
 #[test]
-fn invalid_route_thinking_does_not_change_saved_configuration() {
+fn stale_route_thinking_is_resolved_in_the_saved_configuration() {
     let root = tempfile::tempdir().unwrap();
     let config = config(root.path());
     let path = spore_harness::state::config_path(&config.state_dir);
     config.save_yaml(&path).unwrap();
     let store = Store::new(config.state_dir.join("settings.json"));
-    let before = std::fs::read(&path).unwrap();
     let update = Update {
         revision: store.snapshot(&config).unwrap().revision,
         changes: BTreeMap::from([(
@@ -148,8 +147,40 @@ fn invalid_route_thinking_does_not_change_saved_configuration() {
             json!({"provider":"openai","model":"gpt-4.1","thinking":"high"}),
         )]),
     };
-    assert!(store.apply(&update).is_err());
-    assert_eq!(std::fs::read(&path).unwrap(), before);
+    store.apply(&update).unwrap();
+    let persisted = Config::load(&path).unwrap();
+    let primary = persisted.default_models.unwrap().primary.unwrap();
+    assert_eq!(primary.provider, Kind::OpenAi);
+    assert_eq!(primary.model, "gpt-4.1");
+    assert_eq!(primary.thinking, None);
+}
+
+#[tokio::test]
+async fn startup_resolves_an_unsupported_saved_default_route_thinking() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = config(root.path());
+    config.provider = Some(Kind::OpenCodeGo);
+    config.model = Some("gpt-6-luna-decision".into());
+    config.reasoning_effort = Some(ReasoningEffort::High);
+    config.default_models = Some(DefaultModels {
+        primary: Some(DefaultModel {
+            provider: Kind::OpenCodeGo,
+            model: "gpt-6-luna-decision".into(),
+            thinking: Some(ReasoningEffort::High),
+        }),
+        ..Default::default()
+    });
+    spore_harness::state::credential_store(&config.state_dir)
+        .add_account("opencode-go", Credential::api_key("fixture-go"), None)
+        .unwrap();
+    let mut app = Application::open(config, std::env::current_exe().unwrap(), None)
+        .await
+        .unwrap();
+    assert_eq!(app.config.provider, Some(Kind::OpenCodeGo));
+    assert_eq!(app.config.model_id(), "gpt-6-luna-decision");
+    assert_eq!(app.config.reasoning_effort, None);
+    assert_eq!(app.snapshot()["reasoning_effort"], json!(null));
+    app.shutdown().await.unwrap();
 }
 
 #[tokio::test]

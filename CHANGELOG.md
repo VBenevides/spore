@@ -2,6 +2,52 @@
 
 All notable changes to Spore are documented here.
 
+## [0.1.2] - 2026-12-04
+
+### Features
+
+- Allowed users to save approval policy changes during read-only host inspection. Agent tools remain read-only, and the guard retains strict enforcement.
+- Added `/approval-policy profile`. It shows the stored shell-command history shared by all sessions in the state directory. Every entry records what the `lax` and `strict` policies would decide, including while approvals are off. The history keeps the newest 1,000 commands.
+- Added the invoking slash command as a `$ /command arguments` first line in local command-result blocks. Headers persist with the result and use matched request IDs for server replies.
+- Added finite-argument completion after spaces, including goal subcommands, built-in and custom template names, supported thinking levels, and API proxy choices. Tab or Enter inserts a choice without executing it.
+- Added Git identification settings for agent commits. Name and Email inherit repository-local Git config before global config, and the resolved identity is exported to agent shell commands.
+- Compacted a long active turn at complete tool-call groups while keeping every removed user instruction verbatim. Record-level checkpoints restore repeated cuts without replaying applied steering.
+- Added `spec-planner` and `spec-solver`. One active set in `.agent-work/spec/` links requirements, acceptance criteria, tasks, and observed evidence. Completed and superseded sets are archived separately.
+- Shared one API proxy listener per state directory. Every instance reports the same listener, and any instance can stop it.
+- Pinned the API proxy provider and model at enable. Added a fixed proxy reasoning level whose settings choices come from the selected route.
+- Added `/api-proxy log` and the `L` and `S` panel keys. The panel keeps the last 30 calls and refreshes every two seconds without moving the scroll position.
+- Accepted `response_format` on Chat requests as a bounded JSON instruction. A non-streaming reply that is not JSON fails closed.
+
+### Bugfixes
+
+- Kept automatic notices and composer feedback above the composer instead of adding blue command-output blocks. Clipboard, pasted-image, queue, and side-answer feedback use the transient notice strip.
+- Kept hidden login input out of command headers and kept background template-list responses separate from explicit command output.
+- Explained that `global-skills` is a source label rather than a filesystem path. New Default tool profiles enable the read-only `resources` tool, and installed global skills load their own reference files with traversal, symlink, permission, size, and inactive-skill checks.
+
+- Resolved unavailable saved reasoning levels to the model's highest supported level instead of failing startup. Stored default routes, launch defaults, restored sessions, model switches, fallback routes, and settings saves now clear the preference when the model has no reasoning plan.
+- Reset footer context measurements when users create or switch sessions. Restored sessions show their own context usage.
+- Allowed unsandboxed sessions to start when the state directory is inside the workspace, including when the workspace is `$HOME`.
+- Restored approval prompts when users switch from `off` to `lax` or `strict` without restarting.
+- Added system certificate trust to provider connections alongside bundled roots. Certificate validation remains enabled.
+- Failed shell commands now show the failing output line and the exit code as a `failure:` line above the bounded output. A piped command states that pipefail reports the rightmost failing stage, so a filtered or truncated result still names the cause.
+- Fixed `lax` allowing protected and outside-workspace reads through `cat`, `head`, `tail`, `grep`, `rg`, `ls`, `wc`, `stat`, `strings`, `readlink`, and the `read`, `search`, and `ast_search` tools. Path rules now run for every read, so `cat .env`, `read .env`, and `cat ~/.ssh/id_rsa` ask.
+- Input redirection such as `wc -l < file` is treated as a read instead of a write, so safe redirects run without an approval prompt.
+- Reused an exact skill definition already present in active context instead of repeating it. A changed or missing definition loads in full.
+- Included `format-commit` and its references with an explicit `/skill:todo-solver` invocation, without extra commit authority.
+- Required the `quality` and `review` goal templates to check skill availability and to report a loading failure.
+- Named the rejected request field in API proxy errors. Client sampling preferences are now accepted and not forwarded.
+
+### Other
+
+- Added regression coverage for the existing `lax` session default and for preserving explicit `off` and `strict` policies.
+- Added regression coverage for shared proxy ownership, pinned routes, streaming logs, reasoning choices, panel polling, and specification workflows.
+
+### Breaking Changes
+
+- Unsandboxed reads can now reach files outside the workspace and normally protected paths, subject to operating system permissions. This does not change sandboxed or forced read-only host inspection rules.
+- A running API proxy keeps the provider and model resolved at enable. The route no longer follows session changes, and a second instance cannot start its own listener for the same state directory. Run `/api-proxy disable` then `/api-proxy enable` to apply a new route.
+- New context checkpoints include `preserved_users` and record-level boundaries. Older binaries can reject these journals. Upgrade all readers before resuming such sessions, and do not downgrade after record-level compaction.
+
 ## [0.1.1] - 2026-11-30
 
 ### Features

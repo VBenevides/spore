@@ -8,11 +8,15 @@ fn inventory_covers_every_config_field_and_six_groups() {
     assert_eq!(
         fields.len(),
         CONFIG_KEYS.len() + 2,
-        "permissions and api_proxy are nested configuration"
+        "permissions, api_proxy, skills, and git are nested configuration"
     );
     for key in fields.keys() {
         assert!(
-            CONFIG_KEYS.contains(&key.as_str()) || key == "permissions" || key == "api_proxy",
+            CONFIG_KEYS.contains(&key.as_str())
+                || key == "permissions"
+                || key == "api_proxy"
+                || key == "skills"
+                || key == "git",
             "{key}"
         );
     }
@@ -33,29 +37,38 @@ fn inventory_covers_every_config_field_and_six_groups() {
         assert!(spore_protocol::api_proxy::KEYS.contains(&key.as_str()));
         assert!(inventory.entries.iter().any(|entry| entry.key == key));
     }
-    assert_eq!(GROUPS.len(), 7);
+    assert_eq!(GROUPS.len(), 6);
     assert_eq!(GROUPS[0], "General");
+    assert_eq!(GROUPS[1], "Auth & Models", "model and auth share one tab");
     assert_eq!(
-        GROUPS[3], "Tools & execution",
+        GROUPS[2], "AI Capabilities",
         "one tab owns tools and execution"
     );
     assert!(
         spore_protocol::api_proxy::KEYS
             .iter()
-            .all(|key| group(key) == GROUPS[6])
+            .all(|key| group(key) == GROUPS[5])
     );
-    assert_eq!(CONFIG_KEYS.len(), 52);
+    assert_eq!(CONFIG_KEYS.len(), 57);
     for key in [
         "compact_reserve_tokens",
         "compact_threshold_percent",
         "compact_after_tokens",
+        "compact_keep_recent_tokens",
+        "compact_summary_tokens",
+        "compact_parallel_prepare",
         "compact_background",
     ] {
-        assert_eq!(group(key), GROUPS[5], "{key}");
+        assert_eq!(group(key), GROUPS[4], "{key}");
     }
-    assert!(INTERFACE_KEYS.iter().all(|key| group(key) == GROUPS[4]));
+    assert!(INTERFACE_KEYS.iter().all(|key| group(key) == GROUPS[3]));
+    for key in ["git.name", "git.email"] {
+        assert!(CONFIG_KEYS.contains(&key), "{key}");
+        assert_eq!(group(key), GROUPS[0]);
+        assert!(inventory.entries.iter().any(|entry| entry.key == key));
+    }
     for key in ["tools", "permission_mode", "backend", "sandbox_network"] {
-        assert_eq!(group(key), GROUPS[3], "{key} joins the merged tab");
+        assert_eq!(group(key), GROUPS[2], "{key} joins the merged tab");
     }
     assert!(
         spore_protocol::settings::STORAGE_KEYS
@@ -82,7 +95,7 @@ fn the_merged_tab_owns_every_key_of_both_old_tabs() {
         "backend",
         "sandbox_network",
     ] {
-        assert_eq!(group(key), GROUPS[3], "{key} joins the merged tab");
+        assert_eq!(group(key), GROUPS[2], "{key} joins the merged tab");
     }
     assert!(
         !GROUPS
@@ -141,7 +154,13 @@ fn every_entry_carries_typed_metadata_and_a_specific_description() {
             && !spore_protocol::settings::DEFAULT_MODEL_KEYS.contains(&entry.key.as_str())
             && !matches!(
                 entry.key.as_str(),
-                "reasoning_effort" | "permission_mode" | "fallback" | "provider" | "model"
+                "reasoning_effort"
+                    | "permission_mode"
+                    | "fallback"
+                    | "provider"
+                    | "model"
+                    | "git.name"
+                    | "git.email"
             )
         {
             assert!(
@@ -202,6 +221,9 @@ fn compaction_thresholds_have_typed_metadata_and_defaults() {
         "compact_reserve_tokens",
         "compact_threshold_percent",
         "compact_after_tokens",
+        "compact_keep_recent_tokens",
+        "compact_summary_tokens",
+        "compact_parallel_prepare",
         "compact_background",
     ] {
         assert!(description(key).len() > 20, "{key} needs a description");

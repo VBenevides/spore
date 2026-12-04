@@ -53,3 +53,39 @@ async fn new_session_uses_defaults_without_inheriting_a_manual_pin() {
     assert_eq!(app.snapshot()["model"], "gpt-4.1");
     app.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn each_session_keeps_its_own_mode() {
+    use spore_policy::Mode;
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("work");
+    std::fs::create_dir(&workspace).unwrap();
+    let config = Config {
+        workspace,
+        state_dir: root.path().join("state"),
+        backend: "none".into(),
+        delegation_enabled: false,
+        mode: Mode::Act,
+        ..Default::default()
+    };
+    let mut app = Application::open(config.clone(), std::env::current_exe().unwrap(), None)
+        .await
+        .unwrap();
+    let first = app.session_id().to_owned();
+    app.set_mode(Mode::Ask);
+    app.switch_session(None).await.unwrap();
+    let second = app.session_id().to_owned();
+    // A new session starts from the saved default, which is the last mode set.
+    assert_eq!(app.snapshot()["mode"], "ask");
+    app.set_mode(Mode::Act);
+    app.switch_session(Some(&first)).await.unwrap();
+    assert_eq!(app.snapshot()["mode"], "ask");
+    app.switch_session(Some(&second)).await.unwrap();
+    assert_eq!(app.snapshot()["mode"], "act");
+    app.shutdown().await.unwrap();
+    let mut app = Application::open(config, std::env::current_exe().unwrap(), Some(&first))
+        .await
+        .unwrap();
+    assert_eq!(app.snapshot()["mode"], "ask");
+    app.shutdown().await.unwrap();
+}

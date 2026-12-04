@@ -1,6 +1,9 @@
 use serde_json::json;
 use spore_agent::AgentEvent;
-use spore_harness::{application::Application, config::Config, roles::RoleRoute, state};
+use spore_harness::{
+    application::Application, config::Config, default_models::DefaultModel,
+    default_models::DefaultModels, roles::RoleRoute, state,
+};
 use spore_models::{
     auth::{Credential, Health, Secret, now},
     http::Kind,
@@ -193,6 +196,130 @@ async fn quota_failure_switches_to_fallback_for_the_next_turn_and_emits_a_notice
     assert!(notice.contains("next turn"), "{notice}");
     assert!(!notice.contains("primary-key"), "{notice}");
     app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn in_band_rate_limit_switches_to_the_tertiary_route_for_the_next_turn() {
+    let error = secondary_route_failure(true).await;
+    assert!(error.to_string().contains("429"), "{error}");
+}
+
+#[tokio::test]
+async fn typed_quota_switches_from_the_secondary_to_the_tertiary_route() {
+    let error = secondary_route_failure(false).await;
+    assert!(
+        error.to_string().to_lowercase().contains("quota"),
+        "{error}"
+    );
+}
+
+/// Serve one failing request from the secondary route and return the error. The
+/// tertiary route appears only after the request, so the next-turn switch is the
+/// only way to reach it. `in_band` selects a rate-limit error event inside a
+/// successful stream; otherwise the response itself is a typed quota rejection.
+async fn secondary_route_failure(in_band: bool) -> spore_harness::application::AppError {
+    let root = tempfile::tempdir().unwrap();
+    let state_dir = root.path().join("state");
+    state::ensure_private_dir(&state_dir).unwrap();
+    state::credential_store(&state_dir)
+        .add_account(
+            Kind::OpenAi.credential_id(),
+            Credential::api_key("secondary-key"),
+            Some("secondary".into()),
+        )
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server_state = state_dir.clone();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buffer = [0u8; 8192];
+        let _ = stream.read(&mut buffer).await;
+        state::credential_store(&server_state)
+            .add_account(
+                Kind::Claude.credential_id(),
+                Credential::OAuth {
+                    access: Secret::new("tertiary-access"),
+                    refresh: Secret::new("tertiary-refresh"),
+                    expires_at: now() + 3_600,
+                    account_id: None,
+                    org_id: None,
+                },
+                Some("tertiary".into()),
+            )
+            .unwrap();
+        let response = if in_band {
+            let body = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"partial answer\"}}]}\n\n",
+                "data: {\"error\":{\"type\":\"rate_limit_error\"}}\n\n",
+            );
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        } else {
+            let body = json!({"error":{"code":"insufficient_quota"}}).to_string();
+            format!(
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        stream.write_all(response.as_bytes()).await.unwrap();
+    });
+    let config = Config {
+        workspace: workspace(root.path()),
+        state_dir: state_dir.clone(),
+        backend: "none".into(),
+        delegation_enabled: false,
+        provider: Some(Kind::OpenAi),
+        model: Some("secondary-model".into()),
+        endpoint: Some(format!("http://{address}/v1/chat/completions")),
+        default_models: Some(DefaultModels {
+            primary: Some(DefaultModel {
+                provider: Kind::Codex,
+                model: "primary-model".into(),
+                thinking: None,
+            }),
+            secondary: Some(DefaultModel {
+                provider: Kind::OpenAi,
+                model: "secondary-model".into(),
+                thinking: None,
+            }),
+            tertiary: Some(DefaultModel {
+                provider: Kind::Claude,
+                model: "tertiary-model".into(),
+                thinking: None,
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut app = Application::open(config, std::env::current_exe().unwrap(), None)
+        .await
+        .unwrap();
+    let (events, mut receiver) = tokio::sync::mpsc::channel(64);
+    let error = app
+        .prompt("hello", events, CancellationToken::new())
+        .await
+        .unwrap_err();
+    server.await.unwrap();
+    let snapshot = app.snapshot();
+    assert_eq!(snapshot["provider"], "claude", "{snapshot}");
+    assert_eq!(snapshot["model"], "tertiary-model");
+    assert_eq!(snapshot["route_role"], "tertiary");
+    let mut notice = None;
+    while let Ok(event) = receiver.try_recv() {
+        if let AgentEvent::Notice { message } = event {
+            notice = Some(message);
+        }
+    }
+    let notice = notice.expect("a fallback notice");
+    assert!(
+        notice.contains("Switched to claude/tertiary-model"),
+        "{notice}"
+    );
+    app.shutdown().await.unwrap();
+    error
 }
 
 #[tokio::test]

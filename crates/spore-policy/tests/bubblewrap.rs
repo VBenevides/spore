@@ -188,3 +188,52 @@ async fn reference_mounts_are_read_only_and_network_is_separate() {
         "reference"
     );
 }
+
+#[tokio::test]
+async fn absolute_workspace_paths_work_like_relative_paths() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("note.txt"), "alpha").unwrap();
+    std::fs::write(outside.path().join("secret"), "outside-secret").unwrap();
+    let backend = bubblewrap::BubblewrapBackend::new(env!("CARGO_BIN_EXE_spore-worker").into());
+    let env = backend
+        .create(ExecutionProfile {
+            workspace: root.path().into(),
+            ..Default::default()
+        })
+        .await
+        .expect("Bubblewrap must be installed for this gate");
+    let absolute = root.path().join("note.txt").display().to_string();
+    let read = env
+        .execute(
+            Operation::Read {
+                path: absolute.clone(),
+                offset: 1,
+                limit: 10,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(read.stdout.contains("alpha"));
+    let shell = env
+        .execute(
+            Operation::Shell {
+                command: format!(
+                    "cat {absolute} && printf x > {}/made && test ! -r {}/secret",
+                    root.path().display(),
+                    outside.path().display()
+                ),
+                timeout_ms: 2000,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(shell.stdout.contains("alpha"));
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("made")).unwrap(),
+        "x"
+    );
+    env.shutdown().await.unwrap();
+}

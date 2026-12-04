@@ -138,8 +138,9 @@ SERVER OPTIONS
 
     --approval-policy off|lax|strict
         Set the approval policy for this session without changing the persisted
-        file. off attaches no approval gate and turns guard decisions into
-        allow. lax keeps the gate for dangerous writes. strict also asks for
+        file. Download tools ask in every mode, including off. Saved grants
+        do not bypass download approval. off allows other calls without prompts.
+        lax asks for dangerous writes. strict also asks for
         dangerous reads. Forced read-only host inspection always uses strict.
         Without this flag the persisted policy applies.
 
@@ -150,8 +151,8 @@ SERVER OPTIONS
         never changes this value. See docs/permissions.md.
 
     --tools-profile default|minimal
-        Force the settings-UI Default tool set (read, write, edit, bash,
-        discover_tools, web_search, ask_user_question) or the Minimal set
+        Force the settings-UI Default tool set (read, write, edit, bash, jobs,
+        discover_tools, web_search, ask_user_question, resources) or the Minimal set
         (read, write, edit, bash, jobs). The explicit selection beats
         --profile.
 
@@ -297,6 +298,13 @@ KEYS
     Shift+Enter, Ctrl+J
         Insert a newline in the composer.
 
+    Ctrl+A
+        Select all composer text. Home moves to the line start.
+
+    Ctrl+Shift+C, Ctrl+Shift+V
+        Copy selected text, or paste from the clipboard. Ctrl+V also pastes.
+        These copy keys never cancel a turn or exit.
+
     Ctrl+C
         Cancel the active turn, or clear a non-empty idle composer. Three
         consecutive presses within 1.5 seconds on an idle empty composer quit.
@@ -315,6 +323,19 @@ KEYS
 
     Page Up, Page Down
         Scroll the transcript by ten rows.
+
+    Ctrl+Alt+Up, Ctrl+Alt+Down
+        Focus the output pane, or return to the composer. A click on the output
+        also focuses it. The focused pane has the accent border.
+
+    Vim composer (Settings > General > Interface > Composer mode)
+        Choose vim for Normal, Insert, and Visual editing. Use i to edit and
+        v to select. Counts, d/c/y motions, f/t/F/T, undo, and dot repeat work.
+        In Normal mode, r followed by a character replaces under the cursor;
+        3rX replaces three characters with X. Esc cancels a pending replacement.
+        Esc leaves Insert or Visual without counting toward interruption.
+        Entering Insert or Visual resets the interruption counter.
+        Enter still sends. Shift+Enter inserts a newline.
 
     Esc
         Close a menu, picker, panel, or editor. While a turn is active, the
@@ -344,6 +365,10 @@ ENVIRONMENT
     SPORE_THEME, SPORE_LIGHT, SPORE_ASCII, SPORE_NO_IMAGES, NO_COLOR
         Interface theme and accessibility controls. NO_COLOR takes precedence
         over interface colors. TERM=dumb also selects portable markers.
+
+    SPORE_KEY_TRACE
+        Append every received key code, modifier set, and event kind to the
+        named file. Use it to find out whether a terminal delivers a chord.
 
 EXAMPLES
     spore

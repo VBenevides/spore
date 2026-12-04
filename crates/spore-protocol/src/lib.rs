@@ -67,6 +67,24 @@ pub enum Command {
         objective: String,
     },
     GoalClear,
+    GoalList,
+    /// Save the active session goal as a reusable template.
+    GoalSave {
+        name: String,
+    },
+    /// Start a goal from a named template.
+    GoalSelect {
+        name: String,
+    },
+    /// Replace the objective text of one custom template.
+    GoalUpdate {
+        name: String,
+        objective: String,
+    },
+    /// Delete one custom template. Built-ins are refused by the host.
+    GoalDelete {
+        name: String,
+    },
     /// Continue an unfinished goal, subject to safety and budget checks.
     /// Send "Continue your goal" when idle,
     /// or use the current running turn.
@@ -154,6 +172,8 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<String>,
     },
+    /// Read the stored shell-command profile shared by all sessions.
+    ApprovalProfile,
     /// Toggle delegated sub-agents. `None` toggles the current state.
     SetDelegation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -226,6 +246,72 @@ pub enum Command {
     },
     Shutdown,
 }
+
+/// Every wire method of [`Command`]. Keep this in step with the enum. The
+/// server classification test fails when a method is missing here or listed
+/// twice, so a new variant cannot escape the contract.
+pub const ALL_COMMAND_METHODS: &[&str] = &[
+    "initialize",
+    "prompt",
+    "btw",
+    "request",
+    "exec",
+    "cancel",
+    "compact",
+    "goal_status",
+    "goal_set",
+    "goal_clear",
+    "goal_resume",
+    "goal_pause",
+    "goal_list",
+    "goal_save",
+    "goal_select",
+    "goal_update",
+    "goal_delete",
+    "state",
+    "new_session",
+    "resume",
+    "branch_session",
+    "rewind_session",
+    "session_tree",
+    "list_sessions",
+    "jobs",
+    "list_jobs",
+    "job_output",
+    "list_agents",
+    "agent_detail",
+    "answer_question",
+    "approve_tool",
+    "read_tasks",
+    "update_tasks",
+    "steer",
+    "list_models",
+    "list_accounts",
+    "usage",
+    "set_adhd",
+    "set_mode",
+    "set_approval_policy",
+    "set_delegation",
+    "set_fallback",
+    "select_account",
+    "logout_account",
+    "move_account",
+    "get_settings",
+    "clean_storage",
+    "api_proxy",
+    "read_interaction",
+    "apply_settings",
+    "set_favorite",
+    "read_favorite",
+    "add_model",
+    "select_model",
+    "set_thinking",
+    "login",
+    "login_complete",
+    "login_cancel",
+    "approve",
+    "shutdown",
+];
 
 /// User-entered authentication input. Debug output must never reveal it.
 #[derive(Clone, Serialize, Deserialize)]
@@ -353,6 +439,11 @@ pub struct UsageAccount {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_used_at: Option<u64>,
     pub quota: AccountQuota,
+    /// Short reason why the provider quota could not be fetched. A row with
+    /// no windows and an error is unavailable, not a provider with no windows.
+    /// Never carries a token, body, or full account id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_error: Option<String>,
     pub local: LocalUsage,
 }
 
@@ -394,7 +485,13 @@ pub fn decode_request(frame: &[u8]) -> Result<Request, ProtocolError> {
             .validate()
             .map_err(|e| ProtocolError::Invalid(e.into()))?;
     }
-    match &request.command {
+    validate_input_command(&request.command)?;
+    validate_listing_command(&request.command)?;
+    validate_route_command(&request.command)?;
+    Ok(request)
+}
+fn validate_input_command(command: &Command) -> Result<(), ProtocolError> {
+    match command {
         Command::Exec { command }
             if command.trim().is_empty() || command.len() > 16_384 || command.contains('\0') =>
         {
@@ -454,6 +551,12 @@ pub fn decode_request(frame: &[u8]) -> Result<Request, ProtocolError> {
         Command::AnswerQuestion(answer) => {
             answer.validate()?;
         }
+        _ => {}
+    }
+    Ok(())
+}
+fn validate_listing_command(command: &Command) -> Result<(), ProtocolError> {
+    match command {
         Command::Jobs { session } if !valid_display_session(session) => {
             return Err(ProtocolError::Invalid(
                 "invalid job session identity".into(),
@@ -515,6 +618,12 @@ pub fn decode_request(frame: &[u8]) -> Result<Request, ProtocolError> {
         {
             return Err(ProtocolError::Invalid("invalid favorite query".into()));
         }
+        _ => {}
+    }
+    Ok(())
+}
+fn validate_route_command(command: &Command) -> Result<(), ProtocolError> {
+    match command {
         Command::SetMode { mode } if !matches!(mode.as_str(), "ask" | "act") => {
             return Err(ProtocolError::Invalid("invalid tool mode".into()));
         }
@@ -557,7 +666,7 @@ pub fn decode_request(frame: &[u8]) -> Result<Request, ProtocolError> {
         }
         _ => {}
     }
-    Ok(request)
+    Ok(())
 }
 fn valid_label(label: &str) -> bool {
     let label = label.trim();
@@ -846,6 +955,9 @@ pub enum EventKind {
         role: Option<String>,
         /// Thinking level the new route runs with.
         thinking: Option<String>,
+        /// Context window of the route now serving the turn.
+        #[serde(default)]
+        context_tokens: Option<u64>,
     },
     RequestActivity {
         activity: RequestActivity,
@@ -853,6 +965,28 @@ pub enum EventKind {
     /// Transient activity while the host generates a context summary.
     ContextCompaction {
         active: bool,
+        /// Current phase: preparing, waiting, applying, or a final outcome.
+        #[serde(default)]
+        stage: Option<String>,
+    },
+    /// One completed summary attempt. Timing and usage are metadata; the event
+    /// carries no transcript text or credentials.
+    CompactionReport {
+        elapsed_ms: u64,
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_read_tokens: u64,
+        /// True when a prepared summary was applied without a new request.
+        reused: bool,
+        /// True when the bounded standalone fallback produced this summary.
+        fallback: bool,
+        /// True when a prepared result was discarded instead of applied.
+        discarded: bool,
+    },
+    /// Current context size. Estimates are replaced by regular provider usage.
+    ContextSize {
+        tokens: u64,
+        estimated: bool,
     },
     TurnElapsed {
         elapsed_ms: u64,

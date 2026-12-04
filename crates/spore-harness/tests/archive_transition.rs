@@ -98,7 +98,11 @@ async fn transition_is_durable_before_generation_and_is_not_repeated_on_resume()
     assert_eq!(&store.records[..original.len()], original.as_slice());
     assert_eq!(pages::index(&store.records)[0].archived, Some(true));
     let generated = serde_json::to_string(&provider.requests()[1]).unwrap();
-    for old in ["OLD_USER", "OLD_ASSISTANT", "OLD_TOOL"] {
+    assert!(
+        generated.contains("OLD_USER"),
+        "original user instructions stay literal"
+    );
+    for old in ["OLD_ASSISTANT", "OLD_TOOL"] {
         assert!(!generated.contains(old));
     }
     assert!(generated.contains("safe paths"));
@@ -141,7 +145,9 @@ async fn transition_is_durable_before_generation_and_is_not_repeated_on_resume()
         1
     );
     let future = serde_json::to_string(&provider.requests()[2]).unwrap();
-    assert!(!future.contains("OLD_USER"));
+    assert!(future.contains("OLD_USER"));
+    assert!(!future.contains("OLD_ASSISTANT"));
+    assert!(!future.contains("OLD_TOOL"));
 }
 #[tokio::test]
 async fn failed_summary_or_checkpoint_never_confirms_archive_or_runs_the_model() {

@@ -17,7 +17,7 @@ SYNOPSIS
     spore-server reconcile SESSION --prompt-id N --tool-call ID
         --decision completed|not-run --evidence FILE [SERVER OPTIONS]
     spore-server goal start|status|complete|pause|resume|stop [TEXT]
-        [--tokens N] [--retries N] [SERVER OPTIONS]
+        --session SESSION [--tokens N] [--retries N] [SERVER OPTIONS]
     spore-server branch SESSION --expected-records N [--page N] [--name LABEL]
         [SERVER OPTIONS]
 
@@ -76,11 +76,11 @@ COMMANDS
         be a reviewed UTF-8 text file. Recovery never runs a provider or
         replays tools.
 
-    goal start|status|complete|pause|resume|stop [TEXT]
-        Manage the durable goal record. start takes an objective, complete
-        takes one durable output, and stop takes an optional reason. Budgets
-        use --tokens and --retries; goals have no turn or time limit. One
-        goal is open at a time, and success needs a durable output.
+    goal start|status|complete|pause|resume|stop [TEXT] --session SESSION
+        Manage the durable goal record for one session. start takes an
+        objective, complete takes one durable output, and stop takes an optional
+        reason. Budgets use --tokens and --retries; goals have no turn or time
+        limit. One goal is open per session, and success needs a durable output.
 
     branch SESSION --expected-records N [--page N] [--name LABEL]
         Copy the complete session or one completed page prefix into a new
@@ -222,8 +222,8 @@ OPTIONS
             persisted policy. A profile never changes this value.
 
         --tools-profile default|minimal
-            Force the settings-UI Default tool set (read, write, edit, bash,
-            discover_tools, web_search, ask_user_question) or the Minimal set
+            Force the settings-UI Default tool set (read, write, edit, bash, jobs,
+            discover_tools, web_search, ask_user_question, resources) or the Minimal set
             (read, write, edit, bash, jobs). The explicit selection beats
             --profile.
 
@@ -368,7 +368,7 @@ NOTES
     before inspect, reconcile, or branch, and confirm the complete record
     boundary before branching. Do not guess when an effect is uncertain.
 
-    One goal is open at a time. A goal cannot complete without a durable
+    One goal is open per session. A goal cannot complete without a durable
     output, and the goal controller does not schedule turns itself.
 
     prompt set is UTF-8 up to 16 KiB. The fixed base cannot be removed.

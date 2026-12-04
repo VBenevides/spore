@@ -7,7 +7,7 @@ use spore_tui::settings::{Effect, Window};
 fn setting(key: &str, kind: &str, value: Value, default: Value, max_length: usize) -> Setting {
     Setting {
         key: key.into(),
-        group: GROUPS[3].into(),
+        group: GROUPS[2].into(),
         value,
         saved: None,
         source: "default".into(),
@@ -30,7 +30,7 @@ fn window(entries: Vec<Setting>) -> Window {
         revision: 2,
         entries,
     });
-    window.group = 3;
+    window.group = 2;
     window
 }
 
@@ -65,7 +65,7 @@ fn paths_window(workspace: &str) -> Window {
         setting("read_only_roots", "list", json!([]), json!([]), 512),
         setting("workspace", "text", json!(workspace), json!(workspace), 512),
     ]);
-    window.group = 3;
+    window.group = 2;
     window.selected = window
         .entries()
         .iter()
@@ -87,9 +87,9 @@ fn open_paths_editor(window: &mut Window) {
 
 fn compaction_window(value: u64) -> Window {
     let mut entry = setting("compact_after_tokens", "number", json!(value), json!(0), 7);
-    entry.group = GROUPS[5].into();
+    entry.group = GROUPS[4].into();
     let mut window = window(vec![entry]);
-    window.group = 5;
+    window.group = 2;
     window
 }
 
@@ -465,7 +465,7 @@ fn execution_limits_keep_restrictions_and_reject_zero() {
 #[test]
 fn list_editors_split_on_commas_and_descriptions_replace_generic_help() {
     let mut window = window(vec![setting(
-        "tools",
+        "modules",
         "list",
         json!(["read"]),
         json!(["read"]),
@@ -478,19 +478,19 @@ fn list_editors_split_on_commas_and_descriptions_replace_generic_help() {
     let Effect::Apply(update) = window.key(key(KeyCode::Enter)) else {
         panic!("list changes commit on Enter")
     };
-    assert_eq!(update.changes["tools"], json!(["read", "write"]));
+    assert_eq!(update.changes["modules"], json!(["read", "write"]));
     let entry = window
         .entries()
         .into_iter()
-        .find(|e| e.key == "tools")
+        .find(|e| e.key == "modules")
         .unwrap();
-    assert!(entry.description.contains("tools explanation"));
+    assert!(entry.description.contains("modules explanation"));
 }
 
 #[test]
 fn inline_editor_supports_readline_bindings() {
     let mut window = window(vec![setting(
-        "tools",
+        "modules",
         "list",
         json!(["alpha", "beta", "gamma"]),
         json!(["alpha", "beta", "gamma"]),

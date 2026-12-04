@@ -252,5 +252,6 @@ pub(super) fn accounts_picker(
         rail: Rail::default(),
         focus: RailFocus::Models,
         usage: None,
+        expanded: false,
     }
 }

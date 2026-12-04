@@ -146,6 +146,7 @@ impl Approvals {
         {
             return Err(denied("approval input exceeds bounds"));
         }
+        // Explicit Always allow consent uses the same scoped grants as other tools.
         let key = Grants::key(call);
         if let Some((tool, scope)) = &key {
             let state = self.0.lock().map_err(|_| denied("approval lock failed"))?;

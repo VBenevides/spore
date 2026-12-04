@@ -3,21 +3,29 @@ use serde_json::Value;
 pub mod activity;
 pub mod attachment_graphics;
 pub mod attachment_preview;
+mod background;
 pub mod client;
 pub mod clipboard;
+mod command_output;
 pub mod commands;
 pub mod completion;
 pub mod components;
+mod composer_layout;
 pub mod connection;
+pub mod draft_writer;
 pub mod execs;
 pub mod footer;
+pub mod frame_timing;
 pub mod graphics;
 pub mod greeting;
 pub mod header;
+pub mod help;
 pub mod links;
 pub mod navigation;
 pub mod pages;
+mod pending_preview;
 pub mod persistence;
+pub mod profiling;
 pub mod proxy_panel;
 pub mod question;
 
@@ -26,10 +34,14 @@ pub mod redraw;
 pub mod sections;
 pub mod settings;
 pub mod task_panel;
+pub mod terminal_events;
 pub mod theme;
 pub mod ui;
 pub mod usage_panel;
 mod viewport;
+pub mod vim;
+
+pub use viewport::content_buffer as transcript_content_buffer;
 
 pub use client::state::{ClientState, QueuedPrompt};
 
@@ -263,6 +275,10 @@ struct Snapshot {
 pub struct Editor {
     buffer: Vec<char>,
     cursor: usize,
+    revision: u64,
+    composer_cache: std::cell::RefCell<crate::composer_layout::Cache>,
+    /// Fixed end of a shift-extended selection. The caret is the moving end.
+    anchor: Option<usize>,
     history: Vec<String>,
     selected: Option<usize>,
     draft: String,
@@ -270,10 +286,98 @@ pub struct Editor {
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
     inserting: bool,
+    /// Long pasted texts. The buffer holds a short marker for each one, and
+    /// `expanded_text` puts the full text back.
+    pastes: Vec<(String, String)>,
 }
+/// A paste longer than this many characters shows as a marker.
+const PASTE_MARKER_MIN_CHARS: usize = 1000;
+
+/// The marker text for a pasted text: its word count and its line count.
+fn paste_marker(text: &str) -> String {
+    format!(
+        "[Pasted text - {} words - {} lines]",
+        text.split_whitespace().count(),
+        text.lines().count()
+    )
+}
+
+/// Normalize CRLF and lone CR line breaks to LF. Bracketed paste may deliver
+/// either convention, and a later control-character filter drops a bare `\r`.
+pub fn normalize_newlines(text: &str) -> String {
+    if !text.contains('\r') {
+        return text.to_owned();
+    }
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
 impl Editor {
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    fn changed(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        *self.composer_cache.get_mut() = crate::composer_layout::Cache::default();
+    }
     pub fn text(&self) -> String {
         self.buffer.iter().collect()
+    }
+    /// The text with every paste marker replaced by the full pasted text.
+    pub fn expanded_text(&self) -> String {
+        let text = self.text();
+        if self.pastes.is_empty() {
+            return text;
+        }
+        let mut used = vec![false; self.pastes.len()];
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text.as_str();
+        while let Some(start) = rest.find('[') {
+            out.push_str(&rest[..start]);
+            rest = &rest[start..];
+            let found =
+                self.pastes.iter().enumerate().find(|(index, (marker, _))| {
+                    !used[*index] && rest.starts_with(marker.as_str())
+                });
+            match found {
+                Some((index, (marker, full))) => {
+                    used[index] = true;
+                    out.push_str(full);
+                    rest = &rest[marker.len()..];
+                }
+                None => {
+                    out.push('[');
+                    rest = &rest[1..];
+                }
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+    /// Insert pasted text. Every line-break convention becomes `\n`, because a
+    /// terminal or clipboard may deliver `\r` and the control filter would
+    /// otherwise swallow it and join the lines. A long text shows as a marker
+    /// with its word and line counts, so it never reaches the input limit.
+    pub fn insert_paste(&mut self, text: &str) {
+        let text = normalize_newlines(text);
+        let characters = text.chars().count();
+        if self.has_selection() {
+            self.record(false);
+            self.drop_selection();
+            // The paste continues the undo step the deletion started.
+            self.inserting = true;
+        }
+        if characters <= PASTE_MARKER_MIN_CHARS && self.buffer.len() + characters <= EDIT_CAPACITY {
+            for character in text.chars() {
+                self.insert(character);
+            }
+            return;
+        }
+        let marker = paste_marker(&text);
+        self.changed();
+        self.pastes.push((marker.clone(), text));
+        for character in marker.chars() {
+            self.insert(character);
+        }
     }
     pub fn before_cursor(&self) -> String {
         self.buffer[..self.cursor].iter().collect()
@@ -288,14 +392,17 @@ impl Editor {
         }
     }
     fn restore(&mut self, snapshot: Snapshot) {
+        self.changed();
         self.buffer = snapshot.buffer;
         self.cursor = snapshot.cursor.min(self.buffer.len());
         self.selected = None;
+        self.anchor = None;
         self.inserting = false;
     }
     /// Record the state before a mutation. Plain inserts are coalesced into one
     /// undo step until another kind of edit interrupts them.
     fn record(&mut self, coalesce: bool) {
+        self.changed();
         if coalesce && self.inserting {
             return;
         }
@@ -324,8 +431,19 @@ impl Editor {
             .map_or(self.buffer.len(), |newline| index + newline)
     }
     pub fn insert(&mut self, c: char) {
-        if self.buffer.len() < EDIT_CAPACITY {
+        let replacing = self.has_selection();
+        if !replacing && self.buffer.len() >= EDIT_CAPACITY {
+            return;
+        }
+        if replacing {
+            self.record(false);
+            self.drop_selection();
+            // Typing over a selection is one undo step.
+            self.inserting = true;
+        } else {
             self.record(true);
+        }
+        if self.buffer.len() < EDIT_CAPACITY {
             self.buffer.insert(self.cursor, c);
             self.cursor += 1;
         }
@@ -351,6 +469,11 @@ impl Editor {
         }
     }
     pub fn backspace(&mut self) {
+        if self.has_selection() {
+            self.record(false);
+            self.drop_selection();
+            return;
+        }
         if self.cursor > 0 {
             self.record(false);
             self.cursor -= 1;
@@ -358,28 +481,120 @@ impl Editor {
         }
     }
     pub fn delete(&mut self) {
+        if self.has_selection() {
+            self.record(false);
+            self.drop_selection();
+            return;
+        }
         if self.cursor < self.buffer.len() {
             self.record(false);
             self.buffer.remove(self.cursor);
         }
     }
+    /// The ordered character range selected by shift movement, if any.
+    pub fn selection(&self) -> Option<(usize, usize)> {
+        let anchor = self.anchor?;
+        let (start, end) = (anchor.min(self.cursor), anchor.max(self.cursor));
+        (start < end).then_some((start, end))
+    }
+    /// Selected text with complete paste markers expanded to their payloads.
+    pub fn selected_text(&self) -> Option<String> {
+        let (start, end) = self.selection()?;
+        Some(self.expanded_range(start, end))
+    }
+    /// Copy a character range without display markers or other editor chrome.
+    pub(crate) fn expanded_range(&self, start: usize, end: usize) -> String {
+        let selected = Self {
+            buffer: self.buffer[start..end].to_vec(),
+            pastes: self.pastes.clone(),
+            ..Self::default()
+        };
+        selected.expanded_text()
+    }
+    pub fn has_selection(&self) -> bool {
+        self.selection().is_some()
+    }
+    /// Select the whole buffer, like a traditional editor's select-all.
+    pub fn select_all(&mut self) {
+        self.anchor = (!self.buffer.is_empty()).then_some(0);
+        self.cursor = self.buffer.len();
+    }
+    /// Place the caret at the closest character on a rendered composer row.
+    pub fn place_caret(&mut self, row: usize, column: usize, width: usize) {
+        let mut prefix = String::new();
+        let mut best = (usize::MAX, 0);
+        for index in 0..=self.buffer.len() {
+            let (y, x) = components::caret_position(&sanitize(&prefix), width.max(1));
+            let distance = y
+                .abs_diff(row)
+                .saturating_mul(width.max(1) + 1)
+                .saturating_add(x.abs_diff(column));
+            if distance < best.0 {
+                best = (distance, index);
+            }
+            if let Some(character) = self.buffer.get(index) {
+                prefix.push(*character);
+            }
+        }
+        self.move_to(best.1, false);
+    }
+
+    fn move_to(&mut self, index: usize, extend: bool) {
+        let index = index.min(self.buffer.len());
+        if extend {
+            self.anchor.get_or_insert(self.cursor);
+        } else {
+            self.anchor = None;
+        }
+        self.cursor = index;
+    }
+    /// Drop the selected characters. The caller records the undo step.
+    fn drop_selection(&mut self) {
+        if let Some((start, end)) = self.selection() {
+            self.buffer.drain(start..end);
+            self.cursor = start;
+        }
+        self.anchor = None;
+    }
     pub fn left(&mut self) {
-        self.cursor = self.cursor.saturating_sub(1);
+        self.move_to(self.cursor.saturating_sub(1), false);
     }
     pub fn right(&mut self) {
-        self.cursor = (self.cursor + 1).min(self.buffer.len());
+        self.move_to(self.cursor.saturating_add(1), false);
+    }
+    pub fn select_left(&mut self) {
+        self.move_to(self.cursor.saturating_sub(1), true);
+    }
+    pub fn select_right(&mut self) {
+        self.move_to(self.cursor.saturating_add(1), true);
     }
     pub fn home(&mut self) {
-        self.cursor = self.line_start_at(self.cursor);
+        let index = self.line_start_at(self.cursor);
+        self.move_to(index, false);
     }
     pub fn end(&mut self) {
-        self.cursor = self.line_end_at(self.cursor);
+        let index = self.line_end_at(self.cursor);
+        self.move_to(index, false);
+    }
+    pub fn select_home(&mut self) {
+        let index = self.line_start_at(self.cursor);
+        self.move_to(index, true);
+    }
+    pub fn select_end(&mut self) {
+        let index = self.line_end_at(self.cursor);
+        self.move_to(index, true);
     }
     pub fn buffer_start(&mut self) {
-        self.cursor = 0;
+        self.move_to(0, false);
     }
     pub fn buffer_end(&mut self) {
-        self.cursor = self.buffer.len();
+        self.move_to(self.buffer.len(), false);
+    }
+    pub fn select_buffer_start(&mut self) {
+        self.move_to(0, true);
+    }
+    pub fn select_buffer_end(&mut self) {
+        self.move_to(self.buffer.len(), true);
     }
     fn is_word(character: char) -> bool {
         character.is_alphanumeric() || character == '_'
@@ -409,10 +624,20 @@ impl Editor {
         index
     }
     pub fn word_left(&mut self) {
-        self.cursor = self.word_left_index(self.cursor);
+        let index = self.word_left_index(self.cursor);
+        self.move_to(index, false);
     }
     pub fn word_right(&mut self) {
-        self.cursor = self.word_right_index(self.cursor);
+        let index = self.word_right_index(self.cursor);
+        self.move_to(index, false);
+    }
+    pub fn select_word_left(&mut self) {
+        let index = self.word_left_index(self.cursor);
+        self.move_to(index, true);
+    }
+    pub fn select_word_right(&mut self) {
+        let index = self.word_right_index(self.cursor);
+        self.move_to(index, true);
     }
     fn take(&mut self, start: usize, end: usize) {
         if start < end {
@@ -420,41 +645,69 @@ impl Editor {
             self.kill = self.buffer[start..end].iter().collect();
             self.buffer.drain(start..end);
             self.cursor = start;
+            self.anchor = None;
         }
+    }
+    /// Cut the selection into the kill buffer when one is active.
+    fn take_selection(&mut self) -> bool {
+        let Some((start, end)) = self.selection() else {
+            return false;
+        };
+        self.take(start, end);
+        true
     }
     /// Delete the word before the cursor into the kill buffer.
     pub fn kill_word_left(&mut self) {
+        if self.take_selection() {
+            return;
+        }
         let end = self.cursor;
         let start = self.word_left_index(end);
         self.take(start, end);
     }
     /// Delete the word after the cursor into the kill buffer.
     pub fn kill_word_right(&mut self) {
+        if self.take_selection() {
+            return;
+        }
         let start = self.cursor;
         let end = self.word_right_index(start);
         self.take(start, end);
     }
     /// Delete from the cursor to the start of the current line into the kill
-    /// buffer.
+    /// buffer. At a line start, delete the preceding line break instead, so
+    /// repeated presses remove earlier lines one at a time.
     pub fn kill_to_line_start(&mut self) {
+        if self.take_selection() {
+            return;
+        }
         let start = self.line_start_at(self.cursor);
         let end = self.cursor;
-        self.take(start, end);
+        if start == end && start > 0 {
+            self.take(start - 1, end);
+        } else {
+            self.take(start, end);
+        }
     }
     /// Delete from the cursor to the end of the current line into the kill
     /// buffer.
     pub fn kill_to_line_end(&mut self) {
+        if self.take_selection() {
+            return;
+        }
         let start = self.cursor;
         let end = self.line_end_at(self.cursor);
         self.take(start, end);
     }
-    /// Insert the kill buffer at the cursor.
+    /// Insert the kill buffer at the cursor, replacing a selection.
     pub fn yank(&mut self) {
         let text: Vec<char> = self.kill.chars().collect();
-        if text.is_empty() || self.buffer.len() + text.len() > EDIT_CAPACITY {
+        let selected = self.selection().map_or(0, |(start, end)| end - start);
+        if text.is_empty() || self.buffer.len() - selected + text.len() > EDIT_CAPACITY {
             return;
         }
         self.record(false);
+        self.drop_selection();
         self.buffer
             .splice(self.cursor..self.cursor, text.iter().copied());
         self.cursor += text.len();
@@ -484,48 +737,85 @@ impl Editor {
         self.restore(snapshot);
         true
     }
-    /// Move up one hard line while preserving the column, or browse input
-    /// history when the composer has no newline.
+    /// Move up one hard line while preserving the column. On the first line,
+    /// browse input history instead. A multiline draft is stashed on the first
+    /// recall and restored when moving past the newest entry.
     pub fn up(&mut self) {
-        if !self.multiline() {
+        if let Some(index) = self.line_up_index() {
+            self.move_to(index, false);
+        } else {
             self.previous();
-            return;
         }
+    }
+    /// Move down one hard line while preserving the column. On the last line,
+    /// browse input history instead.
+    pub fn down(&mut self) {
+        if let Some(index) = self.line_down_index() {
+            self.move_to(index, false);
+        } else {
+            self.next_history();
+        }
+    }
+    /// Extend the selection one hard line up. History browsing is a shell
+    /// feature, so a single-line draft extends to its start instead.
+    pub fn select_up(&mut self) {
+        let index = if self.multiline() {
+            self.line_up_index()
+        } else {
+            Some(0)
+        };
+        if let Some(index) = index {
+            self.move_to(index, true);
+        }
+    }
+    /// Extend the selection one hard line down. A single-line draft extends to
+    /// its end instead of browsing history.
+    pub fn select_down(&mut self) {
+        let index = if self.multiline() {
+            self.line_down_index()
+        } else {
+            Some(self.buffer.len())
+        };
+        if let Some(index) = index {
+            self.move_to(index, true);
+        }
+    }
+    fn line_up_index(&self) -> Option<usize> {
         let start = self.line_start_at(self.cursor);
         if start == 0 {
-            return;
+            return None;
         }
         let column = self.cursor - start;
         let previous_end = start - 1;
         let previous_start = self.line_start_at(previous_end);
-        self.cursor = (previous_start + column).min(previous_end);
+        Some((previous_start + column).min(previous_end))
     }
-    /// Move down one hard line while preserving the column, or browse input
-    /// history when the composer has no newline.
-    pub fn down(&mut self) {
-        if !self.multiline() {
-            self.next_history();
-            return;
-        }
+    fn line_down_index(&self) -> Option<usize> {
         let end = self.line_end_at(self.cursor);
         if end == self.buffer.len() {
-            return;
+            return None;
         }
         let start = self.line_start_at(self.cursor);
         let column = self.cursor - start;
         let next_start = end + 1;
         let next_end = self.line_end_at(next_start);
-        self.cursor = (next_start + column).min(next_end);
+        Some((next_start + column).min(next_end))
     }
     pub fn clear(&mut self) {
+        self.changed();
         self.buffer.clear();
+        self.pastes.clear();
         self.cursor = 0;
+        self.anchor = None;
         self.selected = None;
         self.reset_edit_history();
     }
     fn set(&mut self, text: String) {
+        self.changed();
+        self.pastes.clear();
         self.buffer = text.chars().collect();
         self.cursor = self.buffer.len();
+        self.anchor = None;
         self.reset_edit_history();
     }
     /// Replace input history with bounded, sanitized entries. The newest entry
@@ -543,7 +833,7 @@ impl Editor {
         }
     }
     pub fn remember(&mut self) {
-        let text = self.text();
+        let text = self.expanded_text();
         crate::persistence::remember_history(&mut self.history, &text);
     }
     pub fn previous(&mut self) {
@@ -974,6 +1264,177 @@ mod tests {
     }
 
     #[test]
+    fn repeated_kill_to_line_start_removes_earlier_lines() {
+        let mut editor = composer("one\ntwo\nthree", 13);
+        editor.kill_to_line_start();
+        assert_eq!(editor.text(), "one\ntwo\n");
+        editor.kill_to_line_start();
+        assert_eq!(editor.text(), "one\ntwo");
+        editor.kill_to_line_start();
+        assert_eq!(editor.text(), "one\n");
+        editor.kill_to_line_start();
+        assert_eq!(editor.text(), "one");
+        editor.kill_to_line_start();
+        assert_eq!(editor.text(), "");
+        editor.kill_to_line_start();
+        assert_eq!(editor.text(), "");
+        assert!(editor.undo());
+        assert_eq!(editor.text(), "one");
+    }
+
+    #[test]
+    fn typed_selection_extends_with_shift_and_collapses_with_plain_movement() {
+        let mut editor = Editor::default();
+        for character in "hello world".chars() {
+            editor.insert(character);
+        }
+        editor.buffer_start();
+        assert_eq!(editor.selection(), None);
+        editor.select_right();
+        editor.select_right();
+        assert_eq!(editor.selection(), Some((0, 2)));
+        assert_eq!(
+            editor
+                .selection()
+                .map(|(a, b)| editor.text()[a..b].to_string()),
+            Some("he".into())
+        );
+        editor.select_right();
+        editor.right();
+        assert_eq!(editor.selection(), None, "plain movement collapses");
+        editor.buffer_start();
+        editor.select_word_right();
+        assert_eq!(
+            editor
+                .selection()
+                .map(|(a, b)| editor.text()[a..b].to_string()),
+            Some("hello".into())
+        );
+        editor.select_all();
+        assert_eq!(editor.selection(), Some((0, editor.text().chars().count())));
+    }
+
+    #[test]
+    fn shift_lines_and_home_end_select_within_the_buffer() {
+        let mut editor = Editor::default();
+        editor.insert_paste("one\ntwo\nthree");
+        editor.buffer_start();
+        editor.select_down();
+        assert_eq!(editor.selection(), Some((0, 4)), "one plus its newline");
+        editor.select_down();
+        assert_eq!(editor.selection(), Some((0, 8)));
+        editor.select_end();
+        assert_eq!(editor.selection(), Some((0, 13)));
+        editor.select_home();
+        assert_eq!(editor.selection(), Some((0, 8)), "start of the third line");
+        editor.select_buffer_end();
+        assert_eq!(editor.selection(), Some((0, 13)));
+    }
+
+    #[test]
+    fn typing_replaces_the_selection_in_one_undo_step() {
+        let mut editor = Editor::default();
+        for character in "hello".chars() {
+            editor.insert(character);
+        }
+        editor.buffer_start();
+        editor.select_right();
+        editor.select_right();
+        editor.insert('H');
+        assert_eq!(editor.text(), "Hllo");
+        assert_eq!(editor.selection(), None);
+        assert!(editor.undo());
+        assert_eq!(
+            editor.text(),
+            "hello",
+            "one step restores the replaced text"
+        );
+    }
+
+    #[test]
+    fn delete_and_cut_remove_the_selection() {
+        let mut editor = Editor::default();
+        for character in "hello".chars() {
+            editor.insert(character);
+        }
+        editor.buffer_start();
+        editor.select_right();
+        editor.select_right();
+        editor.backspace();
+        assert_eq!(editor.text(), "llo");
+        assert_eq!(editor.selection(), None);
+        editor.select_all();
+        editor.kill_word_left();
+        assert_eq!(editor.text(), "");
+        assert_eq!(editor.kill_text(), "llo");
+        editor.yank();
+        assert_eq!(editor.text(), "llo");
+    }
+
+    #[test]
+    fn paste_keeps_line_breaks_for_every_convention() {
+        for text in ["one\ntwo", "one\r\ntwo", "one\rtwo"] {
+            let mut editor = Editor::default();
+            editor.insert_paste(text);
+            assert_eq!(editor.text(), "one\ntwo", "{text:?}");
+        }
+        let long = format!("{}\r\nlast", "word ".repeat(400));
+        let mut editor = Editor::default();
+        editor.insert_paste(&long);
+        assert!(editor.text().ends_with("2 lines]"), "{}", editor.text());
+        assert!(editor.expanded_text().ends_with("word \nlast"));
+    }
+
+    #[test]
+    fn a_long_paste_shows_a_marker_and_expands_on_submit() {
+        let long = "word ".repeat(30_000) + "end\nsecond line";
+        let mut editor = Editor::default();
+        for character in "before ".chars() {
+            editor.insert(character);
+        }
+        editor.insert_paste(&long);
+        for character in " after".chars() {
+            editor.insert(character);
+        }
+        assert_eq!(
+            editor.text(),
+            "before [Pasted text - 30003 words - 2 lines] after"
+        );
+        assert_eq!(editor.expanded_text(), format!("before {long} after"));
+        editor.remember();
+        editor.clear();
+        assert_eq!(editor.expanded_text(), "");
+    }
+
+    #[test]
+    fn two_long_pastes_expand_in_order_and_short_pastes_stay_plain() {
+        let first = "a ".repeat(600);
+        let second = "b\n".repeat(700);
+        let mut editor = Editor::default();
+        editor.insert_paste(&first);
+        editor.insert('|');
+        editor.insert_paste(&second);
+        editor.insert_paste("short [text]");
+        assert_eq!(
+            editor.text(),
+            "[Pasted text - 600 words - 1 lines]|[Pasted text - 700 words - 700 lines]short [text]"
+        );
+        assert_eq!(
+            editor.expanded_text(),
+            format!("{first}|{second}short [text]")
+        );
+    }
+
+    #[test]
+    fn a_paste_beyond_the_buffer_limit_never_truncates() {
+        let huge = "x ".repeat(EDIT_CAPACITY);
+        let mut editor = Editor::default();
+        editor.insert_paste(&huge);
+        assert!(editor.text().starts_with("[Pasted text - "));
+        assert_eq!(editor.expanded_text(), huge);
+    }
+
+    #[test]
     fn kill_word_at_buffer_start_is_a_noop() {
         let mut editor = composer("word", 0);
         editor.kill_word_left();
@@ -1106,6 +1567,61 @@ mod tests {
     }
 
     #[test]
+    fn multiline_up_and_down_browse_history_at_line_boundaries() {
+        let mut editor = Editor::default();
+        editor.load_history(vec!["first\nentry".to_owned(), "second".to_owned()]);
+        for character in "draft\nline".chars() {
+            editor.insert(character);
+        }
+        editor.buffer_start();
+        editor.up();
+        assert_eq!(editor.text(), "second");
+        assert_eq!(
+            editor.before_cursor(),
+            "second",
+            "a recall puts the caret at the end"
+        );
+        editor.up();
+        assert_eq!(editor.text(), "first\nentry");
+        assert_eq!(editor.before_cursor(), "first\nentry");
+        editor.down();
+        assert_eq!(editor.text(), "second");
+        editor.down();
+        assert_eq!(editor.text(), "draft\nline");
+        assert_eq!(editor.before_cursor(), "draft\nline");
+    }
+
+    #[test]
+    fn multiline_arrows_move_within_the_buffer_before_browsing_history() {
+        let mut editor = Editor::default();
+        editor.load_history(vec!["older".to_owned()]);
+        for character in "ab\ncd\nef".chars() {
+            editor.insert(character);
+        }
+        editor.buffer_start();
+        editor.down();
+        assert_eq!(editor.before_cursor(), "ab\n");
+        editor.down();
+        assert_eq!(editor.before_cursor(), "ab\ncd\n");
+        assert_eq!(
+            editor.text(),
+            "ab\ncd\nef",
+            "history waits for the last line"
+        );
+        editor.up();
+        assert_eq!(editor.before_cursor(), "ab\n");
+        editor.up();
+        assert_eq!(editor.before_cursor(), "");
+        assert_eq!(editor.text(), "ab\ncd\nef");
+        editor.up();
+        assert_eq!(
+            editor.text(),
+            "older",
+            "Up on the first line browses history"
+        );
+    }
+
+    #[test]
     fn up_and_down_browse_history_when_there_is_no_newline() {
         let mut editor = Editor::default();
         for text in ["one", "two"] {
@@ -1226,7 +1742,7 @@ mod tests {
     }
 
     #[test]
-    fn notices_and_command_results_never_become_transcript_rows() {
+    fn short_and_long_command_results_are_transcript_blocks() {
         let mut state = ClientState::default();
         state.entries.push(Entry {
             role: "assistant".into(),
@@ -1236,39 +1752,42 @@ mod tests {
             images: Vec::new(),
         });
         state.note("system notice");
-        state.command_note("command result");
+        state.command_note("short result");
         let sections = state.sections();
-        assert_eq!(sections.len(), 1);
+        assert_eq!(sections.len(), 2);
         assert_eq!(sections[0].text, "answer");
+        assert_eq!(sections[1].kind, sections::Kind::Command);
+        assert_eq!(sections[1].text, "short result");
         let display = state.display();
         assert!(display.contains("answer"));
         assert!(!display.contains("system notice"));
-        assert!(!display.contains("command result"));
+        assert!(display.contains("short result"));
+
+        state.command_note("long result\nsecond line");
+        let sections = state.sections();
+        assert_eq!(sections.len(), 3);
+        assert_eq!(sections[2].kind, sections::Kind::Command);
+        assert_eq!(sections[2].text, "long result\nsecond line");
+        assert!(state.display().contains("long result"));
     }
 
     #[test]
-    fn command_note_replaces_the_previous_value_and_stays_on_one_line() {
+    fn command_block_enters_the_live_transcript() {
         let mut state = ClientState::default();
-        state.command_note("first");
-        assert_eq!(state.command_note.as_deref(), Some("first"));
-        state.command_note("second\nline\twith   spaces");
-        assert_eq!(
-            state.command_note.as_deref(),
-            Some("second line with spaces")
-        );
-        state.command_note("latest");
-        assert_eq!(state.command_note.as_deref(), Some("latest"));
-        assert_eq!(state.notes.len(), 0, "command results are not queued");
+        state.command_block("Goal active · 0 turns");
+        assert_eq!(state.command_note.as_deref(), Some("Goal active · 0 turns"));
+        assert_eq!(state.entries.len(), 1);
+        assert!(state.entries.iter().all(|entry| entry.role == "command"));
     }
 
     #[test]
-    fn command_note_is_bounded_and_hard_notices_supersede_it() {
+    fn long_command_output_keeps_its_text_and_hard_notices_supersede_short_notes() {
         let mut state = ClientState::default();
-        state.command_note("x".repeat(MAX_COMMAND_NOTE_CHARS + 100));
-        let note = state.command_note.as_deref().unwrap();
-        assert_eq!(note.chars().count(), MAX_COMMAND_NOTE_CHARS);
-        assert!(note.ends_with('…'));
-        assert!(!note.chars().any(char::is_control));
+        let long = "x".repeat(MAX_COMMAND_NOTE_CHARS + 100);
+        state.command_note(&long);
+        assert!(state.command_note.is_none());
+        assert_eq!(state.entries.last().unwrap().text, long);
+        assert!(!long.chars().any(char::is_control));
 
         state.command_note("Saving favorite...");
         state.note("disk full");
@@ -1454,6 +1973,45 @@ mod scroll_tests {
         assert_eq!(state.transcript_scroll, 0);
         state.scroll_page_bottom();
         assert_eq!(state.transcript_scroll, 0);
+    }
+
+    #[test]
+    fn scrolling_keeps_the_highlight_on_the_same_text() {
+        use ratatui::layout::Rect;
+        let mut state = ClientState::default();
+        state.transcript_max_scroll.set(50);
+        state.transcript_area.set(Some(Rect::new(0, 2, 40, 10)));
+        state.transcript_view.set(20);
+        // The reader picked the third visible row.
+        let start = state.transcript_cell(4, 4).expect("cell inside the body");
+        let end = state.transcript_cell(9, 4).expect("cell inside the body");
+        assert_eq!(start, (4, 22));
+        state.transcript_selection = Some((start, end));
+        assert_eq!(state.transcript_screen(start), Some((4, 4)));
+
+        // Scrolling back three rows moves the same text three rows down.
+        state.transcript_view.set(17);
+        assert_eq!(state.transcript_screen(start), Some((4, 7)));
+        assert_eq!(state.transcript_screen(end), Some((9, 7)));
+
+        // Scrolling past it hides the text instead of painting other rows.
+        state.transcript_view.set(30);
+        assert_eq!(state.transcript_screen(start), None);
+        assert_eq!(state.transcript_selection, Some((start, end)));
+    }
+
+    #[test]
+    fn a_drag_past_the_body_extends_to_the_edge() {
+        use ratatui::layout::Rect;
+        let state = ClientState::default();
+        state.transcript_area.set(Some(Rect::new(0, 2, 40, 10)));
+        state.transcript_view.set(5);
+        // Above the body clamps to its first visible row.
+        assert_eq!(state.transcript_cell_clamped(4, 0), Some((4, 5)));
+        // Below the body clamps to its last visible row.
+        assert_eq!(state.transcript_cell_clamped(4, 99), Some((4, 14)));
+        // A cell inside keeps its real position.
+        assert_eq!(state.transcript_cell_clamped(4, 6), Some((4, 9)));
     }
 
     #[test]

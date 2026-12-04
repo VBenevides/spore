@@ -8,31 +8,62 @@ TUI commands:
 
 ```text
 /goal set OBJECTIVE
+/goal select [NAME]
+/goal save NAME
+/goal update NAME OBJECTIVE
+/goal delete NAME
+/goal list
 /goal status
+/goal pause
 /goal resume
 /goal clear
 ```
 
-`set` creates the durable goal and submits its objective as a new turn with the goal-controller instructions, `status` prints the current record, `resume` re-arms a paused or normally stopped goal (or continues an active goal) and sends the user message `Continue your goal` as its next turn, and `clear` removes it. The `/goal` commands must be sent alone. The server schedules the turns: see [Continuation](#continuation).
+`set` creates the durable goal and submits its objective as a new turn with the goal-controller instructions. `select` opens the goal-template menu; with `NAME`, it starts that template. `save` stores the current session goal as a custom template; a built-in or existing name is refused. `update` replaces the objective of an existing custom template; built-ins cannot be edited. `delete` removes one custom template; built-ins cannot be deleted. `list` prints every template. `status` prints the current record, `resume` re-arms a paused or normally stopped goal, and `clear` removes it. The `/goal` commands must be sent alone. The server schedules the turns: see [Continuation](#continuation).
 
 Server commands:
 
 ```text
-spore-server goal start "objective" [--tokens 50000000] [--retries 1]
-spore-server goal status
-spore-server goal complete docs/goals.md
-spore-server goal pause
-spore-server goal resume
-spore-server goal stop "reason"
+spore-server goal start "objective" --session SESSION [--tokens 50000000] [--retries 1]
+spore-server goal status --session SESSION
+spore-server goal complete docs/goals.md --session SESSION
+spore-server goal pause --session SESSION
+spore-server goal resume --session SESSION
+spore-server goal stop "reason" --session SESSION
 ```
 
-Every command prints one JSON object. `goal status` prints `null` when no goal is recorded. Every command needs `--state-dir DIR`, like the other server commands.
+Every command prints one JSON object. `goal status` prints `null` when no goal is recorded. Every command needs `--state-dir DIR` and `--session SESSION`, like the other server commands.
 
-Only one goal is open at a time. `goal start` is refused while a goal is active or paused. A completed or stopped goal can be replaced by a new one.
+Only one goal is open per session. Starting, pausing, resuming, completing, or clearing a goal in one session does not change another session's goal. `goal start` is refused while a goal is active or paused in that session. A completed or stopped goal can be replaced by a new one.
+
+## TUI completion and results
+
+Type `/goal ` to show subcommands. After `/goal select `, the Options popup lists built-in and custom template names. Prefix text filters those names. Tab inserts the selected name without submitting the command, and Enter sends the typed text. `/goal update ` and `/goal delete ` suggest only custom templates. `/goal save ` accepts a new name instead of a fixed choice.
+
+The existing template picker still opens when you submit bare `/goal select`.
+
+`/goal set OBJECTIVE` and `/goal select NAME` replace the session goal, including an active or paused record, between turns. Selecting a template in the picker uses the same replacement path. A running turn must finish or be cancelled first. The new goal has a new identity and fresh progress counters. Invalid input leaves the previous goal unchanged. The standalone `spore-server goal start` command retains its refusal to overwrite an active or paused goal.
+
+A successful replacement shows `Previous goal (STATUS)` with the previous objective, followed by `New goal:` and the new active goal. The previous status comes from the stored record, not the client's cached goal. The response includes `previous_goal` beside the new goal fields. That field is `null` when there was no previous record.
+
+Goal command results appear as blue output blocks. Each captured invocation starts with `$ /goal ...` on its own first line. `/goal status` with no record shows `No goal is recorded.` below that header. A rejected goal command also keeps its matched invocation above the error. Automatic notices stay above the composer. See [TUI command results](tui.md#command-results-and-automatic-notices).
+
+## Built-in templates
+
+The `AI Capabilities` settings group includes a `Goals` row. Enter opens the template menu; `Enter` selects, `Space` expands the selected objective, `a` saves the current goal, `e` edits a custom objective, and `d` deletes a custom template after confirmation. The same menu opens with bare `/goal select`. Four templates are built in and read-only:
+
+| Name | Purpose |
+|---|---|
+| `solve` | Complete the active TODO, record decisions and reasons in it, and continue until done or blocked. |
+| `quality` | Check that `/skill:ouro-quality` is available and loaded, then run the Ouro deep quality gate. Report a loading failure. Require 0 bugs, 0 vulnerabilities, and 0 security issues. Code smells do not block completion. |
+| `review` | Check that `/skill:code-analysis` is available and loaded. Report the limitation and use local checks when it is absent. Identify hot paths and implement safe, evidence-backed optimizations. Preserve behavior and security controls. Report findings, checks, and before/after measurements when feasible. Code smells do not block completion. |
+| `document` | Run `update-changelog` and `update-docs` and update the required documentation. |
+
+Custom templates are stored in `goal_templates.json` in the private state directory. A custom name must use 1-64 letters, digits, `-`, or `_`. `/goal save` copies the current objective and token/retry budget; it does not copy turn progress.
 
 ## Storage
 
-The record is `goal.json` in the private state directory. It has owner-only permissions and is written with an atomic rename. The file holds one goal with these fields:
+The record is `goals/<session>.json` in the private state directory. It has owner-only permissions and is written with an atomic rename. The file holds one goal with these fields:
 
 | Field | Meaning |
 | --- | --- |

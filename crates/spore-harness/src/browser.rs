@@ -47,61 +47,72 @@ fn validate_commands(commands: &[Value]) -> Result<(), String> {
         return Err("browser session needs 1 to 16 commands".into());
     }
     for command in commands {
-        let name = command["command"]
+        validate_command(command)?;
+    }
+    Ok(())
+}
+
+fn validate_command(command: &Value) -> Result<(), String> {
+    let name = command["command"]
+        .as_str()
+        .ok_or("each browser command needs a name")?;
+    if !ALLOWED_COMMANDS.contains(&name) {
+        return Err(format!("browser command {name} is not allowed"));
+    }
+    for key in command
+        .as_object()
+        .map(|object| object.keys())
+        .into_iter()
+        .flatten()
+    {
+        if !matches!(
+            key.as_str(),
+            "command" | "url" | "selector" | "text" | "path" | "milliseconds"
+        ) {
+            return Err(format!("browser command field {key} is not allowed"));
+        }
+    }
+    validate_command_fields(command, name)
+}
+
+fn validate_command_fields(command: &Value, name: &str) -> Result<(), String> {
+    if name == "navigate" && command["url"].as_str().is_none_or(str::is_empty) {
+        return Err("navigate needs a URL".into());
+    }
+    if matches!(name, "click" | "type") && command["selector"].as_str().is_none_or(str::is_empty) {
+        return Err(format!("{name} needs a selector"));
+    }
+    if name == "type"
+        && command["text"]
             .as_str()
-            .ok_or("each browser command needs a name")?;
-        if !ALLOWED_COMMANDS.contains(&name) {
-            return Err(format!("browser command {name} is not allowed"));
-        }
-        for key in command
-            .as_object()
-            .map(|object| object.keys())
-            .into_iter()
-            .flatten()
-        {
-            if !matches!(
-                key.as_str(),
-                "command" | "url" | "selector" | "text" | "path" | "milliseconds"
-            ) {
-                return Err(format!("browser command field {key} is not allowed"));
-            }
-        }
-        if name == "navigate" && command["url"].as_str().is_none_or(str::is_empty) {
-            return Err("navigate needs a URL".into());
-        }
-        if matches!(name, "click" | "type")
-            && command["selector"].as_str().is_none_or(str::is_empty)
-        {
-            return Err(format!("{name} needs a selector"));
-        }
-        if name == "type"
-            && command["text"]
-                .as_str()
-                .is_none_or(|text| text.len() > browser::MAX_TEXT_CHARS)
-        {
-            return Err("type needs text of at most 4096 characters".into());
-        }
-        if name == "evaluate"
-            && command["text"]
-                .as_str()
-                .is_none_or(|text| text.trim().is_empty() || text.len() > browser::MAX_TEXT_CHARS)
-        {
-            return Err("evaluate needs an expression of 1 to 4096 characters".into());
-        }
-        if name == "screenshot"
-            && command["path"]
-                .as_str()
-                .is_none_or(|path| path.is_empty() || path.len() > 1024)
-        {
-            return Err("screenshot needs a path".into());
-        }
-        if name == "wait"
-            && command["milliseconds"]
-                .as_u64()
-                .is_none_or(|milliseconds| milliseconds > 10_000)
-        {
-            return Err("wait needs 0 to 10000 milliseconds".into());
-        }
+            .is_none_or(|text| text.len() > browser::MAX_TEXT_CHARS)
+    {
+        return Err("type needs text of at most 4096 characters".into());
+    }
+    validate_output_command_fields(command, name)
+}
+
+fn validate_output_command_fields(command: &Value, name: &str) -> Result<(), String> {
+    if name == "evaluate"
+        && command["text"]
+            .as_str()
+            .is_none_or(|text| text.trim().is_empty() || text.len() > browser::MAX_TEXT_CHARS)
+    {
+        return Err("evaluate needs an expression of 1 to 4096 characters".into());
+    }
+    if name == "screenshot"
+        && command["path"]
+            .as_str()
+            .is_none_or(|path| path.is_empty() || path.len() > 1024)
+    {
+        return Err("screenshot needs a path".into());
+    }
+    if name == "wait"
+        && command["milliseconds"]
+            .as_u64()
+            .is_none_or(|milliseconds| milliseconds > 10_000)
+    {
+        return Err("wait needs 0 to 10000 milliseconds".into());
     }
     Ok(())
 }

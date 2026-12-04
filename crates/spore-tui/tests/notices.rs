@@ -68,6 +68,25 @@ fn a_new_notice_restarts_the_timer() {
 }
 
 #[test]
+fn automatic_continuation_notice_stays_above_the_composer() {
+    for width in [40, 80, 120] {
+        let mut state = ClientState::default();
+        state.ready = true;
+        state.continuing_detached();
+        let text = screen(width, 24, &state, &Editor::default());
+        let rows = text.lines().collect::<Vec<_>>();
+        let notice_row = rows
+            .iter()
+            .position(|row| row.contains("[notice] Continuing detached context..."))
+            .expect("a fitting automatic notice must appear in the strip");
+        let composer = state.composer_area.get().unwrap();
+        assert_eq!(notice_row + 2, usize::from(composer.y), "{text}");
+        assert!(state.entries.is_empty());
+        assert!(state.sections().is_empty());
+    }
+}
+
+#[test]
 fn queued_messages_show_in_the_strip_at_ordinary_sizes() {
     for (width, height) in [(100u16, 30u16), (80, 24), (60, 18)] {
         let mut state = ClientState::default();

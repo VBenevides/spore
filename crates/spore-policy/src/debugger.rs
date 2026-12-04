@@ -87,50 +87,59 @@ fn frame(message: &Value) -> Result<Vec<u8>, ExecutionError> {
     Ok(bytes)
 }
 
+/// Read one header line without its line ending. An empty line ends the headers.
+async fn read_header_line(
+    reader: &mut BufReader<tokio::process::ChildStdout>,
+) -> Result<String, ExecutionError> {
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        let read = reader
+            .read(&mut byte)
+            .await
+            .map_err(|e| ExecutionError::Failed(e.to_string()))?;
+        if read == 0 {
+            return Err(ExecutionError::Failed(
+                "debug adapter closed the connection".into(),
+            ));
+        }
+        if byte[0] == b'\n' {
+            return Ok(String::from_utf8_lossy(&line).to_string());
+        }
+        if byte[0] != b'\r' {
+            line.push(byte[0]);
+        }
+        if line.len() > 1024 {
+            return Err(ExecutionError::Denied(
+                "debug adapter header is too large".into(),
+            ));
+        }
+    }
+}
+
 async fn read_frame(
     reader: &mut BufReader<tokio::process::ChildStdout>,
 ) -> Result<Value, ExecutionError> {
     let mut length = None;
     loop {
-        let mut line = Vec::new();
-        let mut byte = [0u8; 1];
-        loop {
-            let read = reader
-                .read(&mut byte)
-                .await
-                .map_err(|e| ExecutionError::Failed(e.to_string()))?;
-            if read == 0 {
-                return Err(ExecutionError::Failed(
-                    "debug adapter closed the connection".into(),
-                ));
-            }
-            if byte[0] == b'\n' {
-                break;
-            }
-            if byte[0] != b'\r' {
-                line.push(byte[0]);
-            }
-            if line.len() > 1024 {
-                return Err(ExecutionError::Denied(
-                    "debug adapter header is too large".into(),
-                ));
-            }
-        }
-        let text = String::from_utf8_lossy(&line).to_string();
+        let text = read_header_line(reader).await?;
         if text.is_empty() {
             break;
         }
-        if let Some(value) = text.strip_prefix("Content-Length:") {
-            if length.is_some() {
-                return Err(ExecutionError::Denied(
-                    "debug adapter sent a duplicate length header".into(),
-                ));
-            }
-            length =
-                Some(value.trim().parse::<usize>().map_err(|_| {
-                    ExecutionError::Denied("debug adapter length is invalid".into())
-                })?);
+        let Some(value) = text.strip_prefix("Content-Length:") else {
+            continue;
+        };
+        if length.is_some() {
+            return Err(ExecutionError::Denied(
+                "debug adapter sent a duplicate length header".into(),
+            ));
         }
+        length = Some(
+            value
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| ExecutionError::Denied("debug adapter length is invalid".into()))?,
+        );
     }
     let length = length
         .ok_or_else(|| ExecutionError::Denied("debug adapter frame has no length header".into()))?;

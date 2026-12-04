@@ -71,7 +71,7 @@ fn scrolled_transcript_shows_a_centered_hint_above_the_working_strip() {
     assert!(row.contains("Jump to latest message"), "{row}");
     assert!(row.contains("Ctrl+End"), "{row}");
     // The pill is centered on its row and sits just above the working strip.
-    let full = &rendered[index];
+    let full = rendered[index].trim_matches(|character| character == '\u{2502}');
     let left = full
         .chars()
         .take_while(|character| *character == ' ')
@@ -85,7 +85,11 @@ fn scrolled_transcript_shows_a_centered_hint_above_the_working_strip() {
         left.abs_diff(right) <= 1,
         "the pill is centered: {left} | {right} | {full}"
     );
-    assert!(row.trim().starts_with("↓ Jump to latest message"), "{row}");
+    assert!(
+        row.trim_matches(|c: char| c == '\u{2502}' || c == ' ')
+            .starts_with("↓ Jump to latest message"),
+        "{row}"
+    );
     // It floats on the last conversation row, directly above the working strip.
     state.busy = true;
     state.activity.start(std::time::Instant::now());

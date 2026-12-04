@@ -4,7 +4,7 @@
 //! match an explicit allow rule, contain no opaque shell constructs, and touch
 //! only permitted paths are allowed.
 
-use crate::approval_policy::{self, Mode as ApprovalPolicyMode};
+use crate::approval_policy::Mode as ApprovalPolicyMode;
 use globset::{GlobBuilder, GlobMatcher};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -17,6 +17,64 @@ use std::{
     },
 };
 use tree_sitter::{Node, Parser};
+
+/// Download tools require fresh consent even when ordinary approvals are off.
+/// Inspect parsed command names and literal interpreter payloads conservatively.
+pub fn requires_download_approval(script: &str) -> bool {
+    download_script(script, 0)
+}
+
+fn download_word(word: &str) -> bool {
+    let literal = word.replace(['\\', '\'', '"'], "");
+    matches!(
+        command_basename(&literal),
+        "curl" | "wget" | "aria2c" | "http" | "https"
+    )
+}
+
+fn download_literal(text: &str) -> bool {
+    text.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '/' | '.')))
+        .any(download_word)
+}
+
+fn download_script(script: &str, depth: usize) -> bool {
+    if depth > MAX_SHELL_DEPTH {
+        return download_literal(script);
+    }
+    let mut parser = Parser::new();
+    if parser
+        .set_language(&tree_sitter_bash::LANGUAGE.into())
+        .is_err()
+    {
+        return download_literal(script);
+    }
+    let Some(tree) = parser.parse(script, None) else {
+        return download_literal(script);
+    };
+    let mut found = false;
+    let _ = walk_tree(tree.root_node(), |node| {
+        if node.kind() == "command"
+            && let Some(info) = command_info(node, script)
+        {
+            let name = info.tokens.first().map(|word| command_basename(word));
+            found |= name.is_some_and(download_word);
+            if let Some(inner) = shell_script(&info.tokens) {
+                found |= download_script(&inner, depth + 1);
+            }
+            if name.is_some_and(|name| matches!(name, "sudo" | "xargs"))
+                || opaque_interpreter(&info.tokens)
+            {
+                found |= info
+                    .tokens
+                    .iter()
+                    .skip(1)
+                    .any(|token| download_literal(token));
+            }
+        }
+        Ok(())
+    });
+    found || (tree.root_node().has_error() && download_literal(script))
+}
 
 const MAX_RULES: usize = 128;
 const MAX_PATTERN_LEN: usize = 256;
@@ -258,8 +316,12 @@ impl Guard {
         self.approval_policy.store(mode as u8, Ordering::Relaxed);
     }
 
-    fn apply_approval_policy(&self, decision: GuardDecision) -> GuardDecision {
-        match self.approval_policy() {
+    fn apply_approval_policy(
+        &self,
+        mode: ApprovalPolicyMode,
+        decision: GuardDecision,
+    ) -> GuardDecision {
+        match mode {
             ApprovalPolicyMode::Off => GuardDecision::Allow,
             ApprovalPolicyMode::Lax => match decision {
                 GuardDecision::Deny(reason) => GuardDecision::Ask(GuardAsk {
@@ -268,15 +330,6 @@ impl Guard {
                     operations: Vec::new(),
                     matched_rule: None,
                 }),
-                GuardDecision::Ask(ask)
-                    if !ask.operations.is_empty()
-                        && ask
-                            .operations
-                            .iter()
-                            .all(|operation| operation.starts_with("read ")) =>
-                {
-                    GuardDecision::Allow
-                }
                 other => other,
             },
             ApprovalPolicyMode::Strict => match decision {
@@ -293,22 +346,51 @@ impl Guard {
 
     /// Check one shell command string.
     pub fn check_command(&self, command: &str) -> GuardDecision {
-        let mode = self.approval_policy();
+        self.check_command_with(self.approval_policy(), command)
+    }
+
+    /// Decisions the enforcing policies reach for one command. The profile uses
+    /// them while approvals are off, so the history still shows what `lax` and
+    /// `strict` would do.
+    pub fn preview_command(&self, command: &str) -> (GuardDecision, GuardDecision) {
+        (
+            self.check_command_with(ApprovalPolicyMode::Lax, command),
+            self.check_command_with(ApprovalPolicyMode::Strict, command),
+        )
+    }
+
+    fn check_command_with(&self, mode: ApprovalPolicyMode, command: &str) -> GuardDecision {
+        if requires_download_approval(command) {
+            if mode == ApprovalPolicyMode::Off {
+                return GuardDecision::Deny(
+                    "download tools are blocked while approvals are off".into(),
+                );
+            }
+            let mut collected = Collected::default();
+            if let Err(reason) = self.collect(command, 0, &mut collected) {
+                return self.apply_approval_policy(
+                    ApprovalPolicyMode::Strict,
+                    GuardDecision::Deny(reason),
+                );
+            }
+            collected.note(Risk::High, "download tool requires approval", None);
+            return collected.finish();
+        }
         if mode == ApprovalPolicyMode::Off {
             return GuardDecision::Allow;
         }
         if command.trim().is_empty() {
-            return self.apply_approval_policy(ask(Risk::Medium, "empty command"));
+            return self.apply_approval_policy(mode, ask(Risk::Medium, "empty command"));
         }
-        if mode == ApprovalPolicyMode::Lax && approval_policy::read_only_command(command) {
-            return GuardDecision::Allow;
-        }
+        // Path rules always run. The old literal read-only shortcut used to
+        // return Allow here, which let `cat .env` and `cat ~/.ssh/id_rsa`
+        // bypass protected and outside-workspace reads.
         let mut collected = Collected::default();
         let decision = match self.collect(command, 0, &mut collected) {
             Ok(()) => self.evaluate(collected),
             Err(reason) => GuardDecision::Deny(reason),
         };
-        self.apply_approval_policy(decision)
+        self.apply_approval_policy(mode, decision)
     }
 
     /// Check a file-oriented tool call. Missing paths are left to the tool.
@@ -320,21 +402,18 @@ impl Guard {
         let Some(access) = file_tool_access(name) else {
             return GuardDecision::Allow;
         };
-        if mode == ApprovalPolicyMode::Lax
-            && access == Access::Read
-            && approval_policy::read_tool(name)
-        {
-            return GuardDecision::Allow;
-        }
         let Some(value) = arguments.get("path") else {
             return GuardDecision::Allow;
         };
         let Some(path) = value.as_str() else {
-            return self
-                .apply_approval_policy(ask(Risk::High, format!("{name} path must be a string")));
+            return self.apply_approval_policy(
+                mode,
+                ask(Risk::High, format!("{name} path must be a string")),
+            );
         };
         if path.is_empty() {
-            return self.apply_approval_policy(ask(Risk::High, format!("{name} path is empty")));
+            return self
+                .apply_approval_policy(mode, ask(Risk::High, format!("{name} path is empty")));
         }
 
         let mut collected = Collected::default();
@@ -343,7 +422,7 @@ impl Guard {
             Ok(resolved) => resolved,
             Err(reason) => {
                 collected.note(Risk::High, reason, None);
-                return self.apply_approval_policy(collected.finish());
+                return self.apply_approval_policy(mode, collected.finish());
             }
         };
         if resolved.uncertain {
@@ -352,12 +431,12 @@ impl Guard {
                 format!("cannot fully resolve path {path:?}"),
                 None,
             );
-            return self.apply_approval_policy(collected.finish());
+            return self.apply_approval_policy(mode, collected.finish());
         }
         if let Err(reason) = self.apply_path_rules(&resolved.path, access, false, &mut collected) {
-            return self.apply_approval_policy(GuardDecision::Deny(reason));
+            return self.apply_approval_policy(mode, GuardDecision::Deny(reason));
         }
-        self.apply_approval_policy(collected.finish())
+        self.apply_approval_policy(mode, collected.finish())
     }
 
     fn evaluate(&self, mut collected: Collected) -> GuardDecision {
@@ -453,6 +532,47 @@ impl Guard {
         self.collect_command_info(info, depth, collected)
     }
 
+    /// Analyze a nested shell script. `detached` keeps its findings out of the
+    /// parent result, as xargs scripts only need to pass the hard rules.
+    fn collect_nested(
+        &self,
+        script: &str,
+        depth: usize,
+        collected: &mut Collected,
+        detached: bool,
+    ) -> Result<(), String> {
+        if depth >= MAX_SHELL_DEPTH {
+            collected.note(Risk::High, "shell nesting limit exceeded", None);
+        } else if detached {
+            self.collect(script, depth + 1, &mut Collected::default())?;
+        } else {
+            self.collect(script, depth + 1, collected)?;
+        }
+        Ok(())
+    }
+
+    fn collect_xargs(
+        &self,
+        inner: Vec<String>,
+        depth: usize,
+        collected: &mut Collected,
+    ) -> Result<(), String> {
+        let inner = unwrap_tokens(inner);
+        if let Some(script) = shell_script(&inner) {
+            if depth >= MAX_SHELL_DEPTH {
+                collected.note(Risk::High, "shell nesting limit exceeded", None);
+            } else {
+                self.collect_nested(&script, depth, collected, true)?;
+            }
+        }
+        let inner = inner.join(" ");
+        if !inner.is_empty() {
+            self.collect(&inner, depth + 1, &mut Collected::default())?;
+        }
+        collected.note(Risk::High, "xargs executes an opaque nested command", None);
+        Ok(())
+    }
+
     fn collect_command_info(
         &self,
         info: CommandInfo,
@@ -479,7 +599,7 @@ impl Guard {
         }
 
         collected.operate(format!("run {}", info.unwrapped));
-        if opaque_interpreter(&info.tokens) {
+        if opaque_interpreter(&info.tokens) && !self.literal_inline_script(&info, collected)? {
             collected.note(
                 Risk::Medium,
                 "command executes an opaque interpreter or script",
@@ -488,34 +608,40 @@ impl Guard {
         }
 
         if let Some(script) = shell_script(&info.tokens) {
-            if depth >= MAX_SHELL_DEPTH {
-                collected.note(Risk::High, "shell nesting limit exceeded", None);
-            } else {
-                self.collect(&script, depth + 1, collected)?;
-            }
+            self.collect_nested(&script, depth, collected, false)?;
         }
 
         if let Some(inner) = xargs_inner(&info.tokens) {
-            let inner = unwrap_tokens(inner);
-            if let Some(script) = shell_script(&inner) {
-                if depth >= MAX_SHELL_DEPTH {
-                    collected.note(Risk::High, "shell nesting limit exceeded", None);
-                } else {
-                    let mut nested = Collected::default();
-                    self.collect(&script, depth + 1, &mut nested)?;
-                }
-            }
-            let inner = inner.join(" ");
-            if !inner.is_empty() {
-                let mut nested = Collected::default();
-                self.collect(&inner, depth + 1, &mut nested)?;
-            }
-            collected.note(Risk::High, "xargs executes an opaque nested command", None);
+            self.collect_xargs(inner, depth, collected)?;
         }
 
         self.check_command_paths(&info, collected)?;
         collected.commands.push(info);
         Ok(())
+    }
+
+    /// Accept `python -c <script>` when the script passes the literal-path
+    /// check and every path it names passes the normal write rules. Returns
+    /// whether the script counts as analyzed. Other interpreters and forms
+    /// stay opaque.
+    fn literal_inline_script(
+        &self,
+        info: &CommandInfo,
+        collected: &mut Collected,
+    ) -> Result<bool, String> {
+        let [first, flag, script] = info.tokens.as_slice() else {
+            return Ok(false);
+        };
+        if !matches!(command_basename(first), "python" | "python3") || flag != "-c" {
+            return Ok(false);
+        }
+        let Some(paths) = crate::inline_script::literal_paths(script) else {
+            return Ok(false);
+        };
+        for path in paths {
+            self.check_shell_path(&path, Access::Write, false, collected)?;
+        }
+        Ok(true)
     }
 
     fn collect_redirect(
@@ -528,20 +654,39 @@ impl Guard {
         let destinations = node
             .children_by_field_name("destination", &mut cursor)
             .collect::<Vec<_>>();
+        let access = Self::redirect_access(node, source);
         let mut stores = false;
         for destination in destinations {
             let target = literal_text(destination, source);
             if is_file_descriptor(&target) || is_null_device(&target) {
                 continue;
             }
-            stores = true;
-            collected.operate(format!("redirect write {target}"));
-            self.check_shell_path(&target, Access::Write, false, collected)?;
+            if access == Access::Write {
+                stores = true;
+                collected.operate(format!("redirect write {target}"));
+            }
+            self.check_shell_path(&target, access, false, collected)?;
         }
         if stores {
             collected.note(Risk::Medium, "redirection", None);
         }
         Ok(())
+    }
+
+    /// Classify a file redirect by its operator. Input redirection reads its
+    /// destination; all other operators store to it. A leading file descriptor
+    /// (`2>`) is skipped so the operator is still visible.
+    fn redirect_access(node: Node<'_>, source: &str) -> Access {
+        let text = node_text(node, source).trim_start();
+        let text = text.trim_start_matches(|character: char| character.is_ascii_digit());
+        let operator = text
+            .chars()
+            .take_while(|character| matches!(character, '<' | '>' | '&' | '|'))
+            .collect::<String>();
+        match operator.as_str() {
+            "<" | "<&" => Access::Read,
+            _ => Access::Write,
+        }
     }
 
     fn check_command_paths(
@@ -561,46 +706,13 @@ impl Guard {
         }
 
         let access = command_access(name, &info.tokens);
-        let file_operand = reads_file_operands(name);
         let shell_context = shell_context_command(name);
-        let expression = pattern_index(name, &info.tokens);
-        let mut candidates = Vec::new();
-        let mut skip_next = false;
-        for (index, token) in info.tokens.iter().enumerate().skip(1) {
-            if skip_next {
-                skip_next = false;
-                continue;
-            }
-            if Some(index) == expression {
-                continue;
-            }
-            if token == "--" || token == "-" {
-                continue;
-            }
-            if token.starts_with('-') {
-                if name == "git" && git_option_takes_value(token) {
-                    skip_next = true;
-                }
-                continue;
-            }
-            if name == "git" && index == 1 {
-                continue;
-            }
-            if path_token(token, file_operand) {
-                candidates.push(token);
-            }
-        }
-
+        let candidates = path_candidates(name, &info.tokens);
         let count = candidates.len();
         for (index, token) in candidates.into_iter().enumerate() {
             let access = match name {
-                "cp" | "install" | "ln" if count > 1 => {
-                    if index + 1 == count {
-                        Access::Write
-                    } else {
-                        Access::Read
-                    }
-                }
+                "cp" | "install" | "ln" if count > 1 && index + 1 == count => Access::Write,
+                "cp" | "install" | "ln" if count > 1 => Access::Read,
                 _ => access,
             };
             self.check_shell_path(token, access, shell_context, collected)?;
@@ -656,55 +768,44 @@ impl Guard {
         self.apply_path_rules(&resolved.path, access, shell_context, collected)
     }
 
-    fn apply_path_rules(
+    fn check_protected(
+        &self,
+        path: &Path,
+        access: Access,
+        collected: &mut Collected,
+    ) -> Result<(), String> {
+        let Some(rule) = self.protected_match(path) else {
+            return Ok(());
+        };
+        let (action, label) = match access {
+            Access::Read => (self.policy.protected_read, "protected read"),
+            Access::Write => (self.policy.protected_write, "protected write"),
+        };
+        match action {
+            GuardAction::Allow => {}
+            GuardAction::Ask => collected.note(
+                Risk::High,
+                format!("{label} path matches rule {rule:?}: {}", path.display()),
+                Some(rule.to_owned()),
+            ),
+            GuardAction::Deny => {
+                return Err(format!(
+                    "{label} path is denied by rule {rule:?}: {}",
+                    path.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply the outside-workspace rules to a path.
+    fn check_outside(
         &self,
         path: &Path,
         access: Access,
         shell_context: bool,
         collected: &mut Collected,
     ) -> Result<(), String> {
-        if is_null_device(&path.to_string_lossy()) {
-            return Ok(());
-        }
-        if let Some(rule) = self.protected_match(path) {
-            let (action, label) = match access {
-                Access::Read => (self.policy.protected_read, "protected read"),
-                Access::Write => (self.policy.protected_write, "protected write"),
-            };
-            match action {
-                GuardAction::Allow => {}
-                GuardAction::Ask => collected.note(
-                    Risk::High,
-                    format!("{label} path matches rule {rule:?}: {}", path.display()),
-                    Some(rule.to_owned()),
-                ),
-                GuardAction::Deny => {
-                    return Err(format!(
-                        "{label} path is denied by rule {rule:?}: {}",
-                        path.display()
-                    ));
-                }
-            }
-        }
-
-        if path.starts_with(&self.policy.workspace) {
-            return Ok(());
-        }
-        if self
-            .policy
-            .read_only_roots
-            .iter()
-            .any(|root| path.starts_with(root))
-        {
-            if access == Access::Write {
-                return Err(format!(
-                    "write to a read-only root is denied: {}",
-                    path.display()
-                ));
-            }
-            return Ok(());
-        }
-
         let (primary, primary_label) = match access {
             Access::Read => (self.policy.outside_read, "outside_read"),
             Access::Write => (self.policy.outside_write, "outside_write"),
@@ -739,6 +840,39 @@ impl Guard {
             }
         }
         Ok(())
+    }
+
+    fn apply_path_rules(
+        &self,
+        path: &Path,
+        access: Access,
+        shell_context: bool,
+        collected: &mut Collected,
+    ) -> Result<(), String> {
+        if is_null_device(&path.to_string_lossy()) {
+            return Ok(());
+        }
+        self.check_protected(path, access, collected)?;
+
+        if path.starts_with(&self.policy.workspace) {
+            return Ok(());
+        }
+        if self
+            .policy
+            .read_only_roots
+            .iter()
+            .any(|root| path.starts_with(root))
+        {
+            if access == Access::Write {
+                return Err(format!(
+                    "write to a read-only root is denied: {}",
+                    path.display()
+                ));
+            }
+            return Ok(());
+        }
+
+        self.check_outside(path, access, shell_context, collected)
     }
 
     fn resolve_path_text(&self, raw: &str) -> Result<ResolvedPath, String> {
@@ -885,6 +1019,30 @@ fn ask(risk: Risk, reason: impl Into<String>) -> GuardDecision {
     })
 }
 
+/// Tokens of a command that may name a path.
+fn path_candidates<'a>(name: &str, tokens: &'a [String]) -> Vec<&'a String> {
+    let file_operand = reads_file_operands(name);
+    let expression = pattern_index(name, tokens);
+    let mut candidates = Vec::new();
+    let mut skip_next = false;
+    for (index, token) in tokens.iter().enumerate().skip(1) {
+        if std::mem::take(&mut skip_next) || Some(index) == expression {
+            continue;
+        }
+        if token == "--" || token == "-" || (name == "git" && index == 1) {
+            continue;
+        }
+        if token.starts_with('-') {
+            skip_next = name == "git" && git_option_takes_value(token);
+            continue;
+        }
+        if path_token(token, file_operand) {
+            candidates.push(token);
+        }
+    }
+    candidates
+}
+
 fn compile_rules(
     label: &str,
     patterns: &[String],
@@ -967,6 +1125,26 @@ fn command_info(node: Node<'_>, source: &str) -> Option<CommandInfo> {
     })
 }
 
+/// Index of the first token after the wrapper's options and assignments.
+fn wrapped_command_start(wrapper: &str, tokens: &[String]) -> usize {
+    let mut index = 1;
+    while index < tokens.len() {
+        let token = &tokens[index];
+        if token == "--" {
+            return index + 1;
+        }
+        if is_assignment(token) {
+            index += 1;
+        } else if token.starts_with('-') && token != "-" {
+            index +=
+                1 + usize::from(option_takes_value(wrapper, token) && index + 1 < tokens.len());
+        } else {
+            break;
+        }
+    }
+    index
+}
+
 fn unwrap_tokens(mut tokens: Vec<String>) -> Vec<String> {
     for _ in 0..MAX_SHELL_DEPTH {
         if tokens.len() < 2 {
@@ -979,26 +1157,7 @@ fn unwrap_tokens(mut tokens: Vec<String>) -> Vec<String> {
         ) {
             break;
         }
-        let mut index = 1;
-        while index < tokens.len() {
-            let token = &tokens[index];
-            if is_assignment(token) {
-                index += 1;
-                continue;
-            }
-            if token == "--" {
-                index += 1;
-                break;
-            }
-            if token.starts_with('-') && token != "-" {
-                index += 1;
-                if option_takes_value(wrapper, token) && index < tokens.len() {
-                    index += 1;
-                }
-                continue;
-            }
-            break;
-        }
+        let index = wrapped_command_start(wrapper, &tokens);
         if index >= tokens.len() {
             break;
         }
@@ -1568,6 +1727,48 @@ mod tests {
         }
     }
 
+    #[test]
+    fn download_tools_are_blocked_off_and_require_approval_otherwise() {
+        let fixture = fixture();
+        for mode in [
+            ApprovalPolicyMode::Off,
+            ApprovalPolicyMode::Lax,
+            ApprovalPolicyMode::Strict,
+        ] {
+            fixture.guard.set_approval_policy(mode);
+            for command in [
+                "curl https://example.com",
+                "wget -q https://example.com",
+                "aria2c https://example.com",
+                "http GET https://example.com",
+                "https example.com",
+                "env X=1 curl example.com",
+                "sudo -u root wget example.com",
+                "printf x | curl example.com",
+                "echo $(curl example.com)",
+                "bash -c 'curl example.com'",
+                "python3 -c 'import os; os.system(\"curl example.com\")'",
+                "c\\url example.com",
+                "/usr/bin/curl example.com",
+            ] {
+                let decision = fixture.guard.check_command(command);
+                assert!(
+                    if mode == ApprovalPolicyMode::Off {
+                        matches!(decision, GuardDecision::Deny(_))
+                    } else {
+                        matches!(decision, GuardDecision::Ask(_))
+                    },
+                    "{mode:?}: {command}: {decision:?}"
+                );
+            }
+            assert!(matches!(
+                fixture.guard.check_command("pwd"),
+                GuardDecision::Allow
+            ));
+        }
+        assert!(!requires_download_approval("printf 'curl is a tool'"));
+    }
+
     fn approval_fixture() -> Fixture {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(directory.path().join("README.md"), "read me").unwrap();
@@ -1757,11 +1958,76 @@ mod tests {
     }
 
     #[test]
-    fn redirection_and_heredoc_are_never_allowed() {
+    fn output_redirection_and_opaque_inputs_ask() {
         let fixture = fixture();
         assert_ask(&fixture.guard.check_command("echo hi > out.txt"));
         assert_ask(&fixture.guard.check_command("cat <<EOF\nhi\nEOF"));
         assert_ask(&fixture.guard.check_command("cat <(echo hi)"));
+    }
+
+    #[test]
+    fn input_redirection_reads_the_source_and_checks_its_path() {
+        let fixture = approval_fixture();
+        for command in [
+            "cat < README.md",
+            "wc -l < README.md",
+            "head -1 < README.md",
+            "grep read < README.md",
+            "tr a-z A-Z < README.md",
+            "while read -r line; do echo \"$line\"; done < README.md",
+        ] {
+            assert_allow(&fixture.guard.check_command(command));
+        }
+        assert_ask(&fixture.guard.check_command("cat < .env"));
+        assert_ask(&fixture.guard.check_command("cat < /etc/passwd"));
+    }
+
+    #[test]
+    fn lax_path_rules_apply_before_the_literal_read_only_subset() {
+        let fixture = approval_fixture();
+        for command in [
+            "cat .env",
+            "cat ~/.ssh/id_rsa",
+            "head /etc/passwd",
+            "rg secret .env",
+            "cat .env | head -1",
+        ] {
+            assert_ask(&fixture.guard.check_command(command));
+        }
+        assert_allow(&fixture.guard.check_command("cat README.md"));
+        assert_allow(&fixture.guard.check_command("cat README.md | head -1"));
+    }
+
+    #[test]
+    fn lax_read_tools_apply_path_rules() {
+        let fixture = approval_fixture();
+        assert_allow(
+            &fixture
+                .guard
+                .check_file_tool("read", &json!({"path": "README.md"})),
+        );
+        for tool in ["read", "search", "ast_search"] {
+            assert_ask(
+                &fixture
+                    .guard
+                    .check_file_tool(tool, &json!({"path": ".env"})),
+            );
+        }
+        assert_ask(
+            &fixture
+                .guard
+                .check_file_tool("read", &json!({"path": "../outside.txt"})),
+        );
+        assert_ask(
+            &fixture
+                .guard
+                .check_file_tool("read", &json!({"path": "/etc/passwd"})),
+        );
+        assert_allow(
+            &fixture
+                .guard
+                .check_file_tool("search", &json!({"path": "."})),
+        );
     }
 
     #[test]
@@ -1847,7 +2113,7 @@ mod tests {
         let fixture = approval_fixture();
         assert_eq!(fixture.guard.approval_policy(), ApprovalPolicyMode::Lax);
         assert_allow(&fixture.guard.check_command("cat README.md"));
-        assert_allow(
+        assert_ask(
             &fixture
                 .guard
                 .check_file_tool("read", &json!({"path": ".env"})),
@@ -1893,6 +2159,87 @@ mod tests {
                 .guard
                 .check_file_tool("write", &json!({"path": ".env"})),
         );
+    }
+
+    #[test]
+    fn preview_command_keeps_the_enforcing_verdicts_while_off() {
+        let fixture = approval_fixture();
+        fixture.guard.set_approval_policy(ApprovalPolicyMode::Off);
+        // Off runs anything; the preview still reports what lax and strict decide.
+        assert_allow(&fixture.guard.check_command("rm -rf /"));
+        let (lax, strict) = fixture.guard.preview_command("cat .env");
+        assert_ask(&lax);
+        assert_ask(&strict);
+        let (lax, strict) = fixture.guard.preview_command("rm -rf /");
+        assert_ask(&lax);
+        assert_ask(&strict);
+    }
+
+    #[test]
+    fn literal_inline_scripts_follow_the_file_rules() {
+        let fixture = approval_fixture();
+        let work = fixture._directory.path();
+        std::fs::create_dir_all(work.join(".agent-work")).unwrap();
+        for mode in [ApprovalPolicyMode::Lax, ApprovalPolicyMode::Strict] {
+            fixture.guard.set_approval_policy(mode);
+            for command in [
+                "python3 -c \"open('.agent-work/plan.md','w').write('x')\"",
+                "python3 -c \"from pathlib import Path\nPath('README.md').write_text('x')\"",
+                "python -c \"print(1 + 2)\"",
+                "python3 -c \"import json\nprint(json.dumps({'a': 1}))\"",
+            ] {
+                assert_allow(&fixture.guard.check_command(command));
+            }
+            for command in [
+                // The path rules still apply to literal targets.
+                "python3 -c \"open('.env','w').write('x')\"",
+                "python3 -c \"open('../outside.txt','w').write('x')\"",
+                "python3 -c \"open('/etc/passwd','w').write('x')\"",
+                "python3 -c \"open('~/.ssh/config','w').write('x')\"",
+                // Anything the check cannot prove stays opaque.
+                "python3 -c \"import os; os.system('id')\"",
+                "python3 -c \"import subprocess\"",
+                "python3 -c \"open(name).read()\"",
+                "python3 -c \"open('a' + b)\"",
+                "python3 -c \"exec('1')\"",
+                "python3 -c \"__import__('os')\"",
+                "python3 script.py",
+                "python3 -m http.server",
+                "python3 -c \"print(1)\" extra",
+                "node -e \"require('fs').writeFileSync('a','b')\"",
+                "bash -c \"python3 -c 'import os'\"",
+                "perl -e 'print 1'",
+            ] {
+                assert_ask(&fixture.guard.check_command(command));
+            }
+        }
+        fixture.guard.set_approval_policy(ApprovalPolicyMode::Off);
+        assert_allow(&fixture.guard.check_command("python3 -c \"import os\""));
+    }
+
+    #[test]
+    fn scratch_folders_allow_deletes_but_redirects_ask() {
+        let fixture = approval_fixture();
+        let work = fixture._directory.path();
+        std::fs::create_dir_all(work.join(".agent-work")).unwrap();
+        std::fs::create_dir_all(work.join("tmp")).unwrap();
+        for mode in [ApprovalPolicyMode::Lax, ApprovalPolicyMode::Strict] {
+            fixture.guard.set_approval_policy(mode);
+            for command in ["rm -rf .agent-work/old", "rm -rf tmp/build"] {
+                assert_allow(&fixture.guard.check_command(command));
+            }
+            for command in [
+                "rm -rf /",
+                "rm -rf ../outside",
+                // Redirects keep asking, even into scratch folders.
+                "echo x > .agent-work/note.md",
+                "echo x > .env",
+                "echo x > ../outside.txt",
+                "echo x > /etc/passwd",
+            ] {
+                assert_ask(&fixture.guard.check_command(command));
+            }
+        }
     }
 
     #[test]

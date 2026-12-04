@@ -61,6 +61,44 @@ fn text(value: &str, maximum: usize) -> bool {
             .chars()
             .any(|character| character.is_control() && character != '\n')
 }
+fn pending(titles: Vec<String>) -> Vec<Task> {
+    titles
+        .into_iter()
+        .map(|title| Task {
+            title,
+            status: Status::Pending,
+            evidence: None,
+        })
+        .collect()
+}
+/// Finished tasks carry evidence. Open tasks carry none.
+fn evidence_matches(task: &Task) -> bool {
+    match task.status {
+        Status::Completed | Status::Dropped => task
+            .evidence
+            .as_ref()
+            .is_some_and(|value| text(value, 2000)),
+        Status::Pending | Status::Active => task.evidence.is_none(),
+    }
+}
+/// Validate the tasks of one phase and return how many are active.
+fn validate_phase_tasks<'a>(
+    phase: &'a Phase,
+    titles: &mut std::collections::BTreeSet<&'a String>,
+) -> Result<usize, ProtocolError> {
+    let mut active = 0;
+    for task in &phase.tasks {
+        if !text(&task.title, 200)
+            || task.title.contains('\n')
+            || !titles.insert(&task.title)
+            || !evidence_matches(task)
+        {
+            return Err(invalid());
+        }
+        active += usize::from(task.status == Status::Active);
+    }
+    Ok(active)
+}
 impl Board {
     pub fn validate(&self) -> Result<(), ProtocolError> {
         if !crate::valid_display_session(&self.session_id) || self.phases.len() > 16 {
@@ -77,31 +115,7 @@ impl Board {
             {
                 return Err(invalid());
             }
-            for task in &phase.tasks {
-                if !text(&task.title, 200)
-                    || task.title.contains('\n')
-                    || !tasks.insert(&task.title)
-                {
-                    return Err(invalid());
-                }
-                match task.status {
-                    Status::Active => active += 1,
-                    Status::Completed | Status::Dropped
-                        if task
-                            .evidence
-                            .as_ref()
-                            .is_none_or(|value| !text(value, 2000)) =>
-                    {
-                        return Err(invalid());
-                    }
-                    _ => {}
-                }
-                if matches!(task.status, Status::Pending | Status::Active)
-                    && task.evidence.is_some()
-                {
-                    return Err(invalid());
-                }
-            }
+            active += validate_phase_tasks(phase, &mut tasks)?;
         }
         let open = self
             .phases
@@ -117,99 +131,94 @@ impl Board {
         }
         Ok(())
     }
+    fn init(&mut self, phases: Vec<PlannedPhase>) -> Result<(), ProtocolError> {
+        if !self.phases.is_empty() {
+            return Err(ProtocolError::Invalid(
+                "task initialization cannot overwrite saved work".into(),
+            ));
+        }
+        self.phases = phases
+            .into_iter()
+            .map(|phase| Phase {
+                name: phase.name,
+                tasks: pending(phase.tasks),
+            })
+            .collect();
+        if self.phases.is_empty() {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+    fn append(&mut self, phase: String, tasks: Vec<String>) -> Result<(), ProtocolError> {
+        if tasks.is_empty() {
+            return Err(invalid());
+        }
+        let added = pending(tasks);
+        match self.phases.iter_mut().find(|item| item.name == phase) {
+            Some(existing) => existing.tasks.extend(added),
+            None => self.phases.push(Phase {
+                name: phase,
+                tasks: added,
+            }),
+        }
+        Ok(())
+    }
+    fn start(&mut self, task: &str) -> Result<(), ProtocolError> {
+        let startable = self
+            .phases
+            .iter()
+            .flat_map(|phase| &phase.tasks)
+            .any(|item| {
+                item.title == task && matches!(item.status, Status::Pending | Status::Active)
+            });
+        if !startable {
+            return Err(invalid());
+        }
+        for item in self.phases.iter_mut().flat_map(|phase| &mut phase.tasks) {
+            if item.status == Status::Active {
+                item.status = Status::Pending;
+            }
+            if item.title == task {
+                item.status = Status::Active;
+            }
+        }
+        Ok(())
+    }
+    /// Move one task from a state in `from` to a finished state with its evidence.
+    fn finish(
+        &mut self,
+        task: &str,
+        from: &[Status],
+        status: Status,
+        evidence: String,
+    ) -> Result<(), ProtocolError> {
+        let item = self
+            .phases
+            .iter_mut()
+            .flat_map(|phase| &mut phase.tasks)
+            .find(|item| item.title == task && from.contains(&item.status))
+            .ok_or_else(invalid)?;
+        item.status = status;
+        item.evidence = Some(evidence);
+        Ok(())
+    }
     pub fn apply(&self, change: Change) -> Result<Self, ProtocolError> {
         self.validate()?;
         let mut next = self.clone();
         match change {
-            Change::Init { phases } => {
-                if !self.phases.is_empty() {
-                    return Err(ProtocolError::Invalid(
-                        "task initialization cannot overwrite saved work".into(),
-                    ));
-                }
-                next.phases = phases
-                    .into_iter()
-                    .map(|phase| Phase {
-                        name: phase.name,
-                        tasks: phase
-                            .tasks
-                            .into_iter()
-                            .map(|title| Task {
-                                title,
-                                status: Status::Pending,
-                                evidence: None,
-                            })
-                            .collect(),
-                    })
-                    .collect();
-                if next.phases.is_empty() {
-                    return Err(invalid());
-                }
-            }
-            Change::Append { phase, tasks } => {
-                if tasks.is_empty() {
-                    return Err(invalid());
-                }
-                let added = tasks
-                    .into_iter()
-                    .map(|title| Task {
-                        title,
-                        status: Status::Pending,
-                        evidence: None,
-                    })
-                    .collect::<Vec<_>>();
-                if let Some(phase) = next.phases.iter_mut().find(|item| item.name == phase) {
-                    phase.tasks.extend(added);
-                } else {
-                    next.phases.push(Phase {
-                        name: phase,
-                        tasks: added,
-                    });
-                }
-            }
-            Change::Start { task } => {
-                if !next
-                    .phases
-                    .iter()
-                    .flat_map(|phase| &phase.tasks)
-                    .any(|item| {
-                        item.title == task
-                            && matches!(item.status, Status::Pending | Status::Active)
-                    })
-                {
-                    return Err(invalid());
-                }
-                for item in next.phases.iter_mut().flat_map(|phase| &mut phase.tasks) {
-                    if item.status == Status::Active {
-                        item.status = Status::Pending;
-                    }
-                    if item.title == task {
-                        item.status = Status::Active;
-                    }
-                }
-            }
+            Change::Init { phases } => next.init(phases)?,
+            Change::Append { phase, tasks } => next.append(phase, tasks)?,
+            Change::Start { task } => next.start(&task)?,
             Change::Complete { task, evidence } => {
-                let item = next
-                    .phases
-                    .iter_mut()
-                    .flat_map(|phase| &mut phase.tasks)
-                    .find(|item| item.title == task && item.status == Status::Active)
-                    .ok_or_else(invalid)?;
-                item.status = Status::Completed;
-                item.evidence = Some(evidence);
+                next.finish(&task, &[Status::Active], Status::Completed, evidence)?;
             }
             Change::Drop { task, reason } => {
-                let item = next
-                    .phases
-                    .iter_mut()
-                    .flat_map(|phase| &mut phase.tasks)
-                    .find(|item| {
-                        item.title == task
-                            && matches!(item.status, Status::Pending | Status::Active)
-                    })
-                    .ok_or_else(invalid)?;
-                item.status = Status::Dropped;
-                item.evidence = Some(reason);
+                next.finish(
+                    &task,
+                    &[Status::Pending, Status::Active],
+                    Status::Dropped,
+                    reason,
+                )?;
             }
         }
         if !next

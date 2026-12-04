@@ -650,9 +650,22 @@ impl Theme {
 
     /// Map data-driven logo colors as well as semantic styles at the terminal boundary.
     pub fn finish(self, buffer: &mut Buffer) {
-        for cell in &mut buffer.content {
+        self.finish_with_override(buffer, None);
+    }
+
+    /// A local appearance preview may use a different color mode from the live UI.
+    pub fn finish_with_override(self, buffer: &mut Buffer, preview: Option<(Rect, Self)>) {
+        let area = buffer.area;
+        for (index, cell) in buffer.content.iter_mut().enumerate() {
+            let position = ratatui::layout::Position::new(
+                area.x + (index % usize::from(area.width.max(1))) as u16,
+                area.y + (index / usize::from(area.width.max(1))) as u16,
+            );
+            let mode = preview
+                .filter(|(rect, _)| rect.contains(position))
+                .map_or(self.mode, |(_, theme)| theme.mode);
             for color in [&mut cell.fg, &mut cell.bg] {
-                *color = match (self.mode, *color) {
+                *color = match (mode, *color) {
                     (ColorMode::None, _) => Color::Reset,
                     (ColorMode::Ansi256, Color::Rgb(r, g, b)) => {
                         Color::Indexed(nearest256(r, g, b))

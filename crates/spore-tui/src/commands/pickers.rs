@@ -9,6 +9,8 @@ use serde_json::Value;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PickerKind {
     Sessions,
+    Profiling,
+    ProfilingDetails,
     Models,
     DefaultThinking,
     LoginCategory,
@@ -19,6 +21,7 @@ pub enum PickerKind {
     Usage,
     Tree,
     Rewind,
+    Goals,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RailFocus {

@@ -2,13 +2,63 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use spore_agent::Tool;
 use spore_harness::{
-    application::Application,
+    application::Application as RuntimeApplication,
     config::Config,
     project_trust::Approval,
-    resources::{Entry, Kind, Resources},
+    resources::{Entry, Kind, Resources as RuntimeResources, SkillPreference},
 };
 use spore_policy::fake::FakeEnvironment;
 use tokio_util::sync::CancellationToken;
+
+/// These fixtures exercise discovered resources without the release bundle.
+/// Bundle defaults and fallback behavior have their own integration suite.
+fn discovered_config(mut config: Config) -> Config {
+    for name in [
+        "architecture-review",
+        "bug-analysis",
+        "code-analysis",
+        "format-commit",
+        "spec-planner",
+        "spec-solver",
+        "ste-writing",
+        "todo-planner",
+        "todo-solver",
+        "update-changelog",
+        "update-docs",
+    ] {
+        config.skills.insert(
+            name.into(),
+            SkillPreference {
+                enabled: false,
+                agent_visible: false,
+                user_visible: true,
+            },
+        );
+    }
+    config
+}
+struct Resources(RuntimeResources);
+impl Resources {
+    fn new(config: Config) -> Self {
+        Self(RuntimeResources::new(discovered_config(config)))
+    }
+}
+struct Application;
+impl Application {
+    async fn open(
+        config: Config,
+        worker: std::path::PathBuf,
+        resume: Option<&str>,
+    ) -> Result<RuntimeApplication, spore_harness::application::AppError> {
+        RuntimeApplication::open(discovered_config(config), worker, resume).await
+    }
+}
+impl std::ops::Deref for Resources {
+    type Target = RuntimeResources;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
 
 fn approval(root: &std::path::Path, path: &str, text: &str) -> Approval {
     Approval {
@@ -949,10 +999,18 @@ async fn oversized_native_skill_fails_closed() {
     .unwrap();
     let config = Config {
         workspace,
+        state_dir: root.path().join("state"),
         ..Default::default()
     };
-    let error = Resources::new(config).skills().unwrap_err();
-    assert!(error.to_string().contains("16000-byte limit"));
+    let tool = Resources::new(config);
+    assert!(tool.skills().unwrap().is_empty());
+    assert!(tool.invoke_manual("big").is_err());
+    assert!(
+        tool.skill_inventory()
+            .unwrap()
+            .iter()
+            .any(|skill| skill.name == "big" && skill.description.contains("16000-byte limit"))
+    );
 }
 
 #[tokio::test]
@@ -967,10 +1025,18 @@ async fn non_utf8_native_skill_fails_closed() {
     .unwrap();
     let config = Config {
         workspace,
+        state_dir: root.path().join("state"),
         ..Default::default()
     };
-    let error = Resources::new(config).skills().unwrap_err();
-    assert!(error.to_string().contains("must be UTF-8"));
+    let tool = Resources::new(config);
+    assert!(tool.skills().unwrap().is_empty());
+    assert!(tool.invoke_manual("bad").is_err());
+    assert!(
+        tool.skill_inventory()
+            .unwrap()
+            .iter()
+            .any(|skill| skill.name == "bad" && skill.description.contains("must be UTF-8"))
+    );
 }
 
 #[tokio::test]
@@ -1521,12 +1587,15 @@ async fn public_global_skill_files_fail_closed() {
         state_dir: state,
         ..Default::default()
     };
-    let error = Resources::new(config).skills().unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("global skill file must be owner-only")
-    );
+    let tool = Resources::new(config);
+    assert!(tool.skills().unwrap().is_empty());
+    assert!(tool.invoke_manual("public").is_err());
+    assert!(tool.skill_inventory().unwrap().iter().any(|skill| {
+        skill.name == "public"
+            && skill
+                .description
+                .contains("global skill file must be owner-only")
+    }));
 }
 
 #[tokio::test]

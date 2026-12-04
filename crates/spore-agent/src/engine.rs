@@ -69,6 +69,8 @@ pub enum AgentEvent {
         role: Option<String>,
         /// Thinking level the new route runs with.
         thinking: Option<String>,
+        /// Context window of the route now serving the turn.
+        context_tokens: Option<u64>,
     },
     RequestActivity {
         activity: spore_models::RequestActivity,
@@ -76,6 +78,27 @@ pub enum AgentEvent {
     /// Transient summary activity, not a durable transcript entry.
     ContextCompaction {
         active: bool,
+        /// Current phase: preparing, waiting, applying, or a final outcome.
+        #[serde(default)]
+        stage: Option<String>,
+    },
+    /// One completed summary attempt. Usage is metadata only; no transcript
+    /// text, credentials, or provider request body enters this event.
+    CompactionReport {
+        elapsed_ms: u64,
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_read_tokens: u64,
+        /// True when a prepared summary was applied without a new request.
+        reused: bool,
+        /// True when the bounded standalone fallback produced this summary.
+        fallback: bool,
+        /// True when a prepared result was discarded instead of applied.
+        discarded: bool,
+    },
+    /// Estimated model-facing size after a committed context replacement.
+    ContextSize {
+        tokens: u64,
     },
     SteeringApplied {
         id: String,
@@ -103,6 +126,7 @@ pub enum AgentEvent {
         through: u64,
         active_from: u64,
         summary: String,
+        preserved_users: Option<Vec<Message>>,
     },
     Delta {
         text: String,
@@ -173,18 +197,50 @@ pub enum AgentEvent {
     },
 }
 
-/// A validated context transition: the first retained prompt's journal position
-/// plus the boundary where the active history begins.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A validated transition: the last fully archived prompt (or zero), the first
+/// retained journal message, and literal user instructions beside the summary.
+#[derive(Clone, Debug, PartialEq)]
 pub struct ContextCheckpoint {
     pub through: u64,
     pub active_from: u64,
     pub summary: String,
+    /// Literal user messages before a record-level cut. None denotes a legacy
+    /// checkpoint at a user-prompt boundary.
+    pub preserved_users: Option<Vec<Message>>,
 }
 
-/// Compute the checkpoint for `next` without persisting anything. A summary is
-/// accepted only when it replaces a prefix of complete user interactions, and
-/// the retained suffix must match `history` exactly.
+/// Check complete tool-call/result groups, rejecting orphan or duplicate IDs.
+pub fn complete_context_groups(messages: &[Message]) -> bool {
+    let mut pending = std::collections::HashSet::new();
+    for message in messages {
+        if message.role != "tool" && !pending.is_empty() {
+            return false;
+        }
+        for call in &message.tool_calls {
+            if !pending.insert(call.id.as_str()) {
+                return false;
+            }
+        }
+        if message.role == "tool" {
+            if !message.tool_calls.is_empty() {
+                return false;
+            }
+            let Some(id) = message.tool_call_id.as_deref() else {
+                return false;
+            };
+            if !pending.remove(id) {
+                return false;
+            }
+        } else if message.tool_call_id.is_some() {
+            return false;
+        }
+    }
+    pending.is_empty()
+}
+
+/// Compute a checkpoint without persisting anything. Record-level transitions
+/// preserve removed user instructions and an exact suffix at a complete tool
+/// group boundary. Legacy transitions at whole-interaction boundaries remain readable.
 pub fn checkpoint_transition(
     records: &[Value],
     history: &[Message],
@@ -203,11 +259,79 @@ pub fn checkpoint_transition(
         || summary.tool_call_id.is_some()
         || summary.provider_data.is_some()
         || summary.text.is_empty()
-        || retained.first().is_none_or(|m| m.role != "user")
-        || !history.ends_with(retained)
     {
         return Err(AgentError::Stopped(
             "context transition must retain complete active interactions".into(),
+        ));
+    }
+    // A record-level cut preserves every removed user message verbatim and an
+    // exact suffix. Validate both sides before accepting a new checkpoint.
+    for split in 1..history.len() {
+        let users = history[..split]
+            .iter()
+            .filter(|m| m.role == "user")
+            .cloned()
+            .collect::<Vec<_>>();
+        let suffix = &history[split..];
+        if retained.len() != users.len() + suffix.len()
+            || retained[..users.len()] != users
+            || retained[users.len()..] != *suffix
+        {
+            continue;
+        }
+        if !complete_context_groups(&history[..split]) || !complete_context_groups(suffix) {
+            return Err(AgentError::Stopped(
+                "context transition splits a tool group".into(),
+            ));
+        }
+        let positions = records
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| {
+                matches!(
+                    record["type"].as_str(),
+                    Some("message" | "tool_outcome" | "tool_reconciliation")
+                )
+            })
+            .map(|(i, _)| i + 1)
+            .collect::<Vec<_>>();
+        let Some(offset) = positions.len().checked_sub(suffix.len()) else {
+            return Err(AgentError::Stopped(
+                "context transition lacks journal messages".into(),
+            ));
+        };
+        let active_from = positions[offset] as u64;
+        if records
+            .iter()
+            .rev()
+            .take_while(|r| r["type"] != "context_checkpoint_reset")
+            .find(|r| r["type"] == "context_checkpoint")
+            .and_then(|r| r["active_from"].as_u64())
+            .is_some_and(|previous| active_from <= previous)
+        {
+            return Err(AgentError::Stopped(
+                "context transition must advance the retained boundary".into(),
+            ));
+        }
+        let through = records[..active_from as usize - 1]
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r["type"] == "message" && r["message"]["role"] == "user")
+            .map(|(i, _)| i as u64 + 1)
+            .rev()
+            .nth(usize::from(suffix[0].role != "user"))
+            .unwrap_or(0);
+        return Ok(Some(ContextCheckpoint {
+            through,
+            active_from,
+            summary: summary.text.clone(),
+            preserved_users: Some(users),
+        }));
+    }
+    if retained.first().is_none_or(|m| m.role != "user") || !history.ends_with(retained) {
+        return Err(AgentError::Stopped(
+            "context transition must preserve user instructions and an exact complete suffix"
+                .into(),
         ));
     }
     let prompts = records
@@ -226,6 +350,7 @@ pub fn checkpoint_transition(
         through: prompts[first - 1],
         active_from: prompts[first],
         summary: summary.text.clone(),
+        preserved_users: None,
     }))
 }
 
@@ -360,6 +485,21 @@ fn tool_prompt(tools: &BTreeMap<String, Arc<dyn Tool>>, policy: &ToolPolicy) -> 
 struct PreparedCall {
     call: ToolCall,
     tool: Arc<dyn Tool>,
+}
+
+/// Result of policy and approval checks before a tool starts.
+enum Preflight {
+    Ready(Arc<dyn Tool>),
+    /// The deterministic guard refused this call. Report it to the model as an
+    /// unavailable tool result so the turn can continue without execution.
+    Denied(String),
+}
+
+/// How one attempted group ended. A denial stops later groups because the
+/// remaining calls have not been checked or run.
+enum GroupOutcome {
+    Completed,
+    Denied { call_id: String, reason: String },
 }
 
 /// Only an explicit opt-in on a read-only tool may run concurrently with
@@ -515,6 +655,10 @@ impl Agent {
         self.approvals = Some(approvals);
         self
     }
+    /// Update the host approval gate when the user changes approval policy.
+    pub fn set_approvals(&mut self, approvals: Option<Arc<dyn ApprovalGate>>) {
+        self.approvals = approvals;
+    }
     pub fn steering(&self) -> Arc<crate::steering::Steering> {
         self.steering.clone()
     }
@@ -529,6 +673,10 @@ impl Agent {
     /// Replace the live tool policy. The next turn picks it up without rebuilding.
     pub fn set_policy(&self, policy: ToolPolicy) {
         *self.policy.write().expect("policy") = policy;
+    }
+    /// Shared policy cell. A host can restrict a running turn through it.
+    pub fn policy_handle(&self) -> Arc<RwLock<ToolPolicy>> {
+        self.policy.clone()
     }
     /// Host-side inventory of registered implementations, independent of policy grants.
     pub fn registered_tools(&self) -> Vec<String> {
@@ -653,6 +801,7 @@ impl Agent {
                 model,
                 role,
                 thinking,
+                context_tokens,
             } => {
                 emit(
                     events,
@@ -661,6 +810,7 @@ impl Agent {
                         model,
                         role,
                         thinking: thinking.map(|level| level.as_str().to_string()),
+                        context_tokens: Some(context_tokens as u64),
                     },
                 )
                 .await?;
@@ -719,7 +869,9 @@ impl Agent {
             ModelEvent::TextDelta(text) => {
                 partial.thinking = false;
                 *streamed_bytes = streamed_bytes.saturating_add(text.len());
-                if *streamed_bytes > MAX_REPLY_BYTES {
+                if *streamed_bytes > MAX_REPLY_BYTES
+                    || partial.text.len().saturating_add(text.len()) > MAX_REPLY_BYTES
+                {
                     return Err(AgentError::Stopped("provider output limit exceeded".into()));
                 }
                 partial.text.push_str(&text);
@@ -752,7 +904,7 @@ impl Agent {
     }
     async fn stream_reply(
         &self,
-        request: Request,
+        mut request: Request,
         events: &mpsc::Sender<AgentEvent>,
         cancel: &CancellationToken,
         purpose: &str,
@@ -775,8 +927,12 @@ impl Agent {
         .await?;
         let mut first_response_ms = None;
         let mut attempt = 0;
+        // Only idle recovery keeps partial text. Other retries still discard the
+        // failed attempt, without discarding text already used for continuation.
+        let mut kept_text = String::new();
+        let mut kept_reasoning = String::new();
         let result = loop {
-            let result = self
+            let mut result = self
                 .stream_reply_inner(
                     request.clone(),
                     events,
@@ -796,6 +952,33 @@ impl Agent {
                 }
                 _ => None,
             };
+            if let Ok(reply) = &mut result {
+                reply.text.insert_str(0, &kept_text);
+                reply.reasoning.insert_str(0, &kept_reasoning);
+                // Responses routes replay native items instead of message.text.
+                // Keep the interrupted text there too, without dropping the final
+                // response's reasoning items or complete tool calls.
+                if !kept_text.is_empty()
+                    && let Some(data) = reply.provider_data.as_mut()
+                {
+                    let items = match data {
+                        Value::Array(items) => Some(items),
+                        Value::Object(object) => {
+                            object.get_mut("items").and_then(Value::as_array_mut)
+                        }
+                        _ => None,
+                    };
+                    if let Some(items) = items {
+                        items.insert(
+                            0,
+                            json!({
+                                "role":"assistant",
+                                "content":[{"type":"output_text","text":kept_text}],
+                            }),
+                        );
+                    }
+                }
+            }
             if delay.is_none() || cancel.is_cancelled() {
                 break result;
             }
@@ -809,16 +992,54 @@ impl Agent {
                     other => other,
                 });
             }
-            emit(
-                events,
-                AgentEvent::ResponseDiscarded {
-                    text_bytes: partial.text.len(),
-                    reasoning_bytes: partial.reasoning.len(),
-                },
-            )
-            .await?;
-            partial = PartialReply::default();
+            if matches!(
+                &result,
+                Err(AgentError::Model(ModelError::StreamIdleTimeout))
+            ) {
+                // Never adopt incomplete tool calls. Completed tool outcomes are
+                // already in the request; only confirmed text is added here.
+                let text = &partial.text[kept_text.len()..];
+                if !text.is_empty() {
+                    request
+                        .messages
+                        .push(Message::assistant_text(text.to_owned()));
+                }
+                request.messages.push(Message::user(
+                    "The previous response was interrupted. Continue the interaction from where it stopped. Do not repeat completed actions.",
+                ));
+                if let Err(error) = request.check_budget(&self.provider.model()) {
+                    persist_partial(store, &partial, purpose)?;
+                    break Err(error.into());
+                }
+                kept_text = partial.text.clone();
+                kept_reasoning = partial.reasoning.clone();
+                emit(
+                    events,
+                    AgentEvent::Notice {
+                        message: format!(
+                            "No response data for 2 minutes; continuing interaction (recovery {}/{})",
+                            attempt + 1, self.retries,
+                        ),
+                    },
+                )
+                .await?;
+            } else {
+                emit(
+                    events,
+                    AgentEvent::ResponseDiscarded {
+                        text_bytes: partial.text.len() - kept_text.len(),
+                        reasoning_bytes: partial.reasoning.len() - kept_reasoning.len(),
+                    },
+                )
+                .await?;
+                partial = PartialReply {
+                    text: kept_text.clone(),
+                    reasoning: kept_reasoning.clone(),
+                    thinking: false,
+                };
+            }
             early = EarlyStarts::new();
+            partial.thinking = false;
             emit(
                 events,
                 AgentEvent::RequestActivity {
@@ -828,7 +1049,12 @@ impl Agent {
             .await?;
             tokio::select! {
                 biased;
-                _ = cancel.cancelled() => break Err(ModelError::Cancelled.into()),
+                _ = cancel.cancelled() => {
+                    if !kept_text.is_empty() || !kept_reasoning.is_empty() {
+                        persist_partial(store, &partial, purpose)?;
+                    }
+                    break Err(ModelError::Cancelled.into());
+                }
                 _ = tokio::time::sleep(delay.expect("retryable error")) => {}
             }
             attempt += 1;
@@ -925,6 +1151,45 @@ impl Agent {
             }
         }
     }
+    /// Merge the final reply of a completion into the accumulated reply.
+    fn merge_final_reply(
+        accumulated: &mut spore_models::Reply,
+        reply: spore_models::Reply,
+        first_segment: bool,
+    ) {
+        accumulated.text.push_str(&reply.text);
+        if first_segment {
+            accumulated.provider_data = reply.provider_data;
+            accumulated.reasoning = reply.reasoning;
+        }
+        if !reply.tool_calls.is_empty() {
+            accumulated.tool_calls = reply.tool_calls;
+            accumulated.truncated = reply.truncated;
+        }
+    }
+    /// Keep one truncated segment. Returns true when the loop must stop.
+    fn keep_segment(
+        accumulated: &mut spore_models::Reply,
+        segments: &mut Vec<String>,
+        segment: String,
+        continuations: &mut usize,
+        cancel: &CancellationToken,
+    ) -> Result<bool, AgentError> {
+        if segment_stalls(&segment, segments, accumulated.text.len()) {
+            // Empty, repeated, or oversized output ends the loop.
+            return Ok(true);
+        }
+        accumulated.text.push_str(&segment);
+        segments.push(segment);
+        if *continuations >= MAX_CONTINUATIONS {
+            return Ok(true);
+        }
+        if cancel.is_cancelled() {
+            return Err(AgentError::Stopped("cancelled".into()));
+        }
+        *continuations += 1;
+        Ok(false)
+    }
     /// Consume one model completion. A text-only length stop is retried with an
     /// ephemeral continuation instruction, bounded by [`MAX_CONTINUATIONS`].
     /// Intermediate prompts are never persisted in the visible history.
@@ -946,19 +1211,13 @@ impl Agent {
             if cancel.is_cancelled() {
                 return Err(AgentError::Stopped("cancelled".into()));
             }
-            let mut attempt = request.clone();
-            if !segments.is_empty() {
-                attempt
-                    .messages
-                    .push(Message::assistant_text(accumulated.text.clone()));
-                attempt.messages.push(Message::user(CONTINUATION_PROMPT));
-                if attempt.check_budget(&info).is_err() {
-                    // The partial answer is kept and marked truncated rather than
-                    // failing a turn that already produced useful text.
-                    exhausted = true;
-                    break;
-                }
-            }
+            let Some(attempt) = continuation_attempt(&request, &accumulated, &segments, &info)
+            else {
+                // The partial answer is kept and marked truncated rather than
+                // failing a turn that already produced useful text.
+                exhausted = true;
+                break;
+            };
             let purpose = if segments.is_empty() {
                 purpose
             } else {
@@ -967,83 +1226,62 @@ impl Agent {
             let (reply, reply_early) = self
                 .stream_reply(attempt, events, cancel, purpose, store)
                 .await?;
-            if self.reasoning_trace.load(Ordering::Relaxed) && !reply.reasoning.is_empty() {
-                store.append(json!({
-                    "type":"reasoning",
-                    "purpose":purpose,
-                    "text":reply.reasoning,
-                }))?;
-            }
-            if reply.text.len() > MAX_REPLY_BYTES || reply.tool_calls.len() > 16 {
-                return Err(AgentError::Stopped(
-                    "provider response limits exceeded".into(),
-                ));
-            }
-            accumulated.usage.input_tokens = accumulated
-                .usage
-                .input_tokens
-                .saturating_add(reply.usage.input_tokens);
-            accumulated.usage.output_tokens = accumulated
-                .usage
-                .output_tokens
-                .saturating_add(reply.usage.output_tokens);
-            accumulated.usage.cache_read_tokens = accumulated
-                .usage
-                .cache_read_tokens
-                .saturating_add(reply.usage.cache_read_tokens);
-            accumulated.usage.cache_write_tokens = accumulated
-                .usage
-                .cache_write_tokens
-                .saturating_add(reply.usage.cache_write_tokens);
-            accumulated.stop_reason = reply.stop_reason.clone();
-            store.append(json!({"type":"usage","usage":reply.usage}))?;
-            emit(events, AgentEvent::Usage(reply.usage.clone())).await?;
-            if let Some(context) = &self.context {
-                context.observe(&reply.usage);
-            }
-            if !reply.tool_calls.is_empty() {
+            self.record_reply(&reply, &mut accumulated, purpose, store, events)
+                .await?;
+            let has_tools = !reply.tool_calls.is_empty();
+            if has_tools || !reply.truncated {
                 // A turn with tool calls is never continued automatically.
-                accumulated.text.push_str(&reply.text);
-                accumulated.tool_calls = reply.tool_calls;
-                accumulated.truncated = reply.truncated;
-                if segments.is_empty() {
-                    accumulated.provider_data = reply.provider_data;
-                    accumulated.reasoning = reply.reasoning;
-                }
-                early = reply_early;
-                break;
-            }
-            if !reply.truncated {
-                accumulated.text.push_str(&reply.text);
-                if segments.is_empty() {
-                    accumulated.provider_data = reply.provider_data;
-                    accumulated.reasoning = reply.reasoning;
+                let first_segment = segments.is_empty();
+                Self::merge_final_reply(&mut accumulated, reply, first_segment);
+                if has_tools {
+                    early = reply_early;
                 }
                 break;
             }
             let segment = reply.text;
-            if segment.is_empty() || segments.iter().any(|previous| previous == &segment) {
-                // Empty or repeated output makes no progress; stop without a loop.
-                exhausted = true;
+            exhausted = Self::keep_segment(
+                &mut accumulated,
+                &mut segments,
+                segment,
+                continuations,
+                cancel,
+            )?;
+            if exhausted {
                 break;
             }
-            if accumulated.text.len().saturating_add(segment.len()) > MAX_REPLY_BYTES {
-                exhausted = true;
-                break;
-            }
-            accumulated.text.push_str(&segment);
-            segments.push(segment);
-            if *continuations >= MAX_CONTINUATIONS {
-                exhausted = true;
-                break;
-            }
-            if cancel.is_cancelled() {
-                return Err(AgentError::Stopped("cancelled".into()));
-            }
-            *continuations += 1;
         }
         accumulated.truncated = exhausted || accumulated.truncated;
         Ok((accumulated, exhausted, early))
+    }
+    /// Validate one streamed reply, then record its reasoning and usage.
+    async fn record_reply(
+        &self,
+        reply: &spore_models::Reply,
+        accumulated: &mut spore_models::Reply,
+        purpose: &str,
+        store: &mut dyn SessionStore,
+        events: &mpsc::Sender<AgentEvent>,
+    ) -> Result<(), AgentError> {
+        if self.reasoning_trace.load(Ordering::Relaxed) && !reply.reasoning.is_empty() {
+            store.append(json!({
+                "type":"reasoning",
+                "purpose":purpose,
+                "text":reply.reasoning,
+            }))?;
+        }
+        if reply.text.len() > MAX_REPLY_BYTES || reply.tool_calls.len() > 16 {
+            return Err(AgentError::Stopped(
+                "provider response limits exceeded".into(),
+            ));
+        }
+        add_usage(&mut accumulated.usage, &reply.usage);
+        accumulated.stop_reason = reply.stop_reason.clone();
+        store.append(json!({"type":"usage","usage":reply.usage}))?;
+        emit(events, AgentEvent::Usage(reply.usage.clone())).await?;
+        if let Some(context) = &self.context {
+            context.observe(&reply.usage);
+        }
+        Ok(())
     }
     /// Persist a context transition and expose it once. Threshold compaction and
     /// forced recovery both use this path, so a checkpoint cannot be skipped or
@@ -1066,11 +1304,14 @@ impl Agent {
         else {
             return Ok(());
         };
+        let context_tokens = request.estimated_tokens() as u64;
         turn.store.append(json!({
             "type":"context_checkpoint",
             "through":checkpoint.through,
             "active_from":checkpoint.active_from,
             "summary":checkpoint.summary,
+            "preserved_users":checkpoint.preserved_users,
+            "context_tokens":context_tokens,
         }))?;
         *turn.history = request.messages.clone();
         emit(
@@ -1079,6 +1320,14 @@ impl Agent {
                 through: checkpoint.through,
                 active_from: checkpoint.active_from,
                 summary: checkpoint.summary,
+                preserved_users: checkpoint.preserved_users,
+            },
+        )
+        .await?;
+        emit(
+            events,
+            AgentEvent::ContextSize {
+                tokens: context_tokens,
             },
         )
         .await
@@ -1337,7 +1586,7 @@ impl Agent {
         turn: &mut Turn<'_>,
         events: &mpsc::Sender<AgentEvent>,
         cancel: &CancellationToken,
-    ) -> Result<Arc<dyn Tool>, AgentError> {
+    ) -> Result<Preflight, AgentError> {
         if cancel.is_cancelled() {
             return Err(AgentError::Stopped("cancelled".into()));
         }
@@ -1358,9 +1607,7 @@ impl Agent {
         match policy.guard_decision(&call.name, &call.arguments) {
             None | Some(GuardDecision::Allow) => {}
             Some(GuardDecision::Deny(reason)) => {
-                return Err(AgentError::Stopped(format!(
-                    "guard denied tool call: {reason}"
-                )));
+                return Ok(Preflight::Denied(reason));
             }
             Some(GuardDecision::Ask(ask)) => {
                 let gate = self.approvals.as_ref().ok_or_else(|| {
@@ -1404,7 +1651,65 @@ impl Agent {
         for hook in hooks {
             hook.before_tool_call(call).await?;
         }
-        Ok(tool)
+        Ok(Preflight::Ready(tool))
+    }
+    /// Run one prepared call, reusing an early start when one exists.
+    async fn run_single_call(
+        &self,
+        prepared: &PreparedCall,
+        early: &mut EarlyStarts,
+        cancel: &CancellationToken,
+    ) -> (Result<String, ExecutionError>, u64) {
+        if let Some(run) = early.take(&prepared.call) {
+            return match run.handle.await {
+                Ok(result) => result,
+                Err(_) => (
+                    Err(ExecutionError::Failed("early tool task failed".into())),
+                    0,
+                ),
+            };
+        }
+        let tool_started = Instant::now();
+        let outcome = prepared
+            .tool
+            .execute(
+                prepared.call.arguments.clone(),
+                self.environment.as_ref(),
+                cancel.clone(),
+            )
+            .await;
+        let duration_ms = u64::try_from(tool_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        (outcome, duration_ms)
+    }
+    /// Run speculative and threshold compaction before a request. A failed or
+    /// skipped speculation never fails the turn; only the preparation can.
+    async fn prepare_request(
+        &self,
+        request: Request,
+        turn: &mut Turn<'_>,
+        events: &mpsc::Sender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> Result<Request, AgentError> {
+        let Some(context) = &self.context else {
+            return Ok(request);
+        };
+        let (_, speculative_usage) = context
+            .speculate_with_events(&request, cancel.clone(), events.clone())
+            .await;
+        for usage in speculative_usage {
+            turn.store
+                .append(json!({"type":"usage","source":"speculation","usage":usage}))?;
+            emit(events, AgentEvent::Usage(usage)).await?;
+        }
+        let (prepared, summary_usage) = context
+            .prepare_with_events(request, cancel.clone(), events.clone())
+            .await;
+        for usage in summary_usage {
+            turn.store
+                .append(json!({"type":"usage","source":"compaction","usage":usage}))?;
+            emit(events, AgentEvent::Usage(usage)).await?;
+        }
+        Ok(prepared?)
     }
     /// Preflight and execute one contiguous group in call order. A group with
     /// more than one call is entirely parallel-safe read-only calls, so its
@@ -1422,9 +1727,9 @@ impl Agent {
         events: &mpsc::Sender<AgentEvent>,
         cancel: &CancellationToken,
         early: &mut EarlyStarts,
-    ) -> Result<(), AgentError> {
+    ) -> Result<GroupOutcome, AgentError> {
         if calls.is_empty() {
-            return Ok(());
+            return Ok(GroupOutcome::Completed);
         }
         if cancel.is_cancelled() {
             return Err(AgentError::Stopped("cancelled".into()));
@@ -1435,81 +1740,33 @@ impl Agent {
                 .preflight_call(call, tools, policy, seen, turn, events, cancel)
                 .await
             {
-                Ok(tool) => prepared.push(PreparedCall {
+                Ok(Preflight::Ready(tool)) => prepared.push(PreparedCall {
                     call: call.clone(),
                     tool,
                 }),
+                Ok(Preflight::Denied(reason)) => {
+                    return Ok(GroupOutcome::Denied {
+                        call_id: call.id.clone(),
+                        reason,
+                    });
+                }
                 Err(error) => {
-                    // The assistant message containing these calls is already
-                    // durable, so record an outcome for every call that was not
-                    // started. Otherwise a denied or cancelled approval leaves
-                    // the journal looking like the call may have run.
-                    let text = format!("tool call not executed: {error}");
-                    let mut recorded = HashSet::new();
-                    for call in calls {
-                        if call.id.is_empty() || !recorded.insert(call.id.clone()) {
-                            continue;
-                        }
-                        let message = Message::tool(&call.id, &text, true);
-                        turn.store.append(json!({
-                            "type":"tool_outcome",
-                            "id":call.id,
-                            "message":message,
-                        }))?;
-                        turn.history.push(message);
-                    }
+                    record_unstarted_calls(calls, &error, turn)?;
                     return Err(error);
                 }
             }
         }
-        for prepared in &prepared {
-            turn.store.append(json!({
-                "type":"tool_intent",
-                "id":prepared.call.id,
-                "name":prepared.call.name,
-            }))?;
-            emit(
-                events,
-                AgentEvent::ToolStarted {
-                    id: prepared.call.id.clone(),
-                    name: prepared.call.name.clone(),
-                    arguments: prepared.call.arguments.clone(),
-                },
-            )
-            .await?;
-        }
+        announce_prepared(&prepared, turn, events).await?;
         if prepared.len() == 1 {
             let prepared = prepared.pop().expect("one prepared call");
-            let (outcome, duration_ms) = match early.take(&prepared.call) {
-                Some(run) => match run.handle.await {
-                    Ok((outcome, duration_ms)) => (outcome, duration_ms),
-                    Err(_) => (
-                        Err(ExecutionError::Failed("early tool task failed".into())),
-                        0,
-                    ),
-                },
-                None => {
-                    let tool_started = Instant::now();
-                    let outcome = prepared
-                        .tool
-                        .execute(
-                            prepared.call.arguments.clone(),
-                            self.environment.as_ref(),
-                            cancel.clone(),
-                        )
-                        .await;
-                    let duration_ms =
-                        u64::try_from(tool_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                    (outcome, duration_ms)
-                }
-            };
+            let (outcome, duration_ms) = self.run_single_call(&prepared, early, cancel).await;
             self.finish_tool_call(&prepared.call, outcome, duration_ms, turn, events)
                 .await?;
         } else {
             self.execute_concurrent_group(prepared, turn, events, cancel, early)
                 .await?;
         }
-        Ok(())
+        Ok(GroupOutcome::Completed)
     }
     /// Run a fully preflighted parallel-safe group. Results are collected by
     /// completion but finalized strictly in call order. Cancellation aborts
@@ -1665,7 +1922,7 @@ impl Agent {
         };
         let tools = self.tools.read().expect("tools").clone();
         let policy = self.policy.read().expect("policy").clone();
-        let tool = self
+        let tool = match self
             .preflight_call(
                 &call,
                 &tools,
@@ -1675,7 +1932,15 @@ impl Agent {
                 events,
                 &cancel,
             )
-            .await?;
+            .await?
+        {
+            Preflight::Ready(tool) => tool,
+            Preflight::Denied(reason) => {
+                return Err(AgentError::Stopped(format!(
+                    "guard denied tool call: {reason}"
+                )));
+            }
+        };
         turn.store
             .append(json!({"type":"exec_intent","id":call.id,"command":command}))?;
         let outcome = tool
@@ -1778,12 +2043,48 @@ impl Agent {
         .await;
         result
     }
-    async fn run_inner(
+    fn record_truncation(
+        turn: &mut Turn<'_>,
+        reply: &spore_models::Reply,
+        continuations: usize,
+        exhausted: bool,
+    ) -> Result<(), AgentError> {
+        if reply.truncated {
+            // Observable marker without provider text.
+            turn.store.append(json!({
+                "type":"truncated",
+                "continuations":continuations,
+                "exhausted":exhausted,
+                "stop_reason":reply.stop_reason,
+            }))?;
+        }
+        Ok(())
+    }
+    async fn emit_steering(
+        &self,
+        prompt_id: u64,
+        turn: &mut Turn<'_>,
+        events: &mpsc::Sender<AgentEvent>,
+    ) -> Result<(), AgentError> {
+        for input in self.steering.apply(prompt_id, turn.store, turn.history)? {
+            emit(
+                events,
+                AgentEvent::SteeringApplied {
+                    id: input.id,
+                    text: input.text,
+                    prompt_id,
+                },
+            )
+            .await?;
+        }
+        Ok(())
+    }
+    /// Validate and store the user prompt. Returns its prompt identifier.
+    async fn admit_prompt(
         &self,
         turn: &mut Turn<'_>,
         events: &mpsc::Sender<AgentEvent>,
-        cancel: &CancellationToken,
-    ) -> Result<String, AgentError> {
+    ) -> Result<u64, AgentError> {
         if turn.prompt.is_empty() || turn.prompt.len() > 262_144 {
             return Err(AgentError::Stopped(
                 "prompt must contain 1..262144 bytes".into(),
@@ -1796,39 +2097,69 @@ impl Agent {
             .append(json!({"type":"message", "message":user}))?;
         turn.history.push(user);
         let current_prompt_id = turn.store.records().len() as u64;
-        emit(
-            events,
-            AgentEvent::PromptSaved {
-                prompt_id: turn.store.records().len() as u64,
-                total: turn
-                    .store
-                    .records()
-                    .iter()
-                    .filter(|r| r["type"] == "message" && r["message"]["role"] == "user")
-                    .count(),
-                archived: (turn
-                    .store
-                    .records()
-                    .first()
-                    .is_some_and(|r| r["page_context_version"] == 1)
-                    || turn
-                        .store
-                        .records()
-                        .iter()
-                        .any(|r| r["type"] == "context_checkpoint"))
-                .then_some(false),
-            },
-        )
-        .await?;
-        let mut seen: HashSet<String> = turn
-            .history
-            .iter()
-            .flat_map(|m| m.tool_calls.iter().map(|c| c.id.clone()))
-            .collect();
+        emit(events, prompt_saved(turn.store.records())).await?;
+        Ok(current_prompt_id)
+    }
+    /// Run every tool call of one reply in groups and track mutations.
+    async fn run_tool_calls(
+        &self,
+        calls: &[ToolCall],
+        context: &ToolRun<'_>,
+        turn: &mut Turn<'_>,
+        events: &mpsc::Sender<AgentEvent>,
+        cancel: &CancellationToken,
+        progress: &mut ToolProgress,
+    ) -> Result<(), AgentError> {
+        let mut start = 0usize;
+        while start < calls.len() {
+            let end = tool_group_end(context.tools, calls, start);
+            let tool_messages = turn.history.len();
+            let outcome = self
+                .execute_tool_group(
+                    &calls[start..end],
+                    context.tools,
+                    context.policy,
+                    &mut progress.seen,
+                    turn,
+                    events,
+                    cancel,
+                    &mut progress.early,
+                )
+                .await?;
+            if let GroupOutcome::Denied { call_id, reason } = outcome {
+                record_blocked_calls(&calls[start..], &call_id, &reason, turn)?;
+                return Ok(());
+            }
+            track_mutations(
+                &calls[start..end],
+                &turn.history[tool_messages..],
+                context.model_requests,
+                &mut progress.has_mutation,
+                &mut progress.successful_check,
+            );
+            start = end;
+        }
+        Ok(())
+    }
+    async fn run_inner(
+        &self,
+        turn: &mut Turn<'_>,
+        events: &mpsc::Sender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> Result<String, AgentError> {
+        let current_prompt_id = self.admit_prompt(turn, events).await?;
+        let mut progress = ToolProgress {
+            seen: turn
+                .history
+                .iter()
+                .flat_map(|m| m.tool_calls.iter().map(|c| c.id.clone()))
+                .collect(),
+            early: EarlyStarts::new(),
+            has_mutation: false,
+            successful_check: None,
+        };
         let mut continuations = 0usize;
         let mut model_requests = 0usize;
-        let mut successful_check = None;
-        let mut has_mutation = false;
         let mut reminder_sent = false;
         let tools = self.tools.read().expect("tools").clone();
         loop {
@@ -1836,47 +2167,12 @@ impl Agent {
                 return Err(AgentError::Stopped("cancelled".into()));
             }
             model_requests += 1;
-            for input in self
-                .steering
-                .apply(current_prompt_id, turn.store, turn.history)?
-            {
-                emit(
-                    events,
-                    AgentEvent::SteeringApplied {
-                        id: input.id,
-                        text: input.text,
-                        prompt_id: current_prompt_id,
-                    },
-                )
-                .await?;
-            }
+            self.emit_steering(current_prompt_id, turn, events).await?;
             let policy = self.policy.read().expect("policy").clone();
             let info = self.provider.model();
             let request =
                 self.interaction_request(turn.system, turn.history.as_slice(), &tools, &policy);
-            let request = match &self.context {
-                Some(context) => {
-                    // Best effort: a failed or skipped preparation must not fail the turn.
-                    let (_, speculative_usage) = context
-                        .speculate_with_events(&request, cancel.clone(), events.clone())
-                        .await;
-                    for usage in speculative_usage {
-                        turn.store
-                            .append(json!({"type":"usage","source":"speculation","usage":usage}))?;
-                        emit(events, AgentEvent::Usage(usage)).await?;
-                    }
-                    let (prepared, summary_usage) = context
-                        .prepare_with_events(request, cancel.clone(), events.clone())
-                        .await;
-                    for usage in summary_usage {
-                        turn.store
-                            .append(json!({"type":"usage","source":"compaction","usage":usage}))?;
-                        emit(events, AgentEvent::Usage(usage)).await?;
-                    }
-                    prepared?
-                }
-                None => request,
-            };
+            let request = self.prepare_request(request, turn, events, cancel).await?;
             request.check_budget(&info)?;
             self.commit_context(&request, turn, events, cancel).await?;
             let mut view = match &self.context {
@@ -1884,19 +2180,14 @@ impl Agent {
                 None => request.clone(),
             };
             if !reminder_sent
-                && successful_check.is_some_and(|check_request| {
+                && progress.successful_check.is_some_and(|check_request| {
                     model_requests.saturating_sub(check_request) >= COMPLETION_REMINDER_AFTER
                 })
             {
-                view.messages.push(Message::user(COMPLETION_REMINDER));
-                if view.check_budget(&info).is_ok() {
-                    reminder_sent = true;
-                } else {
-                    view.messages.pop();
-                }
+                reminder_sent = add_completion_reminder(&mut view, &info);
             }
             view.check_budget(&info)?;
-            let (reply, exhausted, mut early) = self
+            let (reply, exhausted, early) = self
                 .complete_with_recovery(
                     request,
                     view,
@@ -1914,16 +2205,7 @@ impl Agent {
             turn.store
                 .append(json!({"type":"message","message":assistant}))?;
             turn.history.push(assistant);
-            if reply.truncated {
-                // Observable marker without provider text. The assistant message
-                // itself already contains only the visible answer.
-                turn.store.append(json!({
-                    "type":"truncated",
-                    "continuations":continuations,
-                    "exhausted":exhausted,
-                    "stop_reason":reply.stop_reason,
-                }))?;
-            }
+            Self::record_truncation(turn, &reply, continuations, exhausted)?;
             if reply.tool_calls.is_empty() {
                 if self.steering.pending()? && !reply.truncated {
                     continue;
@@ -1936,50 +2218,226 @@ impl Agent {
                     .await?;
                 return Ok(reply.text);
             }
-            let calls = reply.tool_calls;
-            let mut start = 0usize;
-            while start < calls.len() {
-                let mut end = start + 1;
-                if can_run_concurrently(&tools, &calls[start]) {
-                    while end < calls.len() && can_run_concurrently(&tools, &calls[end]) {
-                        end += 1;
-                    }
-                }
-                let tool_messages = turn.history.len();
-                self.execute_tool_group(
-                    &calls[start..end],
-                    &tools,
-                    &policy,
-                    &mut seen,
-                    turn,
-                    events,
-                    cancel,
-                    &mut early,
-                )
-                .await?;
-                let new_messages = &turn.history[tool_messages..];
-                for call in &calls[start..end] {
-                    let succeeded = new_messages.iter().any(|message| {
-                        message.tool_call_id.as_deref() == Some(call.id.as_str())
-                            && !message.is_error
-                    });
-                    if !succeeded {
-                        continue;
-                    }
-                    if matches!(call.name.as_str(), "edit" | "write") {
-                        // A check before this mutation no longer verifies the
-                        // current tree, and a baseline check cannot arm the
-                        // reminder before any requested change exists.
-                        has_mutation = true;
-                        successful_check = None;
-                    } else if has_mutation && is_test_check(call) {
-                        successful_check = Some(model_requests);
-                    }
-                }
-                start = end;
-            }
+            progress.early = early;
+            let context = ToolRun {
+                tools: &tools,
+                policy: &policy,
+                model_requests,
+            };
+            self.run_tool_calls(
+                &reply.tool_calls,
+                &context,
+                turn,
+                events,
+                cancel,
+                &mut progress,
+            )
+            .await?;
         }
     }
+}
+
+/// The tools and policy that run the calls of one reply.
+struct ToolRun<'a> {
+    tools: &'a BTreeMap<String, Arc<dyn Tool>>,
+    policy: &'a ToolPolicy,
+    model_requests: usize,
+}
+
+/// State that persists across the tool calls of one interaction.
+struct ToolProgress {
+    seen: HashSet<String>,
+    early: EarlyStarts,
+    has_mutation: bool,
+    successful_check: Option<usize>,
+}
+
+/// Append the completion reminder when it fits the budget. Returns whether
+/// the reminder was kept.
+fn add_completion_reminder(view: &mut Request, info: &spore_models::ModelInfo) -> bool {
+    view.messages.push(Message::user(COMPLETION_REMINDER));
+    if view.check_budget(info).is_ok() {
+        return true;
+    }
+    view.messages.pop();
+    false
+}
+
+/// End index of the group that starts at `start`. Consecutive concurrent-safe
+/// calls share a group; any other call runs alone.
+fn tool_group_end(
+    tools: &BTreeMap<String, Arc<dyn Tool>>,
+    calls: &[ToolCall],
+    start: usize,
+) -> usize {
+    let mut end = start + 1;
+    if can_run_concurrently(tools, &calls[start]) {
+        while end < calls.len() && can_run_concurrently(tools, &calls[end]) {
+            end += 1;
+        }
+    }
+    end
+}
+
+fn prompt_saved(records: &[Value]) -> AgentEvent {
+    let paged = records
+        .first()
+        .is_some_and(|r| r["page_context_version"] == 1)
+        || records.iter().any(|r| r["type"] == "context_checkpoint");
+    AgentEvent::PromptSaved {
+        prompt_id: records.len() as u64,
+        total: records
+            .iter()
+            .filter(|r| r["type"] == "message" && r["message"]["role"] == "user")
+            .count(),
+        archived: paged.then_some(false),
+    }
+}
+
+/// Track the last passing check after a group of calls. A mutation voids an
+/// earlier check, and a baseline check cannot arm the reminder before a change.
+fn track_mutations(
+    calls: &[ToolCall],
+    new_messages: &[Message],
+    model_requests: usize,
+    has_mutation: &mut bool,
+    successful_check: &mut Option<usize>,
+) {
+    for call in calls {
+        let succeeded = new_messages.iter().any(|message| {
+            message.tool_call_id.as_deref() == Some(call.id.as_str()) && !message.is_error
+        });
+        if !succeeded {
+            continue;
+        }
+        if matches!(call.name.as_str(), "edit" | "write") {
+            *has_mutation = true;
+            *successful_check = None;
+        } else if *has_mutation && is_test_check(call) {
+            *successful_check = Some(model_requests);
+        }
+    }
+}
+
+/// The assistant message that holds these calls is already durable, so record
+/// an outcome for every call that was not started. Otherwise a denied or
+/// cancelled approval leaves the journal looking like the call may have run.
+fn record_unstarted_calls(
+    calls: &[ToolCall],
+    error: &AgentError,
+    turn: &mut Turn<'_>,
+) -> Result<(), AgentError> {
+    let text = format!("tool call not executed: {error}");
+    let mut recorded = HashSet::new();
+    for call in calls {
+        if call.id.is_empty() || !recorded.insert(call.id.clone()) {
+            continue;
+        }
+        let message = Message::tool(&call.id, &text, true);
+        turn.store.append(json!({
+            "type":"tool_outcome",
+            "id":call.id,
+            "message":message,
+        }))?;
+        turn.history.push(message);
+    }
+    Ok(())
+}
+
+/// Record one blocked call and every call that was not checked after it.
+/// The next model request receives a complete set of tool results.
+fn record_blocked_calls(
+    calls: &[ToolCall],
+    denied_id: &str,
+    reason: &str,
+    turn: &mut Turn<'_>,
+) -> Result<(), AgentError> {
+    let denied = format!("tool call not executed: execution denied: {reason}");
+    let skipped = format!(
+        "tool call not executed because another call in the same reply was denied: {reason}"
+    );
+    let mut recorded = HashSet::new();
+    for call in calls {
+        if call.id.is_empty() || !recorded.insert(call.id.clone()) {
+            continue;
+        }
+        let text = if call.id == denied_id {
+            &denied
+        } else {
+            &skipped
+        };
+        let message = Message::tool(&call.id, text, true);
+        turn.store.append(json!({
+            "type":"tool_outcome",
+            "id":call.id,
+            "message":message,
+        }))?;
+        turn.history.push(message);
+    }
+    Ok(())
+}
+
+/// Write the intent record and the start event of each prepared call, in call order.
+async fn announce_prepared(
+    prepared: &[PreparedCall],
+    turn: &mut Turn<'_>,
+    events: &mpsc::Sender<AgentEvent>,
+) -> Result<(), AgentError> {
+    for prepared in prepared {
+        turn.store.append(json!({
+            "type":"tool_intent",
+            "id":prepared.call.id,
+            "name":prepared.call.name,
+        }))?;
+        emit(
+            events,
+            AgentEvent::ToolStarted {
+                id: prepared.call.id.clone(),
+                name: prepared.call.name.clone(),
+                arguments: prepared.call.arguments.clone(),
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Build the next request of a continuation loop. `None` means the continuation
+/// prompt no longer fits the model budget.
+fn continuation_attempt(
+    request: &Request,
+    accumulated: &spore_models::Reply,
+    segments: &[String],
+    info: &spore_models::ModelInfo,
+) -> Option<Request> {
+    let mut attempt = request.clone();
+    if segments.is_empty() {
+        return Some(attempt);
+    }
+    attempt
+        .messages
+        .push(Message::assistant_text(accumulated.text.clone()));
+    attempt.messages.push(Message::user(CONTINUATION_PROMPT));
+    attempt.check_budget(info).ok()?;
+    Some(attempt)
+}
+
+/// Whether a continuation segment makes no progress or would exceed the reply limit.
+fn segment_stalls(segment: &str, segments: &[String], accumulated_len: usize) -> bool {
+    segment.is_empty()
+        || segments.iter().any(|previous| previous == segment)
+        || accumulated_len.saturating_add(segment.len()) > MAX_REPLY_BYTES
+}
+
+fn add_usage(total: &mut spore_models::Usage, usage: &spore_models::Usage) {
+    total.input_tokens = total.input_tokens.saturating_add(usage.input_tokens);
+    total.output_tokens = total.output_tokens.saturating_add(usage.output_tokens);
+    total.cache_read_tokens = total
+        .cache_read_tokens
+        .saturating_add(usage.cache_read_tokens);
+    total.cache_write_tokens = total
+        .cache_write_tokens
+        .saturating_add(usage.cache_write_tokens);
 }
 
 #[cfg(test)]
@@ -2021,6 +2479,7 @@ mod tests {
                 through: 2,
                 active_from: 4,
                 summary: "summary".into(),
+                preserved_users: None,
             }
         );
     }
@@ -2054,7 +2513,7 @@ mod tests {
         let error = checkpoint(&next, &history).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "agent stopped: context transition must retain complete active interactions"
+            "agent stopped: context transition must preserve user instructions and an exact complete suffix"
         );
     }
 

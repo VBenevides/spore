@@ -418,14 +418,20 @@ pub(crate) fn run(
     )
 }
 
-fn run_until(
-    profile: &ExecutionProfile,
-    request: Request,
-    cancel: &CancellationToken,
-    lifetime: &CancellationToken,
-    deadline: Instant,
-) -> Result<ExecutionOutput, ExecutionError> {
-    check_cancel(cancel, lifetime)?;
+/// Whether the walk goes on after one step.
+enum Flow {
+    Next,
+    Stop,
+}
+
+/// A file body for line search.
+enum Loaded {
+    Text(Arc<str>),
+    Skip,
+    Stop,
+}
+
+fn validate_request(request: &Request) -> Result<Vec<PathBuf>, ExecutionError> {
     if !(1..=200).contains(&request.limit)
         || request.query.len() > 1024
         || request.query.contains(['\n', '\r', '\0'])
@@ -451,20 +457,272 @@ fn run_until(
         }
         exclusions.push(path.to_path_buf());
     }
-    let regex = if request.regex {
-        let mut builder = RegexBuilder::new(&request.query);
-        builder
-            .size_limit(REGEX_SIZE_LIMIT)
-            .dfa_size_limit(REGEX_DFA_SIZE_LIMIT)
-            .case_insensitive(request.case_insensitive);
-        Some(
-            builder
-                .build()
-                .map_err(|_| ExecutionError::Denied("invalid search regex".into()))?,
+    Ok(exclusions)
+}
+
+fn compile_regex(request: &Request) -> Result<Option<regex::Regex>, ExecutionError> {
+    if !request.regex {
+        return Ok(None);
+    }
+    let mut builder = RegexBuilder::new(&request.query);
+    builder
+        .size_limit(REGEX_SIZE_LIMIT)
+        .dfa_size_limit(REGEX_DFA_SIZE_LIMIT)
+        .case_insensitive(request.case_insensitive);
+    builder
+        .build()
+        .map(Some)
+        .map_err(|_| ExecutionError::Denied("invalid search regex".into()))
+}
+
+fn matching_label(kind: &SearchKind, regex: bool) -> &'static str {
+    match (kind, regex) {
+        (SearchKind::Declarations, true) => "declaration_prefix_heuristic_regex",
+        (SearchKind::Declarations, false) => "declaration_prefix_heuristic",
+        (SearchKind::Files, true) => "regex_path",
+        (_, true) => "regex_line",
+        (_, false) => "literal_substring",
+    }
+}
+
+/// Open a regular file for reading without following a final symlink.
+fn open_search_file(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    options.open(path)
+}
+
+/// State of one search walk.
+struct Search<'a> {
+    profile: &'a ExecutionProfile,
+    request: &'a Request,
+    cancel: &'a CancellationToken,
+    lifetime: &'a CancellationToken,
+    deadline: Instant,
+    base: PathBuf,
+    exclusions: Vec<PathBuf>,
+    regex: Option<regex::Regex>,
+    folded_query: Option<String>,
+    simd_literal: bool,
+    results: Results,
+    entries: usize,
+    bytes_read: usize,
+    output_size: usize,
+}
+
+impl Search<'_> {
+    fn stop(&mut self, reason: &'static str) -> Flow {
+        self.results.stop_reason = Some(reason);
+        Flow::Stop
+    }
+
+    fn timed_out(&mut self) -> Option<Flow> {
+        (Instant::now() >= self.deadline).then(|| self.stop("time_limit"))
+    }
+
+    fn find(&self, text: &str) -> Option<(usize, usize)> {
+        find_match(
+            text,
+            self.regex.as_ref(),
+            &self.request.query,
+            self.folded_query.as_deref(),
+            self.simd_literal,
         )
-    } else {
-        None
-    };
+    }
+
+    /// Handle one walk entry.
+    fn visit(
+        &mut self,
+        entry: Result<ignore::DirEntry, ignore::Error>,
+    ) -> Result<Flow, ExecutionError> {
+        check_cancel(self.cancel, self.lifetime)?;
+        if let Some(flow) = self.timed_out() {
+            return Ok(flow);
+        }
+        let entry = entry.map_err(|_| ExecutionError::Failed("search traversal failed".into()))?;
+        let path = entry.path();
+        let relative = path
+            .strip_prefix(&self.base)
+            .map_err(|_| ExecutionError::Denied("invalid search path".into()))?;
+        if excluded(relative, &self.exclusions) {
+            return Ok(Flow::Next);
+        }
+        if !relative.as_os_str().is_empty()
+            && relative
+                .components()
+                .filter(|part| matches!(part, Component::Normal(_)))
+                .count()
+                > MAX_DEPTH
+        {
+            return Ok(self.stop("depth_limit"));
+        }
+        let metadata = fs::symlink_metadata(path)?;
+        if metadata.file_type().is_symlink() {
+            self.results.skipped_files += 1;
+            return Ok(Flow::Next);
+        }
+        // Reapply the backend path boundary to each entry, not just the requested root.
+        resolve_path(
+            self.profile,
+            path.to_str()
+                .ok_or_else(|| ExecutionError::Denied("search path is not UTF-8".into()))?,
+            false,
+        )?;
+        if metadata.is_dir() {
+            return self.count_children(path);
+        }
+        if !metadata.is_file() {
+            self.results.skipped_files += 1;
+            return Ok(Flow::Next);
+        }
+        if matches!(self.request.kind, SearchKind::Files) {
+            return self.match_path(relative);
+        }
+        self.search_file(path, relative, &metadata)
+    }
+
+    /// Count a directory's children before searching them. This keeps the
+    /// historical entry budget: a directory with 20,001 entries is rejected
+    /// before any of its files produce matches.
+    fn count_children(&mut self, path: &Path) -> Result<Flow, ExecutionError> {
+        for child in fs::read_dir(path)? {
+            check_cancel(self.cancel, self.lifetime)?;
+            if let Some(flow) = self.timed_out() {
+                return Ok(flow);
+            }
+            child?;
+            self.entries += 1;
+            if self.entries > ENTRY_LIMIT {
+                return Ok(self.stop("entry_limit"));
+            }
+        }
+        Ok(Flow::Next)
+    }
+
+    fn match_path(&mut self, relative: &Path) -> Result<Flow, ExecutionError> {
+        if self.find(&relative.to_string_lossy()).is_none() {
+            return Ok(Flow::Next);
+        }
+        let result = Match {
+            path: relative.into(),
+            line: None,
+            text: None,
+        };
+        self.output_size += serde_json::to_vec(&result)
+            .map_err(|error| ExecutionError::Failed(error.to_string()))?
+            .len();
+        if self.output_size > OUTPUT_LIMIT {
+            return Ok(self.stop("output_limit"));
+        }
+        self.results.matches.push(result);
+        Ok(Flow::Next)
+    }
+
+    /// Read a file body, from the cache when possible. The byte budget is the
+    /// same whether content came from the cache or a direct read.
+    fn load(&mut self, path: &Path, size: u64) -> Result<Loaded, ExecutionError> {
+        if let Some(text) = cached_text(path) {
+            self.bytes_read += text.len();
+            if self.bytes_read > BYTE_LIMIT {
+                self.stop("byte_limit");
+                return Ok(Loaded::Stop);
+            }
+            return Ok(Loaded::Text(text));
+        }
+        let file = open_search_file(path)?;
+        if !file.metadata()?.is_file() {
+            self.results.skipped_files += 1;
+            return Ok(Loaded::Skip);
+        }
+        let mut bytes = Vec::with_capacity(size.min((FILE_LIMIT + 1) as u64) as usize);
+        file.take((FILE_LIMIT + 1) as u64).read_to_end(&mut bytes)?;
+        self.bytes_read += bytes.len();
+        if self.bytes_read > BYTE_LIMIT {
+            self.stop("byte_limit");
+            return Ok(Loaded::Stop);
+        }
+        if bytes.len() > FILE_LIMIT || bytes.contains(&0) {
+            self.results.skipped_files += 1;
+            return Ok(Loaded::Skip);
+        }
+        match String::from_utf8(bytes) {
+            Ok(text) => Ok(Loaded::Text(Arc::from(text))),
+            Err(_) => {
+                self.results.skipped_files += 1;
+                Ok(Loaded::Skip)
+            }
+        }
+    }
+
+    fn search_file(
+        &mut self,
+        path: &Path,
+        relative: &Path,
+        metadata: &fs::Metadata,
+    ) -> Result<Flow, ExecutionError> {
+        if metadata.len() > FILE_LIMIT as u64 {
+            self.results.skipped_files += 1;
+            return Ok(Flow::Next);
+        }
+        match self.load(path, metadata.len())? {
+            Loaded::Text(text) => self.search_lines(&text, relative),
+            Loaded::Skip => Ok(Flow::Next),
+            Loaded::Stop => Ok(Flow::Stop),
+        }
+    }
+
+    fn search_lines(&mut self, text: &str, relative: &Path) -> Result<Flow, ExecutionError> {
+        for (index, line) in text.lines().enumerate() {
+            check_cancel(self.cancel, self.lifetime)?;
+            if let Some(flow) = self.timed_out() {
+                return Ok(flow);
+            }
+            let Some((start, end)) = self.find(line) else {
+                continue;
+            };
+            if matches!(self.request.kind, SearchKind::Declarations) && !declaration(line) {
+                continue;
+            }
+            let result = Match {
+                path: relative.into(),
+                line: Some(index + 1),
+                text: Some(if self.regex.is_some() {
+                    bounded_preview(line, start, end)
+                } else {
+                    line.into()
+                }),
+            };
+            let size = serde_json::to_vec(&result)
+                .map_err(|error| ExecutionError::Failed(error.to_string()))?
+                .len();
+            if self.output_size + size > OUTPUT_LIMIT {
+                return Ok(self.stop("output_limit"));
+            }
+            self.output_size += size;
+            self.results.matches.push(result);
+            if self.results.matches.len() == self.request.limit {
+                return Ok(self.stop("result_limit"));
+            }
+        }
+        Ok(Flow::Next)
+    }
+}
+
+fn run_until(
+    profile: &ExecutionProfile,
+    request: Request,
+    cancel: &CancellationToken,
+    lifetime: &CancellationToken,
+    deadline: Instant,
+) -> Result<ExecutionOutput, ExecutionError> {
+    check_cancel(cancel, lifetime)?;
+    let exclusions = validate_request(&request)?;
+    let regex = compile_regex(&request)?;
     let folded_query =
         (!request.regex && request.case_insensitive).then(|| request.query.to_lowercase());
     let simd_literal = !request.regex
@@ -478,211 +736,42 @@ fn run_until(
             .ok_or_else(|| ExecutionError::Denied("search root has no parent".into()))?
             .to_path_buf()
     };
-    let matching = if matches!(request.kind, SearchKind::Declarations) {
-        if regex.is_some() {
-            "declaration_prefix_heuristic_regex"
-        } else {
-            "declaration_prefix_heuristic"
-        }
-    } else if regex.is_some() {
-        if matches!(request.kind, SearchKind::Files) {
-            "regex_path"
-        } else {
-            "regex_line"
-        }
-    } else {
-        "literal_substring"
-    };
-    let mut results = Results {
+    let results = Results {
         backend: "builtin",
-        matching,
+        matching: matching_label(&request.kind, regex.is_some()),
         matches: Vec::new(),
         truncated: false,
         stop_reason: None,
         skipped_files: 0,
     };
     let walk = walker(&root, &base, &exclusions).build();
-    let mut entries = 0;
-    let mut bytes_read = 0;
-    let mut output_size = 0;
-    'scan: for entry in walk {
-        check_cancel(cancel, lifetime)?;
-        if Instant::now() >= deadline {
-            results.stop_reason = Some("time_limit");
+    let mut search = Search {
+        profile,
+        request: &request,
+        cancel,
+        lifetime,
+        deadline,
+        base,
+        exclusions,
+        regex,
+        folded_query,
+        simd_literal,
+        results,
+        entries: 0,
+        bytes_read: 0,
+        output_size: 0,
+    };
+    for entry in walk {
+        if matches!(search.visit(entry)?, Flow::Stop) {
             break;
         }
-        let entry = entry.map_err(|_| ExecutionError::Failed("search traversal failed".into()))?;
-        let path = entry.path();
-        let relative = path
-            .strip_prefix(&base)
-            .map_err(|_| ExecutionError::Denied("invalid search path".into()))?;
-        if excluded(relative, &exclusions) {
-            continue;
-        }
-        if !relative.as_os_str().is_empty()
-            && relative
-                .components()
-                .filter(|part| matches!(part, Component::Normal(_)))
-                .count()
-                > MAX_DEPTH
-        {
-            results.stop_reason = Some("depth_limit");
-            break;
-        }
-        let metadata = fs::symlink_metadata(path)?;
-        if metadata.file_type().is_symlink() {
-            results.skipped_files += 1;
-            continue;
-        }
-        // Reapply the backend path boundary to each entry, not just the requested root.
-        resolve_path(
-            profile,
-            path.to_str()
-                .ok_or_else(|| ExecutionError::Denied("search path is not UTF-8".into()))?,
-            false,
-        )?;
-        if metadata.is_dir() {
-            // Count a directory's children before searching them. This keeps
-            // the historical entry budget: a directory with 20,001 entries is
-            // rejected before any of its files produce matches.
-            for child in fs::read_dir(path)? {
-                check_cancel(cancel, lifetime)?;
-                if Instant::now() >= deadline {
-                    results.stop_reason = Some("time_limit");
-                    break 'scan;
-                }
-                child?;
-                entries += 1;
-                if entries > ENTRY_LIMIT {
-                    results.stop_reason = Some("entry_limit");
-                    break 'scan;
-                }
-            }
-            continue;
-        }
-        if !metadata.is_file() {
-            results.skipped_files += 1;
-            continue;
-        }
-        if matches!(request.kind, SearchKind::Files) {
-            let relative_text = relative.to_string_lossy();
-            if find_match(
-                &relative_text,
-                regex.as_ref(),
-                &request.query,
-                folded_query.as_deref(),
-                simd_literal,
-            )
-            .is_none()
-            {
-                continue;
-            }
-            let result = Match {
-                path: relative.into(),
-                line: None,
-                text: None,
-            };
-            output_size += serde_json::to_vec(&result)
-                .map_err(|error| ExecutionError::Failed(error.to_string()))?
-                .len();
-            if output_size > OUTPUT_LIMIT {
-                results.stop_reason = Some("output_limit");
-                break;
-            }
-            results.matches.push(result);
-        } else {
-            if metadata.len() > FILE_LIMIT as u64 {
-                results.skipped_files += 1;
-                continue;
-            }
-            let text: Arc<str> = if let Some(text) = cached_text(path) {
-                // Keep the byte budget identical whether content came from
-                // the cache or a direct read.
-                bytes_read += text.len();
-                if bytes_read > BYTE_LIMIT {
-                    results.stop_reason = Some("byte_limit");
-                    break;
-                }
-                text
-            } else {
-                let mut options = fs::OpenOptions::new();
-                options.read(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
-                }
-                let file = options.open(path)?;
-                if !file.metadata()?.is_file() {
-                    results.skipped_files += 1;
-                    continue;
-                }
-                let mut bytes =
-                    Vec::with_capacity(metadata.len().min((FILE_LIMIT + 1) as u64) as usize);
-                file.take((FILE_LIMIT + 1) as u64).read_to_end(&mut bytes)?;
-                bytes_read += bytes.len();
-                if bytes_read > BYTE_LIMIT {
-                    results.stop_reason = Some("byte_limit");
-                    break;
-                }
-                if bytes.len() > FILE_LIMIT || bytes.contains(&0) {
-                    results.skipped_files += 1;
-                    continue;
-                }
-                let Ok(text) = String::from_utf8(bytes) else {
-                    results.skipped_files += 1;
-                    continue;
-                };
-                Arc::from(text)
-            };
-            for (index, line) in text.lines().enumerate() {
-                check_cancel(cancel, lifetime)?;
-                if Instant::now() >= deadline {
-                    results.stop_reason = Some("time_limit");
-                    break 'scan;
-                }
-                let Some((start, end)) = find_match(
-                    line,
-                    regex.as_ref(),
-                    &request.query,
-                    folded_query.as_deref(),
-                    simd_literal,
-                ) else {
-                    continue;
-                };
-                if matches!(request.kind, SearchKind::Declarations) && !declaration(line) {
-                    continue;
-                }
-                let result = Match {
-                    path: relative.into(),
-                    line: Some(index + 1),
-                    text: Some(if regex.is_some() {
-                        bounded_preview(line, start, end)
-                    } else {
-                        line.into()
-                    }),
-                };
-                let size = serde_json::to_vec(&result)
-                    .map_err(|error| ExecutionError::Failed(error.to_string()))?
-                    .len();
-                if output_size + size > OUTPUT_LIMIT {
-                    results.stop_reason = Some("output_limit");
-                    break 'scan;
-                }
-                output_size += size;
-                results.matches.push(result);
-                if results.matches.len() == request.limit {
-                    results.stop_reason = Some("result_limit");
-                    break 'scan;
-                }
-            }
-        }
-        if results.matches.len() == request.limit {
-            results.stop_reason = Some("result_limit");
+        if search.results.matches.len() == request.limit {
+            search.stop("result_limit");
             break;
         }
     }
     check_cancel(cancel, lifetime)?;
+    let mut results = search.results;
     results.truncated = results.stop_reason.is_some();
     Ok(ExecutionOutput {
         stdout: serde_json::to_string(&results)

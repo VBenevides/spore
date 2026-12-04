@@ -54,6 +54,57 @@ fn final_snapshot_does_not_duplicate_streamed_text() {
 }
 
 #[test]
+fn rejected_event_sequences_cannot_start_activity_or_update_usage() {
+    let mut state = ClientState::default();
+    state
+        .apply(Event {
+            sequence: 1,
+            turn_id: None,
+            kind: EventKind::Usage {
+                input_tokens: 7,
+                output_tokens: 3,
+                cache_read_tokens: 2,
+                cache_write_tokens: 1,
+            },
+        })
+        .unwrap();
+    let duplicate = Event {
+        sequence: 1,
+        turn_id: Some("unexpected".into()),
+        kind: EventKind::TextDelta {
+            text: "ignored".into(),
+        },
+    };
+    assert_eq!(state.apply(duplicate).unwrap(), None);
+    assert!(
+        state
+            .apply(Event {
+                sequence: 3,
+                turn_id: Some("unexpected".into()),
+                kind: EventKind::TextDelta { text: "gap".into() },
+            })
+            .is_err()
+    );
+    state
+        .apply(Event {
+            sequence: 2,
+            turn_id: None,
+            kind: EventKind::AccountsState {
+                accounts: Vec::new(),
+            },
+        })
+        .unwrap();
+    assert!(!state.busy);
+    assert!(state.active_turn.is_none());
+    assert_eq!(state.context_tokens, 10);
+    assert_eq!(state.input_tokens, 7);
+    assert_eq!(state.output_tokens, 3);
+    assert_eq!(state.cache_read_tokens, 2);
+    assert_eq!(state.cache_write_tokens, 1);
+    assert!(state.entries.is_empty());
+}
+
+#[test]
 fn a_detached_side_turn_does_not_end_the_running_turn() {
     let mut state = ClientState::default();
     let side_finish = EventKind::TurnFinished {
@@ -603,9 +654,11 @@ fn a_detached_page_state_keeps_the_main_total_and_the_view() {
     assert_eq!(state.pages.detached_target(), Some(("side-session", 0)));
     assert_eq!(state.pages.latest_detached_label(), Some((5, 5, 1)));
     assert_eq!(
-        state.command_note.as_deref(),
+        state.notes.back().map(String::as_str),
         Some("Side answer saved: Page 5/5 - Detached [1].")
     );
+    assert!(state.command_note.is_none());
+    assert!(!state.entries.iter().any(|entry| entry.role == "command"));
 
     // The reader opens the side page.
     state
@@ -668,6 +721,7 @@ fn an_automatic_route_switch_names_the_move_and_the_new_model() {
                 model: "deepseek-v4.1-flash".into(),
                 role: Some("secondary".into()),
                 thinking: Some("max".into()),
+                context_tokens: Some(1_000_000),
             },
         })
         .unwrap();
@@ -690,6 +744,59 @@ fn an_automatic_route_switch_names_the_move_and_the_new_model() {
          (deepseek-v4.1-flash). The question was sent again."
     );
     assert!(state.busy, "the switch does not end the turn");
+}
+
+#[test]
+fn route_switch_recomputes_the_trigger_and_never_reuses_a_stale_hint() {
+    for (policy, expected) in [
+        (
+            json!({"percent":80,"absolute":512000,"reserve":16384}),
+            json!(400000),
+        ),
+        (
+            json!({"percent":100,"absolute":512000,"reserve":16384}),
+            json!(483616),
+        ),
+        (
+            json!({"percent":80,"absolute":128000,"reserve":16384}),
+            json!(128000),
+        ),
+        (serde_json::Value::Null, serde_json::Value::Null),
+    ] {
+        let mut state = ClientState::default();
+        state.snapshot =
+            json!({"context_limit":1000000,"compact_limit":512000,"compact_policy":policy});
+        state
+            .apply(Event {
+                sequence: 1,
+                turn_id: Some("turn".into()),
+                kind: EventKind::Route {
+                    provider: Some("fixture".into()),
+                    model: "smaller".into(),
+                    role: Some("tertiary".into()),
+                    thinking: None,
+                    context_tokens: Some(500000),
+                },
+            })
+            .unwrap();
+        assert_eq!(state.snapshot["context_limit"], json!(500000));
+        assert_eq!(state.snapshot["compact_limit"], expected);
+        state
+            .apply(Event {
+                sequence: 2,
+                turn_id: Some("turn".into()),
+                kind: EventKind::Route {
+                    provider: None,
+                    model: "unknown".into(),
+                    role: None,
+                    thinking: None,
+                    context_tokens: None,
+                },
+            })
+            .unwrap();
+        assert!(state.snapshot["context_limit"].is_null());
+        assert!(state.snapshot["compact_limit"].is_null());
+    }
 }
 
 #[test]

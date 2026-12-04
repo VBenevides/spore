@@ -60,6 +60,39 @@ fn uri(path: &Path) -> Result<String, ExecutionError> {
     Ok(uri)
 }
 
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decode `%XX` escapes. A truncated or non-hex escape is refused.
+fn percent_decode(encoded: &str) -> Result<Vec<u8>, ExecutionError> {
+    let invalid = || denied("rename edit URI has invalid percent encoding");
+    let bytes = encoded.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'%' {
+            decoded.push(bytes[index]);
+            index += 1;
+            continue;
+        }
+        let high = *bytes.get(index + 1).ok_or_else(invalid)?;
+        let low = *bytes.get(index + 2).ok_or_else(invalid)?;
+        let value = hex_digit(high)
+            .zip(hex_digit(low))
+            .map(|(high, low)| (high << 4) | low)
+            .ok_or_else(invalid)?;
+        decoded.push(value);
+        index += 3;
+    }
+    Ok(decoded)
+}
+
 fn file_uri_path(uri: &str) -> Result<PathBuf, ExecutionError> {
     if uri.len() > MAX_URI_BYTES || uri.chars().any(char::is_control) {
         return Err(denied("rename edit URI is invalid or too long"));
@@ -82,34 +115,7 @@ fn file_uri_path(uri: &str) -> Result<PathBuf, ExecutionError> {
             "rename edit URI must not contain a query or fragment",
         ));
     }
-    let mut decoded = Vec::with_capacity(encoded.len());
-    let bytes = encoded.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' {
-            let high = *bytes
-                .get(index + 1)
-                .ok_or_else(|| denied("rename edit URI has invalid percent encoding"))?;
-            let low = *bytes
-                .get(index + 2)
-                .ok_or_else(|| denied("rename edit URI has invalid percent encoding"))?;
-            let digit = |byte: u8| match byte {
-                b'0'..=b'9' => Some(byte - b'0'),
-                b'a'..=b'f' => Some(byte - b'a' + 10),
-                b'A'..=b'F' => Some(byte - b'A' + 10),
-                _ => None,
-            };
-            let value = digit(high)
-                .zip(digit(low))
-                .map(|(high, low)| (high << 4) | low)
-                .ok_or_else(|| denied("rename edit URI has invalid percent encoding"))?;
-            decoded.push(value);
-            index += 3;
-        } else {
-            decoded.push(bytes[index]);
-            index += 1;
-        }
-    }
+    let decoded = percent_decode(encoded)?;
     if decoded
         .iter()
         .any(|byte| *byte == 0 || byte.is_ascii_control())
@@ -220,6 +226,29 @@ struct Wire {
     messages: usize,
 }
 impl Wire {
+    /// Wait for the diagnostics that a server without pull support publishes.
+    /// A client request from the server gets a refusal.
+    async fn published_diagnostics(
+        &mut self,
+        input: &mut ChildStdin,
+        document: &str,
+    ) -> Result<Value, ExecutionError> {
+        loop {
+            let message = self.receive().await?;
+            if message["method"] == "textDocument/publishDiagnostics"
+                && message["params"]["uri"] == document
+                && message["params"]["version"]
+                    .as_u64()
+                    .is_none_or(|version| version == 1)
+            {
+                return Ok(message["params"]["diagnostics"].clone());
+            }
+            if message.get("id").is_some() {
+                send(input, json!({"jsonrpc":"2.0","id":message["id"],"error":{"code":-32601,"message":"client operation is not supported"}})).await?;
+            }
+        }
+    }
+
     async fn receive(&mut self) -> Result<Value, ExecutionError> {
         self.messages += 1;
         if self.messages > 512 {
@@ -1079,6 +1108,125 @@ fn request_params(
     }
 }
 
+fn validate_fields(
+    program: &Path,
+    arguments: &[String],
+    language: &str,
+    action: LspAction,
+    query: &str,
+    new_name: &str,
+) -> Result<(), ExecutionError> {
+    if !program.is_absolute()
+        || arguments.len() > 128
+        || arguments
+            .iter()
+            .any(|argument| argument.len() > 4096 || argument.contains('\0'))
+        || language.is_empty()
+        || language.len() > 128
+    {
+        return Err(ExecutionError::Denied(
+            "invalid approved LSP command".into(),
+        ));
+    }
+    match action {
+        LspAction::WorkspaceSymbols => validate_query(query)?,
+        LspAction::Rename => validate_new_name(new_name)?,
+        _ => {}
+    }
+    if action != LspAction::WorkspaceSymbols && !query.is_empty() {
+        return Err(denied("query is only valid for workspace_symbols"));
+    }
+    if action != LspAction::Rename && !new_name.is_empty() {
+        return Err(denied("new_name is only valid for rename"));
+    }
+    Ok(())
+}
+
+/// The position must name a line and a UTF-16 code unit boundary.
+fn validate_position(text: &str, line: u32, character: u32) -> Result<(), ExecutionError> {
+    let selected = text
+        .split('\n')
+        .nth(line as usize)
+        .ok_or_else(|| failed("LSP line is out of range"))?;
+    let mut units = 0;
+    let mut valid = character == 0;
+    for letter in selected.chars() {
+        units += letter.len_utf16() as u32;
+        valid |= units == character;
+    }
+    if valid {
+        Ok(())
+    } else {
+        Err(failed("LSP position is not a UTF-16 boundary"))
+    }
+}
+
+/// Normalize one server result. The flag marks a truncated symbol list.
+fn normalize_result(
+    action: LspAction,
+    result: &Value,
+    workspace: &Path,
+) -> Result<(Value, bool), ExecutionError> {
+    let value = match action {
+        LspAction::Definition
+        | LspAction::References
+        | LspAction::Implementation
+        | LspAction::TypeDefinition => normalize_locations(result)?,
+        LspAction::Hover => normalize_hover(result)?,
+        LspAction::Symbols => normalize_document_symbols(result)?,
+        LspAction::Diagnostics => normalize_diagnostics(result)?,
+        LspAction::SignatureHelp => normalize_signature_help(result)?,
+        LspAction::WorkspaceSymbols => return normalize_workspace_symbols(result),
+        LspAction::Formatting => normalize_formatting(result)?,
+        LspAction::Rename => normalize_rename(result, workspace)?,
+    };
+    Ok((value, false))
+}
+
+/// Normalize a server result into the bounded tool output.
+fn lsp_output(
+    action: LspAction,
+    result: &Value,
+    workspace: &Path,
+    query: &str,
+) -> Result<ExecutionOutput, ExecutionError> {
+    let (result, truncated) = normalize_result(action, result, workspace)?;
+    // A truncated symbol list is already bounded by MAX_WORKSPACE_SYMBOLS,
+    // so the output budget below is its remaining guard. Untruncated results
+    // keep the smaller payload budget so a wide request is refused early.
+    if !truncated {
+        bounded_payload(&result)?;
+    }
+    let mut value = json!({
+        "backend":"lsp",
+        "action":action,
+        "document_version":1,
+        "position_encoding":"utf-16",
+        "result":result,
+    });
+    if action == LspAction::WorkspaceSymbols {
+        value["query"] = json!(query);
+        if truncated {
+            value["truncated"] = json!(true);
+        }
+    }
+    if action == LspAction::Rename {
+        value["preview"] = json!(true);
+    }
+    let stdout = value.to_string();
+    if stdout.len() > MAX_OUTPUT_BYTES {
+        return Err(failed(format!(
+            "LSP result exceeds {MAX_OUTPUT_BYTES} bytes; narrow the request"
+        )));
+    }
+    Ok(ExecutionOutput {
+        stdout,
+        stderr: String::new(),
+        exit_code: 0,
+        truncated: false,
+    })
+}
+
 pub(crate) async fn run(
     profile: &ExecutionProfile,
     operation: Operation,
@@ -1102,56 +1250,11 @@ pub(crate) async fn run(
     if cancel.is_cancelled() || lifetime.is_cancelled() {
         return Err(ExecutionError::Cancelled);
     }
-    if !program.is_absolute()
-        || arguments.len() > 128
-        || arguments
-            .iter()
-            .any(|argument| argument.len() > 4096 || argument.contains('\0'))
-        || language.is_empty()
-        || language.len() > 128
-    {
-        return Err(ExecutionError::Denied(
-            "invalid approved LSP command".into(),
-        ));
-    }
-    match action {
-        LspAction::WorkspaceSymbols => {
-            validate_query(&query)?;
-            if !new_name.is_empty() {
-                return Err(denied("new_name is only valid for rename"));
-            }
-        }
-        LspAction::Rename => {
-            validate_new_name(&new_name)?;
-            if !query.is_empty() {
-                return Err(denied("query is only valid for workspace_symbols"));
-            }
-        }
-        _ => {
-            if !query.is_empty() {
-                return Err(denied("query is only valid for workspace_symbols"));
-            }
-            if !new_name.is_empty() {
-                return Err(denied("new_name is only valid for rename"));
-            }
-        }
-    }
+    validate_fields(&program, &arguments, &language, action, &query, &new_name)?;
     let path = resolve_path(profile, &path, false)?;
     let text = source(&path)?;
     if uses_position(action) {
-        let selected = text
-            .split('\n')
-            .nth(line as usize)
-            .ok_or_else(|| failed("LSP line is out of range"))?;
-        let mut units = 0;
-        let mut valid = character == 0;
-        for letter in selected.chars() {
-            units += letter.len_utf16() as u32;
-            valid |= units == character;
-        }
-        if !valid {
-            return Err(failed("LSP position is not a UTF-16 boundary"));
-        }
+        validate_position(&text, line, character)?;
     }
     let workspace = profile.workspace.canonicalize()?;
     let document = uri(&path)?;
@@ -1215,25 +1318,12 @@ pub(crate) async fn run(
         )
         .await?;
         send(&mut input, json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":document,"languageId":language,"version":1,"text":text}}})).await?;
-        let result = if action == LspAction::Diagnostics
+        let pushed_diagnostics = action == LspAction::Diagnostics
             && initialized["capabilities"]
                 .get("diagnosticProvider")
-                .is_none()
-        {
-            loop {
-                let message = wire.receive().await?;
-                if message["method"] == "textDocument/publishDiagnostics"
-                    && message["params"]["uri"] == document
-                    && message["params"]["version"]
-                        .as_u64()
-                        .is_none_or(|version| version == 1)
-                {
-                    break message["params"]["diagnostics"].clone();
-                }
-                if message.get("id").is_some() {
-                    send(&mut input, json!({"jsonrpc":"2.0","id":message["id"],"error":{"code":-32601,"message":"client operation is not supported"}})).await?;
-                }
-            }
+                .is_none();
+        let result = if pushed_diagnostics {
+            wire.published_diagnostics(&mut input, &document).await?
         } else {
             send(&mut input, json!({"jsonrpc":"2.0","id":2,"method":method(action),"params":request_params(action, &document, line, character, &query, &new_name)})).await?;
             wire.response(&mut input, 2).await?
@@ -1250,58 +1340,7 @@ pub(crate) async fn run(
                 "LSP source changed during the request; result is stale",
             ));
         }
-        let mut truncated = false;
-        let result = match action {
-            LspAction::Definition
-            | LspAction::References
-            | LspAction::Implementation
-            | LspAction::TypeDefinition => normalize_locations(&result)?,
-            LspAction::Hover => normalize_hover(&result)?,
-            LspAction::Symbols => normalize_document_symbols(&result)?,
-            LspAction::Diagnostics => normalize_diagnostics(&result)?,
-            LspAction::SignatureHelp => normalize_signature_help(&result)?,
-            LspAction::WorkspaceSymbols => {
-                let (symbols, was_truncated) = normalize_workspace_symbols(&result)?;
-                truncated = was_truncated;
-                symbols
-            }
-            LspAction::Formatting => normalize_formatting(&result)?,
-            LspAction::Rename => normalize_rename(&result, &workspace)?,
-        };
-        // A truncated symbol list is already bounded by MAX_WORKSPACE_SYMBOLS,
-        // so the output budget below is its remaining guard. Untruncated results
-        // keep the smaller payload budget so a wide request is refused early.
-        if !truncated {
-            bounded_payload(&result)?;
-        }
-        let mut value = json!({
-            "backend":"lsp",
-            "action":action,
-            "document_version":1,
-            "position_encoding":"utf-16",
-            "result":result,
-        });
-        if action == LspAction::WorkspaceSymbols {
-            value["query"] = json!(query);
-            if truncated {
-                value["truncated"] = json!(true);
-            }
-        }
-        if action == LspAction::Rename {
-            value["preview"] = json!(true);
-        }
-        let stdout = value.to_string();
-        if stdout.len() > MAX_OUTPUT_BYTES {
-            return Err(failed(format!(
-                "LSP result exceeds {MAX_OUTPUT_BYTES} bytes; narrow the request"
-            )));
-        }
-        Ok(ExecutionOutput {
-            stdout,
-            stderr: String::new(),
-            exit_code: 0,
-            truncated: false,
-        })
+        lsp_output(action, &result, &workspace, &query)
     };
     let result = tokio::select! {
         result = session => result,

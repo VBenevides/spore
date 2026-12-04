@@ -4,14 +4,19 @@ use spore_policy::Mode;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
-#[tokio::test]
-async fn rpc_steering_is_scoped_idempotent_and_applies_after_the_running_tool() {
-    let root = tempfile::tempdir().unwrap();
-    let work = root.path().join("work");
-    std::fs::create_dir(&work).unwrap();
-    let script = root.path().join("script.json");
+type Lines = tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>;
+type Writer = tokio::io::WriteHalf<tokio::io::DuplexStream>;
+
+async fn send_request(write: &mut Writer, request: &Value) {
+    write
+        .write_all(format!("{request}\n").as_bytes())
+        .await
+        .unwrap();
+}
+
+fn steering_script() -> Vec<spore_models::scripted::Step> {
     use spore_models::{Reply, ToolCall, scripted::Step};
-    let steps = vec![
+    vec![
         Step {
             reply: Reply {
                 text: "working".into(),
@@ -31,8 +36,113 @@ async fn rpc_steering_is_scoped_idempotent_and_applies_after_the_running_tool() 
             },
             ..Default::default()
         },
-    ];
-    std::fs::write(&script, serde_json::to_vec(&steps).unwrap()).unwrap();
+    ]
+}
+
+/// Start the turn and return the identifier of its running tool turn.
+async fn start_turn(lines: &mut Lines, write: &mut Writer) -> String {
+    for (id, method, params) in [
+        ("init", "initialize", json!({"version":1})),
+        ("prompt", "prompt", json!({"text":"work"})),
+    ] {
+        let request = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+        send_request(write, &request).await;
+        loop {
+            let response = next(lines).await;
+            if response["id"] == id {
+                assert!(response.get("error").is_none());
+                break;
+            }
+        }
+    }
+    loop {
+        let event = next(lines).await;
+        if event["params"]["event"] == "tool_started" {
+            return event["params"]["turn_id"].as_str().unwrap().to_owned();
+        }
+    }
+}
+
+/// Send the scoped steering requests and return the admitted reply.
+async fn send_steers(
+    lines: &mut Lines,
+    write: &mut Writer,
+    session: &str,
+    turn: &str,
+) -> Option<Value> {
+    let mut admitted = None;
+    for (id, selected, text, error) in [
+        ("wrong", "other", "Keep interface", true),
+        ("one", session, "Keep interface", false),
+        ("duplicate", session, "Keep interface", false),
+        ("changed", session, "Different text", true),
+    ] {
+        let request = json!({"jsonrpc":"2.0","id":id,"method":"steer","params":{"session":selected,"turn_id":turn,"id":"steering-one","text":text}});
+        send_request(write, &request).await;
+        loop {
+            let response = next(lines).await;
+            assert_ne!(response["params"]["event"], "steering_applied");
+            if response["id"] == id {
+                assert_eq!(response.get("error").is_some(), error);
+                if id == "one" {
+                    admitted = Some(response["result"].clone());
+                }
+                break;
+            }
+        }
+    }
+    admitted
+}
+
+/// Read events to the end of the turn and count applied steering inputs.
+async fn count_applied(lines: &mut Lines) -> usize {
+    let mut applied = 0;
+    let mut outcome = false;
+    loop {
+        let event = next(lines).await;
+        match event["params"]["event"].as_str() {
+            Some("tool_finished") => outcome = true,
+            Some("steering_applied") => {
+                assert!(outcome);
+                applied += 1;
+            }
+            Some("turn_finished") => return applied,
+            _ => {}
+        }
+    }
+}
+
+async fn assert_resumed_steering(config: Config, session: &str) {
+    let mut resumed = Application::open(config, std::env::current_exe().unwrap(), Some(session))
+        .await
+        .unwrap();
+    assert_eq!(
+        resumed
+            .display_records()
+            .iter()
+            .filter(|record| record["type"] == "steering")
+            .count(),
+        1
+    );
+    assert_eq!(resumed.snapshot()["page_count"], 1);
+    assert!(
+        resumed.snapshot()["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["role"] == "user"
+                && message["text"].as_str().unwrap().contains("Keep interface"))
+    );
+    resumed.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn rpc_steering_is_scoped_idempotent_and_applies_after_the_running_tool() {
+    let root = tempfile::tempdir().unwrap();
+    let work = root.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let script = root.path().join("script.json");
+    std::fs::write(&script, serde_json::to_vec(&steering_script()).unwrap()).unwrap();
     let config = Config {
         workspace: work.clone(),
         state_dir: root.path().join("state"),
@@ -56,79 +166,17 @@ async fn rpc_steering_is_scoped_idempotent_and_applies_after_the_running_tool() 
     ));
     let (read, mut write) = tokio::io::split(client);
     let mut lines = BufReader::new(read).lines();
-    for (id, method, params) in [
-        ("init", "initialize", json!({"version":1})),
-        ("prompt", "prompt", json!({"text":"work"})),
-    ] {
-        let request = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
-        write
-            .write_all(format!("{request}\n").as_bytes())
-            .await
-            .unwrap();
-        loop {
-            let response = next(&mut lines).await;
-            if response["id"] == id {
-                assert!(response.get("error").is_none());
-                break;
-            }
-        }
-    }
-    let turn = loop {
-        let event = next(&mut lines).await;
-        if event["params"]["event"] == "tool_started" {
-            break event["params"]["turn_id"].as_str().unwrap().to_owned();
-        }
-    };
-    let mut admitted = None;
-    for (id, selected, text, error) in [
-        ("wrong", "other", "Keep interface", true),
-        ("one", session.as_str(), "Keep interface", false),
-        ("duplicate", session.as_str(), "Keep interface", false),
-        ("changed", session.as_str(), "Different text", true),
-    ] {
-        let request = json!({"jsonrpc":"2.0","id":id,"method":"steer","params":{"session":selected,"turn_id":turn,"id":"steering-one","text":text}});
-        write
-            .write_all(format!("{request}\n").as_bytes())
-            .await
-            .unwrap();
-        loop {
-            let response = next(&mut lines).await;
-            assert_ne!(response["params"]["event"], "steering_applied");
-            if response["id"] == id {
-                assert_eq!(response.get("error").is_some(), error);
-                if id == "one" {
-                    admitted = Some(response["result"].clone());
-                }
-                break;
-            }
-        }
-    }
+    let turn = start_turn(&mut lines, &mut write).await;
+    let admitted = send_steers(&mut lines, &mut write, &session, &turn).await;
     assert_eq!(
         admitted,
         Some(json!({"id":"steering-one","queued":true,"applied":false})),
         "the steer response must match the TUI Pending::Steer shape"
     );
     std::fs::write(work.join("release"), "").unwrap();
-    let mut applied = 0;
-    let mut outcome = false;
-    loop {
-        let event = next(&mut lines).await;
-        match event["params"]["event"].as_str() {
-            Some("tool_finished") => outcome = true,
-            Some("steering_applied") => {
-                assert!(outcome);
-                applied += 1;
-            }
-            Some("turn_finished") => break,
-            _ => {}
-        }
-    }
-    assert_eq!(applied, 1);
+    assert_eq!(count_applied(&mut lines).await, 1);
     let request = json!({"jsonrpc":"2.0","id":"late","method":"steer","params":{"session":session,"turn_id":turn,"id":"late","text":"late"}});
-    write
-        .write_all(format!("{request}\n").as_bytes())
-        .await
-        .unwrap();
+    send_request(&mut write, &request).await;
     loop {
         let response = next(&mut lines).await;
         if response["id"] == "late" {
@@ -138,27 +186,7 @@ async fn rpc_steering_is_scoped_idempotent_and_applies_after_the_running_tool() 
     }
     write.shutdown().await.unwrap();
     server.await.unwrap().unwrap();
-    let mut resumed = Application::open(config, std::env::current_exe().unwrap(), Some(&session))
-        .await
-        .unwrap();
-    assert_eq!(
-        resumed
-            .display_records()
-            .iter()
-            .filter(|record| record["type"] == "steering")
-            .count(),
-        1
-    );
-    assert_eq!(resumed.snapshot()["page_count"], 1);
-    assert!(
-        resumed.snapshot()["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|message| message["role"] == "user"
-                && message["text"].as_str().unwrap().contains("Keep interface"))
-    );
-    resumed.shutdown().await.unwrap();
+    assert_resumed_steering(config, &session).await;
 }
 async fn next(
     lines: &mut tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,

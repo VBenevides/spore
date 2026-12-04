@@ -726,6 +726,12 @@ fn state_at(workspace: &Path) -> ClientState {
     state.output_tokens = 109;
     state.cache_read_tokens = 15000;
     state.cache_write_tokens = 2000;
+    // Wait for the worker outside rendering, not on the production key path.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !state.refresh_footer_git() {
+        assert!(Instant::now() < deadline, "footer worker did not finish");
+        std::thread::yield_now();
+    }
     state
 }
 
@@ -1292,6 +1298,7 @@ fn snapshot_quota_color_tracks_the_remaining_percentage() {
 fn live_quota_color_uses_the_lowest_remaining_window() {
     let mut state = metrics_state();
     state.quota = Some(spore_tui::usage_panel::ActiveQuota {
+        error: None,
         provider: "codex".into(),
         account_id: "codex-main".into(),
         quota: spore_protocol::AccountQuota {
@@ -1335,6 +1342,7 @@ fn live_quota_color_uses_the_lowest_remaining_window() {
 fn live_quota_windows_sit_next_to_the_route() {
     let mut state = metrics_state();
     state.quota = Some(spore_tui::usage_panel::ActiveQuota {
+        error: None,
         provider: "codex".into(),
         account_id: "codex-main".into(),
         quota: spore_protocol::AccountQuota {
@@ -1383,6 +1391,7 @@ fn live_quota_windows_sit_next_to_the_route() {
 fn quota_windows_keep_last_known_values_past_their_reset() {
     let mut state = metrics_state();
     state.quota = Some(spore_tui::usage_panel::ActiveQuota {
+        error: None,
         provider: "codex".into(),
         account_id: "codex-main".into(),
         quota: spore_protocol::AccountQuota {
@@ -1420,6 +1429,7 @@ fn quota_hides_when_selection_moved_to_another_account() {
     let mut state = metrics_state();
     state.snapshot["account"] = json!("codex-main");
     state.quota = Some(spore_tui::usage_panel::ActiveQuota {
+        error: None,
         provider: "codex".into(),
         account_id: "codex-main".into(),
         quota: spore_protocol::AccountQuota {
@@ -1510,4 +1520,21 @@ fn cache_hit_color_follows_the_thresholds() {
         .unwrap();
     assert_eq!(span.style.fg, theme.style(Token::Emerald).fg);
     assert_eq!(span.content.as_ref(), "CH 95%");
+}
+
+#[test]
+fn footer_names_an_unavailable_quota_instead_of_hiding_it() {
+    let mut state = metrics_state();
+    state.quota = Some(spore_tui::usage_panel::ActiveQuota {
+        error: Some("rate limited".into()),
+        provider: "codex".into(),
+        account_id: "codex-main".into(),
+        quota: spore_protocol::AccountQuota::default(),
+    });
+    let rows = footer::rows(&state, 200, Instant::now());
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("quota unavailable: rate limited")),
+        "{rows:?}"
+    );
 }

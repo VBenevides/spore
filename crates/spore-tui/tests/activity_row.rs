@@ -34,7 +34,11 @@ fn active_phase_and_time_appear_once_above_the_input_and_stop_on_disconnect() {
         .position(|r| r.contains("editable draft"))
         .unwrap();
     assert!(rows[status].contains("Working - 01h 01m 01s - Running Tool (read)"));
-    assert_eq!(status + 2, input);
+    assert_eq!(
+        status + 3,
+        input,
+        "the border row sits between the strip and the input"
+    );
     assert_eq!(
         rows.iter()
             .filter(|r| r.contains("Running Tool (read)"))

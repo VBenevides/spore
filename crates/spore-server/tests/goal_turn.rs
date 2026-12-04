@@ -118,7 +118,7 @@ async fn open_idle(
         .unwrap();
     // `open` may relocate the state directory, so start the goal where the
     // server will look for it.
-    let goals = Goals::new(app.config.state_dir.clone());
+    let goals = Goals::for_session(app.config.state_dir.clone(), app.session_id()).unwrap();
     goals.start("finish the item", budget, None).unwrap();
     let (client, server) = tokio::io::duplex(65536);
     let (read, write) = tokio::io::split(server);

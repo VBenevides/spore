@@ -181,64 +181,76 @@ pub fn slug(text: &str) -> String {
 /// request text. `## Title`, `Title: ...`, and a heading-free first line are
 /// accepted as fallbacks.
 pub fn extract_title(markdown: &str) -> Option<String> {
-    let mut title_section = false;
-    let mut saw_heading = false;
-    let mut plain = None;
-    let mut in_comment = false;
+    let mut scan = TitleScan::default();
     for raw in markdown.lines() {
-        let line = raw.trim();
-        if in_comment {
-            if line.contains("-->") {
-                in_comment = false;
-            }
-            continue;
-        }
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with("<!--") {
-            in_comment = !line.contains("-->");
-            continue;
-        }
-        // A detached report's version metadata is a blockquote, not a title.
-        if line.starts_with('>') {
-            continue;
-        }
-        if let Some((level, text)) = heading(line) {
-            saw_heading = true;
-            if level == 1 {
-                if let Some(title) = normalized_title(text) {
-                    return Some(title);
-                }
-                title_section = false;
-                continue;
-            }
-            if text.eq_ignore_ascii_case("title") {
-                title_section = true;
-                continue;
-            }
-            title_section = false;
-            continue;
-        }
-        if title_section {
-            if let Some(title) = normalized_title(line) {
-                return Some(title);
-            }
-            continue;
-        }
-        if let Some(value) = line
-            .strip_prefix("Title:")
-            .or_else(|| line.strip_prefix("title:"))
-            .or_else(|| line.strip_prefix("TITLE:"))
-            && let Some(title) = normalized_title(value)
-        {
+        if let Some(title) = scan.feed(raw) {
             return Some(title);
         }
-        if !saw_heading && plain.is_none() {
-            plain = Some(line);
-        }
     }
-    plain.and_then(normalized_title)
+    scan.plain.and_then(normalized_title)
+}
+
+#[derive(Default)]
+struct TitleScan<'a> {
+    title_section: bool,
+    saw_heading: bool,
+    plain: Option<&'a str>,
+    in_comment: bool,
+}
+
+impl<'a> TitleScan<'a> {
+    /// Read one line. Returns the title as soon as one is found.
+    fn feed(&mut self, raw: &'a str) -> Option<String> {
+        let line = raw.trim();
+        if self.skips(line) {
+            return None;
+        }
+        if let Some((level, text)) = heading(line) {
+            self.saw_heading = true;
+            let title = if level == 1 {
+                normalized_title(text)
+            } else {
+                None
+            };
+            self.title_section = level != 1 && text.eq_ignore_ascii_case("title");
+            return title;
+        }
+        if self.title_section {
+            return normalized_title(line);
+        }
+        if let Some(title) = labelled_title(line) {
+            return Some(title);
+        }
+        if !self.saw_heading && self.plain.is_none() {
+            self.plain = Some(line);
+        }
+        None
+    }
+
+    /// Comments, blank lines, and blockquotes never carry a title. A detached
+    /// report's version metadata is a blockquote.
+    fn skips(&mut self, line: &str) -> bool {
+        if self.in_comment {
+            self.in_comment = !line.contains("-->");
+            return true;
+        }
+        if line.is_empty() || line.starts_with('>') {
+            return true;
+        }
+        if line.starts_with("<!--") {
+            self.in_comment = !line.contains("-->");
+            return true;
+        }
+        false
+    }
+}
+
+/// The title of a `Title: ...` line.
+fn labelled_title(line: &str) -> Option<String> {
+    line.strip_prefix("Title:")
+        .or_else(|| line.strip_prefix("title:"))
+        .or_else(|| line.strip_prefix("TITLE:"))
+        .and_then(normalized_title)
 }
 
 /// Filename for one request document, without the `requests/` directory.

@@ -11,6 +11,62 @@ fn config_path(root: &std::path::Path) -> std::path::PathBuf {
 }
 
 #[test]
+fn composer_line_numbers_persist_as_a_local_interface_setting() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("settings.json");
+    let key = "interface.composer_line_numbers";
+    assert_eq!(spore_protocol::settings::default_value(key), false);
+    assert!(update(0, json!({key: "yes"})).validate().is_err());
+    let changes = update(0, json!({key: true}));
+    assert!(spore_protocol::settings::restart_keys(&changes.changes).is_empty());
+    Store::new(path.clone()).apply(&changes).unwrap();
+    let store = Store::new(path);
+    assert_eq!(store.load().unwrap().values[key], true);
+    let snapshot = store.snapshot(&Config::default()).unwrap();
+    let entry = snapshot
+        .entries
+        .iter()
+        .find(|entry| entry.key == key)
+        .unwrap();
+    assert_eq!(entry.value, true);
+    assert_eq!(entry.kind, "boolean");
+    store.apply(&update(1, json!({key: null}))).unwrap();
+    assert!(!store.load().unwrap().values.contains_key(key));
+}
+
+#[test]
+fn vim_composer_setting_persists_and_resets_without_engine_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("settings.json");
+    Store::new(path.clone())
+        .apply(&update(0, json!({"interface.composer_mode":"vim"})))
+        .unwrap();
+    let store = Store::new(path);
+    assert_eq!(
+        store.load().unwrap().values["interface.composer_mode"],
+        "vim"
+    );
+    let snapshot = store.snapshot(&Config::default()).unwrap();
+    let entry = snapshot
+        .entries
+        .iter()
+        .find(|entry| entry.key == "interface.composer_mode")
+        .unwrap();
+    assert_eq!(entry.value, "vim");
+    assert_eq!(entry.kind, "enum");
+    store
+        .apply(&update(1, json!({"interface.composer_mode":null})))
+        .unwrap();
+    assert!(
+        !store
+            .load()
+            .unwrap()
+            .values
+            .contains_key("interface.composer_mode")
+    );
+}
+
+#[test]
 fn settings_are_atomic_private_revisioned_and_do_not_change_active_config() {
     let root = tempfile::tempdir().unwrap();
     let store = Store::new(root.path().join("settings.json"));
@@ -89,6 +145,146 @@ fn settings_symlinks_and_concurrent_writers_fail_closed() {
         .unwrap();
     lock.try_lock().unwrap();
     assert!(Store::new(root.path().join("other.json")).load().is_err());
+}
+
+#[test]
+fn git_identity_persists_in_config_and_resets_to_inherit() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::new(root.path().join("settings.json"));
+    store
+        .apply(&update(
+            0,
+            json!({"git.name":" Agent User ","git.email":"agent@example.test"}),
+        ))
+        .unwrap();
+    let persisted = Config::load(&config_path(root.path())).unwrap();
+    assert_eq!(persisted.git.name.as_deref(), Some("Agent User"));
+    assert_eq!(persisted.git.email.as_deref(), Some("agent@example.test"));
+    let snapshot = store.snapshot(&persisted).unwrap();
+    for (key, value) in [
+        ("git.name", "Agent User"),
+        ("git.email", "agent@example.test"),
+    ] {
+        let entry = snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.key == key)
+            .unwrap();
+        assert_eq!(entry.value, value);
+        assert_eq!(
+            entry.saved.as_ref().and_then(|value| value.as_str()),
+            Some(value)
+        );
+        assert_eq!(entry.group, "General");
+    }
+    store
+        .apply(&update(1, json!({"git.name":null,"git.email":null})))
+        .unwrap();
+    let persisted = Config::load(&config_path(root.path())).unwrap();
+    assert!(persisted.git.name.is_none());
+    assert!(persisted.git.email.is_none());
+}
+
+#[test]
+fn empty_git_identity_values_persist_independently_from_inherit() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::new(root.path().join("settings.json"));
+    for (revision, changes, name, email) in [
+        (
+            0,
+            json!({"git.name":"Agent User", "git.email":""}),
+            Some("Agent User"),
+            Some(""),
+        ),
+        (
+            1,
+            json!({"git.name":"", "git.email":"agent@example.test"}),
+            Some(""),
+            Some("agent@example.test"),
+        ),
+        (2, json!({"git.name":null, "git.email":null}), None, None),
+    ] {
+        store.apply(&update(revision, changes)).unwrap();
+        let config = Config::load(&config_path(root.path())).unwrap();
+        assert_eq!(config.git.name.as_deref(), name);
+        assert_eq!(config.git.email.as_deref(), email);
+        let snapshot = store.snapshot(&config).unwrap();
+        for (key, expected) in [("git.name", name), ("git.email", email)] {
+            let entry = snapshot
+                .entries
+                .iter()
+                .find(|entry| entry.key == key)
+                .unwrap();
+            assert_eq!(entry.value.as_str(), expected);
+            assert_eq!(
+                entry.saved.as_ref().and_then(|value| value.as_str()),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn git_inherit_is_visible_in_the_first_save_reply_before_restart() {
+    for (key, current) in [
+        ("git.name", ""),
+        ("git.email", ""),
+        ("git.name", "Agent User"),
+        ("git.email", "agent@example.test"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path().join("settings.json"));
+        let mut initial = json!({"git.name":"Agent User", "git.email":"agent@example.test"});
+        initial[key] = json!(current);
+        store.apply(&update(0, initial)).unwrap();
+        let active = Config::load(&config_path(root.path())).unwrap();
+        let mut changes = serde_json::Map::new();
+        changes.insert(key.into(), serde_json::Value::Null);
+        store.apply(&update(1, changes.into())).unwrap();
+        // The server responds before restarting, using its still-active config.
+        let snapshot = store.snapshot(&active).unwrap();
+        let snapshot: spore_protocol::settings::Snapshot =
+            serde_json::from_value(serde_json::to_value(snapshot).unwrap()).unwrap();
+        let entry = snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.key == key)
+            .unwrap();
+        assert!(entry.value.is_null(), "{key}: {current:?}");
+        assert!(entry.saved.is_none());
+        let (active_value, other_key, other_value) = if key == "git.name" {
+            (
+                active.git.name.as_deref(),
+                "git.email",
+                "agent@example.test",
+            )
+        } else {
+            (active.git.email.as_deref(), "git.name", "Agent User")
+        };
+        assert_eq!(
+            active_value,
+            Some(current),
+            "the active turn must not change"
+        );
+        let other = snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.key == other_key)
+            .unwrap();
+        assert_eq!(
+            other.saved.as_ref().and_then(|value| value.as_str()),
+            Some(other_value)
+        );
+        let reloaded = Config::load(&config_path(root.path())).unwrap();
+        let after_restart = store.snapshot(&reloaded).unwrap();
+        let entry = after_restart
+            .entries
+            .iter()
+            .find(|entry| entry.key == key)
+            .unwrap();
+        assert!(entry.value.is_null());
+        assert!(entry.saved.is_none());
+    }
 }
 
 #[test]
@@ -313,6 +509,27 @@ fn a_malformed_saved_file_keeps_the_generic_message() {
 }
 
 #[test]
+fn providers_belong_only_to_auth_and_models() {
+    let root = tempfile::tempdir().unwrap();
+    let config = Config {
+        state_dir: root.path().into(),
+        ..Default::default()
+    };
+    let snapshot = Store::new(root.path().join("settings.json"))
+        .snapshot(&config)
+        .unwrap();
+    let providers: Vec<_> = snapshot
+        .entries
+        .iter()
+        .filter(|entry| entry.key.starts_with("auth."))
+        .collect();
+    assert_eq!(providers.len(), 6);
+    for provider in providers {
+        assert_eq!(provider.group, spore_protocol::settings::GROUPS[1]);
+    }
+}
+
+#[test]
 fn settings_have_no_project_scope() {
     let root = tempfile::tempdir().unwrap();
     let config = Config {
@@ -331,7 +548,17 @@ fn settings_have_no_project_scope() {
         assert!(
             matches!(
                 entry.source.as_str(),
-                "default" | "active configuration" | "credential service"
+                "default"
+                    | "active configuration"
+                    | "credential service"
+                    | "discovery"
+                    | "Built-in"
+                    | "Global"
+                    | "Workspace / configured"
+                    | "agent override"
+                    | "inherit (not configured)"
+                    | "inherited from local"
+                    | "inherited from global"
             ),
             "{}",
             entry.key

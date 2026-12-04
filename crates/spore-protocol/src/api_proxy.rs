@@ -6,6 +6,7 @@ use serde_json::Value;
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
     Status,
+    Log,
     Enable,
     Disable,
     Set {
@@ -17,6 +18,7 @@ pub enum Action {
 pub fn parse(words: &[&str]) -> Result<Action, &'static str> {
     match words {
         [] | ["status"] => Ok(Action::Status),
+        ["log"] => Ok(Action::Log),
         ["enable"] => Ok(Action::Enable),
         ["disable"] => Ok(Action::Disable),
         ["set", rest @ ..] if !rest.is_empty() => {
@@ -30,9 +32,9 @@ pub fn parse(words: &[&str]) -> Result<Action, &'static str> {
                     return Err("Unknown API proxy setting");
                 }
                 let value = match key.as_str() {
-                    "api_proxy.provider_model" | "api_proxy.compatibility" => {
-                        Value::String(value.into())
-                    }
+                    "api_proxy.provider_model"
+                    | "api_proxy.compatibility"
+                    | "api_proxy.reasoning_level" => Value::String(value.into()),
                     "api_proxy.port" => {
                         Value::from(value.parse::<u16>().map_err(|_| "Invalid proxy port")?)
                     }
@@ -50,13 +52,14 @@ pub fn parse(words: &[&str]) -> Result<Action, &'static str> {
             }
             Ok(Action::Set { changes })
         }
-        _ => Err("Usage: /api-proxy {set name=value...,status,enable,disable}"),
+        _ => Err("Usage: /api-proxy {set name=value...,status,log,enable,disable}"),
     }
 }
 
-pub const KEYS: [&str; 4] = [
+pub const KEYS: [&str; 5] = [
     "api_proxy.port",
     "api_proxy.provider_model",
+    "api_proxy.reasoning_level",
     "api_proxy.compatibility",
     "api_proxy.max_body_bytes",
 ];
@@ -81,6 +84,9 @@ pub enum Compatibility {
     /// Serve both families at once.
     Both,
 }
+pub const REASONING_CHOICES: [&str; 8] = [
+    "default", "none", "minimal", "low", "medium", "high", "xhigh", "max",
+];
 pub const COMPATIBILITY_CHOICES: [&str; 4] = ["auto", "openai", "anthropic", "both"];
 impl Compatibility {
     pub fn parse(value: &str) -> Option<Self> {
@@ -135,6 +141,7 @@ pub fn route_family(route: &str) -> Family {
 pub struct Config {
     pub port: u16,
     pub provider_model: String,
+    pub reasoning_level: String,
     pub compatibility: Compatibility,
     pub max_body_bytes: u64,
 }
@@ -146,6 +153,7 @@ pub struct Config {
 struct Saved {
     port: u16,
     provider_model: String,
+    reasoning_level: String,
     compatibility: Option<Compatibility>,
     max_body_bytes: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -161,6 +169,7 @@ impl Default for Saved {
         Self {
             port: config.port,
             provider_model: config.provider_model,
+            reasoning_level: config.reasoning_level,
             // Left absent so a file holding only legacy switches still migrates.
             compatibility: None,
             max_body_bytes: config.max_body_bytes,
@@ -175,6 +184,7 @@ impl From<Config> for Saved {
         Self {
             port: config.port,
             provider_model: config.provider_model,
+            reasoning_level: config.reasoning_level,
             compatibility: Some(config.compatibility),
             max_body_bytes: config.max_body_bytes,
             chat_completions: None,
@@ -194,6 +204,7 @@ impl TryFrom<Saved> for Config {
         Ok(Self {
             port: saved.port,
             provider_model: saved.provider_model,
+            reasoning_level: saved.reasoning_level,
             compatibility,
             max_body_bytes: saved.max_body_bytes,
         })
@@ -216,6 +227,7 @@ impl Default for Config {
         Self {
             port: 9001,
             provider_model: "current".into(),
+            reasoning_level: "default".into(),
             compatibility: Compatibility::Auto,
             max_body_bytes: 16 * 1024 * 1024,
         }
@@ -223,6 +235,9 @@ impl Default for Config {
 }
 impl Config {
     pub fn validate(&self) -> Result<(), &'static str> {
+        if !REASONING_CHOICES.contains(&self.reasoning_level.as_str()) {
+            return Err("Invalid API proxy reasoning level");
+        }
         if self.port == 0 {
             return Err("API proxy port must be between 1 and 65535");
         }
@@ -256,6 +271,9 @@ pub fn valid_value(key: &str, value: &Value) -> bool {
             .as_u64()
             .is_some_and(|port| (1..=65535).contains(&port)),
         "api_proxy.provider_model" => value.as_str().is_some_and(valid_route),
+        "api_proxy.reasoning_level" => value
+            .as_str()
+            .is_some_and(|level| REASONING_CHOICES.contains(&level)),
         "api_proxy.compatibility" => value
             .as_str()
             .is_some_and(|value| Compatibility::parse(value).is_some()),

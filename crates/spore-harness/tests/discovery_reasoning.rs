@@ -318,35 +318,31 @@ fn config_validate_accepts_discovered_fallback_reasoning_levels() {
             .unwrap_or_else(|error| panic!("{effort:?} should validate: {error}"));
     }
 
-    let error = config(
+    let mut minimal = config(
         Kind::OpenCodeGo,
         "deepseek-v4.1-flash",
         root.path(),
         ReasoningEffort::Minimal,
-    )
-    .validate()
-    .expect_err("minimal is not in the reviewed override");
-    assert!(
-        error.contains("supported: low, medium, high, max"),
-        "{error}"
     );
+    minimal.resolve_reasoning();
+    assert_eq!(minimal.reasoning_effort, Some(ReasoningEffort::Max));
+    minimal.validate().unwrap();
 
     // OpenCode without a cached entry and without a fallback has no reasoning
-    // support at all.
-    assert!(
-        config(Kind::OpenCode, "glm-5", root.path(), ReasoningEffort::Low)
-            .validate()
-            .is_err()
-    );
+    // support at all, so the stored preference is cleared.
+    let mut unresolved = config(Kind::OpenCode, "glm-5", root.path(), ReasoningEffort::Low);
+    unresolved.resolve_reasoning();
+    assert_eq!(unresolved.reasoning_effort, None);
+    unresolved.validate().unwrap();
 }
 
 #[test]
 fn config_validate_keeps_catalog_plans_for_other_providers() {
     let root = state_dir();
-    let error = config(Kind::OpenAi, "gpt-4.1", root.path(), ReasoningEffort::Low)
-        .validate()
-        .expect_err("gpt-4.1 is not a reasoning model");
-    assert!(error.contains("unsupported"), "{error}");
+    let mut non_reasoning = config(Kind::OpenAi, "gpt-4.1", root.path(), ReasoningEffort::Low);
+    non_reasoning.resolve_reasoning();
+    assert_eq!(non_reasoning.reasoning_effort, None);
+    non_reasoning.validate().unwrap();
 
     config(
         Kind::Anthropic,

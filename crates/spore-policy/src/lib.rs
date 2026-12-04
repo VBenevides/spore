@@ -4,6 +4,7 @@
 pub const MAX_COMMAND_TIMEOUT_MS: u64 = 3_600_000;
 
 pub mod approval_policy;
+pub mod approval_profile;
 mod ast_search;
 mod authorization;
 pub mod browser;
@@ -14,6 +15,7 @@ mod direct;
 mod environment;
 pub mod fake;
 pub mod guard;
+mod inline_script;
 pub mod inspection;
 mod lsp;
 mod mcp;

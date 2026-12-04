@@ -33,8 +33,8 @@ fn the_reference_screen_stays_readable_at_each_supported_width() {
         assert!(all.contains("draft a reply"), "width {width}");
         assert!(all.contains("ASK"), "width {width}");
         assert!(
-            rows.iter().any(|row| row.contains('▎')),
-            "accent gutter at width {width}"
+            rows.iter().any(|row| row.starts_with('╭')),
+            "pane border at width {width}"
         );
     }
 }
@@ -47,8 +47,11 @@ fn the_transcript_uses_the_full_terminal_width() {
             .iter()
             .find(|row| row.contains("write a small function"))
             .unwrap();
-        let start = transcript.find("write a small function").unwrap();
-        assert!(start <= 4, "content stays left-aligned at width {width}");
+        let start = transcript
+            .chars()
+            .take_while(|c| *c == '\u{2502}' || *c == ' ')
+            .count();
+        assert!(start <= 5, "content stays left-aligned at width {width}");
         assert_eq!(
             transcript.chars().count(),
             usize::from(width),

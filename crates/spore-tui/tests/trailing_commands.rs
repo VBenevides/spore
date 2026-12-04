@@ -135,11 +135,11 @@ fn trailing_help_and_hotkeys_run_while_the_prompt_is_sent() {
     let mut ui = Interaction::default();
     let mut state = ClientState::default();
     let action = ui.submit("Fix the bug\n/help", &mut state).unwrap();
-    assert!(state.command_note.as_deref().unwrap().contains("Commands:"));
+    assert_eq!(state.help_scroll, Some(0));
     assert_eq!(prompt(action), "Fix the bug");
 
     let action = ui.submit("Fix the bug /session", &mut state).unwrap();
-    assert!(state.command_note.is_some());
+    assert!(state.entries.iter().any(|entry| entry.role == "command"));
     assert_eq!(prompt(action), "Fix the bug");
 
     let action = ui.submit("line1\n  line2\n/help", &mut state).unwrap();

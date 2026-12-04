@@ -11,6 +11,83 @@ use spore_tui::{
 };
 use std::collections::HashSet;
 
+fn command_output(state: &ClientState) -> Option<String> {
+    state.command_note.clone().or_else(|| {
+        state
+            .entries
+            .iter()
+            .rev()
+            .find(|entry| entry.role == "command")
+            .map(|entry| entry.text.clone())
+    })
+}
+
+#[test]
+fn a_setting_saved_during_a_turn_does_not_change_the_displayed_value() {
+    for (input, reply) in [
+        ("/mode ask", json!({"mode":"ask","deferred":true})),
+        ("/delegate off", json!({"enabled":false,"deferred":true})),
+        (
+            "/approval-policy strict",
+            json!({"approval_policy":"strict","deferred":true}),
+        ),
+        ("/adhd on", json!({"adhd":true,"deferred":true})),
+    ] {
+        let mut ui = Interaction::default();
+        let mut state = ClientState::default();
+        state.snapshot = json!({
+            "mode": "act",
+            "delegation": {"enabled": true},
+            "approval_policy": "lax",
+            "adhd": false,
+        });
+        let action = ui.submit(input, &mut state).unwrap().unwrap();
+        ui.track(format!("{input}-saved"), action.pending);
+        ui.receive(
+            &json!({"id":format!("{input}-saved"),"result":reply}),
+            &mut state,
+        );
+        assert_eq!(
+            state.command_note.as_deref(),
+            Some("Saved. The change applies when the current turn ends."),
+            "{input}"
+        );
+        assert_eq!(state.snapshot["mode"], "act", "{input}");
+        assert_eq!(state.snapshot["delegation"]["enabled"], true, "{input}");
+        assert_eq!(state.snapshot["approval_policy"], "lax", "{input}");
+        assert_eq!(state.snapshot["adhd"], false, "{input}");
+    }
+}
+
+#[test]
+fn no_argument_commands_reject_extra_words_without_local_effects() {
+    for name in [
+        "/jobs",
+        "/agents",
+        "/clear",
+        "/profiling",
+        "/help",
+        "/hotkeys",
+        "/session",
+        "/usage",
+        "/compact",
+    ] {
+        let mut ui = Interaction::default();
+        let mut state = ClientState::default();
+        state.snapshot = json!({"session":"s1"});
+        let spec = command_spec(name).unwrap();
+        let error = ui
+            .submit(&format!("{name} extra"), &mut state)
+            .err()
+            .expect("extra arguments must fail");
+        assert_eq!(error, format!("Usage: {}", spec.usage), "{name}");
+        assert!(!ui.take_clear_composer(), "{name}");
+        assert!(ui.settings.is_none(), "{name}");
+        assert!(matches!(ui.mode, Mode::Chat), "{name}");
+        assert!(state.command_note.is_none(), "{name}");
+    }
+}
+
 #[test]
 fn prompts_preserve_leading_spaces_and_tabs() {
     for text in ["  indented", "\tindented", " \tindented"] {
@@ -866,39 +943,22 @@ fn all_advertised_aliases_resolve_and_dispatch() {
     let mut ui = Interaction::default();
     let mut state = ClientState::default();
     ui.submit("/?", &mut state).unwrap();
-    assert!(
-        state
-            .command_note
-            .as_deref()
-            .is_some_and(|note| note.starts_with("Commands:"))
-    );
+    assert_eq!(state.help_scroll, Some(0), "the help alias opens the panel");
     ui.submit("/keys", &mut state).unwrap();
-    assert!(
-        state
-            .command_note
-            .as_deref()
-            .is_some_and(|note| note.starts_with("Keys:"))
-    );
+    assert!(command_output(&state).is_some_and(|note| note.starts_with("Keys:")));
     ui.submit("/status", &mut state).unwrap();
-    assert!(
-        state
-            .command_note
-            .as_deref()
-            .is_some_and(|note| note.contains("Session:"))
-    );
+    assert!(command_output(&state).is_some_and(|note| note.contains("Session:")));
     assert!(state.notes.is_empty());
 }
 
 #[test]
-fn help_dispatches_a_bounded_single_line_summary() {
+fn help_opens_a_scrollable_local_panel() {
     let mut ui = Interaction::default();
     let mut state = ClientState::default();
     assert!(ui.submit("/help", &mut state).unwrap().is_none());
-    let text = state.command_note.as_deref().expect("help command result");
+    assert_eq!(state.help_scroll, Some(0));
+    assert!(state.command_note.is_none());
     assert!(state.notes.is_empty());
-    assert!(text.starts_with("Commands: /new"));
-    assert!(!text.contains('\n'));
-    assert!(text.chars().count() <= 512);
     let full = help(CommandContext::Chat);
     for spec in &COMMAND_SPECS {
         assert!(full.contains(spec.name), "{} missing from /help", spec.name);
@@ -919,14 +979,10 @@ fn hotkeys_are_derived_from_the_implemented_bindings() {
     let mut ui = Interaction::default();
     let mut state = ClientState::default();
     assert!(ui.submit("/hotkeys", &mut state).unwrap().is_none());
-    let text = state
-        .command_note
-        .as_deref()
-        .expect("hotkeys command result");
+    let text = command_output(&state).expect("hotkeys command result");
     assert!(state.notes.is_empty());
     assert!(text.starts_with("Keys:"));
-    assert!(!text.contains('\n'));
-    assert!(text.chars().count() <= 512);
+    assert!(text.chars().count() <= 4096);
     let full = hotkeys();
     for spec in &HOTKEYS {
         assert!(
@@ -985,7 +1041,9 @@ fn session_summary_omits_credentials_and_endpoints() {
     let mut ui = Interaction::default();
     assert!(ui.submit("/session", &mut state).unwrap().is_none());
     let expected = summary.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert_eq!(state.command_note.as_deref(), Some(expected.as_str()));
+    let actual = command_output(&state).expect("session command result");
+    let actual = actual.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(actual, expected);
     assert!(state.notes.is_empty());
     assert!(ui.submit("/session extra", &mut state).is_err());
 }
@@ -2114,4 +2172,140 @@ fn goal_commands_parse_set_status_resume_and_clear() {
         Command::GoalSet { ref objective } if objective == "fix the build"
     ));
     assert!(interaction.submit("/goal set", &mut state).is_err());
+    let action = interaction
+        .submit("/goal list", &mut state)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(action.command, Command::GoalList));
+    assert!(matches!(action.pending, Pending::GoalList));
+    let action = interaction
+        .submit("/goal save ship", &mut state)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        action.command,
+        Command::GoalSave { ref name } if name == "ship"
+    ));
+    assert!(matches!(action.pending, Pending::GoalSave));
+    let action = interaction
+        .submit("/goal select quality", &mut state)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        action.command,
+        Command::GoalSelect { ref name } if name == "quality"
+    ));
+    assert!(matches!(action.pending, Pending::Goal { set: true, .. }));
+    let action = interaction
+        .submit("/goal delete ship", &mut state)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        action.command,
+        Command::GoalDelete { ref name } if name == "ship"
+    ));
+    assert!(matches!(action.pending, Pending::GoalDelete));
+    let action = interaction
+        .submit("/goal update ship ship the docs", &mut state)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        action.command,
+        Command::GoalUpdate { ref name, ref objective }
+            if name == "ship" && objective == "ship the docs"
+    ));
+    assert!(matches!(action.pending, Pending::GoalUpdate));
+}
+
+#[test]
+fn goal_picker_selects_edits_and_deletes_templates() {
+    let mut ui = Interaction::default();
+    let mut state = ClientState::default();
+    let goals = json!({
+        "id": "goals",
+        "result": {"goals": [
+            {"name": "solve", "title": "Solve", "objective": "Finish.", "builtin": true},
+            {"name": "ship", "title": "Ship", "objective": "Ship it.", "builtin": false},
+        ]}
+    });
+    let action = ui.submit("/goal select", &mut state).unwrap().unwrap();
+    assert!(matches!(action.pending, Pending::GoalManage));
+    ui.track("goals".into(), action.pending);
+    ui.receive(&goals, &mut state);
+    assert!(matches!(&ui.mode, Mode::Picker(picker) if picker.kind == PickerKind::Goals));
+    assert!(!matches!(&ui.mode, Mode::Picker(picker) if picker.expanded));
+    assert!(ui.toggle_goal_expansion());
+    assert!(matches!(&ui.mode, Mode::Picker(picker) if picker.expanded));
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| spore_tui::components::draw(frame, &ui, &Editor::default(), &state))
+        .unwrap();
+    let text = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(text.contains("Finish."), "{text}");
+    assert!(ui.toggle_goal_expansion());
+    assert!(!matches!(&ui.mode, Mode::Picker(picker) if picker.expanded));
+
+    assert!(ui.edit_selected_goal().is_err());
+    assert!(ui.delete_selected_goal().is_err());
+    ui.move_selection(1);
+    let action = ui.edit_selected_goal().unwrap();
+    assert!(matches!(action.pending, Pending::GoalEdit));
+    ui.track("goals".into(), action.pending);
+    ui.receive(&goals, &mut state);
+    assert_eq!(
+        ui.take_pending_composer().as_deref(),
+        Some("/goal update ship Ship it.")
+    );
+
+    let action = ui.submit("/goal select", &mut state).unwrap().unwrap();
+    ui.track("goals".into(), action.pending);
+    ui.receive(&goals, &mut state);
+    assert!(ui.create_goal().is_some());
+
+    let action = ui.submit("/goal select", &mut state).unwrap().unwrap();
+    ui.track("goals".into(), action.pending);
+    ui.receive(&goals, &mut state);
+    ui.move_selection(1);
+    assert!(ui.delete_selected_goal().is_ok());
+    assert!(ui.confirming());
+    let action = ui.confirm(true).unwrap();
+    assert!(matches!(action.command, Command::GoalDelete { ref name } if name == "ship"));
+}
+
+#[test]
+fn approval_policy_profile_requests_the_stored_history_and_summarizes_it() {
+    let mut ui = Interaction::default();
+    let mut state = ClientState::default();
+    let action = ui
+        .submit("/approval-policy profile", &mut state)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(action.command, Command::ApprovalProfile));
+    assert!(matches!(action.pending, Pending::ApprovalPolicy));
+    ui.track("profile".into(), action.pending);
+    ui.receive(
+        &json!({
+            "id": "profile",
+            "result": {
+                "entries": [
+                    {"mode": "off", "lax": "pass", "strict": "pass", "command": "pwd"},
+                    {"mode": "off", "lax": "ask", "strict": "ask", "command": "npm test"},
+                ],
+                "path": "/state/approval-profile.jsonl"
+            }
+        }),
+        &mut state,
+    );
+    let note = state.command_note.as_deref().unwrap();
+    assert!(note.contains("2 commands"), "{note}");
+    assert!(note.contains("lax pass/ask/block 1/1/0"), "{note}");
+    assert!(note.contains("/state/approval-profile.jsonl"), "{note}");
+    assert!(note.contains("[off ask] npm test"), "{note}");
+    assert!(!state.busy);
 }

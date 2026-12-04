@@ -2,7 +2,7 @@
   <img src="assets/spore-icon.png" alt="Spore" width="160">
 </div>
 
-Spore 0.1.0 is an early Rust terminal coding agent built for Linux first. A full-screen terminal client drives a separate headless server over a versioned JSON-RPC protocol, with sandboxed tool execution, durable sessions, provider accounts, and optional delegated agents. The TUI never runs tools or reads credentials itself; the server owns policy, execution, sessions, and state.
+Spore is an early Rust terminal coding agent built for Linux first. A full-screen terminal client drives a separate headless server over a versioned JSON-RPC protocol, with sandboxed tool execution, durable sessions, provider accounts, and optional delegated agents. The TUI never runs tools or reads credentials itself; the server owns policy, execution, sessions, and state.
 
 ## At a glance
 
@@ -27,13 +27,15 @@ Install the latest release with one command. The script downloads the archive an
 curl -fsSL https://raw.githubusercontent.com/VBenevides/spore/main/scripts/get_spore.sh | bash
 ```
 
-Set `SPORE_VERSION=0.1.0` to select a version. The script stops if the checksum is missing or does not match. It does not authenticate the publisher. To inspect it first, download `scripts/get_spore.sh`, read it, then run it with `bash`.
+Set `SPORE_VERSION` to the release version you want to install. The script stops if the checksum is missing or does not match. It does not authenticate the publisher. To inspect it first, download `scripts/get_spore.sh`, read it, then run it with `bash`.
 
 To install manually, download the release archive and its matching `.tar.gz.sha256` file when available. Keep both files in the same directory.
 
 ```bash
-tar -xzf spore-v0.1.0-linux-x86_64.tar.gz
-cd spore-v0.1.0-linux-x86_64
+# Replace X.Y.Z with the version of the downloaded release.
+version=X.Y.Z
+tar -xzf "spore-v${version}-linux-x86_64.tar.gz"
+cd "spore-v${version}-linux-x86_64"
 ./install.sh
 spore
 ```
@@ -51,8 +53,10 @@ Source builds require Linux and Rust 1.89 or newer.
 Build the workspace:
 
 ```bash
-cargo build --workspace --locked
+make build
 ```
+
+[`VERSION`](VERSION) is the source of truth for the release version. Edit only that file to set the version. `make build` and `make install` synchronize `Cargo.toml` and `Cargo.lock` before building. To update the version without building, run `make sync-version`. Commit the generated Cargo changes with `VERSION` before packaging a release.
 
 Install the release binaries and create the state layout:
 
@@ -135,6 +139,10 @@ Interactive launches enable auto-resume by default. The server's own default is 
 
 Compaction preserves the current interaction while removing older prompts, answers, and tool content from active model requests. Archived pages remain readable through the TUI, subject to storage retention and archived-output pruning. Startup runs asynchronous cleanup. The defaults delete closed sessions untouched for seven days and cap archived tool output at 32 KB. Favorites do not exempt sessions. `/storage` opens the controls, and `/storage clean` runs cleanup immediately. Set either bound to `0` to disable it. See [state storage](docs/state.md).
 
+### Command results and choices
+
+Explicit TUI command results use blue output blocks, with `$ /command arguments` on the first line when the invocation is known. Automatic notices stay above the composer. A space after a command with finite arguments opens its choices, including template names after `/goal select `. Tab or Enter inserts a choice without executing it. See [TUI commands and results](docs/tui.md#commands).
+
 ### Detached work
 
 `/btw` and `/request` are explicit first-token commands. The command name must be the first non-whitespace token of the message, and everything after it is consumed literally as the question or request text, including other slash tokens and newlines. A closing `/btw` token instead sends the text before it, so `what changed /btw` asks `what changed`.
@@ -170,7 +178,7 @@ The terminal client provides a full-screen conversation view, colored prompt/too
 
 ## Configuration
 
-General settings live in `~/.spore/config.yml`. Interface-only preferences live in `~/.spore/settings.json`. An explicit `--config FILE` supplants the state config for launch, and explicit command-line flags override both. A workspace value saved in `config.yml` is ignored on launch; use the launch directory or `--workspace DIR`, which also determines the auto-resume workspace.
+General settings live in `~/.spore/config.yml`. Interface-only preferences live in `~/.spore/settings.json`. An explicit `--config FILE` supplants the state config for launch, and explicit command-line flags override both. A workspace value saved in `config.yml` is ignored on launch; use the launch directory or `--workspace DIR`, which also determines the auto-resume workspace. Git Name and Email overrides in `config.yml` apply to agent shell commands after a restart. Unset values inherit repository-local Git config before global config. Spore does not edit Git config files.
 
 ### Explicit launch
 
@@ -192,7 +200,7 @@ spore --no-auto-resume \
 
 For host execution (`--backend none`), `--shell-env KEY=VALUE` (repeatable) and `--shell-home PATH` configure an explicit allowlisted shell environment and a stable HOME/TMPDIR. Only build and toolchain keys are accepted; `--shell-env` never takes credentials. Host commands also inherit the launching shell's environment, except credentials and Spore variables; `--clean-env` turns that off. By default, host commands preserve the launching shell's HOME and TMPDIR; `--shell-home` overrides both. With `--clean-env`, the default home is `<state_dir>/shell`. Sandbox backends ignore these host values and keep a private home. See [docs/shell-environment.md](docs/shell-environment.md).
 
-Use `--thinking-level none|minimal|low|medium|high|xhigh|max` to set an explicit reasoning effort on a model that advertises reasoning support. Supported levels come from provider metadata; unsupported levels are rejected with the supported list instead of being silently clamped. Omit it to leave the preference unset; `none` is explicit off, not an absent preference. In this example, `opencode-go/deepseek-v4.1-flash` accepts `low`, `medium`, `high`, and `max`. The published discovery list omits `medium`, but an authenticated smoke confirmed the endpoint accepts it, so Spore carries a reviewed override.
+Use `--thinking-level none|minimal|low|medium|high|xhigh|max` to set an explicit reasoning effort on a model that advertises reasoning support. Supported levels come from provider metadata; unsupported levels are rejected with the supported list instead of being silently clamped. Saved, default, and restored preferences are different: Spore resolves them to the model's highest supported level instead of blocking startup, and a model with no reasoning plan clears the preference. Omit it to leave the preference unset; `none` is explicit off, not an absent preference. In this example, `opencode-go/deepseek-v4.1-flash` accepts `low`, `medium`, `high`, and `max`. The published discovery list omits `medium`, but an authenticated smoke confirmed the endpoint accepts it, so Spore carries a reviewed override.
 
 ### Profiles
 

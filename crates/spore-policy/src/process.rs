@@ -200,6 +200,43 @@ fn push_tail(tail: &mut Vec<u8>, bytes: &[u8], budget: usize) {
     tail.extend_from_slice(bytes);
 }
 
+/// Index after the escape sequence that starts at `start`. `None` means the
+/// input ends inside the introducer. Scanning is capped by `MAX_ESCAPE_BYTES`.
+fn skip_escape(bytes: &[u8], start: usize) -> Option<usize> {
+    let index = start + 1;
+    let kind = bytes.get(index).copied()?;
+    Some(match kind {
+        b'[' => skip_csi(bytes, start, index + 1),
+        b']' | b'P' | b'^' | b'_' => skip_string_escape(bytes, start, index + 1),
+        b'(' | b')' | b'*' | b'+' | b'#' => (index + 2).min(bytes.len()),
+        _ => index + 1,
+    })
+}
+
+fn skip_csi(bytes: &[u8], start: usize, mut index: usize) -> usize {
+    while index < bytes.len() && index - start < MAX_ESCAPE_BYTES {
+        let byte = bytes[index];
+        index += 1;
+        if (0x40..=0x7e).contains(&byte) {
+            break;
+        }
+    }
+    index
+}
+
+fn skip_string_escape(bytes: &[u8], start: usize, mut index: usize) -> usize {
+    while index < bytes.len() && index - start < MAX_ESCAPE_BYTES {
+        if bytes[index] == 0x07 {
+            return index + 1;
+        }
+        if bytes[index] == 0x1b && bytes.get(index + 1) == Some(&b'\\') {
+            return index + 2;
+        }
+        index += 1;
+    }
+    index
+}
+
 /// Remove terminal coloring and carriage-return redraws from model-visible
 /// shell output. Escape parsing is capped so hostile output cannot make the
 /// scanner spin or scan unboundedly looking for a terminator.
@@ -209,43 +246,10 @@ fn clean_shell_output(bytes: &[u8]) -> String {
     let mut index = 0usize;
     while index < bytes.len() {
         match bytes[index] {
-            0x1b => {
-                let start = index;
-                index += 1;
-                let Some(kind) = bytes.get(index).copied() else {
-                    break;
-                };
-                match kind {
-                    b'[' => {
-                        index += 1;
-                        while index < bytes.len() && index - start < MAX_ESCAPE_BYTES {
-                            let byte = bytes[index];
-                            index += 1;
-                            if (0x40..=0x7e).contains(&byte) {
-                                break;
-                            }
-                        }
-                    }
-                    b']' | b'P' | b'^' | b'_' => {
-                        index += 1;
-                        while index < bytes.len() && index - start < MAX_ESCAPE_BYTES {
-                            if bytes[index] == 0x07 {
-                                index += 1;
-                                break;
-                            }
-                            if bytes[index] == 0x1b && bytes.get(index + 1) == Some(&b'\\') {
-                                index += 2;
-                                break;
-                            }
-                            index += 1;
-                        }
-                    }
-                    b'(' | b')' | b'*' | b'+' | b'#' => {
-                        index = (index + 2).min(bytes.len());
-                    }
-                    _ => index += 1,
-                }
-            }
+            0x1b => match skip_escape(bytes, index) {
+                Some(next) => index = next,
+                None => break,
+            },
             b'\r' => {
                 index += 1;
                 if bytes.get(index) == Some(&b'\n') {
@@ -266,6 +270,25 @@ fn clean_shell_output(bytes: &[u8]) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// A stream passed 8 MiB. A job keeps what it showed so far; a command fails.
+fn over_limit(
+    job: bool,
+    shell: Option<HeadTailCapture>,
+    visible: &[u8],
+    chunk_start: usize,
+) -> Result<(String, bool), ExecutionError> {
+    if !job {
+        return Err(ExecutionError::Failed(
+            "command output exceeds 8 MiB per stream".into(),
+        ));
+    }
+    let visible = match shell {
+        Some(shell) => shell.finish(chunk_start).0,
+        None => String::from_utf8_lossy(visible).into_owned(),
+    };
+    Ok((visible, true))
 }
 
 async fn capture<R: AsyncRead + Unpin>(
@@ -291,16 +314,7 @@ async fn capture<R: AsyncRead + Unpin>(
         total += count;
         if total > 8 * 1024 * 1024 {
             stop.cancel();
-            if job {
-                let visible = match shell {
-                    Some(shell) => shell.finish(chunk_start).0,
-                    None => String::from_utf8_lossy(&visible).into_owned(),
-                };
-                return Ok((visible, true));
-            }
-            return Err(ExecutionError::Failed(
-                "command output exceeds 8 MiB per stream".into(),
-            ));
+            return over_limit(job, shell, &visible, chunk_start);
         }
         log.write_all(&buffer[..count]).await?;
         if follow {

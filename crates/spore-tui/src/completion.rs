@@ -21,6 +21,8 @@ use std::{
 };
 use unicode_width::UnicodeWidthStr;
 
+mod arguments;
+
 const MAX_HEIGHT: usize = 8;
 const PAGE: usize = 5;
 /// The popup never shows more than this many entries from one directory level.
@@ -47,6 +49,8 @@ pub struct SkillSpec {
 pub enum Trigger {
     /// `//` anywhere: commands only.
     Command,
+    /// Finite arguments after a known slash command.
+    Argument,
     /// `/` at the start of the composer: commands and skills.
     #[default]
     Combined,
@@ -74,6 +78,7 @@ enum PathScope {
 pub enum CompletionKind {
     #[default]
     Command,
+    Argument,
     Skill,
     FileSystem,
 }
@@ -83,6 +88,7 @@ impl CompletionKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::Command => "Command",
+            Self::Argument => "Option",
             Self::Skill => "Skill",
             Self::FileSystem => "FS",
         }
@@ -91,7 +97,7 @@ impl CompletionKind {
     /// Type color. Selected rows override it with the shared selection style.
     fn token(self) -> Token {
         match self {
-            Self::Command => Token::Cyan,
+            Self::Command | Self::Argument => Token::Cyan,
             Self::Skill => Token::Violet,
             Self::FileSystem => Token::Teal,
         }
@@ -126,6 +132,17 @@ impl CompletionItem {
     }
 }
 
+/// Input revision and token identity of one filesystem snapshot.
+#[derive(PartialEq, Eq)]
+struct FsSnapshot {
+    revision: u64,
+    query: String,
+    trigger: Trigger,
+    scope: Option<PathScope>,
+    workspace: Option<PathBuf>,
+    home: Option<PathBuf>,
+}
+
 #[derive(Default)]
 pub struct Completion {
     open: bool,
@@ -136,6 +153,12 @@ pub struct Completion {
     token_start: usize,
     scope: Option<PathScope>,
     dismissed_text: Option<String>,
+    goal_templates: Vec<serde_json::Value>,
+    reasoning_efforts: Option<Vec<serde_json::Value>>,
+    /// True when the directory snapshot stopped at [`MAX_SCAN_ENTRIES`].
+    partial: bool,
+    /// Identity of the snapshot behind the current filesystem matches.
+    snapshot: Option<FsSnapshot>,
 }
 
 impl Completion {
@@ -159,6 +182,16 @@ impl Completion {
         self.selected
     }
 
+    /// Whether the current directory snapshot reached the entry cap.
+    pub fn is_partial(&self) -> bool {
+        self.partial
+    }
+
+    /// Discard the snapshot so the next refresh reads the directory again.
+    pub fn invalidate(&mut self) {
+        self.snapshot = None;
+    }
+
     /// Header, visible rows, and the scroll/hint footer (or empty state).
     pub fn popup_height(&self) -> u16 {
         (self.matches.len() + 2).min(MAX_HEIGHT) as u16
@@ -178,6 +211,19 @@ impl Completion {
     /// modal, overlay, or non-chat mode owns focus.
     pub fn refresh(&mut self, editor: &Editor, allowed: bool, skills: &[SkillSpec]) {
         self.refresh_with_workspace(editor, allowed, skills, None);
+    }
+
+    /// Refresh with server-owned template names and supported thinking levels.
+    pub fn refresh_for_state(
+        &mut self,
+        editor: &Editor,
+        allowed: bool,
+        state: &crate::ClientState,
+    ) {
+        self.goal_templates = state.goal_templates.clone();
+        self.reasoning_efforts = state.snapshot["reasoning_efforts"].as_array().cloned();
+        let workspace = state.snapshot["workspace"].as_str().map(Path::new);
+        self.refresh_with_workspace(editor, allowed, &state.skills, workspace);
     }
 
     /// Like [`Self::refresh`], but resolves `@`, `./`, `../`, and `~/` against
@@ -232,12 +278,34 @@ impl Completion {
         self.trigger = token.trigger;
         self.scope = token.scope;
         if matches!(token.trigger, Trigger::File | Trigger::Path) {
-            let Some(items) = file_items(&token, workspace, home) else {
+            // A filesystem snapshot is reused until the input, scope, or
+            // workspace changes. Ctrl+R asks for a fresh read explicitly.
+            let identity = FsSnapshot {
+                revision: editor.revision(),
+                query: token.query.clone(),
+                trigger: token.trigger,
+                scope: token.scope,
+                workspace: workspace.map(Path::to_path_buf),
+                home: home.map(Path::to_path_buf),
+            };
+            if self.snapshot.as_ref() == Some(&identity) {
+                return;
+            }
+            let Some((items, partial)) = file_items(&token, workspace, home) else {
                 self.matches.clear();
+                self.snapshot = None;
                 self.open = false;
                 return;
             };
+            self.snapshot = Some(identity);
+            self.partial = partial;
             self.matches = items;
+        } else if token.trigger == Trigger::Argument {
+            self.matches = arguments::items(
+                &self.query,
+                &self.goal_templates,
+                self.reasoning_efforts.as_deref(),
+            );
         } else {
             self.matches = rank(&self.query, self.trigger, skills);
         }
@@ -275,10 +343,8 @@ impl Completion {
             KeyCode::Tab if !control && !alt => {
                 self.accept(editor);
             }
-            KeyCode::Enter if !control && !alt && !key.modifiers.contains(KeyModifiers::SHIFT) => {
-                self.accept(editor);
-            }
             KeyCode::Esc if !alt => self.dismiss(editor),
+            KeyCode::Char('r') if control => self.invalidate(),
             _ => return false,
         }
         true
@@ -320,7 +386,11 @@ impl Completion {
         let chars: Vec<char> = text.chars().collect();
         let mut insertion = item.insert;
         let mut suffix_start = cursor;
-        if matches!(item.kind, CompletionKind::Command | CompletionKind::Skill) {
+        if matches!(
+            item.kind,
+            CompletionKind::Command | CompletionKind::Argument | CompletionKind::Skill
+        ) && !insertion.ends_with('=')
+        {
             insertion.truncate(insertion.trim_end_matches(' ').len());
             let separator = chars.get(cursor).copied().filter(|c| c.is_whitespace());
             insertion.push(separator.unwrap_or(' '));
@@ -344,7 +414,15 @@ impl Completion {
             editor.before_cursor().chars().count(),
             start.saturating_add(inserted)
         );
-        self.dismissed_text = Some(editor.text());
+        // A completed subcommand can expose the next finite argument slot.
+        self.dismissed_text = if matches!(
+            item.kind,
+            CompletionKind::Command | CompletionKind::Argument
+        ) {
+            None
+        } else {
+            Some(editor.text())
+        };
         self.open = false;
         true
     }
@@ -370,6 +448,9 @@ fn token_at(text: &str, cursor: usize) -> Option<InputToken> {
     }
     let line_begin = line_begin(&chars, cursor);
     if let Some(token) = fs_token(&chars, cursor, line_begin) {
+        return Some(token);
+    }
+    if let Some(token) = arguments::token(&chars, cursor) {
         return Some(token);
     }
     let mut start = cursor;
@@ -485,7 +566,7 @@ fn file_items(
     token: &InputToken,
     workspace: Option<&Path>,
     home: Option<&Path>,
-) -> Option<Vec<CompletionItem>> {
+) -> Option<(Vec<CompletionItem>, bool)> {
     let scope = token.scope?;
     let workspace = canonical_directory(workspace?)?;
     let base = match scope {
@@ -541,33 +622,42 @@ struct PathCandidate {
 /// List only the immediate children of the directory named by the part of
 /// `query` through its last `/`. Entries are sorted directories first, then
 /// files, both case-insensitively, and capped at 256 rows.
-fn scan_files(base: &Path, query: &str, prefix: &str) -> Vec<CompletionItem> {
+fn scan_files(base: &Path, query: &str, prefix: &str) -> (Vec<CompletionItem>, bool) {
     let (directory_query, leaf_query) = split_directory(query);
     let Some(directory) = directory_in_base(base, directory_query) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let lower_leaf = leaf_query.to_lowercase();
     // Inside a named directory the row shows a one-level `./name`; at the base
     // it shows the bare name.
     let display_prefix = if directory_query.is_empty() { "" } else { "./" };
     let Ok(entries) = fs::read_dir(&directory) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
-    let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
+    // Bound collection and sorting per snapshot. One extra entry detects that
+    // the listing was cut instead of silently reporting a complete list.
+    let mut entries: Vec<_> = entries
+        .filter_map(Result::ok)
+        .take(MAX_SCAN_ENTRIES + 1)
+        .collect();
+    let partial = entries.len() > MAX_SCAN_ENTRIES;
+    entries.truncate(MAX_SCAN_ENTRIES);
     entries.sort_by_key(|entry| entry.file_name().to_string_lossy().to_lowercase());
     let mut candidates: Vec<PathCandidate> = entries
         .into_iter()
-        .take(MAX_SCAN_ENTRIES)
         .filter_map(|entry| {
             candidate_for_entry(&entry, directory_query, display_prefix, &lower_leaf)
         })
         .collect();
     candidates.sort_by(compare_candidates);
     candidates.truncate(MAX_FILE_MATCHES);
-    candidates
-        .into_iter()
-        .map(|candidate| completion_item(candidate, prefix))
-        .collect()
+    (
+        candidates
+            .into_iter()
+            .map(|candidate| completion_item(candidate, prefix))
+            .collect(),
+        partial,
+    )
 }
 
 /// Keep one directory entry when it is a regular file or directory, its path
@@ -686,9 +776,8 @@ fn quote_path(path: &str) -> String {
     format!("\"{escaped}\"")
 }
 
-/// Rank completion items for a query. Prefix matches come first, then
-/// case-insensitive subsequence matches. Commands precede skills so a
-/// line-start slash menu keeps its familiar order.
+/// Rank names and aliases by exact match, literal prefix, word prefix, then
+/// case-insensitive fuzzy match. Commands precede skills only within a tier.
 pub fn rank(query: &str, trigger: Trigger, skills: &[SkillSpec]) -> Vec<CompletionItem> {
     let mut items = Vec::new();
     if trigger != Trigger::Skill {
@@ -736,7 +825,12 @@ fn command_items(query: &str, trigger: Trigger) -> Vec<CompletionItem> {
                 insert.push(' ');
             }
             let name_lower = name.to_lowercase();
-            let priority = name_tier(&name_lower, &lower);
+            let priority = spec
+                .aliases
+                .iter()
+                .fold(name_tier(&name_lower, &lower), |priority, alias| {
+                    priority.min(name_tier(alias.trim_start_matches('/'), &lower))
+                });
             CompletionItem {
                 label: name.to_owned(),
                 insert,
@@ -767,13 +861,8 @@ fn skill_items(query: &str, skills: &[SkillSpec]) -> Vec<CompletionItem> {
         .chain(fuzzy.into_iter().map(|(_, skill)| skill))
         .map(|skill| {
             let name = skill.name.to_lowercase();
-            let priority = if name.starts_with(&lower) {
-                0
-            } else if format!("skill:{name}").starts_with(&lower) {
-                1
-            } else {
-                name_tier(&name, &lower)
-            };
+            let priority =
+                name_tier(&name, &lower).min(name_tier(&format!("skill:{name}"), &lower));
             CompletionItem {
                 label: format!("skill:{}", skill.name),
                 insert: format!("/skill:{}", skill.name),
@@ -849,6 +938,7 @@ pub fn popup_rect(area: Rect, composer: Rect, height: u16) -> Rect {
 fn title(trigger: Trigger) -> &'static str {
     match trigger {
         Trigger::Command => "Commands",
+        Trigger::Argument => "Options",
         Trigger::Combined => "Commands & skills",
         Trigger::Skill => "Skills",
         Trigger::File | Trigger::Path => "Files",
@@ -933,6 +1023,7 @@ fn empty_line(completion: &Completion, theme: Theme) -> Line<'static> {
         Trigger::Skill => "No matching skills",
         Trigger::File | Trigger::Path => "No matching files",
         Trigger::Command | Trigger::Combined => "No matching commands",
+        Trigger::Argument => "No matching options",
     };
     Line::styled(empty, theme.style(Token::Muted))
 }
@@ -956,15 +1047,21 @@ fn match_lines(completion: &Completion, width: usize, theme: Theme) -> Vec<Line<
 
 fn footer_line(completion: &Completion, theme: Theme) -> Line<'static> {
     let (start, end) = completion.visible_window();
+    let cut = if completion.is_partial() {
+        " · partial list · Ctrl+R refresh"
+    } else {
+        ""
+    };
     let footer = if end - start < completion.matches.len() {
         format!(
-            "{}-{}/{} · ↑↓ scroll",
+            "{}-{}/{} · ↑↓ scroll{}",
             start + 1,
             end,
-            completion.matches.len()
+            completion.matches.len(),
+            cut
         )
     } else {
-        "Tab/Enter insert · Esc close".into()
+        format!("Tab insert · Enter send · Esc close{cut}")
     };
     let text = if theme.ascii {
         footer.replace('↑', "Up").replace('↓', "Down")

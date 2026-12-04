@@ -296,6 +296,44 @@ fn inline_line(text: &str, base: Style, code: Style, theme: Theme) -> Line<'stat
     inline_line_with_links(text, base, code, theme, &mut InlineContext::default(), 0)
 }
 
+/// The earliest inline delimiter in the text. At the same position the longer
+/// delimiter wins.
+fn next_delimiter(rest: &str) -> Option<(usize, &'static str)> {
+    let mut found: Option<(usize, &'static str)> = None;
+    for delimiter in ["**", "__", "~~", "<u>", "`", "*", "_", "["] {
+        let index = match delimiter {
+            "__" | "_" => find_underscore_plain(rest, delimiter, 0, true),
+            _ => rest.find(delimiter),
+        };
+        let Some(index) = index else {
+            continue;
+        };
+        let better = found.is_none_or(|(current, current_delimiter)| {
+            index < current || (index == current && delimiter.len() > current_delimiter.len())
+        });
+        if better {
+            found = Some((index, delimiter));
+        }
+    }
+    found
+}
+
+/// Where the text after an opening delimiter closes: the offset, the closing
+/// text, and the length of any link target.
+fn closing_delimiter(delimiter: &str, after: &str) -> Option<(usize, &'static str, usize)> {
+    match delimiter {
+        "`" => after.find('`').map(|end| (end, "`", 0)),
+        "**" => after.find(delimiter).map(|end| (end, "**", 0)),
+        "__" => find_underscore_plain(after, delimiter, 0, false).map(|end| (end, "__", 0)),
+        "~~" => after.find("~~").map(|end| (end, "~~", 0)),
+        "*" => after.find(delimiter).map(|end| (end, "*", 0)),
+        "_" => find_underscore_plain(after, delimiter, 0, false).map(|end| (end, "_", 0)),
+        "<u>" => after.find("</u>").map(|end| (end, "</u>", 0)),
+        "[" => crate::links::bounds(after).map(|(end, url_end)| (end, ")", url_end)),
+        _ => None,
+    }
+}
+
 fn inline_line_with_links(
     text: &str,
     base: Style,
@@ -311,22 +349,7 @@ fn inline_line_with_links(
     let mut spans = Vec::new();
     let mut rest = text;
     while !rest.is_empty() {
-        let mut found: Option<(usize, &'static str)> = None;
-        for delimiter in ["**", "__", "~~", "<u>", "`", "*", "_", "["] {
-            let index = match delimiter {
-                "__" => find_underscore_plain(rest, delimiter, 0, true),
-                "_" => find_underscore_plain(rest, delimiter, 0, true),
-                _ => rest.find(delimiter),
-            };
-            if let Some(index) = index
-                && found.is_none_or(|(current, current_delimiter)| {
-                    index < current
-                        || (index == current && delimiter.len() > current_delimiter.len())
-                })
-            {
-                found = Some((index, delimiter));
-            }
-        }
+        let found = next_delimiter(rest);
         let Some((index, delimiter)) = found else {
             spans.push(Span::styled(rest.to_owned(), base));
             break;
@@ -335,19 +358,7 @@ fn inline_line_with_links(
             spans.push(Span::styled(rest[..index].to_owned(), base));
         }
         let after = &rest[index + delimiter.len()..];
-        let close = match delimiter {
-            "`" => after.find('`').map(|end| (end, "`", 0)),
-            "**" => after.find(delimiter).map(|end| (end, delimiter, 0)),
-            "__" => {
-                find_underscore_plain(after, delimiter, 0, false).map(|end| (end, delimiter, 0))
-            }
-            "~~" => after.find("~~").map(|end| (end, "~~", 0)),
-            "*" => after.find(delimiter).map(|end| (end, delimiter, 0)),
-            "_" => find_underscore_plain(after, delimiter, 0, false).map(|end| (end, delimiter, 0)),
-            "<u>" => after.find("</u>").map(|end| (end, "</u>", 0)),
-            "[" => crate::links::bounds(after).map(|(end, url_end)| (end, ")", url_end)),
-            _ => None,
-        };
+        let close = closing_delimiter(delimiter, after);
         let Some((end, closer, url_end)) = close else {
             spans.push(Span::styled(delimiter.to_owned(), base));
             rest = after;
@@ -695,17 +706,8 @@ fn fence_line(info: &str, code: &mut bool, theme: crate::theme::Theme) -> Line<'
     )
 }
 
-fn code_line(body: &str, trimmed: &str, theme: crate::theme::Theme) -> Line<'static> {
-    let token = if trimmed.starts_with('+') && !trimmed.starts_with("+++") {
-        Token::Mint
-    } else if trimmed.starts_with('-') && !trimmed.starts_with("---") {
-        Token::Error
-    } else if trimmed.starts_with("@@") {
-        Token::Cyan
-    } else {
-        Token::Mint
-    };
-    Line::styled(body.to_string(), theme.style(token))
+fn code_line(body: &str, theme: crate::theme::Theme) -> Line<'static> {
+    Line::styled(body.to_string(), theme.style(Token::Text))
 }
 
 fn assistant_line(
@@ -720,7 +722,7 @@ fn assistant_line(
         return fence_line(info, code, theme);
     }
     if *code {
-        return code_line(body, trimmed, theme);
+        return code_line(body, theme);
     }
     if let Some(heading) = trimmed.strip_prefix('#') {
         let heading = heading.trim_start_matches('#').trim_start();
@@ -803,6 +805,7 @@ pub enum Kind {
     Notice,
     Timer,
     Exec,
+    Command,
 }
 
 impl Kind {
@@ -872,7 +875,7 @@ pub struct NativeAttachment {
     pub rows: u16,
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    pub rgba: std::sync::Arc<[u8]>,
 }
 
 /// A rendered block plus any native placements whose cells it reserved.
@@ -928,7 +931,7 @@ impl RenderOutput {
         for image in &self.attachments {
             bytes = bytes
                 .saturating_add(image.key.capacity())
-                .saturating_add(image.rgba.capacity());
+                .saturating_add(image.rgba.len());
         }
         for link in &self.links {
             bytes = bytes.saturating_add(link.target.capacity());
@@ -1259,6 +1262,7 @@ fn kind_tag(kind: Kind) -> u8 {
         Kind::Notice => 6,
         Kind::Timer => 7,
         Kind::Exec => 8,
+        Kind::Command => 9,
     }
 }
 
@@ -1368,6 +1372,217 @@ pub fn lines_with_images(
     .lines
 }
 
+#[derive(Default)]
+struct RenderHeader {
+    body_offset: usize,
+    rows: usize,
+    hidden: usize,
+    diff: bool,
+}
+
+struct BlockRenderer<'a> {
+    kind: Kind,
+    width: usize,
+    theme: Theme,
+    workspace: Option<&'a std::path::Path>,
+    lines: &'a mut Vec<Line<'static>>,
+    links: &'a mut Vec<crate::links::RenderedLink>,
+    rows: usize,
+    shown: usize,
+    truncated: bool,
+    code: bool,
+}
+
+impl BlockRenderer<'_> {
+    fn content_width(&self) -> usize {
+        self.width.saturating_sub(2).max(1)
+    }
+
+    fn push(&mut self, line: Line<'static>) {
+        self.lines.push(gutter_line(
+            line,
+            gutter_token(self.kind),
+            self.theme.color(block_background(self.kind)),
+            self.theme,
+            self.width,
+        ));
+    }
+
+    fn header(&mut self, lines: &[String], folded: bool) -> RenderHeader {
+        let (label, token) = match self.kind {
+            Kind::Tool => ("", Token::Mint),
+            Kind::Error => ("ERROR", Token::Error),
+            Kind::Skill => ("SKILL", Token::Violet),
+            _ => return RenderHeader::default(),
+        };
+        let first = lines.first().cloned().unwrap_or_default();
+        let caption = match self.kind {
+            Kind::Tool | Kind::Error => tool_caption(&first),
+            Kind::Skill => first.strip_prefix("SKILL ").unwrap_or(&first).to_owned(),
+            _ => first,
+        };
+        let diff = matches!(self.kind, Kind::Tool | Kind::Error) && caption.starts_with("edit ");
+        let mut wrapped = wrap_line(
+            header_line(self.kind, label, token, caption, self.theme),
+            self.content_width(),
+        );
+        let mut header = RenderHeader {
+            body_offset: 1,
+            rows: wrapped.len(),
+            hidden: 0,
+            diff,
+        };
+        if folded && header.rows > COLLAPSED_HEADER_ROWS {
+            header.hidden = header.rows - COLLAPSED_HEADER_ROWS;
+            wrapped.truncate(COLLAPSED_HEADER_ROWS);
+            header.rows = COLLAPSED_HEADER_ROWS;
+        }
+        for part in wrapped {
+            self.push(part);
+        }
+        header
+    }
+
+    fn table(&mut self, line: &str, layout: Option<&TableLayout>) -> bool {
+        let Some(layout) = layout else {
+            return false;
+        };
+        let Some(cells) = table_cells(line) else {
+            return false;
+        };
+        for line in table_lines(&cells, layout, self.theme) {
+            self.push(line);
+        }
+        self.shown = self.shown.saturating_add(1);
+        self.rows = self.rows.saturating_sub(1);
+        true
+    }
+
+    fn diff(&mut self, prepared: &DiffLine) {
+        let mut spans = vec![Span::styled(
+            prepared.prefix.clone(),
+            self.theme.style(prepared.prefix_token),
+        )];
+        for (text, token) in &prepared.segments {
+            spans.push(Span::styled(text.clone(), self.theme.style(*token)));
+        }
+        let wrapped = wrap_line(Line::from(spans), self.content_width());
+        let count = wrapped.len();
+        let take = count.min(self.rows);
+        for part in wrapped.into_iter().take(take) {
+            self.push(part);
+        }
+        self.rows = self.rows.saturating_sub(take);
+        self.shown = self.shown.saturating_add(1);
+        self.truncated |= take < count;
+    }
+
+    fn body_line(
+        &mut self,
+        body: &str,
+        diff: bool,
+        context: &mut InlineContext<'_>,
+    ) -> Line<'static> {
+        if self.kind == Kind::Assistant {
+            return assistant_line(body, &mut self.code, self.theme, context);
+        }
+        // Write previews stay plain. Only edit previews receive diff colors.
+        let token = plain_body_token(self.kind, diff, body);
+        if self.kind == Kind::Thinking {
+            inline_line(
+                body,
+                self.theme.style(Token::Grey),
+                self.theme.style(Token::Mint),
+                self.theme,
+            )
+        } else {
+            highlight_inline(body, self.theme.style(token), self.theme.style(Token::Mint))
+        }
+    }
+
+    fn plain(&mut self, line: &str, diff: bool) {
+        let width = self.content_width();
+        let (body, columns, clipped) = clip_to_columns(line, width, self.rows);
+        self.truncated |= clipped;
+        let consumed = columns.max(1).div_ceil(width).min(self.rows);
+        self.rows = self.rows.saturating_sub(consumed);
+        self.shown = self.shown.saturating_add(1);
+        let mut context = InlineContext {
+            workspace: self.workspace,
+            links: Vec::new(),
+        };
+        let line = self.body_line(&body, diff, &mut context);
+        self.links.extend(crate::links::wrapped_links(
+            &line,
+            &context.links,
+            width,
+            self.lines.len(),
+        ));
+        for part in wrap_line(line, width) {
+            self.push(part);
+        }
+    }
+
+    fn body(&mut self, lines: &[String], header: &RenderHeader, folded: bool) {
+        let layouts = table_layouts(lines, self.theme, self.content_width());
+        let diffs = if header.diff {
+            diff_highlights(lines, header.body_offset)
+        } else {
+            vec![None; lines.len()]
+        };
+        for (index, line) in lines.iter().enumerate().skip(header.body_offset) {
+            if self.table(line, layouts.get(index).and_then(Option::as_ref)) {
+                continue;
+            }
+            if folded && line.trim().is_empty() {
+                continue;
+            }
+            if self.rows == 0 {
+                self.truncated = true;
+                break;
+            }
+            if let Some(prepared) = diffs.get(index).and_then(Option::as_ref) {
+                self.diff(prepared);
+            } else {
+                self.plain(line, header.diff);
+            }
+        }
+    }
+
+    fn fold_hint(&mut self, hidden_header: usize, body_total: usize, ascii: bool) {
+        let hidden = hidden_header.saturating_add(body_total.saturating_sub(self.shown));
+        if hidden == 0 && !self.truncated {
+            return;
+        }
+        let count = hidden.max(usize::from(self.truncated));
+        let text = fold_hint(count, ascii);
+        for part in wrap_line(
+            Line::styled(text, self.theme.style(Token::Muted)),
+            self.content_width(),
+        ) {
+            self.push(part);
+        }
+    }
+}
+
+fn exec_lines(section: &Section, width: usize, theme: Theme) -> Vec<Line<'static>> {
+    let content_width = width.saturating_sub(2).max(1);
+    let gutter = gutter_token(section.kind);
+    let background = theme.color(block_background(section.kind));
+    let mut lines = Vec::new();
+    // Shell output is literal text, not Markdown or a diff.
+    for line in section.text.lines() {
+        let line = Line::styled(
+            crate::sanitize(line).replace('\t', "    "),
+            theme.style(Token::Orange),
+        );
+        for wrapped in wrap_line(line, content_width) {
+            lines.push(gutter_line(wrapped, gutter, background, theme, width));
+        }
+    }
+    lines
+}
+
 /// Render a section and optionally request native Kitty placements for its
 /// image attachments. Native previews reserve blank rows; when decoding fails
 /// the portable half-block preview is used instead.
@@ -1408,17 +1623,7 @@ pub fn render_with_images(
         );
     }
     if section.kind == Kind::Exec {
-        // Shell output is literal text, not Markdown or a diff. Keep the
-        // command, streams, and failures in the same orange response block.
-        for line in section.text.lines() {
-            let line = Line::styled(
-                crate::sanitize(line).replace('\t', "    "),
-                theme.style(Token::Orange),
-            );
-            for wrapped in wrap_line(line, content_width) {
-                out.push(gutter_line(wrapped, gutter, background, theme, width));
-            }
-        }
+        out.extend(exec_lines(section, width, theme));
         return RenderOutput {
             lines: out,
             attachments,
@@ -1461,7 +1666,6 @@ pub fn render_with_images(
                 .to_owned()
         })
         .collect::<Vec<_>>();
-    let layouts = table_layouts(&all_lines, theme, content_width);
     let body_total = all_lines
         .iter()
         .skip(usize::from(matches!(
@@ -1470,230 +1674,27 @@ pub fn render_with_images(
         )))
         .filter(|line| !line.trim().is_empty())
         .count();
-    let header = match section.kind {
-        Kind::Tool => Some(("", Token::Mint)),
-        Kind::Error => Some(("ERROR", Token::Error)),
-        Kind::Skill => Some(("SKILL", Token::Violet)),
-        _ => None,
-    };
     let folded = !expanded && section.kind.collapsible();
-    let body_offset = usize::from(header.is_some());
-    let mut body_lines = all_lines.iter().cloned();
-    let mut header_rows = 0usize;
-    let mut header_hidden = 0usize;
-    let mut write_preview = false;
-    let mut edit_preview = false;
-    if let Some((label, token)) = header {
-        let first = body_lines.next().unwrap_or_default();
-        let caption = match section.kind {
-            Kind::Tool | Kind::Error => tool_caption(&first),
-            Kind::Skill => first.strip_prefix("SKILL ").unwrap_or(&first).to_owned(),
-            _ => first,
-        };
-        write_preview =
-            matches!(section.kind, Kind::Tool | Kind::Error) && caption.starts_with("write ");
-        edit_preview =
-            matches!(section.kind, Kind::Tool | Kind::Error) && caption.starts_with("edit ");
-        let header_line = if matches!(section.kind, Kind::Tool | Kind::Error)
-            && let Some(command) = caption.strip_prefix("$ ")
-        {
-            // Keep the block accent on the prompt marker, but render the
-            // command itself as quiet, unbolded text. The block color and rail
-            // still identify the tool.
-            let mut spans = Vec::new();
-            if !label.is_empty() {
-                spans.push(Span::styled(
-                    format!("{label} "),
-                    theme.style(token).add_modifier(Modifier::BOLD),
-                ));
-            }
-            spans.push(Span::styled(
-                "$ ",
-                theme.style(token).add_modifier(Modifier::BOLD),
-            ));
-            spans.push(Span::styled(command.to_owned(), theme.style(Token::Grey)));
-            Line::from(spans)
-        } else if matches!(section.kind, Kind::Tool | Kind::Error) {
-            // Non-shell captions lead with the tool name in the block accent
-            // and keep the path or arguments quiet, so the header does not read
-            // as one uniform accent block.
-            let mut spans = Vec::new();
-            if !label.is_empty() {
-                spans.push(Span::styled(
-                    format!("{label} "),
-                    theme.style(token).add_modifier(Modifier::BOLD),
-                ));
-            }
-            let (name, rest) = caption.split_once(' ').unwrap_or((caption.as_str(), ""));
-            spans.push(Span::styled(
-                name.to_owned(),
-                theme.style(token).add_modifier(Modifier::BOLD),
-            ));
-            if !rest.is_empty() {
-                spans.push(Span::styled(format!(" {rest}"), theme.style(Token::Grey)));
-            }
-            Line::from(spans).style(theme.style(token))
+    let mut renderer = BlockRenderer {
+        kind: section.kind,
+        width,
+        theme,
+        workspace,
+        lines: &mut out,
+        links: &mut links,
+        rows: if folded {
+            COLLAPSED_BODY_ROWS
         } else {
-            let text = if label.is_empty() {
-                caption
-            } else {
-                format!("{label} {caption}")
-            };
-            Line::styled(text, theme.style(token).add_modifier(Modifier::BOLD))
-        };
-        let mut wrapped = wrap_line(header_line, content_width);
-        header_rows = wrapped.len();
-        if folded && header_rows > COLLAPSED_HEADER_ROWS {
-            header_hidden = header_rows - COLLAPSED_HEADER_ROWS;
-            wrapped.truncate(COLLAPSED_HEADER_ROWS);
-            header_rows = COLLAPSED_HEADER_ROWS;
-        }
-        for part in wrapped {
-            out.push(gutter_line(part, gutter, background, theme, width));
-        }
-    }
-    let diff_body = match section.kind {
-        Kind::Tool => !write_preview,
-        Kind::Error => edit_preview,
-        _ => false,
+            usize::MAX
+        },
+        shown: 0,
+        truncated: false,
+        code: false,
     };
-    let diff_lines = if diff_body {
-        diff_highlights(&all_lines, body_offset)
-    } else {
-        vec![None; all_lines.len()]
-    };
-    let mut rows = if folded {
-        COLLAPSED_BODY_ROWS
-    } else {
-        usize::MAX
-    };
-    let mut shown = 0usize;
-    let mut truncated = false;
-    let mut code = false;
-    for (offset, line) in body_lines.enumerate() {
-        let line_index = offset + body_offset;
-        if let Some(layout) = layouts.get(line_index).and_then(Option::as_ref)
-            && let Some(cells) = table_cells(&line)
-        {
-            for line in table_lines(&cells, layout, theme) {
-                out.push(gutter_line(line, gutter, background, theme, width));
-            }
-            shown = shown.saturating_add(1);
-            rows = rows.saturating_sub(1);
-            continue;
-        }
-        if folded && line.trim().is_empty() {
-            continue;
-        }
-        if rows == 0 {
-            truncated = true;
-            break;
-        }
-        if let Some(prepared) = diff_lines.get(line_index).and_then(Option::as_ref) {
-            let mut spans = vec![Span::styled(
-                prepared.prefix.clone(),
-                theme.style(prepared.prefix_token),
-            )];
-            for (text, token) in &prepared.segments {
-                spans.push(Span::styled(text.clone(), theme.style(*token)));
-            }
-            let wrapped = wrap_line(Line::from(spans), content_width);
-            let count = wrapped.len();
-            let take = count.min(rows);
-            for part in wrapped.into_iter().take(take) {
-                out.push(gutter_line(part, gutter, background, theme, width));
-            }
-            rows = rows.saturating_sub(take);
-            shown = shown.saturating_add(1);
-            if take < count {
-                truncated = true;
-            }
-            continue;
-        }
-        let mut body = String::new();
-        let mut columns = 0usize;
-        let limit = content_width.saturating_mul(rows);
-        for c in line.chars() {
-            let next = columns.saturating_add(c.width().unwrap_or(0));
-            if next > limit {
-                truncated = true;
-                break;
-            }
-            columns = next;
-            body.push(c);
-        }
-        let consumed = columns.max(1).div_ceil(content_width).min(rows);
-        rows = rows.saturating_sub(consumed);
-        shown = shown.saturating_add(1);
-        let markdown = section.kind == Kind::Assistant;
-        let mut context = InlineContext {
-            workspace,
-            links: Vec::new(),
-        };
-        let line = if markdown {
-            assistant_line(&body, &mut code, theme, &mut context)
-        } else {
-            // Write previews are plain file content: a leading `+` or `-` is
-            // text, not a diff marker. Edits get diff colors in both their
-            // running and failed forms; other tool/error bodies stay plain.
-            let diff_body = match section.kind {
-                Kind::Tool => !write_preview,
-                Kind::Error => edit_preview,
-                _ => false,
-            };
-            let body_token = if diff_body && body.starts_with('+') && !body.starts_with("+++") {
-                Token::Mint
-            } else if diff_body && body.starts_with('-') && !body.starts_with("---") {
-                Token::Error
-            } else if diff_body && body.starts_with("@@") {
-                Token::Cyan
-            } else {
-                match section.kind {
-                    Kind::Thinking => Token::Grey,
-                    Kind::Assistant => Token::TextBright,
-                    _ => Token::Text,
-                }
-            };
-            if section.kind == Kind::Thinking {
-                inline_line(
-                    &body,
-                    theme.style(Token::Grey),
-                    theme.style(Token::Mint),
-                    theme,
-                )
-            } else {
-                highlight_inline(&body, theme.style(body_token), theme.style(Token::Mint))
-            }
-        };
-        links.extend(crate::links::wrapped_links(
-            &line,
-            &context.links,
-            content_width,
-            out.len(),
-        ));
-        for part in wrap_line(line, content_width) {
-            out.push(gutter_line(part, gutter, background, theme, width));
-        }
-    }
+    let header = renderer.header(&all_lines, folded);
+    renderer.body(&all_lines, &header, folded);
     if folded {
-        let hidden = header_hidden.saturating_add(body_total.saturating_sub(shown));
-        if hidden > 0 || truncated {
-            let count = hidden.max(usize::from(truncated));
-            let text = if count == 1 {
-                if ascii {
-                    "... (1 more line, ctrl+o to expand)".to_string()
-                } else {
-                    "… (1 more line, Ctrl+O to expand)".to_string()
-                }
-            } else if ascii {
-                format!("... ({count} more lines, ctrl+o to expand)")
-            } else {
-                format!("… ({count} more lines, Ctrl+O to expand)")
-            };
-            for part in wrap_line(Line::styled(text, theme.style(Token::Muted)), content_width) {
-                out.push(gutter_line(part, gutter, background, theme, width));
-            }
-        }
+        renderer.fold_hint(header.hidden, body_total, ascii);
     }
     // User attachments sit below the prompt so the newest, bottom-anchored
     // viewport shows the image instead of clipping it above the text.
@@ -1718,7 +1719,104 @@ pub fn render_with_images(
         lines: out,
         attachments,
         links,
-        header_rows,
+        header_rows: header.rows,
+    }
+}
+
+/// The block header: the label and caption in the block accent. A shell
+/// command and a tool's arguments render quietly after the accented prefix.
+fn header_line(
+    kind: Kind,
+    label: &str,
+    token: Token,
+    caption: String,
+    theme: Theme,
+) -> Line<'static> {
+    let tool = matches!(kind, Kind::Tool | Kind::Error);
+    if !tool {
+        let text = if label.is_empty() {
+            caption
+        } else {
+            format!("{label} {caption}")
+        };
+        return Line::styled(text, theme.style(token).add_modifier(Modifier::BOLD));
+    }
+    let mut spans = Vec::new();
+    if !label.is_empty() {
+        spans.push(Span::styled(
+            format!("{label} "),
+            theme.style(token).add_modifier(Modifier::BOLD),
+        ));
+    }
+    if let Some(command) = caption.strip_prefix("$ ") {
+        // Keep the block accent on the prompt marker, but render the command
+        // itself as quiet, unbolded text. The block color and rail still
+        // identify the tool.
+        spans.push(Span::styled(
+            "$ ",
+            theme.style(token).add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(command.to_owned(), theme.style(Token::Grey)));
+        return Line::from(spans);
+    }
+    // Non-shell captions lead with the tool name in the block accent and keep
+    // the path or arguments quiet, so the header does not read as one uniform
+    // accent block.
+    let (name, rest) = caption.split_once(' ').unwrap_or((caption.as_str(), ""));
+    spans.push(Span::styled(
+        name.to_owned(),
+        theme.style(token).add_modifier(Modifier::BOLD),
+    ));
+    if !rest.is_empty() {
+        spans.push(Span::styled(format!(" {rest}"), theme.style(Token::Grey)));
+    }
+    Line::from(spans).style(theme.style(token))
+}
+
+/// Cut `line` to the columns that `rows` wrapped rows can hold. Returns the
+/// kept text, its width, and whether anything was cut.
+fn clip_to_columns(line: &str, content_width: usize, rows: usize) -> (String, usize, bool) {
+    let mut body = String::new();
+    let mut columns = 0usize;
+    let limit = content_width.saturating_mul(rows);
+    for c in line.chars() {
+        let next = columns.saturating_add(c.width().unwrap_or(0));
+        if next > limit {
+            return (body, columns, true);
+        }
+        columns = next;
+        body.push(c);
+    }
+    (body, columns, false)
+}
+
+/// Write previews are plain file content: a leading `+` or `-` is text, not a
+/// diff marker. Edits get diff colors in both their running and failed forms;
+/// other tool and error bodies stay plain.
+fn plain_body_token(kind: Kind, diff_body: bool, body: &str) -> Token {
+    if diff_body && body.starts_with('+') && !body.starts_with("+++") {
+        Token::Mint
+    } else if diff_body && body.starts_with('-') && !body.starts_with("---") {
+        Token::Error
+    } else if diff_body && body.starts_with("@@") {
+        Token::Cyan
+    } else {
+        match kind {
+            Kind::Thinking => Token::Grey,
+            Kind::Assistant => Token::TextBright,
+            Kind::Command => Token::Bg,
+            _ => Token::Text,
+        }
+    }
+}
+
+/// The line that tells how much of a folded block is hidden.
+fn fold_hint(count: usize, ascii: bool) -> String {
+    match (count == 1, ascii) {
+        (true, true) => "... (1 more line, ctrl+o to expand)".to_string(),
+        (true, false) => "… (1 more line, Ctrl+O to expand)".to_string(),
+        (false, true) => format!("... ({count} more lines, ctrl+o to expand)"),
+        (false, false) => format!("… ({count} more lines, Ctrl+O to expand)"),
     }
 }
 
@@ -1877,6 +1975,7 @@ pub(crate) fn block_background(kind: Kind) -> Token {
         Kind::Thinking => Token::Bg,
         Kind::Timer => Token::TimerBlock,
         Kind::Notice => Token::Surface,
+        Kind::Command => Token::Blue,
     }
 }
 
@@ -1891,6 +1990,7 @@ fn gutter_token(kind: Kind) -> Token {
         Kind::Thinking => Token::Bg,
         Kind::Timer => Token::Pink,
         Kind::Notice => Token::Muted,
+        Kind::Command => Token::Cyan,
     }
 }
 

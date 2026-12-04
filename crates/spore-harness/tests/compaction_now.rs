@@ -168,13 +168,15 @@ async fn two_interactions_compact_immediately() {
     assert_eq!(compaction_usage[0]["usage"]["cache_write_tokens"], 1);
 
     let messages = app.snapshot()["messages"].clone();
-    assert_eq!(messages.as_array().unwrap().len(), 2);
+    assert_eq!(messages.as_array().unwrap().len(), 3);
     assert_eq!(messages[0]["role"], "assistant");
     let restored = messages[0]["text"].as_str().unwrap();
     assert!(restored.starts_with(SUMMARY_PREFIX));
     assert!(restored.contains("The old task is complete."));
     assert_eq!(messages[1]["role"], "user");
-    assert_eq!(messages[1]["text"], "current task");
+    assert_eq!(messages[1]["text"], "old task");
+    assert_eq!(messages[2]["role"], "user");
+    assert_eq!(messages[2]["text"], "current task");
 
     let after = app.snapshot();
     assert_eq!(after["usage"]["input_tokens"], 10);
@@ -182,7 +184,9 @@ async fn two_interactions_compact_immediately() {
     assert_eq!(after["usage"]["cache_read_tokens"], 3);
     assert_eq!(after["usage"]["cache_write_tokens"], 4);
     assert_eq!(after["usage"]["prompt_tokens"], 17);
-    assert_eq!(after["context_used"], 17);
+    assert_eq!(after["context_estimated"], true);
+    assert_eq!(after["context_used"], checkpoints[0]["context_tokens"]);
+    assert!(after["context_used"].as_u64().unwrap() > 0);
     app.shutdown().await.unwrap();
 }
 

@@ -224,6 +224,32 @@ async fn allow_always_persists_and_the_next_identical_call_returns_immediately()
     );
 }
 #[tokio::test]
+async fn download_allow_always_is_saved_and_reused_but_allow_once_is_not() {
+    let state = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let owner = owner(state.path(), workspace.path());
+    let call = ToolCall {
+        id: "download".into(),
+        name: "bash".into(),
+        arguments: json!({"command":"wget --version"}),
+    };
+    let (task, request) = pending_call(&owner, call.clone(), CancellationToken::new()).await;
+    answer_remember(&owner, &request, true, false).unwrap();
+    assert_eq!(task.await.unwrap().unwrap()["decision"], "allow_once");
+    let (task, request) = pending_call(&owner, call.clone(), CancellationToken::new()).await;
+    answer_remember(&owner, &request, true, true).unwrap();
+    assert_eq!(task.await.unwrap().unwrap()["decision"], "allow_always");
+    let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+    let receipt = owner
+        .request(&call, &tx, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(receipt["decision"], "allow_always");
+    assert!(rx.try_recv().is_err());
+    assert!(Grants::open(state.path(), workspace.path()).allows("bash", "wget --version"));
+}
+
+#[tokio::test]
 async fn a_different_command_or_path_still_asks() {
     let state = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();

@@ -254,16 +254,7 @@ pub(crate) fn apply(
     Ok(span)
 }
 
-/// Apply every exact match to a new body and write it once, or leave the file untouched.
-pub(crate) fn apply_batch(
-    profile: &ExecutionProfile,
-    path: &str,
-    edits: &[VerifiedEditEntry],
-    expected: &str,
-    start: usize,
-    end: usize,
-    ranges: &[ReadRange],
-) -> Result<Vec<(usize, usize)>, ExecutionError> {
+fn check_batch_size(edits: &[VerifiedEditEntry]) -> Result<(), ExecutionError> {
     let count = edits.len();
     if count == 0 {
         return Err(denied("a verified edit batch requires at least one edit"));
@@ -290,6 +281,78 @@ pub(crate) fn apply_batch(
             "verified edit batch text is {total} bytes; total old and new text is limited to 1 MiB"
         )));
     }
+    Ok(())
+}
+
+/// Where one edit of a batch is looked up.
+struct Located<'a> {
+    original: &'a str,
+    path: &'a str,
+    number: usize,
+    count: usize,
+}
+
+/// Find the single match of one edit. Returns the byte offset and the line span.
+fn locate_edit(
+    at: &Located<'_>,
+    edit: &VerifiedEditEntry,
+    ranges: &[ReadRange],
+    start: usize,
+    end: usize,
+) -> Result<(usize, usize, usize), ExecutionError> {
+    let Located {
+        original,
+        path,
+        number,
+        count,
+    } = *at;
+    let found = original
+        .match_indices(edit.old_text.as_str())
+        .collect::<Vec<_>>();
+    match found.as_slice() {
+        [] => Err(denied(&format!(
+            "edit {number} of {count} old_text was not found in {path:?}; reread the file and retry"
+        ))),
+        [(index, _)] => {
+            let (first, last) = line_span(original, *index, edit.old_text.len());
+            if !authorized(first, last, ranges, start, end) {
+                let (suggested_start, suggested_end) = suggested_read_range(first, last);
+                return Err(denied(&format!(
+                    "edit {number} of {count} is outside the last authorized read range ({}; match lines {first}-{last}); read {suggested_start}-{suggested_end} of {path:?} and retry",
+                    authorized_ranges(ranges, start, end)
+                )));
+            }
+            Ok((*index, first, last))
+        }
+        _ => {
+            let spans = found
+                .iter()
+                .map(|(index, _)| {
+                    let (first, last) = line_span(original, *index, edit.old_text.len());
+                    format!("{first}-{last}")
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(denied(&format!(
+                "edit {number} of {count} old_text matches {} times in {path:?} (lines {spans}); include more surrounding context and retry",
+                found.len()
+            )))
+        }
+    }
+}
+
+/// Apply every exact match to a new body and write it once, or leave the file untouched.
+pub(crate) fn apply_batch(
+    profile: &ExecutionProfile,
+    path: &str,
+    edits: &[VerifiedEditEntry],
+    expected: &str,
+    start: usize,
+    end: usize,
+    ranges: &[ReadRange],
+) -> Result<Vec<(usize, usize)>, ExecutionError> {
+    let count = edits.len();
+    check_batch_size(edits)?;
     validate_version_and_range(expected, start, end, ranges)?;
     let mut verified = open_verified(profile, path, expected)?;
     let original = &verified.original;
@@ -297,48 +360,20 @@ pub(crate) fn apply_batch(
     // (byte start, byte end, edit index, first line, last line)
     let mut matches = Vec::with_capacity(count);
     for (edit_index, edit) in edits.iter().enumerate() {
-        let number = edit_index + 1;
-        let found = original
-            .match_indices(edit.old_text.as_str())
-            .collect::<Vec<_>>();
-        match found.as_slice() {
-            [] => {
-                return Err(denied(&format!(
-                    "edit {number} of {count} old_text was not found in {path:?}; reread the file and retry"
-                )));
-            }
-            [(index, _)] => {
-                let (first, last) = line_span(original, *index, edit.old_text.len());
-                if !authorized(first, last, ranges, start, end) {
-                    let (suggested_start, suggested_end) = suggested_read_range(first, last);
-                    return Err(denied(&format!(
-                        "edit {number} of {count} is outside the last authorized read range ({}; match lines {first}-{last}); read {suggested_start}-{suggested_end} of {path:?} and retry",
-                        authorized_ranges(ranges, start, end)
-                    )));
-                }
-                matches.push((
-                    *index,
-                    *index + edit.old_text.len(),
-                    edit_index,
-                    first,
-                    last,
-                ));
-            }
-            _ => {
-                let spans = found
-                    .iter()
-                    .map(|(index, _)| {
-                        let (first, last) = line_span(original, *index, edit.old_text.len());
-                        format!("{first}-{last}")
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return Err(denied(&format!(
-                    "edit {number} of {count} old_text matches {} times in {path:?} (lines {spans}); include more surrounding context and retry",
-                    found.len()
-                )));
-            }
-        }
+        let located = Located {
+            original,
+            path,
+            number: edit_index + 1,
+            count,
+        };
+        let (first_byte, first, last) = locate_edit(&located, edit, ranges, start, end)?;
+        matches.push((
+            first_byte,
+            first_byte + edit.old_text.len(),
+            edit_index,
+            first,
+            last,
+        ));
     }
     matches.sort_by_key(|entry| entry.0);
     for pair in matches.windows(2) {

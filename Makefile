@@ -25,7 +25,7 @@ TARGET_DIR ?= target/$(PROFILE)
 BUILD_ENV :=
 endif
 
-.PHONY: all build install install-static install-ouro-skill uninstall clean
+.PHONY: all build sync-version install install-static install-ouro-skill uninstall clean
 
 all: build
 
@@ -39,7 +39,10 @@ check-static-target:
 	}
 endif
 
-build:
+sync-version:
+	CARGO="$(CARGO)" bash scripts/sync_version.sh
+
+build: sync-version
 	$(BUILD_ENV) $(CARGO) build --workspace $(CARGO_PROFILE_FLAG) $(TARGET_FLAG) --locked
 
 install-static:

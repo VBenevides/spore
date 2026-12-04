@@ -14,11 +14,11 @@ on `Allow once` for every new request.
 
 ## When approvals appear
 
-The approval gate is attached whenever the approval policy is `lax` or
-`strict`, independently of the legacy `tool_approvals` setting.
+The approval gate stays attached in every mode, independently of `tool_approvals`.
+Download tools (`curl`, `wget`, `aria2c`, and httpie `http`/`https`) require approval in `lax` and `strict`, unless a matching Always allow grant exists.
+Allow once applies only to that call; Always allow saves the same scoped grant used for other tools.
 
-- `off` never sends approval requests. Enabled tools run without prompts inside
-  the sandbox.
+- `off` blocks download tools without prompting and allows other enabled tools inside the sandbox.
 - `lax` asks for dangerous writes such as protected paths, writes outside the
   workspace, destructive deletes, forced git rewrites, and opaque interpreter or
   script commands (`python script.py`, `node script.js`, or shell script

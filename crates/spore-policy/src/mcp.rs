@@ -57,42 +57,52 @@ struct Wire {
 }
 
 impl Wire {
+    /// Send one request and wait for the response with the same id.
+    async fn request(
+        &mut self,
+        input: &mut ChildStdin,
+        id: u64,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, ExecutionError> {
+        send(
+            input,
+            json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}),
+        )
+        .await?;
+        self.response(input, id).await
+    }
+
+    /// Read one newline-terminated frame within the byte budgets.
+    async fn read_frame(&mut self) -> Result<Vec<u8>, ExecutionError> {
+        let mut bytes = Vec::new();
+        loop {
+            if bytes.len() >= self.frame_limit || self.remaining == 0 {
+                return Err(failed("MCP response budget exceeded"));
+            }
+            let byte = self.output.read_u8().await?;
+            self.remaining -= 1;
+            if byte == b'\n' {
+                return Ok(bytes);
+            }
+            bytes.push(byte);
+        }
+    }
+
     async fn response(&mut self, input: &mut ChildStdin, id: u64) -> Result<Value, ExecutionError> {
         loop {
             self.messages += 1;
             if self.messages > MESSAGE_LIMIT {
                 return Err(failed("MCP message limit exceeded"));
             }
-            let mut bytes = Vec::new();
-            loop {
-                if bytes.len() >= self.frame_limit || self.remaining == 0 {
-                    return Err(failed("MCP response budget exceeded"));
-                }
-                let byte = self.output.read_u8().await?;
-                self.remaining -= 1;
-                if byte == b'\n' {
-                    break;
-                }
-                bytes.push(byte);
-            }
+            let bytes = self.read_frame().await?;
             let value: Value = serde_json::from_slice(&bytes)
                 .map_err(|error| failed(format!("invalid MCP JSON: {error}")))?;
             if value["jsonrpc"] != "2.0" || !value.is_object() {
                 return Err(failed("invalid MCP envelope"));
             }
             if value.get("method").is_some() {
-                if let Some(request) = value.get("id") {
-                    send(input,json!({"jsonrpc":"2.0","id":request,"error":{"code":-32601,"message":"client capability is not supported"}})).await?;
-                } else if matches!(
-                    value["method"].as_str(),
-                    Some(
-                        "notifications/tools/list_changed"
-                            | "notifications/resources/list_changed"
-                            | "notifications/prompts/list_changed"
-                    )
-                ) {
-                    return Err(failed("MCP catalog changed during request"));
-                }
+                reject_server_message(input, &value).await?;
                 continue;
             }
             if value["id"] != id {
@@ -107,6 +117,29 @@ impl Wire {
                 .ok_or_else(|| failed("MCP response lacks result"));
         }
     }
+}
+
+/// Answer a server request with a refusal. A list change during a call is an
+/// error. Other notifications are ignored.
+async fn reject_server_message(
+    input: &mut ChildStdin,
+    value: &Value,
+) -> Result<(), ExecutionError> {
+    if let Some(request) = value.get("id") {
+        send(input,json!({"jsonrpc":"2.0","id":request,"error":{"code":-32601,"message":"client capability is not supported"}})).await?;
+        return Ok(());
+    }
+    if matches!(
+        value["method"].as_str(),
+        Some(
+            "notifications/tools/list_changed"
+                | "notifications/resources/list_changed"
+                | "notifications/prompts/list_changed"
+        )
+    ) {
+        return Err(failed("MCP catalog changed during request"));
+    }
+    Ok(())
 }
 
 fn limits(action: McpAction) -> (usize, usize, usize) {
@@ -126,41 +159,46 @@ fn limits(action: McpAction) -> (usize, usize, usize) {
 
 /// Strip terminal control sequences and non-printing control characters.
 /// Newlines and tabs remain; carriage returns normalize to newlines.
+/// Skip the escape sequence that follows an ESC character.
+fn skip_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    match chars.peek().copied() {
+        Some('[') => {
+            chars.next();
+            for next in chars.by_ref() {
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+        }
+        Some(']') => {
+            chars.next();
+            while let Some(next) = chars.next() {
+                if next == '\u{7}' {
+                    break;
+                }
+                if next == '\u{1b}' && chars.peek() == Some(&'\\') {
+                    chars.next();
+                    break;
+                }
+            }
+        }
+        Some('(') | Some(')') => {
+            chars.next();
+            chars.next();
+        }
+        Some(_) => {
+            chars.next();
+        }
+        None => {}
+    }
+}
+
 fn sanitize_text(input: &str) -> String {
     let mut output = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(ch) = chars.next() {
         match ch {
-            '\u{1b}' => match chars.peek().copied() {
-                Some('[') => {
-                    chars.next();
-                    for next in chars.by_ref() {
-                        if ('@'..='~').contains(&next) {
-                            break;
-                        }
-                    }
-                }
-                Some(']') => {
-                    chars.next();
-                    while let Some(next) = chars.next() {
-                        if next == '\u{7}' {
-                            break;
-                        }
-                        if next == '\u{1b}' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                Some('(') | Some(')') => {
-                    chars.next();
-                    chars.next();
-                }
-                Some(_) => {
-                    chars.next();
-                }
-                None => {}
-            },
+            '\u{1b}' => skip_escape(&mut chars),
             '\r' => {
                 if chars.peek() == Some(&'\n') {
                     chars.next();
@@ -422,6 +460,48 @@ fn resource_contents(result: &Value) -> Result<Value, ExecutionError> {
     Ok(json!({"contents": output}))
 }
 
+/// One prompt argument with its bounded name, description, and flag.
+fn prompt_argument(argument: &Value) -> Result<Value, ExecutionError> {
+    let name = argument["name"]
+        .as_str()
+        .ok_or_else(|| failed("invalid MCP prompt argument name"))?;
+    if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
+        return Err(failed("invalid MCP prompt argument name"));
+    }
+    let mut item = json!({"name": name});
+    if let Some(description) = argument.get("description")
+        && let Some(description) = bounded_string(
+            description,
+            "prompt argument description",
+            DESCRIPTION_LIMIT,
+            false,
+        )?
+    {
+        item["description"] = json!(description);
+    }
+    if let Some(required) = argument.get("required") {
+        let required = required
+            .as_bool()
+            .ok_or_else(|| failed("invalid MCP prompt argument flag"))?;
+        item["required"] = json!(required);
+    }
+    Ok(item)
+}
+
+fn prompt_arguments(arguments: &Value) -> Result<Value, ExecutionError> {
+    let arguments = arguments
+        .as_array()
+        .ok_or_else(|| failed("invalid MCP prompt arguments"))?;
+    if arguments.len() > PROMPT_ARGUMENT_LIMIT {
+        return Err(failed("MCP prompt argument limit exceeded"));
+    }
+    arguments
+        .iter()
+        .map(prompt_argument)
+        .collect::<Result<Vec<_>, _>>()
+        .map(Value::Array)
+}
+
 fn prompt_list(result: &Value) -> Result<Value, ExecutionError> {
     if result
         .get("nextCursor")
@@ -449,40 +529,7 @@ fn prompt_list(result: &Value) -> Result<Value, ExecutionError> {
             entry["description"] = json!(description);
         }
         if let Some(arguments) = prompt.get("arguments") {
-            let arguments = arguments
-                .as_array()
-                .ok_or_else(|| failed("invalid MCP prompt arguments"))?;
-            if arguments.len() > PROMPT_ARGUMENT_LIMIT {
-                return Err(failed("MCP prompt argument limit exceeded"));
-            }
-            let mut bounded = Vec::with_capacity(arguments.len());
-            for argument in arguments {
-                let name = argument["name"]
-                    .as_str()
-                    .ok_or_else(|| failed("invalid MCP prompt argument name"))?;
-                if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
-                    return Err(failed("invalid MCP prompt argument name"));
-                }
-                let mut item = json!({"name": name});
-                if let Some(description) = argument.get("description")
-                    && let Some(description) = bounded_string(
-                        description,
-                        "prompt argument description",
-                        DESCRIPTION_LIMIT,
-                        false,
-                    )?
-                {
-                    item["description"] = json!(description);
-                }
-                if let Some(required) = argument.get("required") {
-                    let required = required
-                        .as_bool()
-                        .ok_or_else(|| failed("invalid MCP prompt argument flag"))?;
-                    item["required"] = json!(required);
-                }
-                bounded.push(item);
-            }
-            entry["arguments"] = Value::Array(bounded);
+            entry["arguments"] = prompt_arguments(arguments)?;
         }
         output.push(entry);
     }
@@ -535,6 +582,20 @@ fn prompt_result(result: &Value) -> Result<Value, ExecutionError> {
     Ok(output)
 }
 
+/// A listing takes no tool, uri, prompt, or arguments.
+fn reject_call_fields(
+    tool: Option<&str>,
+    uri: &str,
+    prompt: &str,
+    tool_arguments: &Value,
+    message: &str,
+) -> Result<(), ExecutionError> {
+    if tool.is_some() || !uri.is_empty() || !prompt.is_empty() || tool_arguments != &json!({}) {
+        return Err(denied(message));
+    }
+    Ok(())
+}
+
 fn validate_operation(
     action: McpAction,
     tool: Option<&str>,
@@ -549,13 +610,13 @@ fn validate_operation(
     };
     match action {
         McpAction::Tools => {
-            if tool.is_some()
-                || !uri.is_empty()
-                || !prompt.is_empty()
-                || tool_arguments != &json!({})
-            {
-                return Err(denied("MCP tools listing does not accept call fields"));
-            }
+            reject_call_fields(
+                tool,
+                uri,
+                prompt,
+                tool_arguments,
+                "MCP tools listing does not accept call fields",
+            )?;
         }
         McpAction::Call => {
             let tool = tool.ok_or_else(|| denied("MCP call requires a tool"))?;
@@ -566,13 +627,13 @@ fn validate_operation(
             validate_call_arguments(tool_arguments)?;
         }
         McpAction::Resources | McpAction::Prompts => {
-            if tool.is_some()
-                || !uri.is_empty()
-                || !prompt.is_empty()
-                || tool_arguments != &json!({})
-            {
-                return Err(denied("MCP catalog listing does not accept call fields"));
-            }
+            reject_call_fields(
+                tool,
+                uri,
+                prompt,
+                tool_arguments,
+                "MCP catalog listing does not accept call fields",
+            )?;
         }
         McpAction::ReadResource => {
             if tool.is_some() || !prompt.is_empty() || tool_arguments != &json!({}) {
@@ -589,6 +650,60 @@ fn validate_operation(
         }
     }
     Ok(action)
+}
+
+/// A tool result carries only text content and a boolean error flag.
+fn validate_call_result(result: &Value) -> Result<(), ExecutionError> {
+    let content = result["content"]
+        .as_array()
+        .ok_or_else(|| failed("invalid MCP result content"))?;
+    if content
+        .iter()
+        .any(|item| item["type"] != "text" || !item["text"].is_string())
+    {
+        return Err(failed("unsupported MCP content type; no automatic replay"));
+    }
+    if result
+        .get("isError")
+        .is_some_and(|value| !value.is_boolean())
+    {
+        return Err(failed("invalid MCP isError flag"));
+    }
+    Ok(())
+}
+
+fn capability_for(action: McpAction, initialized: &Value) -> &Value {
+    match action {
+        McpAction::Tools | McpAction::Call => &initialized["capabilities"]["tools"],
+        McpAction::Resources | McpAction::ReadResource => &initialized["capabilities"]["resources"],
+        McpAction::Prompts | McpAction::GetPrompt => &initialized["capabilities"]["prompts"],
+    }
+}
+
+/// List tools, or call one whose listed schema still matches the approved one.
+async fn tools_action(
+    wire: &mut Wire,
+    input: &mut ChildStdin,
+    tool: Option<&str>,
+    tool_arguments: &Value,
+    expected_schema: Option<&Value>,
+) -> Result<Value, ExecutionError> {
+    let catalog = wire.request(input, 2, "tools/list", json!({})).await?;
+    let tools = validate_tool_catalog(&catalog)?;
+    let Some(tool) = tool else {
+        return Ok(catalog);
+    };
+    let schema = tools
+        .iter()
+        .find(|entry| entry["name"] == tool)
+        .ok_or_else(|| failed("unknown MCP tool"))?;
+    if expected_schema != Some(schema) {
+        return Err(failed("MCP schema changed; list again before calling"));
+    }
+    let params = json!({"name":tool,"arguments":tool_arguments});
+    let result = wire.request(input, 3, "tools/call", params).await?;
+    validate_call_result(&result)?;
+    Ok(result)
 }
 
 pub(crate) async fn run(
@@ -668,13 +783,7 @@ pub(crate) async fn run(
         if initialized["protocolVersion"] != "2025-03-26" {
             return Err(failed("unsupported MCP version"));
         }
-        let capability = match action {
-            McpAction::Tools | McpAction::Call => &initialized["capabilities"]["tools"],
-            McpAction::Resources | McpAction::ReadResource => {
-                &initialized["capabilities"]["resources"]
-            }
-            McpAction::Prompts | McpAction::GetPrompt => &initialized["capabilities"]["prompts"],
-        };
+        let capability = capability_for(action, &initialized);
         if !capability.is_object() {
             return Err(failed("MCP server lacks the requested capability"));
         }
@@ -685,77 +794,36 @@ pub(crate) async fn run(
         .await?;
         let result = match action {
             McpAction::Tools | McpAction::Call => {
-                send(
+                tools_action(
+                    &mut wire,
                     &mut input,
-                    json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+                    tool.as_deref(),
+                    &tool_arguments,
+                    expected_schema.as_ref(),
                 )
-                .await?;
-                let catalog = wire.response(&mut input, 2).await?;
-                let tools = validate_tool_catalog(&catalog)?;
-                if let Some(tool) = tool.as_deref() {
-                    let schema = tools
-                        .iter()
-                        .find(|entry| entry["name"] == tool)
-                        .ok_or_else(|| failed("unknown MCP tool"))?;
-                    if expected_schema.as_ref() != Some(schema) {
-                        return Err(failed("MCP schema changed; list again before calling"));
-                    }
-                    send(&mut input,json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":tool,"arguments":tool_arguments}})).await?;
-                    let result = wire.response(&mut input, 3).await?;
-                    let content = result["content"]
-                        .as_array()
-                        .ok_or_else(|| failed("invalid MCP result content"))?;
-                    if content
-                        .iter()
-                        .any(|item| item["type"] != "text" || !item["text"].is_string())
-                    {
-                        return Err(failed("unsupported MCP content type; no automatic replay"));
-                    }
-                    if result
-                        .get("isError")
-                        .is_some_and(|value| !value.is_boolean())
-                    {
-                        return Err(failed("invalid MCP isError flag"));
-                    }
-                    result
-                } else {
-                    catalog
-                }
+                .await?
             }
             McpAction::Resources => {
-                send(
-                    &mut input,
-                    json!({"jsonrpc":"2.0","id":2,"method":"resources/list","params":{}}),
-                )
-                .await?;
-                let result = wire.response(&mut input, 2).await?;
+                let result = wire
+                    .request(&mut input, 2, "resources/list", json!({}))
+                    .await?;
                 resource_list(&result)?
             }
             McpAction::ReadResource => {
-                send(
-                    &mut input,
-                    json!({"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":uri}}),
-                )
-                .await?;
-                let result = wire.response(&mut input, 2).await?;
+                let result = wire
+                    .request(&mut input, 2, "resources/read", json!({"uri":uri}))
+                    .await?;
                 resource_contents(&result)?
             }
             McpAction::Prompts => {
-                send(
-                    &mut input,
-                    json!({"jsonrpc":"2.0","id":2,"method":"prompts/list","params":{}}),
-                )
-                .await?;
-                let result = wire.response(&mut input, 2).await?;
+                let result = wire
+                    .request(&mut input, 2, "prompts/list", json!({}))
+                    .await?;
                 prompt_list(&result)?
             }
             McpAction::GetPrompt => {
-                send(
-                    &mut input,
-                    json!({"jsonrpc":"2.0","id":2,"method":"prompts/get","params":{"name":prompt,"arguments":tool_arguments}}),
-                )
-                .await?;
-                let result = wire.response(&mut input, 2).await?;
+                let params = json!({"name":prompt,"arguments":tool_arguments});
+                let result = wire.request(&mut input, 2, "prompts/get", params).await?;
                 prompt_result(&result)?
             }
         };

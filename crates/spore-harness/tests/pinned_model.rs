@@ -149,6 +149,49 @@ async fn launch_pin_is_honored_but_a_new_session_uses_default_routes() {
 }
 
 #[tokio::test]
+async fn settings_pin_switches_the_live_provider_and_survives_resume() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    let credentials = state::credential_store(&config.state_dir);
+    for provider in [Kind::OpenAi, Kind::OpenCodeGo] {
+        credentials
+            .add_account(
+                provider.credential_id(),
+                Credential::api_key("fixture-key"),
+                None,
+            )
+            .unwrap();
+    }
+    let mut app = Application::open(config, std::env::current_exe().unwrap(), None)
+        .await
+        .unwrap();
+    let session = app.snapshot()["session"].as_str().unwrap().to_owned();
+    let defaults = app.config.default_models.clone();
+    let target = RoleRoute::parse("opencode-go/hy4-flash").unwrap();
+    app.set_session_pin(Some(target.clone())).unwrap();
+    assert_eq!(app.config.pinned_model, Some(target.clone()));
+    assert_eq!(app.config.provider, Some(Kind::OpenCodeGo));
+    assert_eq!(app.config.model_id(), "hy4-flash");
+    assert_eq!(app.snapshot()["provider"], "opencode-go");
+    assert_eq!(app.snapshot()["model"], "hy4-flash");
+    assert_eq!(app.config.default_models, defaults);
+    let last_model = app
+        .display_records()
+        .iter()
+        .rev()
+        .find(|record| record["type"] == "model")
+        .unwrap();
+    assert_eq!(last_model["provider"], "opencode-go");
+    assert_eq!(last_model["model"], "hy4-flash");
+    assert_eq!(last_model["pinned"], true);
+    app.switch_session(None).await.unwrap();
+    app.switch_session(Some(&session)).await.unwrap();
+    assert_eq!(app.config.pinned_model, Some(target));
+    assert_eq!(app.snapshot()["model"], "hy4-flash");
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn clearing_the_pin_keeps_the_resumed_session_unpinned() {
     let root = tempfile::tempdir().unwrap();
     let config = config(root.path());
@@ -186,7 +229,7 @@ async fn clearing_the_pin_keeps_the_resumed_session_unpinned() {
 }
 
 #[tokio::test]
-async fn quota_error_never_switches_to_another_model_or_promotes_primary() {
+async fn quota_error_with_no_other_model_keeps_the_pin_and_says_so() {
     let root = tempfile::tempdir().unwrap();
     let mut config = config(root.path());
     state::credential_store(&config.state_dir)
@@ -229,14 +272,20 @@ async fn quota_error_never_switches_to_another_model_or_promotes_primary() {
         assert!(result.is_err());
         assert_eq!(app.config.provider, Some(Kind::OpenAi));
         assert_eq!(app.config.model_id(), "gpt-4.1");
+        let mut notices = Vec::new();
         while let Ok(event) = receiver.try_recv() {
             if let spore_agent::AgentEvent::Notice { message } = event {
-                assert!(
-                    !message.contains("switch") && !message.contains("promot"),
-                    "{message}"
-                );
+                notices.push(message);
             }
         }
+        assert!(
+            notices
+                .iter()
+                .any(|message| message.contains("Quota ended for openai/gpt-4.1")
+                    && message.contains("No other listed model has quota")),
+            "{notices:?}"
+        );
+        assert!(notices.iter().all(|message| !message.contains("Switched")));
     }
     server.abort();
     // Scope the guard so it never spans the `shutdown` await below.
@@ -248,5 +297,207 @@ async fn quota_error_never_switches_to_another_model_or_promotes_primary() {
             "{requests:?}"
         );
     }
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn pinned_quota_error_switches_the_session_to_a_default_route_with_quota() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = config(root.path());
+    config.default_models = Some(DefaultModels {
+        primary: Some(DefaultModel {
+            provider: Kind::OpenAi,
+            model: "gpt-4.1-mini".into(),
+            thinking: None,
+        }),
+        secondary: Some(DefaultModel {
+            provider: Kind::OpenCodeGo,
+            model: "fallback-model".into(),
+            thinking: None,
+        }),
+        ..Default::default()
+    });
+    let store = state::credential_store(&config.state_dir);
+    for provider in [Kind::OpenAi, Kind::OpenCodeGo] {
+        store
+            .add_account(
+                provider.credential_id(),
+                Credential::api_key("fixture-key"),
+                None,
+            )
+            .unwrap();
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    config.endpoint = Some(format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    ));
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = [0u8; 8192];
+            let _ = stream.read(&mut buffer).await.unwrap();
+            let body = json!({"error":{"code":"insufficient_quota"}}).to_string();
+            stream.write_all(format!("HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        }
+    });
+    let mut app = Application::open(config, std::env::current_exe().unwrap(), None)
+        .await
+        .unwrap();
+    let (events, mut receiver) = tokio::sync::mpsc::channel(64);
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        app.prompt("hello", events, CancellationToken::new()),
+    )
+    .await
+    .unwrap();
+    assert!(result.is_err());
+    server.abort();
+    let mut notices = Vec::new();
+    while let Ok(event) = receiver.try_recv() {
+        if let spore_agent::AgentEvent::Notice { message } = event {
+            notices.push(message);
+        }
+    }
+    assert!(
+        notices.iter().any(
+            |message| message.contains("Quota ended for openai/gpt-4.1.")
+                && message.contains("Switched to")
+        ),
+        "{notices:?}"
+    );
+    // The 429 marks the OpenAI account, so the OpenAI default slot is skipped.
+    assert_eq!(app.config.model_id(), "fallback-model");
+    assert!(
+        app.config.pinned_model.is_none(),
+        "the pin lasts only for the session"
+    );
+    assert_eq!(app.snapshot()["model"], "fallback-model");
+    app.shutdown().await.unwrap();
+}
+
+async fn failing_server(status: &'static str, body: Value) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let body = body.to_string();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = [0u8; 8192];
+            let _ = stream.read(&mut buffer).await.unwrap();
+            stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        }
+    });
+    format!("http://{address}/v1/chat/completions")
+}
+
+async fn notices_of(app: &mut Application) -> (bool, Vec<String>) {
+    let (events, mut receiver) = tokio::sync::mpsc::channel(64);
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        app.prompt("hello", events, CancellationToken::new()),
+    )
+    .await
+    .unwrap();
+    let mut notices = Vec::new();
+    while let Ok(event) = receiver.try_recv() {
+        if let spore_agent::AgentEvent::Notice { message } = event {
+            notices.push(message);
+        }
+    }
+    (result.is_err(), notices)
+}
+
+#[tokio::test]
+async fn non_quota_failure_never_switches_a_pinned_model() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = config(root.path());
+    config.default_models = Some(DefaultModels {
+        primary: Some(DefaultModel {
+            provider: Kind::OpenCodeGo,
+            model: "fallback-model".into(),
+            thinking: None,
+        }),
+        ..Default::default()
+    });
+    let store = state::credential_store(&config.state_dir);
+    for provider in [Kind::OpenAi, Kind::OpenCodeGo] {
+        store
+            .add_account(
+                provider.credential_id(),
+                Credential::api_key("fixture-key"),
+                None,
+            )
+            .unwrap();
+    }
+    config.endpoint = Some(
+        failing_server(
+            "400 Bad Request",
+            json!({"error":{"code":"invalid_request"}}),
+        )
+        .await,
+    );
+    let mut app = Application::open(config, std::env::current_exe().unwrap(), None)
+        .await
+        .unwrap();
+    let (failed, notices) = notices_of(&mut app).await;
+    assert!(failed);
+    assert!(
+        notices.iter().all(|m| !m.contains("Switched")),
+        "{notices:?}"
+    );
+    assert_eq!(app.config.model_id(), "gpt-4.1");
+    assert!(app.config.pinned_model.is_some());
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_fallback_without_quota_leads_to_the_next_default_slot() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = config(root.path());
+    let slot = |provider, model: &str| {
+        Some(DefaultModel {
+            provider,
+            model: model.into(),
+            thinking: None,
+        })
+    };
+    config.default_models = Some(DefaultModels {
+        primary: slot(Kind::OpenCodeGo, "first-fallback"),
+        secondary: slot(Kind::Anthropic, "second-fallback"),
+        ..Default::default()
+    });
+    let store = state::credential_store(&config.state_dir);
+    for provider in [Kind::OpenAi, Kind::OpenCodeGo, Kind::Anthropic] {
+        store
+            .add_account(
+                provider.credential_id(),
+                Credential::api_key("fixture-key"),
+                None,
+            )
+            .unwrap();
+    }
+    config.endpoint = Some(
+        failing_server(
+            "429 Too Many Requests",
+            json!({"error":{"code":"insufficient_quota"}}),
+        )
+        .await,
+    );
+    let mut app = Application::open(config, std::env::current_exe().unwrap(), None)
+        .await
+        .unwrap();
+    let (_, first) = notices_of(&mut app).await;
+    assert!(first.iter().any(|m| m.contains("Switched")), "{first:?}");
+    assert_eq!(app.config.model_id(), "first-fallback");
+    let (_, second) = notices_of(&mut app).await;
+    assert!(
+        second
+            .iter()
+            .any(|m| m.contains("anthropic/second-fallback")),
+        "{second:?}"
+    );
+    assert_eq!(app.config.model_id(), "second-fallback");
+    assert_eq!(app.snapshot()["model"], "second-fallback");
     app.shutdown().await.unwrap();
 }

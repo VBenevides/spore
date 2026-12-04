@@ -52,14 +52,15 @@ fn images_enabled() -> bool {
 
 #[test]
 fn empty_greeting_places_version_session_and_commands_next_to_icon() {
-    for (width, height) in [(120, 30), (48, 23), (20, 10)] {
+    // Sizes include the two-cell pane border.
+    for (width, height) in [(122, 34), (58, 27), (22, 14)] {
         let mut state = ClientState::default();
         state.ready = true;
         state.snapshot = json!({"session":"acorn-blue-coral-dawn-elm"});
         let (text, _, image) = draw(&state, width, height, true);
         assert!(text.contains(concat!("Spore - v", env!("CARGO_PKG_VERSION"))));
         assert!(text.contains("Session:"));
-        if width >= 48 {
+        if width >= 58 {
             assert!(text.contains("Session: acorn-blue-coral-dawn-elm"));
             assert!(text.contains("/ commands"));
             assert!(
@@ -67,10 +68,10 @@ fn empty_greeting_places_version_session_and_commands_next_to_icon() {
                 "missing prompt at width {width}"
             );
         }
-        if width == 20 {
+        if width == 22 {
             assert!(!text.contains('▀') && !text.contains('▄'));
         }
-        if images_enabled() && width >= 32 {
+        if images_enabled() && width >= 34 {
             assert_eq!(image.map(|rect| (rect.width, rect.height)), Some((16, 8)));
             assert!(!text.contains('▀') && !text.contains('▄'));
         } else {
@@ -89,7 +90,7 @@ fn empty_greeting_places_version_session_and_commands_next_to_icon() {
 
 #[test]
 fn submitted_first_page_at_top_uses_native_greeting_beside_the_image() {
-    for width in [40, 80, 120] {
+    for width in [42, 82, 122] {
         let mut state = ClientState::default();
         state.ready = true;
         state.snapshot = json!({"session":"acorn-blue-coral-dawn-elm"});
@@ -98,7 +99,7 @@ fn submitted_first_page_at_top_uses_native_greeting_beside_the_image() {
         let greeting = rows.iter().position(|row| row.contains("Spore - v"));
         let prompt = rows.iter().position(|row| row.contains("hello"));
         assert!(text.contains(concat!("Spore - v", env!("CARGO_PKG_VERSION"))));
-        if width >= 60 {
+        if width >= 62 {
             assert!(text.contains("Session: acorn-blue-coral-dawn-elm"));
         } else {
             assert!(text.contains("Session:"));
@@ -109,7 +110,7 @@ fn submitted_first_page_at_top_uses_native_greeting_beside_the_image() {
             greeting < prompt,
             "greeting must stay above the first message at width {width}"
         );
-        if images_enabled() && width >= 40 {
+        if images_enabled() && width >= 42 {
             assert_eq!(
                 image.map(|rect| (rect.width, rect.height)),
                 Some((16, 8)),
@@ -121,17 +122,19 @@ fn submitted_first_page_at_top_uses_native_greeting_beside_the_image() {
             );
             assert_eq!(
                 greeting,
-                Some(2),
+                Some(3),
                 "greeting sits beside the image, not after nine blank rows"
             );
             assert!(
-                rows[1].trim().is_empty(),
-                "the first row under the header stays blank"
+                rows[2]
+                    .trim_matches(|c: char| c == '\u{2502}' || c == ' ')
+                    .is_empty(),
+                "the first row under the border stays blank"
             );
             assert!(
-                rows[2].starts_with(&" ".repeat(19)),
+                rows[3].starts_with(&format!("\u{2502}{}", " ".repeat(19))),
                 "greeting starts in the 19-column text area: {:?}",
-                rows[2]
+                rows[3]
             );
             assert!(
                 prompt.is_some_and(|row| row >= 10),
@@ -172,12 +175,12 @@ fn returning_to_page_one_keeps_the_greeting_beside_the_native_image() {
     if images_enabled() {
         let rect = image.expect("resumed page one at the top uses the native image");
         assert_eq!((rect.width, rect.height), (16, 8));
-        assert_eq!(rect.y, 1, "native image starts at the greeting area top");
-        assert_eq!(greeting, 2, "greeting begins one row below the area top");
+        assert_eq!(rect.y, 2, "native image starts at the greeting area top");
+        assert_eq!(greeting, 3, "greeting begins one row below the area top");
         assert!(
-            rows[2].starts_with(&" ".repeat(19)),
+            rows[3].starts_with(&format!("\u{2502}{}", " ".repeat(19))),
             "greeting text keeps the 19-column image indent: {:?}",
-            rows[2]
+            rows[3]
         );
         assert!(
             content >= 10,
@@ -224,18 +227,18 @@ fn initial_greeting_puts_the_logo_first_and_notes_below_it() {
         if native && images_enabled() {
             let rect = image.expect("native image");
             assert_eq!(
-                rect.y, 1,
+                rect.y, 2,
                 "the native image starts at the greeting area top"
             );
         } else if !native && images_enabled() {
             assert!(
-                rows[1].contains('▀') || rows[1].contains('▄'),
+                rows[2].contains('▀') || rows[2].contains('▄'),
                 "the half-block logo owns the first greeting row"
             );
-            assert_eq!(greeting, 2, "text is vertically centered beside the logo");
+            assert_eq!(greeting, 3, "text is vertically centered beside the logo");
         } else {
             assert!(image.is_none());
-            assert_eq!(greeting, 1, "the text greeting starts at the area top");
+            assert_eq!(greeting, 2, "the text greeting starts at the area top");
         }
     }
 }
@@ -337,11 +340,11 @@ fn resumed_first_page_shows_the_greeting() {
             .iter()
             .position(|row| row.contains("Spore - v"))
             .unwrap();
-        assert_eq!(greeting, 2, "greeting sits beside the native image");
+        assert_eq!(greeting, 3, "greeting sits beside the native image");
         assert!(
-            rows[2].starts_with(&" ".repeat(19)),
+            rows[3].starts_with(&format!("\u{2502}{}", " ".repeat(19))),
             "greeting keeps the image indent: {:?}",
-            rows[2]
+            rows[3]
         );
         let content = rows
             .iter()

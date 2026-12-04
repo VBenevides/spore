@@ -1,7 +1,7 @@
 use crate::config::Config;
 use async_trait::async_trait;
 use spore_models::{
-    ModelError, ModelEvent, ModelInfo, Provider, Reply, Request,
+    ModelError, ModelEvent, ModelInfo, Provider, ReasoningPlan, Reply, Request,
     auth::{Credential, Secret, resolve_key},
     http::{HttpProvider, Kind},
 };
@@ -13,6 +13,11 @@ pub(super) struct ApiKeyProvider {
     config: Config,
     model: ModelInfo,
     supports_images: bool,
+    /// Discovery metadata resolved when this route was selected. Keep it for
+    /// the life of the provider so a cache refresh cannot revoke a selected
+    /// reasoning level between turns.
+    plan: Option<ReasoningPlan>,
+    limits: Option<(usize, usize)>,
 }
 impl ApiKeyProvider {
     pub fn new(config: Config) -> Result<Self, ModelError> {
@@ -25,16 +30,18 @@ impl ApiKeyProvider {
             config.endpoint.as_deref(),
             None,
         )?;
+        let mut plan = None;
+        let mut limits = None;
         if matches!(kind, Kind::OpenCode | Kind::OpenCodeGo) {
-            if let Some((context, output)) =
-                crate::model_discovery::limits(kind, &config.state_dir, config.model_id())
-            {
+            limits = crate::model_discovery::limits(kind, &config.state_dir, config.model_id());
+            if let Some((context, output)) = limits {
                 provider = provider.with_limits(context, output)?;
             }
-            if let Some(plan) =
+            if let Some(discovered) =
                 crate::model_discovery::reasoning_plan(&kind, &config.state_dir, config.model_id())
             {
-                provider = provider.with_reasoning_plan(Some(plan));
+                plan = Some(discovered.clone());
+                provider = provider.with_reasoning_plan(Some(discovered));
             }
         }
         let provider = provider.with_reasoning(config.reasoning_effort)?;
@@ -44,7 +51,83 @@ impl ApiKeyProvider {
             config,
             model,
             supports_images,
+            plan,
+            limits,
         })
+    }
+}
+impl ApiKeyProvider {
+    /// Try the environment key first. `Ok(None)` means fall through to stored accounts.
+    async fn try_environment(
+        &self,
+        value: String,
+        request: &Request,
+        events: &mpsc::Sender<ModelEvent>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Reply>, ModelError> {
+        let key = resolve_key(None, Some(value.as_str()), None)?;
+        let result = self
+            .attempt(
+                key,
+                None,
+                None,
+                request.clone(),
+                events.clone(),
+                cancel.clone(),
+            )
+            .await;
+        match result {
+            Err(error)
+                if self.config.default_models.is_some()
+                    && error.is_quota()
+                    && !cancel.is_cancelled() =>
+            {
+                Ok(None)
+            }
+            result => result.map(Some),
+        }
+    }
+
+    async fn stored_credential(
+        &self,
+        store: &spore_models::auth::CredentialStore,
+        current: &spore_models::auth::Account,
+        now: u64,
+        cancel: &CancellationToken,
+    ) -> Result<(Secret, Option<String>, Option<String>), ModelError> {
+        match current.credential.clone() {
+            Credential::ApiKey { key } => Ok((key, None, None)),
+            Credential::OAuth { expires_at, .. }
+                if self.config.provider == Some(Kind::OpenCodeGo) =>
+            {
+                let credential = if expires_at <= now {
+                    crate::model_discovery::refresh_account(
+                        store,
+                        self.config.provider.unwrap_or(Kind::Codex),
+                        &current.id,
+                        cancel.clone(),
+                    )
+                    .await?
+                } else {
+                    current.credential.clone()
+                };
+                let Credential::OAuth {
+                    access,
+                    account_id,
+                    org_id,
+                    ..
+                } = credential
+                else {
+                    return Err(ModelError::Invalid(
+                        "OpenCode Go refresh returned the wrong credential type".into(),
+                    ));
+                };
+                Ok((access, account_id, org_id))
+            }
+            Credential::OAuth { .. } => {
+                Err(ModelError::Invalid(spore_models::SUBSCRIPTION_ROUTE.into()))
+            }
+        }
     }
 }
 #[async_trait]
@@ -71,25 +154,12 @@ impl Provider for ApiKeyProvider {
             .api_key_variable();
         let environment = std::env::var(variable).ok();
         let had_environment_key = environment.is_some();
-        if let Some(value) = environment {
-            let key = resolve_key(None, Some(value.as_str()), None)?;
-            let result = self
-                .attempt(
-                    key,
-                    None,
-                    None,
-                    request.clone(),
-                    events.clone(),
-                    cancel.clone(),
-                )
-                .await;
-            match result {
-                Err(error)
-                    if self.config.default_models.is_some()
-                        && error.is_quota()
-                        && !cancel.is_cancelled() => {}
-                result => return result,
-            }
+        if let Some(value) = environment
+            && let Some(reply) = self
+                .try_environment(value, &request, &events, &cancel)
+                .await?
+        {
+            return Ok(reply);
         }
         let store = crate::state::credential_store(&self.config.state_dir);
         let provider = self.config.provider.unwrap_or(Kind::Codex).credential_id();
@@ -114,39 +184,9 @@ impl Provider for ApiKeyProvider {
                 break;
             };
             let _ = store.touch(provider, &current.id, spore_models::auth::now());
-            let (key, account_id, org_id) = match current.credential.clone() {
-                Credential::ApiKey { key } => (key, None, None),
-                Credential::OAuth { expires_at, .. }
-                    if self.config.provider == Some(Kind::OpenCodeGo) =>
-                {
-                    let credential = if expires_at <= now {
-                        crate::model_discovery::refresh_account(
-                            &store,
-                            self.config.provider.unwrap_or(Kind::Codex),
-                            &current.id,
-                            cancel.clone(),
-                        )
-                        .await?
-                    } else {
-                        current.credential.clone()
-                    };
-                    let Credential::OAuth {
-                        access,
-                        account_id,
-                        org_id,
-                        ..
-                    } = credential
-                    else {
-                        return Err(ModelError::Invalid(
-                            "OpenCode Go refresh returned the wrong credential type".into(),
-                        ));
-                    };
-                    (access, account_id, org_id)
-                }
-                Credential::OAuth { .. } => {
-                    return Err(ModelError::Invalid(spore_models::SUBSCRIPTION_ROUTE.into()));
-                }
-            };
+            let (key, account_id, org_id) = self
+                .stored_credential(&store, &current, now, &cancel)
+                .await?;
             match self
                 .attempt(
                     key,
@@ -198,19 +238,11 @@ impl ApiKeyProvider {
         )?
         .with_org_id(org_id)
         .with_reasoning_replay(self.config.reasoning_trace);
-        if matches!(kind, Kind::OpenCode | Kind::OpenCodeGo) {
-            if let Some((context, output)) =
-                crate::model_discovery::limits(kind, &self.config.state_dir, self.config.model_id())
-            {
-                provider = provider.with_limits(context, output)?;
-            }
-            if let Some(plan) = crate::model_discovery::reasoning_plan(
-                &kind,
-                &self.config.state_dir,
-                self.config.model_id(),
-            ) {
-                provider = provider.with_reasoning_plan(Some(plan));
-            }
+        if let Some((context, output)) = self.limits {
+            provider = provider.with_limits(context, output)?;
+        }
+        if let Some(plan) = &self.plan {
+            provider = provider.with_reasoning_plan(Some(plan.clone()));
         }
         provider
             .with_reasoning(self.config.reasoning_effort)?
@@ -397,6 +429,163 @@ mod tests {
         assert!(!headers.contains("oauth-refresh"));
     }
 
+    #[test]
+    fn bundled_hy4_flash_limits_apply_without_discovery_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().to_path_buf();
+        let config = Config {
+            provider: Some(Kind::OpenCodeGo),
+            model: Some("hy4-flash".into()),
+            reasoning_effort: Some(spore_models::ReasoningEffort::High),
+            state_dir: state.clone(),
+            ..Default::default()
+        };
+        let provider = ApiKeyProvider::new(config).unwrap();
+        let model = provider.model();
+        assert_eq!(model.id, "hy4-flash");
+        assert_eq!(model.context_tokens, 1_048_576);
+        assert_eq!(model.output_tokens, 65_536);
+        assert!(crate::model_discovery::limits(Kind::OpenCodeGo, &state, "hy4-flash").is_none());
+    }
+
+    #[tokio::test]
+    async fn cached_reasoning_plan_survives_discovery_invalidation_between_turns() {
+        let _environment = Environment::clear();
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().to_path_buf();
+        let store = crate::state::credential_store(&state);
+        let account = store
+            .add_account(
+                Kind::OpenCodeGo.credential_id(),
+                Credential::api_key("fixture-key"),
+                None,
+            )
+            .unwrap();
+        store
+            .select(Kind::OpenCodeGo.credential_id(), Some(&account.id))
+            .unwrap();
+        std::fs::write(
+            state.join("model-discovery.json"),
+            serde_json::json!({
+                "version": 2,
+                "routes": {
+                    "opencode-go": {
+                        "fetched_at": now(),
+                        "models": [{
+                            "id": "hy4-flash",
+                            "created": null,
+                            "context_tokens": 1_000_000,
+                            "output_tokens": 65_536,
+                            "reasoning_efforts": ["none", "high"],
+                            "reasoning_field": "reasoning_content"
+                        }]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (endpoint, server) = chat_endpoint().await;
+        let config = Config {
+            provider: Some(Kind::OpenCodeGo),
+            model: Some("hy4-flash".into()),
+            reasoning_effort: Some(spore_models::ReasoningEffort::High),
+            endpoint: Some(endpoint),
+            state_dir: state.clone(),
+            ..Default::default()
+        };
+        let provider = ApiKeyProvider::new(config.clone()).unwrap();
+        // A completed Go turn invalidates the discovery cache. The selected
+        // provider must keep its resolved plan instead of rejecting `high`.
+        crate::model_discovery::invalidate(&state, Kind::OpenCodeGo).unwrap();
+        let cache = crate::model_discovery::load(&state);
+        let entry = &cache.routes[Kind::OpenCodeGo.credential_id()];
+        assert_eq!(entry.fetched_at, 0);
+        assert!(!entry.fresh(now()));
+        assert_eq!(
+            crate::model_discovery::limits(Kind::OpenCodeGo, &state, "hy4-flash"),
+            Some((1_000_000, 65_536))
+        );
+        assert!(
+            crate::model_discovery::reasoning_plan(&Kind::OpenCodeGo, &state, "hy4-flash")
+                .is_some()
+        );
+        // Rebuilding the route after invalidation still reads the last-known
+        // limits, so the second turn does not fall back to 128k/4096.
+        let rebuilt = ApiKeyProvider::new(config.clone()).unwrap();
+        assert_eq!(rebuilt.model().context_tokens, 1_000_000);
+        assert_eq!(rebuilt.model().output_tokens, 65_536);
+        // Even if the stale cache is gone entirely, the bundled catalog keeps
+        // the same route at its real limits.
+        std::fs::remove_file(state.join("model-discovery.json")).unwrap();
+        let rebuilt_without_cache = ApiKeyProvider::new(config).unwrap();
+        assert_eq!(rebuilt_without_cache.model().context_tokens, 1_048_576);
+        assert_eq!(rebuilt_without_cache.model().output_tokens, 65_536);
+        let headers = exchange(&provider, server).await;
+        assert!(headers.contains("authorization: bearer fixture-key"));
+    }
+
+    /// Read one request and return the lowercase header block after it ends.
+    async fn read_account_request(socket: &mut tokio::net::TcpStream) -> String {
+        let mut bytes = Vec::new();
+        let mut buffer = [0; 8192];
+        loop {
+            if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&bytes[..end]).to_lowercase();
+                let length: usize = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("content-length:")
+                            .and_then(|value| value.trim().parse().ok())
+                    })
+                    .unwrap_or(0);
+                if bytes.len() >= end + 4 + length {
+                    return headers;
+                }
+            }
+            let count = tokio::time::timeout(SERVER_TIMEOUT, socket.read(&mut buffer))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(count > 0 && bytes.len() < 256 * 1024);
+            bytes.extend_from_slice(&buffer[..count]);
+        }
+    }
+
+    /// Serve one account at a time. The first account and every account of an
+    /// exhausted pool answer with a quota error.
+    fn serve_accounts(listener: TcpListener, exhausted: bool) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            for (index, key) in ["fixture-first", "fixture-second"].into_iter().enumerate() {
+                let (mut socket, _) = tokio::time::timeout(SERVER_TIMEOUT, listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let headers = read_account_request(&mut socket).await;
+                // Check fixture credentials without printing headers or payloads.
+                assert!(headers.contains(&format!("authorization: bearer {key}")));
+                let (status, content_type, body) = if index == 0 || exhausted {
+                    (
+                        "429 Too Many Requests",
+                        "application/json",
+                        "{\"error\":{\"code\":\"insufficient_quota\"}}",
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        "text/event-stream",
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                    )
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        })
+    }
+
     #[tokio::test]
     async fn explicit_defaults_try_every_account_before_reporting_provider_quota() {
         let _environment = Environment::clear();
@@ -415,58 +604,7 @@ mod tests {
                 "http://{}/v1/chat/completions",
                 listener.local_addr().unwrap()
             );
-            let mut server = tokio::spawn(async move {
-                for (index, key) in ["fixture-first", "fixture-second"].into_iter().enumerate() {
-                    let (mut socket, _) = tokio::time::timeout(SERVER_TIMEOUT, listener.accept())
-                        .await
-                        .unwrap()
-                        .unwrap();
-                    let mut bytes = Vec::new();
-                    let mut buffer = [0; 8192];
-                    loop {
-                        if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n")
-                        {
-                            let headers = String::from_utf8_lossy(&bytes[..end]).to_lowercase();
-                            let length: usize = headers
-                                .lines()
-                                .find_map(|line| {
-                                    line.strip_prefix("content-length:")
-                                        .and_then(|value| value.trim().parse().ok())
-                                })
-                                .unwrap_or(0);
-                            if bytes.len() >= end + 4 + length {
-                                // Check fixture credentials without printing headers or payloads.
-                                assert!(headers.contains(&format!("authorization: bearer {key}")));
-                                break;
-                            }
-                        }
-                        let count = tokio::time::timeout(SERVER_TIMEOUT, socket.read(&mut buffer))
-                            .await
-                            .unwrap()
-                            .unwrap();
-                        assert!(count > 0 && bytes.len() < 256 * 1024);
-                        bytes.extend_from_slice(&buffer[..count]);
-                    }
-                    let (status, content_type, body) = if index == 0 || exhausted {
-                        (
-                            "429 Too Many Requests",
-                            "application/json",
-                            "{\"error\":{\"code\":\"insufficient_quota\"}}",
-                        )
-                    } else {
-                        (
-                            "200 OK",
-                            "text/event-stream",
-                            "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
-                        )
-                    };
-                    let response = format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    socket.write_all(response.as_bytes()).await.unwrap();
-                }
-            });
+            let mut server = serve_accounts(listener, exhausted);
             let config = Config {
                 state_dir: root.path().into(),
                 provider: Some(Kind::OpenCodeGo),

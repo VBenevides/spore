@@ -1,10 +1,9 @@
 mod help;
 
 use crossterm::event::{
-    Event as InputEvent, EventStream, KeyCode, KeyEventKind, KeyModifiers, MouseButton,
+    Event as InputEvent, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton,
     MouseEventKind,
 };
-use futures_util::StreamExt;
 use ratatui::layout::Rect;
 use spore_protocol::{Command, VERSION};
 use spore_tui::{
@@ -13,8 +12,10 @@ use spore_tui::{
     completion::Completion,
     components::picker_mouse_index,
     connection::{Connection, ServerMessage},
+    draft_writer::{DraftDebounce, DraftSnapshot, DraftWriter},
     persistable_composer,
-    persistence::Persistence,
+    persistence::{Persistence, StateSearch},
+    profiling::{self, Outcome, Startup},
     sanitize,
 };
 use std::{
@@ -60,6 +61,7 @@ async fn main() {
     }
 }
 async fn run() -> io::Result<()> {
+    let started = std::time::Instant::now();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if version_requested(&args) {
         println!("spore {}", env!("CARGO_PKG_VERSION"));
@@ -115,6 +117,8 @@ async fn run() -> io::Result<()> {
         ));
     }
     forwarded = apply_auto_resume(forwarded, plain);
+    let mut startup =
+        (!plain).then(|| Startup::new(started, StateSearch::from_environment().resolve()));
     let (mut connection, mut events) = match (ssh, remote_server) {
         (Some(host), Some(program)) if !local_server_explicit => {
             Connection::spawn_ssh(&host, &program, &forwarded)?
@@ -135,7 +139,15 @@ async fn run() -> io::Result<()> {
     let outcome = if plain {
         batch(&mut connection, &mut events).await
     } else {
-        interactive(&mut connection, &mut events, &workspace).await
+        let startup = startup.as_mut().expect("interactive startup profile");
+        startup.launched();
+        let outcome = interactive(&mut connection, &mut events, &workspace, startup).await;
+        startup.save_outcome(if outcome.is_ok() {
+            Outcome::Cancelled
+        } else {
+            Outcome::Failed
+        });
+        outcome
     };
     let shutdown = connection.close().await;
     match (outcome, shutdown) {
@@ -257,6 +269,7 @@ impl Drop for Restore {
         let _ = crossterm::execute!(
             std::io::stdout(),
             crossterm::event::PopKeyboardEnhancementFlags,
+            crossterm::style::Print("\x1b[>4;0m"),
             crossterm::event::DisableBracketedPaste,
             crossterm::event::DisableMouseCapture
         );
@@ -277,7 +290,7 @@ async fn dispatch(
                 // A continuation keeps the detached page and its context on
                 // screen; the answer is followed when its own page is saved.
                 if state.busy {
-                    state.command_note("Continuing detached context...");
+                    state.note("Continuing detached context...");
                 } else {
                     state.continuing_detached();
                 }
@@ -451,19 +464,36 @@ async fn apply_login_action(
 /// Flush the composer once more on every normal exit path. Masked login input
 /// and non-chat editors are never written, even when they still hold text.
 fn save_before_exit(
-    persistence: &mut Persistence,
+    persistence: &mut DraftWriter,
     editor: &Editor,
     interaction: &Interaction,
-    last_saved: &mut String,
-) {
-    let text = editor.text();
-    if text == *last_saved {
-        return;
-    }
+    snapshot: &mut DraftSnapshot,
+) -> io::Result<()> {
     if persistable_composer(interaction) {
-        let _ = persistence.save_draft(&text);
+        let text = snapshot.text(editor).to_owned();
+        if text != snapshot.saved() {
+            persistence.save_draft(&text)?;
+            snapshot.mark_saved();
+        }
     }
-    *last_saved = text;
+    persistence.flush(Duration::from_secs(2))
+}
+/// Append each received key to the file named by `SPORE_KEY_TRACE`. Some
+/// terminals swallow chords before they reach the app; the trace shows exactly
+/// which code and modifiers arrived, so a dead shortcut can be diagnosed
+/// without guessing.
+fn trace_key(key: &KeyEvent) {
+    let Some(path) = std::env::var_os("SPORE_KEY_TRACE") else {
+        return;
+    };
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    else {
+        return;
+    };
+    let _ = writeln!(file, "{:?} {:?} {:?}", key.code, key.modifiers, key.kind);
 }
 /// Session image destination derived from the client snapshot. The session id
 /// is owned so callers can borrow it alongside the directory path.
@@ -501,7 +531,7 @@ fn paste_clipboard_text(
                 if count > before {
                     editor.insert_attachment_marker(count);
                 }
-                state.command_note(format!("Image attached: {label}"));
+                state.note(format!("Image attached: {label}"));
                 return true;
             }
             Ok(None) => {}
@@ -511,21 +541,25 @@ fn paste_clipboard_text(
             }
         }
     }
-    for character in text.chars() {
-        if !character.is_control() || matches!(character, '\n' | '\t') {
+    let clean: String = spore_tui::normalize_newlines(text)
+        .chars()
+        .filter(|character| !character.is_control() || matches!(character, '\n' | '\t'))
+        .collect();
+    if matches!(interaction.mode, Mode::Chat) && !interaction.masked() {
+        editor.insert_paste(&clean);
+    } else {
+        for character in clean.chars() {
             editor.insert(character);
         }
     }
     false
 }
-async fn interactive(
-    connection: &mut Connection,
-    messages: &mut mpsc::Receiver<ServerMessage>,
+/// Ask the terminal for the modes the interactive UI needs. Unsupported
+/// sequences are ignored, so plain terminals keep working.
+fn setup_terminal(
     workspace: &std::path::Path,
-) -> io::Result<()> {
-    let _restore = Restore;
-    let mut persistence = Persistence::load();
-    let mut terminal = ratatui::try_init()?;
+) -> io::Result<ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>> {
+    let terminal = ratatui::try_init()?;
     crossterm::execute!(std::io::stdout(), crossterm::event::EnableBracketedPaste)?;
     let _ = crossterm::execute!(
         std::io::stdout(),
@@ -538,11 +572,324 @@ async fn interactive(
     // ignore the sequence.
     let _ = crossterm::execute!(
         std::io::stdout(),
+        // tmux/xterm negotiate modified keys with modifyOtherKeys, not Kitty flags.
+        crossterm::style::Print("\x1b[>4;2m"),
         crossterm::event::PushKeyboardEnhancementFlags(
             crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                | crossterm::event::KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
         )
     );
-    let mut keys = EventStream::new();
+    Ok(terminal)
+}
+
+async fn refresh_requests(
+    state: &mut ClientState,
+    interaction: &mut Interaction,
+    connection: &mut Connection,
+) -> io::Result<()> {
+    if let Some(action) = interaction.history_request(state) {
+        dispatch(action, state, interaction, connection).await?;
+    }
+    if let Some(action) = interaction.detached_request(state) {
+        dispatch(action, state, interaction, connection).await?;
+    }
+    if let Some(action) = interaction.job_refresh() {
+        dispatch(action, state, interaction, connection).await?;
+    }
+    if let Some(action) = interaction.refresh_settings() {
+        dispatch(action, state, interaction, connection).await?;
+    }
+    if let Some(action) = interaction.settings_retry_request() {
+        dispatch(action, state, interaction, connection).await?;
+    }
+    if let Some(action) = interaction.quota_refresh(state) {
+        dispatch(action, state, interaction, connection).await?;
+    }
+    if let Some(action) = interaction.refresh_goal_completions(state) {
+        dispatch(action, state, interaction, connection).await?;
+    }
+    if state.ready
+        && !state.busy
+        && interaction.can_send_queued()
+        && let Some(queued) = state.queued.pop_front()
+    {
+        submit_queued(&queued, state, interaction, connection).await?;
+    }
+    Ok(())
+}
+
+fn finish_startup(state: &ClientState, interaction: &mut Interaction, startup: &mut Startup) {
+    if !state.ready {
+        return;
+    }
+    let Some(profile) = startup.finish(Outcome::Ready, &state.snapshot) else {
+        return;
+    };
+    interaction.latest_startup = Some(profile.clone());
+    if let Some(directory) = startup.directory().map(ToOwned::to_owned) {
+        tokio::task::spawn_blocking(move || {
+            let _ = profiling::save(&directory, &profile);
+        });
+    }
+}
+
+async fn send_after_frame(
+    finished: bool,
+    state: &mut ClientState,
+    interaction: &mut Interaction,
+    connection: &mut Connection,
+) -> io::Result<()> {
+    if finished
+        && interaction.is_chat()
+        && let Some(queued) = state.queued.pop_front()
+    {
+        submit_queued(&queued, state, interaction, connection).await?;
+    }
+    if interaction.is_chat()
+        && state.ready
+        && !state.busy
+        && let Some(text) = interaction.take_deferred_prompt()
+    {
+        submit(&text, state, interaction, connection).await?;
+    }
+    Ok(())
+}
+
+async fn receive_frame(
+    value: serde_json::Value,
+    state: &mut ClientState,
+    interaction: &mut Interaction,
+    editor: &mut Editor,
+    startup: &mut Startup,
+    connection: &mut Connection,
+) -> io::Result<()> {
+    let was_login = interaction.masked();
+    if interaction.consume_login_notification(&value, state) {
+        if was_login && !interaction.masked() {
+            editor.clear();
+        }
+        return Ok(());
+    }
+    let accounts_state = value["method"] == "event" && value["params"]["event"] == "accounts_state";
+    let goal_reply = interaction.pending_is_goal();
+    let goal_fallback = goal_reply
+        .then(|| spore_tui::commands::goal_result_note(&value))
+        .flatten();
+    interaction.receive(&value, state);
+    if let Some(text) = interaction.take_pending_composer() {
+        editor.clear();
+        for character in text.chars() {
+            editor.insert(character);
+        }
+    }
+    let observed = interaction.ops_panel.is_some().then(|| value.clone());
+    let finished = state.handle(value).map_err(io::Error::other)?.is_some();
+    if let Some(note) = goal_fallback {
+        let shown = state.command_note.is_some()
+            || state
+                .entries
+                .last()
+                .is_some_and(|entry| entry.role == "command");
+        if !shown {
+            state.command_block(note);
+        }
+    }
+    finish_startup(state, interaction, startup);
+    if state.reinitialize && !state.ready {
+        state.reinitialize = false;
+        let _ = connection
+            .send(Command::Initialize { version: VERSION })
+            .await?;
+    }
+    if let Some(value) = observed {
+        interaction.observe_event(&value, state);
+    }
+    if accounts_state {
+        let accounts = state.accounts.clone();
+        interaction.accounts_changed(&accounts, state);
+    }
+    send_after_frame(finished, state, interaction, connection).await
+}
+
+fn save_draft_when_due(
+    persistence: &mut DraftWriter,
+    editor: &Editor,
+    interaction: &Interaction,
+    snapshot: &mut DraftSnapshot,
+    save_at: &mut Option<std::time::Instant>,
+    debounce: &mut DraftDebounce,
+) {
+    if !persistable_composer(interaction) {
+        *save_at = None;
+        debounce.reset();
+        return;
+    }
+    let now = std::time::Instant::now();
+    // Cursor movement and server frames do not rebuild the expanded text.
+    let saved = snapshot.saved().to_owned();
+    let due = debounce.deadline(snapshot.text(editor), &saved, now);
+    *save_at = due;
+    if due.is_some_and(|due| now >= due) {
+        let text = snapshot.text(editor).to_owned();
+        let _ = persistence.save_draft(&text);
+        snapshot.mark_saved();
+        *save_at = None;
+        debounce.reset();
+    }
+}
+
+fn session_id(state: &ClientState) -> String {
+    state.snapshot["session"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// One clipboard read started by a paste key and applied when it returns.
+struct PendingPaste {
+    revision: u64,
+    session: String,
+    menu: bool,
+}
+
+enum ClipboardResult {
+    Text(Result<Option<String>, String>),
+    Image(Result<spore_tui::clipboard::ClipboardImage, String>),
+}
+
+/// A clipboard result may only enter the editor, menu, or session that asked
+/// for it. Typing or a session switch between request and delivery discards it.
+fn paste_still_applies(request: &PendingPaste, editor: &Editor, state: &ClientState) -> bool {
+    request.revision == editor.revision() && request.session == session_id(state)
+}
+
+struct FramePainter<'a> {
+    terminal: &'a mut ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
+    graphics: &'a mut spore_tui::graphics::Graphics,
+    attachments: &'a mut spore_tui::attachment_graphics::AttachmentGraphics,
+    drawn_size: &'a mut Option<(u16, u16)>,
+    selection_buffer: &'a mut Option<ratatui::buffer::Buffer>,
+    redraw: &'a mut spore_tui::redraw::Redraw,
+}
+
+impl FramePainter<'_> {
+    fn draw(
+        &mut self,
+        state: &mut ClientState,
+        interaction: &Interaction,
+        editor: &Editor,
+        completion: &mut Completion,
+        anchor: Option<(u16, usize)>,
+        pointer: (u16, u16),
+    ) -> io::Result<()> {
+        if !interaction.is_chat() {
+            self.graphics.hide(&mut io::stdout())?;
+        }
+        if !interaction.is_chat() || state.question.is_some() {
+            self.attachments.clear(&mut io::stdout())?;
+        }
+        let allowed = matches!(interaction.mode, Mode::Chat)
+            && interaction.settings.is_none()
+            && state.question.is_none()
+            && !matches!(interaction.mode, Mode::Picker(_))
+            && !matches!(interaction.mode, Mode::Login { .. });
+        completion.refresh_for_state(editor, allowed, state);
+        let size = self.terminal.size()?;
+        if spore_tui::redraw::resized(self.drawn_size, (size.width, size.height)) {
+            self.graphics.invalidate(&mut io::stdout())?;
+            self.attachments.invalidate(&mut io::stdout())?;
+            self.terminal.clear()?;
+        }
+        let mut overlays = spore_tui::ui::Overlays::default();
+        let mut result = Ok(());
+        self.terminal.draw(|frame| {
+            overlays = spore_tui::ui::draw_with_completion_native(
+                frame,
+                state,
+                editor,
+                0,
+                interaction,
+                completion,
+                self.graphics.enabled(),
+            );
+            // tmux placeholders remain part of the Ratatui diff.
+            result = self
+                .graphics
+                .prepare_frame(&mut io::stdout(), frame.buffer_mut(), overlays.greeting)
+                .and_then(|()| {
+                    self.attachments.prepare_frame(
+                        &mut io::stdout(),
+                        frame.buffer_mut(),
+                        &overlays.attachments,
+                    )
+                });
+            if state.selection.is_some() {
+                *self.selection_buffer = Some(frame.buffer_mut().clone());
+            }
+        })?;
+        result?;
+        state.hold_transcript_position();
+        if let Some(start) = anchor
+            && let Some(end) = state.transcript_cell_clamped(pointer.0, pointer.1)
+            && state.transcript_selection != Some((start, end))
+        {
+            state.transcript_selection = Some((start, end));
+            self.redraw.changed();
+        }
+        self.graphics.show(&mut io::stdout(), overlays.greeting)?;
+        self.attachments
+            .show(&mut io::stdout(), &overlays.attachments)?;
+        self.redraw.drawn(std::time::Instant::now());
+        if self.terminal.size()? != size {
+            self.redraw.changed();
+        }
+        Ok(())
+    }
+}
+
+fn update_mouse_capture(interaction: &Interaction, captured: &mut bool) -> io::Result<()> {
+    let wanted = interaction.captures_mouse() || interaction.is_chat();
+    if wanted == *captured {
+        return Ok(());
+    }
+    if wanted {
+        crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture)?;
+    } else {
+        crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture)?;
+    }
+    *captured = wanted;
+    Ok(())
+}
+
+async fn interactive(
+    connection: &mut Connection,
+    messages: &mut mpsc::Receiver<ServerMessage>,
+    workspace: &std::path::Path,
+    startup: &mut Startup,
+) -> io::Result<()> {
+    let _restore = Restore;
+    let mut timing = spore_tui::frame_timing::Recorder::from_environment();
+    let result = run_interactive(connection, messages, workspace, startup, &mut timing).await;
+    // Enabled only by SPORE_UI_TIMING=1. Durations and fixed stage names only.
+    if let Some(report) = timing.summary() {
+        for line in report.lines() {
+            eprintln!("{line}");
+        }
+    }
+    result
+}
+
+async fn run_interactive(
+    connection: &mut Connection,
+    messages: &mut mpsc::Receiver<ServerMessage>,
+    workspace: &std::path::Path,
+    startup: &mut Startup,
+    timing: &mut spore_tui::frame_timing::Recorder,
+) -> io::Result<()> {
+    let _restore = Restore;
+    let mut persistence = DraftWriter::new(Persistence::load())?;
+    let mut terminal = setup_terminal(workspace)?;
+    let mut keys = spore_tui::terminal_events::TerminalEvents::new(EventStream::new());
     let mut redraw = spore_tui::redraw::Redraw::default();
     let mut drawn_size = None;
     let mut graphics = spore_tui::graphics::Graphics::new(spore_tui::graphics::detected());
@@ -551,12 +898,19 @@ async fn interactive(
     let mut state = ClientState::default();
     state.status = "Connecting".into();
     let mut editor = Editor::default();
+    let mut vim = spore_tui::vim::Vim::default();
+    let mut vim_enabled = false;
     editor.load_history(persistence.history().to_vec());
     if let Some(draft) = persistence.set_workspace(workspace) {
         editor.restore_draft(&draft);
     }
-    let mut last_saved_draft = editor.text();
+    let mut last_saved_draft = DraftSnapshot::default();
+    last_saved_draft.text(&editor);
     let mut draft_save_at = None;
+    let mut draft_debounce = DraftDebounce::default();
+    let (paste_tx, mut paste_rx) = mpsc::channel::<ClipboardResult>(4);
+    let mut pending_paste: Option<PendingPaste> = None;
+    let mut key_pressed: Option<std::time::Instant> = None;
     let mut completion = Completion::default();
     let mut interaction = Interaction::default();
     let mut quit = QuitGuard::default();
@@ -565,10 +919,21 @@ async fn interactive(
     let mut mouse_captured = false;
     let mut selection_start: Option<(u16, u16)> = None;
     let mut selection_end: Option<(u16, u16)> = None;
+    // Anchor of a held transcript drag, in content cells, so scrolling while
+    // the button stays down extends the selection instead of moving the
+    // start onto other text.
+    let mut transcript_anchor: Option<(u16, usize)> = None;
+    // Last pointer cell, used to extend a held drag when the view scrolls.
+    let mut pointer = (0u16, 0u16);
     // Snapshot of the rendered buffer captured while a selection is active.
     // After `Terminal::draw` the terminal's current buffer is the back buffer,
     // so copying from it on mouse-up would yield empty or stale text.
     let mut selection_buffer: Option<ratatui::buffer::Buffer> = None;
+    // The proxy panel refreshes itself while it stays open. A slower interval
+    // keeps a local read cheap and never queues a second request.
+    const PROXY_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+    let mut proxy_poll_at: Option<std::time::Instant> = None;
+    startup.requested();
     connection
         .send(Command::Initialize { version: VERSION })
         .await?;
@@ -576,209 +941,288 @@ async fn interactive(
         // Chat needs wheel scrolling and tool-header clicks. Capture reports
         // motion events too, but those are filtered below so inline graphics
         // never flicker from pointer movement alone.
-        let want_mouse = interaction.captures_mouse() || interaction.is_chat();
-        if want_mouse != mouse_captured {
-            if want_mouse {
-                crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture)?;
-            } else {
-                crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture)?;
-            }
-            mouse_captured = want_mouse;
-        }
-        if let Some(action) = interaction.history_request(&state) {
-            dispatch(action, &mut state, &mut interaction, connection).await?;
-        }
-        if let Some(action) = interaction.detached_request(&mut state) {
-            dispatch(action, &mut state, &mut interaction, connection).await?;
-        }
-        if let Some(action) = interaction.job_refresh() {
-            dispatch(action, &mut state, &mut interaction, connection).await?;
-        }
-        if let Some(action) = interaction.refresh_settings() {
-            dispatch(action, &mut state, &mut interaction, connection).await?;
-        }
-        if let Some(action) = interaction.settings_retry_request() {
-            dispatch(action, &mut state, &mut interaction, connection).await?;
-        }
-        if let Some(action) = interaction.quota_refresh(&state) {
-            dispatch(action, &mut state, &mut interaction, connection).await?;
-        }
-        if state.ready
-            && !state.busy
-            && interaction.can_send_queued()
-            && let Some(queued) = state.queued.pop_front()
-        {
-            submit_queued(&queued, &mut state, &mut interaction, connection).await?;
-        }
+        update_mouse_capture(&interaction, &mut mouse_captured)?;
+        refresh_requests(&mut state, &mut interaction, connection).await?;
         let now = std::time::Instant::now();
+        if state.refresh_footer_git() {
+            redraw.changed();
+        }
+        if state.refresh_pending_preview() {
+            redraw.changed();
+        }
+        if startup.warn(now) {
+            state.note("Session is taking too long to initialize");
+            redraw.changed();
+        }
         let pending_window_revealed = interaction.reveal_pending_window(now);
         if state.expire_notices(now) || pending_window_revealed {
             redraw.changed();
         }
-        let active =
-            state.busy && interaction.settings.is_none() && matches!(interaction.mode, Mode::Chat);
+        let active = (state.busy || state.is_compacting())
+            && interaction.settings.is_none()
+            && matches!(interaction.mode, Mode::Chat);
         if redraw.ready(now, active) {
-            // Overlays paint above the text layer; hide the native image only
-            // when leaving chat. Chat repaints keep the same placement, which
-            // avoids a delete/re-place flash on every keystroke.
-            if !interaction.is_chat() {
-                graphics.hide(&mut io::stdout())?;
+            let draw_started = std::time::Instant::now();
+            FramePainter {
+                terminal: &mut terminal,
+                graphics: &mut graphics,
+                attachments: &mut attachment_graphics,
+                drawn_size: &mut drawn_size,
+                selection_buffer: &mut selection_buffer,
+                redraw: &mut redraw,
             }
-            if !interaction.is_chat() || state.question.is_some() {
-                attachment_graphics.clear(&mut io::stdout())?;
-            }
-            let mut overlays = spore_tui::ui::Overlays::default();
-            let completion_allowed = matches!(interaction.mode, Mode::Chat)
-                && interaction.settings.is_none()
-                && state.question.is_none()
-                && !matches!(interaction.mode, Mode::Picker(_))
-                && !matches!(interaction.mode, Mode::Login { .. });
-            let workspace = state.snapshot["workspace"]
-                .as_str()
-                .map(std::path::Path::new);
-            completion.refresh_with_workspace(
+            .draw(
+                &mut state,
+                &interaction,
                 &editor,
-                completion_allowed,
-                &state.skills,
-                workspace,
-            );
-            // A resize can land after the frame area was sampled. Repaint from
-            // scratch whenever the size differs so old wrapping and stray cells
-            // cannot survive next to the new layout.
-            let size = terminal.size()?;
-            if spore_tui::redraw::resized(&mut drawn_size, (size.width, size.height)) {
-                graphics.invalidate(&mut io::stdout())?;
-                attachment_graphics.invalidate(&mut io::stdout())?;
-                terminal.clear()?;
-            }
-            let mut graphics_result = Ok(());
-            terminal.draw(|frame| {
-                overlays = spore_tui::ui::draw_with_completion_native(
-                    frame,
-                    &state,
-                    &editor,
-                    0,
-                    &interaction,
-                    &completion,
-                    graphics.enabled(),
-                );
-                // tmux receives virtual images through passthrough, but their
-                // placeholder text must be part of the normal Ratatui diff.
-                graphics_result = graphics
-                    .prepare_frame(&mut io::stdout(), frame.buffer_mut(), overlays.greeting)
-                    .and_then(|()| {
-                        attachment_graphics.prepare_frame(
-                            &mut io::stdout(),
-                            frame.buffer_mut(),
-                            &overlays.attachments,
-                        )
-                    });
-                if state.selection.is_some() {
-                    selection_buffer = Some(frame.buffer_mut().clone());
-                }
-            })?;
-            graphics_result?;
-            // Commit the offset using the geometry just rendered. The viewport
-            // applies its growth compensation while painting this same frame.
-            state.hold_transcript_position();
-            graphics.show(&mut io::stdout(), overlays.greeting)?;
-            attachment_graphics.show(&mut io::stdout(), &overlays.attachments)?;
-            redraw.drawn(std::time::Instant::now());
-            // Resizing again during the draw leaves the frame one size behind.
-            if terminal.size()? != size {
-                redraw.changed();
+                &mut completion,
+                transcript_anchor,
+                pointer,
+            )?;
+            timing.draw(draw_started.elapsed());
+            if let Some(pressed) = key_pressed {
+                timing.input(pressed.elapsed());
+                key_pressed = None;
             }
         }
         // Coalesce draft writes so disk syncs do not run on every keystroke.
         // Save after drawing, and never persist secret or modal input.
-        let current_draft = editor.text();
-        if persistable_composer(&interaction) && current_draft != last_saved_draft {
-            let now = std::time::Instant::now();
-            let due = *draft_save_at.get_or_insert(now + std::time::Duration::from_millis(200));
-            if now >= due {
-                let _ = persistence.save_draft(&current_draft);
-                last_saved_draft = current_draft;
-                draft_save_at = None;
+        let persist_started = std::time::Instant::now();
+        save_draft_when_due(
+            &mut persistence,
+            &editor,
+            &interaction,
+            &mut last_saved_draft,
+            &mut draft_save_at,
+            &mut draft_debounce,
+        );
+        timing.persist(persist_started.elapsed());
+        if persistence.take_error() {
+            state.note("Composer draft could not be saved");
+            redraw.changed();
+        }
+        // Drain requests the writer queue could not accept yet. This never waits.
+        if let Err(error) = connection.flush_pending() {
+            state.note(error.to_string());
+            redraw.changed();
+        }
+        if state.proxy_status.is_some() {
+            if proxy_poll_at.is_none() {
+                proxy_poll_at = Some(now + PROXY_POLL);
             }
         } else {
-            draft_save_at = None;
+            proxy_poll_at = None;
         }
         let deadline = [
             draft_save_at,
+            persistence.deadline(),
+            state.footer_git_deadline(),
+            state.pending_preview_deadline(),
             redraw.deadline(std::time::Instant::now(), active),
             state.notice_deadline(),
             interaction.pending_window_deadline(),
             interaction.job_refresh_deadline(),
+            proxy_poll_at,
+            startup.deadline(),
+            connection
+                .has_pending_requests()
+                .then(|| std::time::Instant::now() + std::time::Duration::from_millis(5)),
         ]
         .into_iter()
         .flatten()
         .min();
         tokio::select! {
-            _=async {match deadline {Some(time)=>tokio::time::sleep_until(tokio::time::Instant::from_std(time)).await,None=>std::future::pending().await}}=>{}
+            _=async {match deadline {Some(time)=>tokio::time::sleep_until(tokio::time::Instant::from_std(time)).await,None=>std::future::pending().await}}=>{
+                if proxy_poll_at.is_some_and(|at| at <= std::time::Instant::now())
+                    && state.proxy_status.is_some()
+                    && interaction.settings.is_none()
+                    && !interaction.has_pending()
+                {
+                    proxy_poll_at = Some(std::time::Instant::now() + PROXY_POLL);
+                    let logs = state
+                        .proxy_status
+                        .as_ref()
+                        .is_some_and(|status| status["view"] == "logs");
+                    let command = if logs { "/api-proxy log" } else { "/api-proxy status" };
+                    state.proxy_polling = true;
+                    match interaction.submit(command, &mut state) {
+                        Ok(Some(action)) => {
+                            dispatch(action, &mut state, &mut interaction, connection).await?
+                        }
+                        Ok(None) => state.proxy_polling = false,
+                        Err(error) => {
+                            state.proxy_polling = false;
+                            state.note(error);
+                        }
+                    }
+                    redraw.changed();
+                }
+            }
+            paste=paste_rx.recv()=>{
+                let Some(result)=paste else{continue};
+                let Some(request)=pending_paste.take() else{continue};
+                if !paste_still_applies(&request, &editor, &state) {
+                    state.note("Clipboard result discarded because the input or session changed. Paste again.");
+                    redraw.changed();
+                    continue;
+                }
+                match result {
+                    ClipboardResult::Text(Ok(Some(text))) if !text.is_empty() => {
+                        let filled = (request.menu && interaction.paste_into_menu(&text))
+                            || paste_clipboard_text(&mut state, &mut interaction, &mut editor, &text);
+                        if !filled && request.menu {
+                            state.note("The clipboard text does not fit this field. Paste again.");
+                        }
+                        redraw.changed();
+                    }
+                    ClipboardResult::Text(Ok(_)) => state.note("Nothing in the clipboard."),
+                    ClipboardResult::Text(Err(error)) => state.note(error),
+                    ClipboardResult::Image(Err(error)) => state.note(error),
+                    ClipboardResult::Image(Ok(spore_tui::clipboard::ClipboardImage::Image(bytes))) => {
+                        if let Some(workspace)=state.snapshot["workspace"].as_str() {
+                            let (session_images, session) = session_image_target(&state);
+                            let target = session_images.as_deref().map(|directory| (directory, session.as_str()));
+                            let before = interaction.pending_attachments().len();
+                            match interaction.attach_image_bytes(&bytes, std::path::Path::new(workspace), target) {
+                                Ok(Some(label)) => {
+                                    let count = interaction.pending_attachments().len();
+                                    if count > before {
+                                        editor.insert_attachment_marker(count);
+                                    }
+                                    state.note(format!("Image attached: {label}"));
+                                    redraw.changed();
+                                }
+                                Ok(None) => {}
+                                Err(error) => state.note(error),
+                            }
+                        }
+                    }
+                    ClipboardResult::Image(Ok(spore_tui::clipboard::ClipboardImage::TooLarge)) => state.note(
+                        "Clipboard image is too large to read (over 32 MiB). Copy a smaller image.",
+                    ),
+                    ClipboardResult::Image(Ok(spore_tui::clipboard::ClipboardImage::Unsupported(mime))) => state.note(format!(
+                        "Clipboard image ({mime}) could not be read; use PNG, JPEG, or WebP."
+                    )),
+                    ClipboardResult::Image(Ok(spore_tui::clipboard::ClipboardImage::None)) => {
+                        state.note("Nothing in the clipboard.")
+                    }
+                }
+            }
             incoming=messages.recv()=>match incoming{
                 Some(ServerMessage::Frame(value))=>{
                     redraw.changed();
-                    let was_login=interaction.masked();
-                    if interaction.consume_login_notification(&value,&mut state) {
-                        if was_login && !interaction.masked(){editor.clear();}
-                        continue;
-                    }
-                    let accounts_state=value["method"]=="event" && value["params"]["event"]=="accounts_state";
-                    interaction.receive(&value,&mut state);
-                    let observed = interaction.ops_panel.is_some().then(|| value.clone());
-                    let finished=state.handle(value).map_err(io::Error::other)?.is_some();
-                    if state.reinitialize && !state.ready {
-                        // The replacement server is listening on the same pipes;
-                        // initializing again rebuilds the transcript from it.
-                        state.reinitialize = false;
-                        let _ = connection
-                            .send(Command::Initialize { version: VERSION })
-                            .await?;
-                    }
-                    if let Some(value) = observed {
-                        interaction.observe_event(&value, &state);
-                    }
-                    if accounts_state {
-                        let accounts=state.accounts.clone();
-                        interaction.accounts_changed(&accounts,&mut state);
-                    }
-                    if finished && interaction.is_chat() && let Some(queued)=state.queued.pop_front(){submit_queued(&queued,&mut state,&mut interaction,connection).await?;}
-                    if interaction.is_chat()
-                        && state.ready
-                        && !state.busy
-                        && let Some(text)=interaction.take_deferred_prompt()
-                    {
-                        submit(&text,&mut state,&mut interaction,connection).await?;
-                    }
+                    receive_frame(value, &mut state, &mut interaction, &mut editor, startup, connection).await?;
                 }
                 Some(ServerMessage::Diagnostic(text))=>{state.note(text.trim());redraw.changed();},
                 Some(ServerMessage::Closed(text))=>{
-                    save_before_exit(&mut persistence,&editor,&interaction,&mut last_saved_draft);
+                    save_before_exit(&mut persistence,&editor,&interaction,&mut last_saved_draft)?;
                     state.disconnected();return Err(io::Error::other(text));
                 },
                 None=>{
-                    save_before_exit(&mut persistence,&editor,&interaction,&mut last_saved_draft);
+                    save_before_exit(&mut persistence,&editor,&interaction,&mut last_saved_draft)?;
                     state.disconnected();return Err(io::Error::other("server disconnected"));
                 },
             },
             key=keys.next()=>{
                 let Some(key)=key else{
-                    save_before_exit(&mut persistence,&editor,&interaction,&mut last_saved_draft);
+                    save_before_exit(&mut persistence,&editor,&interaction,&mut last_saved_draft)?;
                     return Ok(());
                 };
                 let event = key?;
                 if matches!(event, InputEvent::Mouse(_)) && !mouse_captured { continue; }
                 if !matches!(event, InputEvent::Mouse(_)) { redraw.changed(); }
+                // Only a non-mouse event starts the key-to-frame measurement.
+                if timing.enabled() && matches!(event, InputEvent::Key(_)) {
+                    key_pressed = Some(std::time::Instant::now());
+                }
                 if matches!(event, InputEvent::Resize(..)) {
                     graphics.invalidate(&mut io::stdout())?;
                     attachment_graphics.invalidate(&mut io::stdout())?;
                 }
                 if let InputEvent::Key(key) = &event {
+                    trace_key(key);
                     if key.kind==KeyEventKind::Release{continue;}
+                    state.composer_manual_scroll.set(None);
+                    if let Some(scroll) = state.help_scroll.as_mut().filter(|_| state.approval.is_none() && state.question.is_none()) {
+                        let max = state.help_max_scroll.get();
+                        *scroll = (*scroll).min(max);
+                        if let Some(query) = state.help_search.as_mut() {
+                            match key.code {
+                                KeyCode::Esc => { state.help_search = None; state.help_match = None; state.help_match_row = None; }
+                                KeyCode::Enter => state.help_search = None,
+                                KeyCode::Backspace => { query.pop(); }
+                                KeyCode::Char(ch) => query.push(ch),
+                                _ => {}
+                            }
+                            if state.help_search.is_some() { state.help_match = state.help_search.clone(); }
+                            if let Some(query) = state.help_search.as_ref().filter(|q| !q.is_empty()) {
+                                let width = terminal.size()?.width.saturating_sub(3).max(1);
+                                let rows = spore_tui::components::wrap_lines(spore_tui::help::TEXT, usize::from(width));
+                                if let Some(index) = rows.iter().position(|row| row.to_lowercase().contains(&query.to_lowercase())) {
+                                    state.help_match_row = Some(index);
+                                    let middle = usize::from(terminal.size()?.height.saturating_sub(2)) / 2;
+                                    *scroll = (index.saturating_sub(middle).min(usize::from(u16::MAX)) as u16).min(max);
+                                }
+                            }
+                        } else { match key.code {
+                            KeyCode::Char('/') => state.help_search = Some(String::new()),
+                            KeyCode::Char(ch @ ('n' | 'N')) if state.help_match.is_some() => {
+                                let size = terminal.size()?;
+                                let rows = spore_tui::components::wrap_lines(spore_tui::help::TEXT, usize::from(size.width.saturating_sub(3).max(1)));
+                                let query = state.help_match.as_deref().unwrap_or_default().to_lowercase();
+                                let matches: Vec<usize> = rows.iter().enumerate().filter_map(|(i, row)| (!query.is_empty() && row.to_lowercase().contains(&query)).then_some(i)).collect();
+                                let current = state.help_match_row.unwrap_or(0);
+                                let next = if ch == 'N' {
+                                    matches.iter().rev().copied().find(|i| *i < current).or_else(|| matches.last().copied())
+                                } else {
+                                    matches.iter().copied().find(|i| *i > current).or_else(|| matches.first().copied())
+                                };
+                                if let Some(index) = next {
+                                    state.help_match_row = Some(index);
+                                    *scroll = (index.saturating_sub(usize::from(size.height.saturating_sub(2)) / 2).min(usize::from(u16::MAX)) as u16).min(max);
+                                }
+                            }
+                            KeyCode::Esc if state.help_match.is_some() => { state.help_match = None; state.help_match_row = None; }
+                            KeyCode::Up => *scroll = scroll.saturating_sub(1),
+                            KeyCode::Down => *scroll = scroll.saturating_add(1).min(max),
+                            KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
+                            KeyCode::PageDown => *scroll = scroll.saturating_add(10).min(max),
+                            KeyCode::Home => *scroll = 0,
+                            KeyCode::End => *scroll = max,
+                            KeyCode::Esc => state.help_scroll = None,
+                            _ => {}
+                        } }
+                        cancel.reset();
+                        quit.reset();
+                        redraw.changed();
+                        continue;
+                    }
                     let control=key.modifiers.contains(KeyModifiers::CONTROL);
                     let alt=key.modifiers.contains(KeyModifiers::ALT);
                     let shift=key.modifiers.contains(KeyModifiers::SHIFT);
-                    let ctrl_c=control && key.code==KeyCode::Char('c');
+                    let copy_key = copy_shortcut(*key);
+                    let ctrl_c=control && !shift && !alt && key.code==KeyCode::Char('c');
+                    if copy_key && (interaction.settings.is_some()
+                        || (!state.transcript_focused && editor.has_selection())
+                        || (state.transcript_selection.is_none() && state.selection.is_none())) {
+                        let text = if let Some(window) = &interaction.settings {
+                            if let Some((_, field)) = &window.editing {
+                                field.selected_text()
+                            } else if window.search.is_some() {
+                                window.search_editor.selected_text()
+                            } else {
+                                None
+                            }
+                        } else {
+                            editor.selected_text()
+                        };
+                        if let Some(text) = text {
+                            copy_transcript_text(&mut state, &text).await;
+                        } else {
+                            state.note("Select text before copying.");
+                        }
+                        continue;
+                    }
                     if key.code != KeyCode::Esc {
                         cancel.reset();
                         state.cancel_prompt = false;
@@ -796,14 +1240,42 @@ async fn interactive(
                     // Every other key, busy turn, populated composer, or modal
                     // breaks the triple-Ctrl+C sequence.
                     if !quit_eligible { quit.reset(); }
-                    if state.selection.is_some() {
-                        let points = state.selection;
-                        let copy_shortcut =
-                            control && matches!(key.code, KeyCode::Char('c' | 'C'));
+                    if interaction.is_chat() && interaction.settings.is_none()
+                        && state.question.is_none() && state.approval.is_none()
+                        && !interaction.confirming() && !state.show_agents && !state.show_tasks
+                        && state.proxy_status.is_none()
+                        && handle_transcript_key(*key, &mut state).await
+                    {
+                        redraw.changed();
+                        continue;
+                    }
+                    if state.transcript_selection.is_some() {
                         let yank_shortcut = !control
                             && !alt
                             && matches!(key.code, KeyCode::Char('y' | 'Y'));
-                        if copy_shortcut || yank_shortcut {
+                        if copy_key || yank_shortcut {
+                            copy_transcript_selection(&mut state).await;
+                            state.transcript_selection = None;
+                            redraw.changed();
+                            continue;
+                        }
+                        if key.code == KeyCode::Esc {
+                            state.transcript_selection = None;
+                            redraw.changed();
+                            continue;
+                        }
+                        // Any other key dismisses the highlight and then falls
+                        // through to the composer, so typing works immediately
+                        // after selecting transcript text.
+                        state.transcript_selection = None;
+                        redraw.changed();
+                    }
+                    if state.selection.is_some() {
+                        let points = state.selection;
+                        let yank_shortcut = !control
+                            && !alt
+                            && matches!(key.code, KeyCode::Char('y' | 'Y'));
+                        if copy_key || yank_shortcut {
                             if let Some((start, end)) = points {
                                 copy_region(&mut state, selection_buffer.as_ref(), start, end)
                                     .await;
@@ -826,11 +1298,51 @@ async fn interactive(
                         selection_buffer = None;
                         redraw.changed();
                     }
+                    if vim_enabled != state.preferences.vim {
+                        vim_enabled = state.preferences.vim;
+                        vim = spore_tui::vim::Vim::default();
+                        state.vim_command = None;
+                        crossterm::execute!(io::stdout(), crossterm::cursor::SetCursorStyle::DefaultUserShape)?;
+                        cancel.reset();
+                        state.cancel_prompt = false;
+                    }
+                    if vim_enabled && interaction.is_chat() && interaction.settings.is_none()
+                        && state.question.is_none() && state.approval.is_none()
+                        && !interaction.confirming() && !state.show_agents && !state.show_tasks
+                        && state.proxy_status.is_none() && !state.transcript_focused
+                        && (!completion.is_open() || key.code == KeyCode::Esc)
+                    {
+                        if let Some(area) = state.composer_area.get() {
+                            vim.set_composer_width(usize::from(area.width));
+                        }
+                        let handled = vim.key_with_cancel(*key, &mut editor, &mut cancel);
+                        state.vim_mode.set(vim.mode);
+                        state.vim_command = vim.command_line().map(str::to_owned);
+                        if let Some(text) = vim.take_clipboard_yank() {
+                            copy_transcript_text(&mut state, &text).await;
+                        }
+                        if let Some(notice) = vim.take_notice() {
+                            state.note(notice);
+                        }
+                        let shape = if vim.mode == spore_tui::vim::Mode::Insert {
+                            crossterm::cursor::SetCursorStyle::SteadyBar
+                        } else {
+                            crossterm::cursor::SetCursorStyle::SteadyBlock
+                        };
+                        crossterm::execute!(io::stdout(), shape)?;
+                        if handled {
+                            if key.code == KeyCode::Esc { completion.dismiss(&editor); }
+                            cancel.reset();
+                            state.cancel_prompt = false;
+                            redraw.input_changed();
+                            continue;
+                        }
+                    }
                     if key.code == KeyCode::Char('d') && control && editor.text().is_empty()
                         && interaction.ops_panel.is_none()
                         && interaction.agent_view.is_none()
                     {
-                        save_before_exit(&mut persistence,&editor,&interaction,&mut last_saved_draft);
+                        save_before_exit(&mut persistence,&editor,&interaction,&mut last_saved_draft)?;
                         return Ok(());
                     }
                     if let Some(approval) = &state.approval {
@@ -930,15 +1442,36 @@ async fn interactive(
                             KeyCode::Esc | KeyCode::Char('n')
                                 if interaction.confirm(false).is_none() =>
                             {
-                                state.note("Branch cancelled; the current session is unchanged.");
+                                state.note("Action cancelled; the current session is unchanged.");
                             }
                             _ => {}
                         }
                         continue;
                     }
                     if state.proxy_status.is_some() {
+                        if matches!(
+                            key.code,
+                            KeyCode::Up
+                                | KeyCode::Down
+                                | KeyCode::PageUp
+                                | KeyCode::PageDown
+                                | KeyCode::Home
+                                | KeyCode::End
+                        ) {
+                            // The panel text moves under the highlight, so a
+                            // screen-cell selection can no longer be trusted.
+                            state.clear_selection();
+                        }
                         match key.code {
                             KeyCode::Esc => state.proxy_status = None,
+                            KeyCode::Char('l' | 'L' | 's' | 'S') if !control && !alt => {
+                                let command = if matches!(key.code, KeyCode::Char('l' | 'L')) { "/api-proxy log" } else { "/api-proxy status" };
+                                match interaction.submit(command, &mut state) {
+                                    Ok(Some(action)) => dispatch(action, &mut state, &mut interaction, connection).await?,
+                                    Ok(None) => {},
+                                    Err(error) => state.note(error),
+                                }
+                            }
                             KeyCode::Up => state.proxy_scroll = state.proxy_scroll.saturating_sub(1),
                             KeyCode::Down => state.proxy_scroll = state.proxy_scroll.saturating_add(1),
                             KeyCode::PageUp => state.proxy_scroll = state.proxy_scroll.saturating_sub(10),
@@ -995,61 +1528,44 @@ async fn interactive(
                         redraw.changed();
                         continue;
                     }
-                    if control && !shift && !alt && key.code==KeyCode::Char('v') && (interaction.menu_accepts_paste() || interaction.accepts_composer_paste()) {
-                        // A menu with its own field takes text only. An image has no
-                        // place in a search box or a model field.
-                        if interaction.menu_accepts_paste() && !interaction.accepts_composer_paste() {
-                            match spore_tui::clipboard::read_text().await {
-                                Ok(Some(text)) if !text.is_empty() => {
-                                    let filled = interaction.paste_into_menu(&text)
-                                        || paste_clipboard_text(&mut state, &mut interaction, &mut editor, &text);
-                                    if filled {
-                                        redraw.changed();
-                                    }
-                                }
-                                Ok(_) => state.note("Nothing in the clipboard."),
-                                Err(error) => state.note(error.to_string()),
-                            }
+                    if paste_shortcut(*key) && (interaction.menu_accepts_paste() || interaction.accepts_composer_paste()) {
+                        // The clipboard helpers use bounded timeouts of seconds.
+                        // Read them off the input path and apply the result later,
+                        // never inside the key that asked for it.
+                        if pending_paste.is_some() {
+                            state.note("Clipboard read is already running.");
                             continue;
                         }
-                        match spore_tui::clipboard::read_image().await {
-                            Ok(spore_tui::clipboard::ClipboardImage::Image(bytes)) => {
-                                if let Some(workspace)=state.snapshot["workspace"].as_str() {
-                                    let (session_images, session) = session_image_target(&state);
-                                    let target = session_images.as_deref().map(|directory| (directory, session.as_str()));
-                                    let before = interaction.pending_attachments().len();
-                                    match interaction.attach_image_bytes(&bytes, std::path::Path::new(workspace), target) {
-                                        Ok(Some(label)) => {
-                                            let count = interaction.pending_attachments().len();
-                                            if count > before {
-                                                editor.insert_attachment_marker(count);
-                                            }
-                                            state.command_note(format!("Image attached: {label}"));
-                                            redraw.changed();
-                                        }
-                                        Ok(None) => {}
-                                        Err(error) => state.note(error),
+                        let menu = interaction.menu_accepts_paste()
+                            && !interaction.accepts_composer_paste();
+                        pending_paste = Some(PendingPaste {
+                            revision: editor.revision(),
+                            session: session_id(&state),
+                            menu,
+                        });
+                        let sender = paste_tx.clone();
+                        tokio::spawn(async move {
+                            let result = if menu {
+                                ClipboardResult::Text(
+                                    spore_tui::clipboard::read_text()
+                                        .await
+                                        .map_err(|error| error.to_string()),
+                                )
+                            } else {
+                                match spore_tui::clipboard::read_image().await {
+                                    Ok(spore_tui::clipboard::ClipboardImage::None) => {
+                                        ClipboardResult::Text(
+                                            spore_tui::clipboard::read_text()
+                                                .await
+                                                .map_err(|error| error.to_string()),
+                                        )
                                     }
+                                    Ok(image) => ClipboardResult::Image(Ok(image)),
+                                    Err(error) => ClipboardResult::Image(Err(error.to_string())),
                                 }
-                            }
-                            Ok(spore_tui::clipboard::ClipboardImage::TooLarge) => state.note(
-                                "Clipboard image is too large to read (over 32 MiB). Copy a smaller image.",
-                            ),
-                            Ok(spore_tui::clipboard::ClipboardImage::Unsupported(mime)) => state.note(format!(
-                                "Clipboard image ({mime}) could not be read; use PNG, JPEG, or WebP."
-                            )),
-                            // No bitmap on the clipboard: fall back to text so Ctrl+V
-                            // pastes text without reaching for Ctrl+Shift+V.
-                            Ok(spore_tui::clipboard::ClipboardImage::None) => match spore_tui::clipboard::read_text().await {
-                                Ok(Some(text)) if !text.is_empty() => {
-                                    paste_clipboard_text(&mut state, &mut interaction, &mut editor, &text);
-                                    redraw.changed();
-                                }
-                                Ok(_) => state.note("Nothing in the clipboard."),
-                                Err(error) => state.note(error.to_string()),
-                            },
-                            Err(error) => state.note(error.to_string()),
-                        }
+                            };
+                            let _ = sender.send(result).await;
+                        });
                         continue;
                     }
                     if control && !alt && !shift {
@@ -1099,6 +1615,7 @@ async fn interactive(
                                 match interaction.submit(&command,&mut state){Ok(Some(action))=>dispatch(action,&mut state,&mut interaction,connection).await?,Ok(None)=>{},Err(error)=>state.note(error)}
                             },
                             spore_tui::settings::Effect::Usage=>{dispatch(Action{command:Command::Usage,pending:spore_tui::commands::Pending::AuthUsage},&mut state,&mut interaction,connection).await?;},
+                            spore_tui::settings::Effect::Goals=>{dispatch(Action{command:Command::GoalList,pending:spore_tui::commands::Pending::GoalManage},&mut state,&mut interaction,connection).await?;},
                             spore_tui::settings::Effect::None=>{},
                         }
                         continue;
@@ -1135,6 +1652,26 @@ async fn interactive(
                                 }
                                 editor.clear();
                             },
+                            KeyCode::Char('a') if !control && matches!(&interaction.mode, Mode::Picker(p) if p.kind == PickerKind::Goals) => {
+                                if let Some(text) = interaction.create_goal() {
+                                    editor.clear();
+                                    for character in text.chars() {
+                                        editor.insert(character);
+                                    }
+                                    state.note("Type a name for the current goal, then press Enter.");
+                                }
+                            }
+                            KeyCode::Char('e') if !control && matches!(&interaction.mode, Mode::Picker(p) if p.kind == PickerKind::Goals) => {
+                                match interaction.edit_selected_goal() {
+                                    Ok(action) => dispatch(action, &mut state, &mut interaction, connection).await?,
+                                    Err(note) => state.note(note),
+                                }
+                            }
+                            KeyCode::Char('d') if !control && matches!(&interaction.mode, Mode::Picker(p) if p.kind == PickerKind::Goals) => {
+                                if let Err(note) = interaction.delete_selected_goal() {
+                                    state.note(note);
+                                }
+                            }
                             KeyCode::Char('a') if !control && interaction.can_add_model()=>interaction.add_model_form(),
                             KeyCode::Char('a') if !control && interaction.can_add_account()=>{
                                 if let Some(action)=interaction.add_account(){dispatch(action,&mut state,&mut interaction,connection).await?;}
@@ -1144,6 +1681,9 @@ async fn interactive(
                             },
                             KeyCode::Char('x'|'X') if matches!(&interaction.mode,Mode::Picker(p) if p.kind==PickerKind::Accounts)=> {
                                 if let Some(action)=interaction.logout_selected(){dispatch(action,&mut state,&mut interaction,connection).await?;}
+                            },
+                            KeyCode::Char(' ') if matches!(&interaction.mode,Mode::Picker(p) if p.kind==PickerKind::Goals && !p.searching)=> {
+                                interaction.toggle_goal_expansion();
                             },
                             KeyCode::Char(' ') if matches!(&interaction.mode,Mode::Picker(p) if p.kind==PickerKind::Usage)=> {
                                 interaction.toggle_usage_detail();
@@ -1163,7 +1703,7 @@ async fn interactive(
                         apply_login_action(action,&interaction,&mut state).await?;
                         continue;
                     }
-                    let multiline_arrows=editor.multiline() && !completion.is_open() && matches!(key.code,KeyCode::Up|KeyCode::Down);
+                    let multiline_arrows=!vim_enabled && editor.multiline() && !completion.is_open() && matches!(key.code,KeyCode::Up|KeyCode::Down);
                     if !multiline_arrows && completion.handle_key(*key, &mut editor) {
                         redraw.input_changed();
                         continue;
@@ -1176,7 +1716,7 @@ async fn interactive(
                             else {
                                 match quit.press(quit_clock.elapsed().as_millis() as u64) {
                                     QuitAction::Quit=>{
-                                        save_before_exit(&mut persistence,&editor,&interaction,&mut last_saved_draft);
+                                        save_before_exit(&mut persistence,&editor,&interaction,&mut last_saved_draft)?;
                                         return Ok(());
                                     },
                                     action=>{if let Some(note)=action.note(){state.note(note);}}
@@ -1195,7 +1735,7 @@ async fn interactive(
                         // Shift+Enter (with or without Alt) always inserts a line.
                         KeyCode::Enter if shift=>editor.insert('\n'),
                         KeyCode::Enter => {
-                            let text = editor.text();
+                            let text = editor.expanded_text();
                             let remember = !interaction.masked() && !matches!(interaction.mode,Mode::ModelInput{..});
                             // Alt+Enter steers only while a turn is active; when
                             // idle it is exactly plain Enter. Plain Enter holds the
@@ -1207,6 +1747,8 @@ async fn interactive(
                                 submit(&text, &mut state, &mut interaction, connection).await?
                             };
                             if accepted {
+                                vim = spore_tui::vim::Vim::default();
+                                state.vim_mode.set(vim.mode);
                                 if remember {
                                     editor.remember();
                                     persistence.remember(&text);
@@ -1229,7 +1771,7 @@ async fn interactive(
                                 // Submission consumed the draft; persist the empty
                                 // state together with the newly remembered history.
                                 let _ = persistence.clear_draft();
-                                last_saved_draft.clear();
+                                last_saved_draft.reset();
                                 state.pages.scroll = 0;
                                 state.transcript_scroll = 0;
                             }
@@ -1239,7 +1781,7 @@ async fn interactive(
                         KeyCode::Backspace=>editor.backspace(),
                         KeyCode::Delete if control=>editor.kill_word_right(),
                         KeyCode::Delete=>editor.delete(),
-                        KeyCode::Char('a') if control=>editor.home(),
+                        KeyCode::Char('a' | 'A') if control=>editor.select_all(),
                         KeyCode::Char('e') if control=>editor.end(),
                         KeyCode::Char('b') if control=>editor.left(),
                         KeyCode::Char('f') if control=>editor.right(),
@@ -1253,22 +1795,43 @@ async fn interactive(
                         KeyCode::Char('z') if control && shift=>{editor.redo();},
                         KeyCode::Char('Z') if control=>{editor.redo();},
                         KeyCode::Char('z') if control=>{editor.undo();},
+                        KeyCode::Home if shift && (control || alt)=>editor.select_buffer_start(),
+                        KeyCode::End if shift && (control || alt)=>editor.select_buffer_end(),
+                        KeyCode::Home if shift=>editor.select_home(),
+                        KeyCode::End if shift=>editor.select_end(),
                         KeyCode::Home if control && alt=>editor.buffer_start(),
                         KeyCode::End if control && alt=>editor.buffer_end(),
                         KeyCode::Home if alt=>editor.buffer_start(),
                         KeyCode::Home=>editor.home(),
                         KeyCode::End=>editor.end(),
+                        KeyCode::Left if shift=>editor.select_left(),
+                        KeyCode::Right if shift=>editor.select_right(),
+                        // Vim-style selection aliases. The bare letters must keep
+                        // typing, so they select only with Shift held under Ctrl.
+                        // Terminals that drop the Shift bit still send the upper
+                        // case letter, so match that with Control alone too.
+                        KeyCode::Char('H') if control=>editor.select_left(),
+                        KeyCode::Char('J') if control=>editor.select_down(),
+                        KeyCode::Char('K') if control=>editor.select_up(),
+                        KeyCode::Char('L') if control=>editor.select_right(),
+                        KeyCode::Char('h') if control && shift=>editor.select_left(),
+                        KeyCode::Char('j') if control && shift=>editor.select_down(),
+                        KeyCode::Char('k') if control && shift=>editor.select_up(),
+                        KeyCode::Char('l') if control && shift=>editor.select_right(),
+                        KeyCode::Char('a' | 'A') if control && shift=>editor.select_all(),
                         KeyCode::Left if control=>editor.word_left(),
                         KeyCode::Right if control=>editor.word_right(),
                         KeyCode::Left=>editor.left(),
                         KeyCode::Right=>editor.right(),
+                        KeyCode::Up if shift && interaction.is_chat()=>editor.select_up(),
+                        KeyCode::Down if shift && interaction.is_chat()=>editor.select_down(),
                         KeyCode::Up if alt && interaction.is_chat()=>{
                             match state.recall_queued() {
                                 None => state.note("No queued messages to recall."),
                                 Some(queued) => {
                                     // The draft waits in the queue while the recalled
                                     // message is edited, with its own images.
-                                    let current = editor.text();
+                                    let current = editor.expanded_text();
                                     let pending = interaction.take_attachments();
                                     if !current.trim().is_empty() || !pending.is_empty() {
                                         state.queued.push_back(QueuedPrompt::new(current, pending));
@@ -1278,7 +1841,7 @@ async fn interactive(
                                     for character in queued.text.chars() {
                                         editor.insert(character);
                                     }
-                                    state.command_note("Recalled queued message for editing. Send it when ready.");
+                                    state.note("Recalled queued message for editing. Send it when ready.");
                                     redraw.changed();
                                 }
                             }
@@ -1315,7 +1878,7 @@ async fn interactive(
                             }
                         }
                         KeyCode::Tab if interaction.is_chat()=>tab_complete_or_insert(&mut editor),
-                        KeyCode::Char(c) if !control=>{editor.insert(c);state.transcript_scroll=0},
+                        KeyCode::Char(c) if !control=>editor.insert(c),
                         _=>{}
                     }
                     // Deleting an [Image N] marker detaches that image so the next
@@ -1327,7 +1890,30 @@ async fn interactive(
                         redraw.changed();
                     }
                 } else if let InputEvent::Mouse(mouse) = event {
+                    pointer = (mouse.column, mouse.row);
+                    if let Some(scroll) = state.help_scroll.as_mut().filter(|_| state.approval.is_none() && state.question.is_none()) {
+                        match mouse.kind {
+                            MouseEventKind::ScrollUp => *scroll = scroll.saturating_sub(3),
+                            MouseEventKind::ScrollDown => *scroll = scroll.saturating_add(3).min(state.help_max_scroll.get()),
+                            _ => {}
+                        }
+                        redraw.changed();
+                        continue;
+                    }
                     if state.proxy_status.is_some() {
+                        let size = terminal.size()?;
+                        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+                            && spore_tui::proxy_panel::logs_hit(ratatui::layout::Rect::new(0, 0, size.width, size.height), mouse.column, mouse.row)
+                        {
+                            state.clear_selection();
+                            match interaction.submit("/api-proxy log", &mut state) {
+                                Ok(Some(action)) => dispatch(action, &mut state, &mut interaction, connection).await?,
+                                Ok(None) => {},
+                                Err(error) => state.note(error),
+                            }
+                            redraw.changed();
+                            continue;
+                        }
                         match mouse.kind {
                             MouseEventKind::Down(MouseButton::Left) => {
                                 selection_start = Some((mouse.column, mouse.row));
@@ -1363,10 +1949,12 @@ async fn interactive(
                                 }
                             }
                             MouseEventKind::ScrollUp => {
+                                state.clear_selection();
                                 state.proxy_scroll = state.proxy_scroll.saturating_sub(3);
                                 redraw.changed();
                             }
                             MouseEventKind::ScrollDown => {
+                                state.clear_selection();
                                 state.proxy_scroll = state.proxy_scroll.saturating_add(3);
                                 redraw.changed();
                             }
@@ -1385,15 +1973,14 @@ async fn interactive(
                         continue;
                     }
                     if let Some(approval) = state.approval.clone() {
-                        // A click on the choice row answers the choice under the
+                        // A click on a choice row answers the choice under the
                         // pointer, the same decision Enter would send.
                         if mouse.kind == MouseEventKind::Down(MouseButton::Left)
                             && let Some(area) = state.approval_area.get()
-                            && mouse.row == area.y.saturating_add(1)
-                            && mouse.column >= area.x
                             && let Some(index) = spore_tui::components::approval_choice_at(
-                                mouse.column - area.x,
-                                state.approval_cursor,
+                                area,
+                                mouse.column,
+                                mouse.row,
                             )
                         {
                             let (allow, remember) = spore_tui::approval_decision(index);
@@ -1442,6 +2029,7 @@ async fn interactive(
                                 }
                             }
                             spore_tui::settings::Effect::Usage => dispatch(Action { command: Command::Usage, pending: spore_tui::commands::Pending::AuthUsage }, &mut state, &mut interaction, connection).await?,
+                            spore_tui::settings::Effect::Goals => dispatch(Action { command: Command::GoalList, pending: spore_tui::commands::Pending::GoalManage }, &mut state, &mut interaction, connection).await?,
                             spore_tui::settings::Effect::None => {}
                         }
                         if repaint { redraw.changed(); }
@@ -1510,6 +2098,21 @@ async fn interactive(
                         && !state.show_tasks
                         && !state.show_agents
                     {
+                        if let Some(area) = state.composer_area.get()
+                            && mouse.column >= area.x.saturating_sub(state.composer_gutter.get()) && mouse.column <= area.right()
+                            && mouse.row >= area.y && mouse.row < area.bottom()
+                            && matches!(mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown)
+                        {
+                            let current = state.composer_scroll.get();
+                            let next = if mouse.kind == MouseEventKind::ScrollUp {
+                                current.saturating_sub(3)
+                            } else {
+                                current.saturating_add(3).min(state.composer_max_scroll.get())
+                            };
+                            state.composer_manual_scroll.set(Some(next));
+                            redraw.changed();
+                            continue;
+                        }
                         // The scroll hint is a button: a click on it is the same
                         // as Ctrl+End, and never starts a text selection.
                         if mouse.kind == MouseEventKind::Down(MouseButton::Left)
@@ -1521,25 +2124,42 @@ async fn interactive(
                         }
                         match mouse.kind {
                             MouseEventKind::Down(MouseButton::Left) => {
-                                selection_start = Some((mouse.column, mouse.row));
-                                selection_end = selection_start;
-                                selection_buffer = None;
-                                state.selection = selection_start.map(|point| (point, point));
+                                if let Some(area) = state.composer_area.get()
+                                    && mouse.column >= area.x.saturating_sub(state.composer_gutter.get()) && mouse.column < area.right()
+                                    && mouse.row >= area.y && mouse.row < area.bottom()
+                                {
+                                    editor.place_caret(
+                                        state.composer_scroll.get() + usize::from(mouse.row - area.y),
+                                        usize::from(mouse.column.saturating_sub(area.x)),
+                                        usize::from(area.width),
+                                    );
+                                    state.transcript_focused = false;
+                                    state.clear_selection();
+                                    transcript_anchor = None;
+                                    redraw.changed();
+                                    continue;
+                                }
+                                let cell = state.focus_transcript_at(mouse.column, mouse.row);
+                                transcript_anchor = cell;
+                                state.transcript_selection = cell.map(|point| (point, point));
                                 redraw.changed();
                             }
                             MouseEventKind::Drag(MouseButton::Left) => {
-                                if let Some(start) = selection_start {
-                                    selection_end = Some((mouse.column, mouse.row));
-                                    state.selection = Some((start, (mouse.column, mouse.row)));
+                                if let Some(start) = transcript_anchor
+                                    && let Some(end) =
+                                        state.transcript_cell_clamped(mouse.column, mouse.row)
+                                {
+                                    state.transcript_selection = Some((start, end));
                                     redraw.changed();
                                 }
                             }
                             MouseEventKind::Up(MouseButton::Left) => {
-                                if let (Some(start), Some(end)) =
-                                    (selection_start.take(), selection_end.take())
-                                {
+                                let end = state
+                                    .transcript_cell_clamped(mouse.column, mouse.row)
+                                    .or(transcript_anchor);
+                                if let (Some(start), Some(end)) = (transcript_anchor.take(), end) {
                                     if start == end {
-                                        state.selection = None;
+                                        state.transcript_selection = None;
                                         if let Some(target) = state.link_target_at(mouse.column, mouse.row) {
                                             copy_transcript_text(&mut state, &target).await;
                                             redraw.changed();
@@ -1550,22 +2170,19 @@ async fn interactive(
                                             redraw.changed();
                                         }
                                     } else {
-                                        // Keep the post-release highlight and
-                                        // copy the rendered transcript captured
-                                        // during the drag.
-                                        state.selection = Some((start, end));
-                                        copy_region(
-                                            &mut state,
-                                            selection_buffer.as_ref(),
-                                            start,
-                                            end,
-                                        )
-                                        .await;
+                                        // Keep the post-release highlight and copy
+                                        // the whole selected range. Scrolling may
+                                        // have pushed part of it out of view, so
+                                        // the rows come from the full transcript.
+                                        state.transcript_selection = Some((start, end));
+                                        copy_transcript_selection(&mut state).await;
                                         redraw.changed();
                                     }
                                 }
                             }
                             MouseEventKind::ScrollUp => {
+                                // The selection follows the content, so scrolling
+                                // extends a held drag instead of dropping it.
                                 state.wheel_up();
                                 redraw.changed();
                             }
@@ -1600,6 +2217,103 @@ async fn interactive(
     }
 }
 
+fn copy_shortcut(key: KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL)
+        && !key.modifiers.contains(KeyModifiers::ALT)
+        && ((key.modifiers.contains(KeyModifiers::SHIFT) && key.code == KeyCode::Char('c'))
+            || key.code == KeyCode::Char('C'))
+}
+
+fn paste_shortcut(key: KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Char('v' | 'V'))
+        && (key.modifiers == KeyModifiers::CONTROL
+            || key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT))
+}
+
+async fn handle_transcript_key(key: KeyEvent, state: &mut ClientState) -> bool {
+    if key.modifiers == KeyModifiers::CONTROL | KeyModifiers::ALT {
+        match key.code {
+            KeyCode::Up => {
+                state.transcript_focused = true;
+                state.move_transcript_caret(0, 0);
+                return true;
+            }
+            KeyCode::Down if state.transcript_focused => {
+                state.transcript_focused = false;
+                state.transcript_selection = None;
+                return true;
+            }
+            _ => {}
+        }
+    }
+    if !state.transcript_focused {
+        return false;
+    }
+    if key.modifiers == KeyModifiers::SHIFT && matches!(key.code, KeyCode::Char(_)) {
+        state.transcript_focused = false;
+        state.transcript_selection = None;
+        return false;
+    }
+    if !key.modifiers.is_empty() {
+        return false;
+    }
+    match key.code {
+        KeyCode::Left | KeyCode::Char('h') => state.move_transcript_caret(-1, 0),
+        KeyCode::Right | KeyCode::Char('l') => state.move_transcript_caret(1, 0),
+        KeyCode::Up | KeyCode::Char('k') => state.move_transcript_caret(0, -1),
+        KeyCode::Down | KeyCode::Char('j') => state.move_transcript_caret(0, 1),
+        KeyCode::Char('v') => {
+            if state.transcript_selection.take().is_none() {
+                state.transcript_selection = state.transcript_caret.map(|point| (point, point));
+            }
+        }
+        KeyCode::Char('y') if state.transcript_selection.is_some() => {
+            if copy_transcript_selection(state).await {
+                state.transcript_selection = None;
+            }
+        }
+        KeyCode::Esc => {
+            if state.transcript_selection.take().is_none() {
+                state.transcript_focused = false;
+            }
+        }
+        KeyCode::Char(_) => {
+            state.transcript_focused = false;
+            state.transcript_selection = None;
+            return false;
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Copy the transcript selection. The buffer holds every content row, so a
+/// selection that was extended by scrolling keeps the rows above the viewport.
+/// Returns whether the clipboard path succeeded so callers can leave the
+/// selection in place on failure.
+async fn copy_transcript_selection(state: &mut ClientState) -> bool {
+    let Some(((first_column, first_row), (last_column, last_row))) = state.transcript_selection
+    else {
+        state.note("Nothing to copy.");
+        return false;
+    };
+    let Some(buffer) = spore_tui::transcript_content_buffer(state) else {
+        state.note("Nothing to copy.");
+        return false;
+    };
+    // The buffer is capped at the largest addressable height.
+    let text = selection_text(
+        &buffer,
+        (first_column, first_row.min(u16::MAX as usize) as u16),
+        (last_column, last_row.min(u16::MAX as usize) as u16),
+    );
+    if text.is_empty() {
+        state.note("Nothing to copy.");
+        return false;
+    }
+    copy_transcript_text(state, &text).await
+}
+
 /// Copy a transcript region from a rendered buffer. Returns whether the
 /// clipboard path succeeded so callers can leave the selection in place on
 /// failure.
@@ -1624,7 +2338,7 @@ async fn copy_region(
 async fn copy_transcript_text(state: &mut ClientState, text: &str) -> bool {
     match spore_tui::clipboard::copy_selection(text).await {
         Ok(sequence) => {
-            if let Some(sequence) = sequence {
+            if let Some(sequence) = &sequence {
                 let mut output = std::io::stdout().lock();
                 if let Err(error) = output.write_all(sequence.as_bytes()) {
                     state.note(error.to_string());
@@ -1635,7 +2349,11 @@ async fn copy_transcript_text(state: &mut ClientState, text: &str) -> bool {
                     return false;
                 }
             }
-            state.command_note("Copied to clipboard.");
+            state.note(if sequence.is_some() {
+                "Clipboard request sent; the terminal must allow OSC 52 writes."
+            } else {
+                "Copied to clipboard."
+            });
             true
         }
         Err(error) => {
@@ -1645,42 +2363,59 @@ async fn copy_transcript_text(state: &mut ClientState, text: &str) -> bool {
     }
 }
 
+fn selection_row_text(
+    buffer: &ratatui::buffer::Buffer,
+    y: u16,
+    start: (u16, u16),
+    end: (u16, u16),
+) -> String {
+    let area = buffer.area;
+    let first = if y == start.1 { start.0 } else { area.x };
+    let last = if y == end.1 { end.0 } else { area.right() - 1 };
+    let mut line = String::new();
+    for x in first.max(area.x)..=last.min(area.right() - 1) {
+        let symbol = buffer[(x, y)].symbol();
+        if !symbol.is_empty() {
+            line.push_str(symbol);
+        }
+    }
+    let trimmed = line.trim_end();
+    // A blank block row is only the gutter glyph, because trim_end removed the
+    // space after it. Drop it so a paragraph break pastes as an empty line.
+    if matches!(trimmed, "▎" | "|" | "█") {
+        return String::new();
+    }
+    // Remove the block rail, then keep the remaining cell offsets. Code blocks
+    // are drawn with leading spaces, so trimming the start would break them.
+    let content = ["▎ ", "| ", "█ "]
+        .iter()
+        .find_map(|rail| trimmed.strip_prefix(rail))
+        .unwrap_or(trimmed)
+        .trim_start_matches('│')
+        .trim_end_matches('│');
+    content.to_owned()
+}
+
 fn selection_text(buffer: &ratatui::buffer::Buffer, start: (u16, u16), end: (u16, u16)) -> String {
     let (start, end) = if (start.1, start.0) <= (end.1, end.0) {
         (start, end)
     } else {
         (end, start)
     };
-    let width = buffer.area.width;
+    let area = buffer.area;
+    if area.is_empty() {
+        return String::new();
+    }
     let mut out = String::new();
-    for y in start.1..=end.1 {
-        let first = if y == start.1 { start.0 } else { 0 };
-        let last = if y == end.1 {
-            end.0
-        } else {
-            width.saturating_sub(1)
-        };
-        let mut line = String::new();
-        for x in first..=last.min(width.saturating_sub(1)) {
-            let symbol = buffer[(x, y)].symbol();
-            if !symbol.is_empty() {
-                line.push_str(symbol);
-            }
+    for y in start.1.max(area.y)..=end.1.min(area.bottom() - 1) {
+        let line = selection_row_text(buffer, y, start, end);
+        if line.is_empty() && out.is_empty() {
+            continue;
         }
-        let line = line
-            .trim_end()
-            .trim_start_matches("▎ ")
-            .trim_start_matches("| ")
-            .trim_start_matches("█ ")
-            .trim_start_matches('│')
-            .trim_end_matches('│')
-            .trim();
-        if !line.is_empty() || !out.is_empty() {
-            if !out.is_empty() {
-                out.push('\n');
-            }
-            out.push_str(line);
+        if !out.is_empty() {
+            out.push('\n');
         }
+        out.push_str(&line);
         if out.len() > 256 * 1024 {
             break;
         }
@@ -1691,6 +2426,71 @@ fn selection_text(buffer: &ratatui::buffer::Buffer, start: (u16, u16), end: (u16
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pasted_image_feedback_is_a_notice_not_command_output() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("pasted.png");
+        image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 0, 255]))
+            .save(&path)
+            .unwrap();
+        let mut state = ClientState::default();
+        state.snapshot["workspace"] = serde_json::json!(root.path());
+        let mut interaction = Interaction::default();
+        let mut editor = Editor::default();
+        assert!(paste_clipboard_text(
+            &mut state,
+            &mut interaction,
+            &mut editor,
+            path.to_str().unwrap(),
+        ));
+        assert_eq!(interaction.pending_attachments().len(), 1);
+        assert!(state.notes.back().unwrap().starts_with("Image attached:"));
+        assert!(state.command_note.is_none());
+        assert!(state.entries.is_empty());
+        assert!(state.sections().is_empty());
+    }
+
+    #[test]
+    fn clipboard_results_are_discarded_after_typing_or_a_session_switch() {
+        let mut state = ClientState::default();
+        state.snapshot = serde_json::json!({"session": "alpha"});
+        let mut editor = Editor::default();
+        let request = PendingPaste {
+            revision: editor.revision(),
+            session: "alpha".into(),
+            menu: false,
+        };
+        assert!(paste_still_applies(&request, &editor, &state));
+        editor.insert('x');
+        assert!(
+            !paste_still_applies(&request, &editor, &state),
+            "typing wins"
+        );
+        let request = PendingPaste {
+            revision: editor.revision(),
+            session: "alpha".into(),
+            menu: true,
+        };
+        assert!(paste_still_applies(&request, &editor, &state));
+        state.snapshot = serde_json::json!({"session": "beta"});
+        assert!(
+            !paste_still_applies(&request, &editor, &state),
+            "session change wins"
+        );
+        assert!(
+            paste_still_applies(
+                &PendingPaste {
+                    revision: editor.revision(),
+                    session: String::new(),
+                    menu: false,
+                },
+                &editor,
+                &ClientState::default()
+            ),
+            "a client without a session keeps an ordinary paste"
+        );
+    }
 
     #[test]
     fn tab_inserts_a_literal_tab_outside_command_completion() {
@@ -1778,6 +2578,81 @@ mod selection_tests {
     use ratatui::{buffer::Buffer, layout::Rect, style::Style};
 
     #[test]
+    fn clipboard_shortcuts_never_confuse_copy_with_interrupt() {
+        let control = KeyModifiers::CONTROL;
+        let shifted = control | KeyModifiers::SHIFT;
+        assert!(!copy_shortcut(KeyEvent::new(KeyCode::Char('c'), control)));
+        assert!(copy_shortcut(KeyEvent::new(KeyCode::Char('C'), control)));
+        for letter in ['c', 'C'] {
+            assert!(copy_shortcut(KeyEvent::new(KeyCode::Char(letter), shifted)));
+        }
+        for modifiers in [control, shifted] {
+            for letter in ['v', 'V'] {
+                assert!(paste_shortcut(KeyEvent::new(
+                    KeyCode::Char(letter),
+                    modifiers
+                )));
+            }
+        }
+        assert!(!paste_shortcut(KeyEvent::new(
+            KeyCode::Char('v'),
+            KeyModifiers::ALT
+        )));
+    }
+
+    #[tokio::test]
+    async fn transcript_keys_extend_selection_and_return_typing_to_composer() {
+        let mut state = ClientState::default();
+        state.transcript_area.set(Some(Rect::new(0, 0, 20, 4)));
+        let focus = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        assert!(handle_transcript_key(KeyEvent::new(KeyCode::Up, focus), &mut state).await);
+        for key in [KeyCode::Char('v'), KeyCode::Right, KeyCode::Char('j')] {
+            assert!(
+                handle_transcript_key(KeyEvent::new(key, KeyModifiers::NONE), &mut state).await
+            );
+        }
+        assert_eq!(state.transcript_selection, Some(((0, 0), (1, 1))));
+        assert!(
+            !handle_transcript_key(
+                KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+                &mut state
+            )
+            .await
+        );
+        assert!(!state.transcript_focused);
+        assert_eq!(state.transcript_caret, Some((1, 1)));
+        assert_eq!(state.transcript_selection, None);
+    }
+
+    #[tokio::test]
+    async fn alt_up_and_down_are_left_to_the_composer() {
+        let mut state = ClientState::default();
+        state.transcript_area.set(Some(Rect::new(0, 0, 20, 4)));
+        for code in [KeyCode::Up, KeyCode::Down] {
+            let key = KeyEvent::new(code, KeyModifiers::ALT);
+            assert!(!handle_transcript_key(key, &mut state).await);
+            assert!(!state.transcript_focused);
+        }
+        let focus = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        assert!(handle_transcript_key(KeyEvent::new(KeyCode::Up, focus), &mut state).await);
+        assert!(state.transcript_focused);
+        assert!(handle_transcript_key(KeyEvent::new(KeyCode::Down, focus), &mut state).await);
+        assert!(!state.transcript_focused);
+    }
+
+    #[test]
+    fn selection_clips_stale_endpoints_in_both_directions() {
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 12, 2));
+        buffer.set_string(0, 0, "first line", Style::default());
+        buffer.set_string(0, 1, "last line", Style::default());
+        let start = (6, 0);
+        let outside = (0, u16::MAX);
+        assert_eq!(selection_text(&buffer, start, outside), "line\nlast line");
+        assert_eq!(selection_text(&buffer, outside, start), "line\nlast line");
+        assert!(selection_text(&buffer, (0, 2), outside).is_empty());
+    }
+
+    #[test]
     fn selection_extracts_rows_and_strips_message_gutters() {
         let mut buffer = Buffer::empty(Rect::new(0, 0, 20, 4));
         buffer.set_string(0, 0, "▎ hello world", Style::default());
@@ -1791,5 +2666,27 @@ mod selection_tests {
             selection_text(&buffer, (0, 0), (19, 2)),
             "hello world\nsecond\nwrapped"
         );
+    }
+
+    #[test]
+    fn copied_code_keeps_its_indentation() {
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 24, 4));
+        buffer.set_string(0, 0, "def f():", Style::default());
+        buffer.set_string(0, 1, "    return 1", Style::default());
+        buffer.set_string(0, 2, "█     x = 2", Style::default());
+        buffer.set_string(0, 3, "  ▎ nested", Style::default());
+        assert_eq!(
+            selection_text(&buffer, (0, 0), (23, 3)),
+            "def f():\n    return 1\n    x = 2\n  ▎ nested"
+        );
+    }
+
+    #[test]
+    fn blank_gutter_rows_paste_as_empty_lines() {
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 20, 3));
+        buffer.set_string(0, 0, "█ first", Style::default());
+        buffer.set_string(0, 1, "█ ", Style::default());
+        buffer.set_string(0, 2, "█ third", Style::default());
+        assert_eq!(selection_text(&buffer, (0, 0), (19, 2)), "first\n\nthird");
     }
 }

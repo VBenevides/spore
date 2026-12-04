@@ -32,6 +32,12 @@ pub const MINIMAL_PROFILE_TOOLS: [&str; 5] = ["read", "write", "edit", "bash", "
 /// Reserve room for the reply and compaction headroom when deciding to compact.
 pub const DEFAULT_COMPACT_RESERVE_TOKENS: usize = 16_384;
 pub const DEFAULT_COMPACT_THRESHOLD_PERCENT: usize = 80;
+pub const DEFAULT_COMPACT_AFTER_TOKENS: usize = 128_000;
+/// Default recent agent and tool context retained after a checkpoint.
+pub const DEFAULT_KEEP_RECENT_TOKENS: usize = 20_000;
+/// Default output ceiling for one historical summary.
+pub const DEFAULT_COMPACT_SUMMARY_TOKENS: usize = 16_384;
+pub const MAX_COMPACT_SUMMARY_TOKENS: usize = 32_768;
 pub const DEFAULT_PRUNE_MAX_CHARS: usize = 4_096;
 pub const MAX_COMPACT_RESERVE_TOKENS: usize = 1_000_000;
 pub const MAX_COMPACT_AFTER_TOKENS: usize = 1_000_000;
@@ -375,6 +381,12 @@ pub struct Config {
     pub compact_threshold_percent: usize,
     /// Compact at this absolute estimated token count. Zero disables it.
     pub compact_after_tokens: usize,
+    /// Recent agent and tool context retained after a checkpoint.
+    pub compact_keep_recent_tokens: usize,
+    /// Output ceiling for one historical summary.
+    pub compact_summary_tokens: usize,
+    /// Prepare compaction while the primary agent continues.
+    pub compact_parallel_prepare: bool,
     /// Prepare compaction in a spawned task instead of blocking the command.
     pub compact_background: bool,
     /// Default model-free pruning of old successful tool-result text.
@@ -395,6 +407,9 @@ pub struct Config {
     pub sandbox_read_only_home: bool,
     pub tool_approvals: bool,
     pub resources: Vec<crate::resources::Entry>,
+    /// Per-skill availability. Frontmatter can only restrict these preferences.
+    #[serde(default)]
+    pub skills: BTreeMap<String, crate::resources::SkillPreference>,
     pub model: Option<String>,
     /// Explicit provider/model routes for named model roles.
     pub roles: BTreeMap<String, crate::roles::RoleRoute>,
@@ -414,6 +429,10 @@ pub struct Config {
     /// never read from archived records, so only the page display is shortened.
     /// 0 keeps every archived output.
     pub archived_tool_limit_kb: u64,
+    /// Trusted Git author and committer identity for agent shell commands.
+    /// Explicit values override repository-local and global Git config.
+    #[serde(default)]
+    pub git: crate::git_identity::GitIdentity,
     /// Trusted, allowlisted environment overrides for shell commands. The
     /// provider process environment is never inherited. Set only through a
     /// trusted configuration file or explicit launch flags.
@@ -479,8 +498,11 @@ impl Default for Config {
             reasoning_trace: true,
             compact_reserve_tokens: DEFAULT_COMPACT_RESERVE_TOKENS,
             compact_threshold_percent: DEFAULT_COMPACT_THRESHOLD_PERCENT,
-            compact_after_tokens: 0,
+            compact_after_tokens: DEFAULT_COMPACT_AFTER_TOKENS,
+            compact_keep_recent_tokens: DEFAULT_KEEP_RECENT_TOKENS,
+            compact_summary_tokens: DEFAULT_COMPACT_SUMMARY_TOKENS,
             compact_background: false,
+            compact_parallel_prepare: true,
             context_prune: ContextPruneConfig::default(),
             stale_tool_chars: None,
             instruction_files: vec![],
@@ -491,6 +513,7 @@ impl Default for Config {
             sandbox_read_only_home: false,
             tool_approvals: false,
             resources: vec![],
+            skills: BTreeMap::new(),
             model: None,
             roles: BTreeMap::new(),
             prewalk: crate::roles::Prewalk::Off,
@@ -502,6 +525,7 @@ impl Default for Config {
             session_retention_days: spore_protocol::settings::DEFAULT_SESSION_RETENTION_DAYS,
             archived_tool_limit_kb: spore_protocol::settings::DEFAULT_ARCHIVED_TOOL_LIMIT_KB,
             shell_environment: BTreeMap::new(),
+            git: crate::git_identity::GitIdentity::default(),
             inherit_environment: true,
             shell_home: None,
             tools: spore_protocol::settings::DEFAULT_TOOLS
@@ -575,6 +599,7 @@ impl Config {
         } else {
             config.migrate_legacy_default_tools();
         }
+        config.resolve_reasoning();
         config.validate()?;
         Ok(config)
     }
@@ -633,6 +658,10 @@ impl Config {
             ..spore_policy::guard::GuardPolicy::default()
         };
         self.permissions.apply_to(&mut policy);
+        if self.backend == "none" && !self.read_only_host {
+            policy.outside_read = spore_policy::guard::GuardAction::Allow;
+            policy.protected_read = spore_policy::guard::GuardAction::Allow;
+        }
         if self.read_only_host {
             let mut patterns = vec![
                 self.state_dir.to_string_lossy().into_owned(),
@@ -761,6 +790,17 @@ impl Config {
         crate::instructions::validate(&self.instruction_files)?;
         crate::resources::validate(&self.resources)?;
         crate::roles::validate_config(self)?;
+        self.validate_shell()?;
+        self.validate_routes()?;
+        self.validate_limits()?;
+        self.validate_checks()?;
+        self.validate_delegation()?;
+        self.validate_backend()?;
+        self.validate_tools()?;
+        self.git.validate()?;
+        self.validate_identity()
+    }
+    fn validate_shell(&self) -> Result<(), String> {
         if self.shell_environment.len() > MAX_SHELL_ENVIRONMENT_ENTRIES {
             return Err(format!(
                 "shell environment must have at most {MAX_SHELL_ENVIRONMENT_ENTRIES} entries"
@@ -772,31 +812,11 @@ impl Config {
         spore_policy::validate_shell_environment(&self.shell_environment)
             .map_err(|error| format!("invalid shell environment: {error}"))?;
         if let Some(home) = &self.shell_home {
-            let bytes = home.as_os_str().as_encoded_bytes();
-            if !home.is_absolute() {
-                return Err("shell home must be an absolute path".into());
-            }
-            if bytes.len() > MAX_SHELL_HOME_LENGTH {
-                return Err(format!(
-                    "shell home must be at most {MAX_SHELL_HOME_LENGTH} bytes"
-                ));
-            }
-            if bytes.contains(&0) {
-                return Err("shell home must not contain NUL".into());
-            }
-            match std::fs::symlink_metadata(home) {
-                Ok(metadata) => {
-                    if metadata.file_type().is_symlink() {
-                        return Err("shell home must not be a symlink".into());
-                    }
-                    if !metadata.is_dir() {
-                        return Err("shell home must be a directory".into());
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(format!("cannot inspect shell home: {error}")),
-            }
+            validate_shell_home(home)?;
         }
+        Ok(())
+    }
+    fn validate_routes(&self) -> Result<(), String> {
         if self.permission_mode.is_some() {
             // Construction validates glob patterns, rule counts, and caps.
             spore_policy::guard::Guard::new(self.guard_policy())?;
@@ -838,6 +858,9 @@ impl Config {
                 .with_reasoning(Some(effort))
                 .map_err(|error| error.to_string())?;
         }
+        Ok(())
+    }
+    fn validate_limits(&self) -> Result<(), String> {
         if self.deferred_tools.len() > 32
             || self
                 .deferred_tools
@@ -853,6 +876,12 @@ impl Config {
             .contains(&self.compact_threshold_percent)
         {
             return Err("compaction threshold percent must be between 1 and 100".into());
+        }
+        if self.compact_keep_recent_tokens > MAX_COMPACT_AFTER_TOKENS {
+            return Err("recent context budget must be between 0 and 1000000 tokens".into());
+        }
+        if self.compact_summary_tokens > MAX_COMPACT_SUMMARY_TOKENS {
+            return Err("summary output budget must be between 0 and 32768 tokens".into());
         }
         if self.compact_after_tokens > MAX_COMPACT_AFTER_TOKENS {
             return Err(
@@ -871,42 +900,22 @@ impl Config {
         if self.provider_retries > 2 {
             return Err("provider retries must be between 0 and 2".into());
         }
+        Ok(())
+    }
+    fn validate_checks(&self) -> Result<(), String> {
+        let has_all = |names: &[&str]| {
+            names
+                .iter()
+                .all(|name| self.tools.iter().any(|tool| tool == name))
+        };
         if self.background_checks.len() > 8
-            || (!self.background_checks.is_empty()
-                && !["checks", "jobs", "bash"]
-                    .iter()
-                    .all(|name| self.tools.iter().any(|tool| tool == name)))
-            || (self.tools.iter().any(|tool| tool == "checks")
-                && !["jobs", "bash"]
-                    .iter()
-                    .all(|name| self.tools.iter().any(|tool| tool == name)))
+            || (!self.background_checks.is_empty() && !has_all(&["checks", "jobs", "bash"]))
+            || (self.tools.iter().any(|tool| tool == "checks") && !has_all(&["jobs", "bash"]))
         {
             return Err("background checks require enabled checks, jobs, bash and at most eight configurations".into());
         }
         for (name, check) in &self.background_checks {
-            if name.is_empty()
-                || name.len() > 12
-                || !name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-                || check.inputs.is_empty()
-                || check.inputs.len() > 32
-                || !(1..=110_000).contains(&check.timeout_ms)
-                || check.command.is_empty()
-                || check.command.len() > 128
-                || check.configuration.is_empty()
-                || check.configuration.len() > 1024
-                || !Path::new(&check.configuration)
-                    .components()
-                    .all(|part| matches!(part, std::path::Component::Normal(_)))
-                || check.inputs.iter().any(|input| {
-                    input.is_empty()
-                        || input.len() > 1024
-                        || !Path::new(input)
-                            .components()
-                            .all(|part| matches!(part, std::path::Component::Normal(_)))
-                })
-            {
+            if !valid_background_check(name, check) {
                 return Err("invalid bounded background-check configuration".into());
             }
         }
@@ -920,22 +929,13 @@ impl Config {
             );
         }
         for (extension, server) in &self.post_edit_diagnostics {
-            if extension.is_empty()
-                || extension.len() > 16
-                || !extension.bytes().all(|byte| byte.is_ascii_alphanumeric())
-                || server.server.is_empty()
-                || server.server.len() > 128
-                || server.language.is_empty()
-                || server.language.len() > 128
-                || server.configuration.len() > 1024
-                || server.configuration.is_empty()
-                || !Path::new(&server.configuration)
-                    .components()
-                    .all(|part| matches!(part, std::path::Component::Normal(_)))
-            {
+            if !valid_diagnostic_mapping(extension, server) {
                 return Err("invalid post-edit diagnostic mapping".into());
             }
         }
+        Ok(())
+    }
+    fn validate_delegation(&self) -> Result<(), String> {
         if self.max_agents == 0 || self.max_agents > crate::delegation::MAX_AGENTS {
             return Err("max_agents must be 1 through 8".into());
         }
@@ -955,6 +955,9 @@ impl Config {
                 return Err("duplicate project trust approval".into());
             }
         }
+        Ok(())
+    }
+    fn validate_backend(&self) -> Result<(), String> {
         if matches!(self.backend.as_str(), "docker" | "podman") {
             spore_policy::container::Runtime::new(
                 &self.backend,
@@ -988,6 +991,22 @@ impl Config {
         if !(1..=spore_policy::bubblewrap::MAX_SCAN_LIMIT).contains(&self.sandbox_scan_limit) {
             return Err("sandbox scan limit must be between 1 and 1000000".into());
         }
+        Ok(())
+    }
+    fn validate_identity(&self) -> Result<(), String> {
+        if self
+            .model
+            .as_ref()
+            .is_some_and(|id| id.is_empty() || id.len() > 256)
+        {
+            return Err("invalid model identifier".into());
+        }
+        if self.modules.len() > 32 || self.read_only_roots.len() > 32 {
+            return Err("too many modules or read-only roots".into());
+        }
+        Ok(())
+    }
+    fn validate_tools(&self) -> Result<(), String> {
         let allowed = [
             "read",
             "inspect",
@@ -1040,16 +1059,6 @@ impl Config {
         {
             return Err("managed jobs require enabled bash".into());
         }
-        if self
-            .model
-            .as_ref()
-            .is_some_and(|id| id.is_empty() || id.len() > 256)
-        {
-            return Err("invalid model identifier".into());
-        }
-        if self.modules.len() > 32 || self.read_only_roots.len() > 32 {
-            return Err("too many modules or read-only roots".into());
-        }
         Ok(())
     }
     pub fn prepare_state(&mut self) -> std::io::Result<()> {
@@ -1090,10 +1099,10 @@ impl Config {
         for name in missing.iter().rev() {
             resolved.push(name);
         }
-        // A forced host-inspection session may keep its state directory inside
-        // the workspace. The forced guard denies all tool access to the state
-        // directory, so credentials are not exposed through the mount.
-        if !self.read_only_host
+        // Unsandboxed sessions accept host file access. Isolated sessions must
+        // not mount their credentials. Host inspection protects them in its guard.
+        if self.backend != "none"
+            && !self.read_only_host
             && std::iter::once(&self.workspace)
                 .chain(self.read_only_roots.iter())
                 .any(|root| resolved.starts_with(root))
@@ -1184,6 +1193,109 @@ impl Config {
             Some(Kind::OpenCode) | Some(Kind::OpenCodeGo) => "kimi-k3",
             Some(Kind::Codex) | None => "gpt-6.1-sol",
         })
+    }
+
+    /// Replace stored reasoning preferences the active model cannot honor.
+    pub fn resolve_reasoning(&mut self) {
+        let state_dir = self.state_dir.clone();
+        if let Some(defaults) = self.default_models.as_mut() {
+            for (_, route) in defaults.routes_mut() {
+                route.thinking = crate::reasoning::resolve_reasoning_effort(
+                    route.provider,
+                    &state_dir,
+                    &route.model,
+                    route.thinking,
+                );
+            }
+        }
+        if let Some(defaults) = self.launch_default_models.as_mut() {
+            for (_, route) in defaults.routes_mut() {
+                route.thinking = crate::reasoning::resolve_reasoning_effort(
+                    route.provider,
+                    &state_dir,
+                    &route.model,
+                    route.thinking,
+                );
+            }
+        }
+        if let Some(route) = self.pinned_model.clone() {
+            self.reasoning_effort = crate::reasoning::resolve_reasoning_effort(
+                route.provider,
+                &state_dir,
+                &route.model,
+                self.reasoning_effort,
+            );
+        } else if let Some(kind) = self.provider {
+            self.reasoning_effort = crate::reasoning::resolve_reasoning_effort(
+                kind,
+                &state_dir,
+                self.model_id(),
+                self.reasoning_effort,
+            );
+        }
+    }
+}
+
+fn valid_normal_path(path: &str) -> bool {
+    Path::new(path)
+        .components()
+        .all(|part| matches!(part, std::path::Component::Normal(_)))
+}
+
+fn valid_background_check(name: &str, check: &crate::checks::Check) -> bool {
+    !name.is_empty()
+        && name.len() <= 12
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        && !check.inputs.is_empty()
+        && check.inputs.len() <= 32
+        && (1..=110_000).contains(&check.timeout_ms)
+        && !check.command.is_empty()
+        && check.command.len() <= 128
+        && !check.configuration.is_empty()
+        && check.configuration.len() <= 1024
+        && valid_normal_path(&check.configuration)
+        && check
+            .inputs
+            .iter()
+            .all(|input| !input.is_empty() && input.len() <= 1024 && valid_normal_path(input))
+}
+
+fn valid_diagnostic_mapping(extension: &str, server: &crate::diagnostics::Server) -> bool {
+    !extension.is_empty()
+        && extension.len() <= 16
+        && extension.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        && !server.server.is_empty()
+        && server.server.len() <= 128
+        && !server.language.is_empty()
+        && server.language.len() <= 128
+        && !server.configuration.is_empty()
+        && server.configuration.len() <= 1024
+        && valid_normal_path(&server.configuration)
+}
+
+fn validate_shell_home(home: &Path) -> Result<(), String> {
+    let bytes = home.as_os_str().as_encoded_bytes();
+    if !home.is_absolute() {
+        return Err("shell home must be an absolute path".into());
+    }
+    if bytes.len() > MAX_SHELL_HOME_LENGTH {
+        return Err(format!(
+            "shell home must be at most {MAX_SHELL_HOME_LENGTH} bytes"
+        ));
+    }
+    if bytes.contains(&0) {
+        return Err("shell home must not contain NUL".into());
+    }
+    match std::fs::symlink_metadata(home) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            Err("shell home must not be a symlink".into())
+        }
+        Ok(metadata) if !metadata.is_dir() => Err("shell home must be a directory".into()),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("cannot inspect shell home: {error}")),
     }
 }
 

@@ -387,6 +387,20 @@ pub fn draw(frame: &mut Frame, form: &Form, theme: Theme, area: Rect) {
         height: body.height - question_height,
         ..body
     };
+    let mut lines = option_lines(form, theme);
+    if form.question.allow_custom {
+        lines.extend(custom_lines(form, theme, options_area.width as usize));
+    }
+    let scroll = form.options_scroll(options_area.height as usize, options_area.width as usize);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .scroll((scroll.min(u16::MAX as usize) as u16, 0))
+            .style(theme.surface()),
+        options_area,
+    );
+}
+
+fn option_lines(form: &Form, theme: Theme) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     for (index, option) in form.question.options.iter().enumerate() {
         let selected = index == form.selected && !form.editing;
@@ -405,45 +419,46 @@ pub fn draw(frame: &mut Frame, form: &Form, theme: Theme, area: Rect) {
             },
         ));
     }
-    if form.question.allow_custom {
-        let selected = form.editing || form.selected == form.question.options.len();
-        let style = if selected {
-            theme.selected()
+    lines
+}
+
+fn decorate_custom_rows(form: &Form, rows: &mut [String], marker: &str) {
+    let last = rows.len().saturating_sub(1);
+    let marker_box = if form.editing { 'x' } else { ' ' };
+    for (index, row) in rows.iter_mut().enumerate() {
+        if index == 0 {
+            *row = format!("{marker} [{marker_box}] Custom: {row}");
         } else {
-            theme.style(Token::Text)
-        };
-        let marker = if selected { theme.marker() } else { " " };
-        if form.editing || !form.custom.is_empty() {
-            let mut rows = form.custom_rows(options_area.width as usize);
-            let last = rows.len().saturating_sub(1);
-            let marker_box = if form.editing { 'x' } else { ' ' };
-            for (index, row) in rows.iter_mut().enumerate() {
-                if index == 0 {
-                    *row = format!("{marker} [{marker_box}] Custom: {row}");
-                } else {
-                    *row = format!("{}{row}", " ".repeat(Form::CUSTOM_PREFIX_WIDTH));
-                }
-                if form.editing && index == last {
-                    row.push('_');
-                }
-            }
-            lines.extend(rows.into_iter().map(|row| Line::styled(row, style)));
-        } else {
-            let text = if selected {
-                format!("{marker} [ ] Type your own answer (Enter)")
-            } else {
-                "  [ ] Type your own answer".to_string()
-            };
-            lines.push(Line::styled(text, style));
+            *row = format!("{}{row}", " ".repeat(Form::CUSTOM_PREFIX_WIDTH));
+        }
+        if form.editing && index == last {
+            row.push('_');
         }
     }
-    let scroll = form.options_scroll(options_area.height as usize, options_area.width as usize);
-    frame.render_widget(
-        Paragraph::new(lines)
-            .scroll((scroll.min(u16::MAX as usize) as u16, 0))
-            .style(theme.surface()),
-        options_area,
-    );
+}
+
+/// The free-text answer row, wrapped to `width` while it holds text.
+fn custom_lines(form: &Form, theme: Theme, width: usize) -> Vec<Line<'static>> {
+    let selected = form.editing || form.selected == form.question.options.len();
+    let style = if selected {
+        theme.selected()
+    } else {
+        theme.style(Token::Text)
+    };
+    let marker = if selected { theme.marker() } else { " " };
+    if !form.editing && form.custom.is_empty() {
+        let text = if selected {
+            format!("{marker} [ ] Type your own answer (Enter)")
+        } else {
+            "  [ ] Type your own answer".to_string()
+        };
+        return vec![Line::styled(text, style)];
+    }
+    let mut rows = form.custom_rows(width);
+    decorate_custom_rows(form, &mut rows, marker);
+    rows.into_iter()
+        .map(|row| Line::styled(row, style))
+        .collect()
 }
 
 /// Reject cells outside the clickable question body.

@@ -24,6 +24,11 @@ async fn one_prompt_injects_multiple_skill_bodies_and_emits_sections() {
             "tool_calls":[],
             "usage":{"input_tokens":1,"output_tokens":1,"cache_read_tokens":0,"cache_write_tokens":0},
             "stop_reason":"stop"
+        }}, {"reply":{
+            "text":"done again",
+            "tool_calls":[],
+            "usage":{"input_tokens":1,"output_tokens":1,"cache_read_tokens":0,"cache_write_tokens":0},
+            "stop_reason":"stop"
         }}])
         .to_string(),
     )
@@ -89,5 +94,25 @@ async fn one_prompt_injects_multiple_skill_bodies_and_emits_sections() {
             .unwrap()
             .contains("BETA BODY")
     );
+    app.prompt(
+        "/skill:alpha /skill:beta",
+        mpsc::channel(64).0,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let snapshot = app.snapshot();
+    let users: Vec<_> = snapshot["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .collect();
+    assert_eq!(users.len(), 2);
+    let repeated = users[1]["text"].as_str().unwrap();
+    assert!(repeated.contains("Use /skill:alpha"));
+    assert!(repeated.contains("Use /skill:beta"));
+    assert!(!repeated.contains("ALPHA BODY"));
+    assert!(!repeated.contains("BETA BODY"));
     app.shutdown().await.unwrap();
 }

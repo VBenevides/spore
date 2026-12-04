@@ -1,5 +1,7 @@
 //! Streaming adapters. Claude subscription compatibility follows the pinned Pi source.
 mod errors;
+#[cfg(test)]
+mod idle_tests;
 mod retry;
 
 use crate::{
@@ -20,6 +22,22 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 const MAX_REASONING_BYTES: usize = 1_048_576;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(2 * 60);
+
+/// Bound waits for headers and each body chunk, not the duration of active output.
+async fn stream_read<T>(
+    read: impl std::future::Future<Output = Result<T, ModelError>>,
+    cancel: &CancellationToken,
+) -> Result<T, ModelError> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(ModelError::Cancelled),
+        result = tokio::time::timeout(STREAM_IDLE_TIMEOUT, read) => {
+            result.map_err(|_| ModelError::StreamIdleTimeout)?
+        }
+    }
+}
 /// Only response headers that help diagnose provider latency, retries, or
 /// rate limiting. Authentication and cookie headers are never captured.
 const DIAGNOSTIC_HEADERS: [&str; 14] = [
@@ -60,7 +78,7 @@ fn http_client() -> Result<Client, ModelError> {
     }
     let client = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(180))
+        .timeout(REQUEST_TIMEOUT)
         .connect_timeout(Duration::from_secs(15))
         .build()
         .map_err(|_| ModelError::Provider("HTTP client initialization failed".into()))?;
@@ -708,6 +726,46 @@ impl HttpProvider {
         }
         format!("spore-{hash:016x}")
     }
+    /// Add the credential and the headers that each route needs.
+    fn authorize(
+        &self,
+        outgoing: reqwest::RequestBuilder,
+        request: &Request,
+    ) -> Result<reqwest::RequestBuilder, ModelError> {
+        Ok(match self.kind {
+            Kind::OpenAi | Kind::OpenCode => outgoing.bearer_auth(self.token.expose()),
+            Kind::OpenCodeGo => {
+                let mut outgoing = outgoing
+                    .bearer_auth(self.token.expose())
+                    .header("x-opencode-client", "spore")
+                    .header("x-opencode-session", self.session_id(request));
+                if let Some(org_id) = self.org_id.as_deref().filter(|id| safe_header_value(id)) {
+                    outgoing = outgoing.header("x-org-id", org_id);
+                }
+                outgoing
+            }
+            Kind::Codex => {
+                let id = self.account_id.as_ref().ok_or_else(|| {
+                    ModelError::Invalid("Codex subscription needs an account id".into())
+                })?;
+                let mut outgoing = outgoing.bearer_auth(self.token.expose());
+                for (name, value) in self.codex_headers(id, request) {
+                    outgoing = outgoing.header(name, value);
+                }
+                outgoing
+            }
+            Kind::Anthropic => outgoing
+                .header("x-api-key", self.token.expose())
+                .header("anthropic-version", "2023-06-01"),
+            Kind::Claude => outgoing
+                .bearer_auth(self.token.expose())
+                .header("anthropic-version", "2023-06-01")
+                .header("anthropic-beta", "claude-code-20250219,oauth-2025-04-20")
+                .header("user-agent", "claude-cli/2.1.322 (external, cli)")
+                .header("x-app", "cli")
+                .header("anthropic-dangerous-direct-browser-access", "true"),
+        })
+    }
     fn tool_name(&self, name: &str) -> String {
         if self.kind == Kind::Claude {
             match name {
@@ -740,55 +798,22 @@ impl Provider for HttpProvider {
     ) -> Result<Reply, ModelError> {
         request.check_budget(&self.model)?;
         let payload = self.payload(&request)?;
-        let mut outgoing = self
+        let outgoing = self
             .client
             .post(self.endpoint.clone())
             .header("accept", "text/event-stream")
             .json(&payload);
-        match self.kind {
-            Kind::OpenAi | Kind::OpenCode | Kind::OpenCodeGo => {
-                outgoing = outgoing.bearer_auth(self.token.expose());
-                if self.kind == Kind::OpenCodeGo {
-                    outgoing = outgoing
-                        .header("x-opencode-client", "spore")
-                        .header("x-opencode-session", self.session_id(&request));
-                    if let Some(org_id) = self.org_id.as_deref().filter(|id| safe_header_value(id))
-                    {
-                        outgoing = outgoing.header("x-org-id", org_id);
-                    }
-                }
-            }
-            Kind::Codex => {
-                let id = self.account_id.as_ref().ok_or_else(|| {
-                    ModelError::Invalid("Codex subscription needs an account id".into())
-                })?;
-                outgoing = outgoing.bearer_auth(self.token.expose());
-                for (name, value) in self.codex_headers(id, &request) {
-                    outgoing = outgoing.header(name, value);
-                }
-            }
-            Kind::Anthropic => {
-                outgoing = outgoing
-                    .header("x-api-key", self.token.expose())
-                    .header("anthropic-version", "2023-06-01")
-            }
-            Kind::Claude => {
-                outgoing = outgoing
-                    .bearer_auth(self.token.expose())
-                    .header("anthropic-version", "2023-06-01")
-                    .header("anthropic-beta", "claude-code-20250219,oauth-2025-04-20")
-                    .header("user-agent", "claude-cli/2.1.322 (external, cli)")
-                    .header("x-app", "cli")
-                    .header("anthropic-dangerous-direct-browser-access", "true")
-            }
-        }
+        let outgoing = self.authorize(outgoing, &request)?;
         let outgoing = outgoing.build().map_err(|source| ModelError::Transport {
             message: "request construction failed",
             source,
         })?;
         tokio::select! { _ = cancel.cancelled() => return Err(ModelError::Cancelled), result = events.send(ModelEvent::RequestSent) => result.map_err(|_| ModelError::Cancelled)? }
-        let (response, retries) =
-            retry::send(&self.client, outgoing, self.retries, &cancel, &events).await?;
+        let (response, retries) = stream_read(
+            retry::send(&self.client, outgoing, self.retries, &cancel, &events),
+            &cancel,
+        )
+        .await?;
         let status = response.status().as_u16();
         let headers = diagnostic_headers(response.headers());
         tokio::select! { _ = cancel.cancelled() => return Err(ModelError::Cancelled), result = events.send(ModelEvent::ResponseHeaders { status, retries, headers }) => result.map_err(|_| ModelError::Cancelled)? }
@@ -804,7 +829,23 @@ impl Provider for HttpProvider {
         let mut total = 0usize;
         let mut first_response = true;
         loop {
-            let chunk = tokio::select! { _ = cancel.cancelled() => return Err(ModelError::Cancelled), result = response.chunk() => result.map_err(|source| ModelError::Transport { message: "stream transport failed", source })? };
+            let chunk = stream_read(
+                async {
+                    response
+                        .chunk()
+                        .await
+                        .map_err(|source| ModelError::Transport {
+                            message: if source.is_timeout() {
+                                "request deadline exceeded"
+                            } else {
+                                "stream transport failed"
+                            },
+                            source,
+                        })
+                },
+                &cancel,
+            )
+            .await?;
             let Some(chunk) = chunk else {
                 break;
             };

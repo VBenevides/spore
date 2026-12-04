@@ -76,6 +76,7 @@ const BUSY_COMMANDS: &[CommandKind] = &[
     CommandKind::Tree,
     CommandKind::SendQueue,
     CommandKind::SendSteer,
+    CommandKind::Profiling,
 ];
 
 fn command_allowed_while_busy(kind: CommandKind) -> bool {
@@ -99,6 +100,7 @@ pub enum CommandKind {
     Clear,
     Fs,
     Help,
+    Profiling,
     Hotkeys,
     Mode,
     ApprovalPolicy,
@@ -121,7 +123,7 @@ pub enum CommandKind {
 
 impl CommandKind {
     /// Every dispatch path must have at most one advertised command.
-    pub const ALL: [Self; 32] = [
+    pub const ALL: [Self; 33] = [
         Self::New,
         Self::Resume,
         Self::Model,
@@ -136,6 +138,7 @@ impl CommandKind {
         Self::Clear,
         Self::Fs,
         Self::Help,
+        Self::Profiling,
         Self::Hotkeys,
         Self::Mode,
         Self::ApprovalPolicy,
@@ -169,7 +172,7 @@ pub struct CommandSpec {
     pub aliases: &'static [&'static str],
 }
 
-pub const COMMAND_SPECS: [CommandSpec; 32] = [
+pub const COMMAND_SPECS: [CommandSpec; 33] = [
     CommandSpec {
         kind: CommandKind::New,
         name: "/new",
@@ -213,7 +216,7 @@ pub const COMMAND_SPECS: [CommandSpec; 32] = [
     CommandSpec {
         kind: CommandKind::ApiProxy,
         name: "/api-proxy",
-        usage: "/api-proxy {configure,set name=value...,status,enable,disable}",
+        usage: "/api-proxy {configure,set name=value...,status,log,enable,disable}",
         description: "Configure or control the local API proxy",
         context: CommandContext::Chat,
         aliases: &[],
@@ -275,6 +278,14 @@ pub const COMMAND_SPECS: [CommandSpec; 32] = [
         aliases: &[],
     },
     CommandSpec {
+        kind: CommandKind::Profiling,
+        name: "/profiling",
+        usage: "/profiling",
+        description: "Show the last 20 startup attempts and their timings",
+        context: CommandContext::Chat,
+        aliases: &[],
+    },
+    CommandSpec {
         kind: CommandKind::Help,
         name: "/help",
         usage: "/help",
@@ -301,8 +312,8 @@ pub const COMMAND_SPECS: [CommandSpec; 32] = [
     CommandSpec {
         kind: CommandKind::ApprovalPolicy,
         name: "/approval-policy",
-        usage: "/approval-policy [status|off|lax|strict]",
-        description: "Show or set the approval policy",
+        usage: "/approval-policy [status|off|lax|strict|profile]",
+        description: "Show or set the approval policy, or read the command profile",
         context: CommandContext::Chat,
         aliases: &[],
     },
@@ -333,8 +344,8 @@ pub const COMMAND_SPECS: [CommandSpec; 32] = [
     CommandSpec {
         kind: CommandKind::Goal,
         name: "/goal",
-        usage: "/goal [set OBJECTIVE|status|pause|resume|clear]",
-        description: "Start, show, pause, resume, or clear the durable goal",
+        usage: "/goal [set OBJECTIVE|select [NAME]|save NAME|update NAME OBJECTIVE|delete NAME|list|status|pause|resume|clear]",
+        description: "Start, select, save, edit, list, pause, resume, or clear durable goals",
         context: CommandContext::Chat,
         aliases: &[],
     },
@@ -706,6 +717,29 @@ fn trailing_line_directives(line: &str, leading: bool) -> Option<(String, Vec<St
 struct ParsedInput {
     prompt: String,
     directives: Vec<String>,
+}
+
+/// Apply a `/fs` directive. A missing path shows the usage. A path replaces an
+/// empty composer or joins the prompt on a new line.
+fn fs_directive(
+    path: &str,
+    usage: &str,
+    state: &mut ClientState,
+    prompt: &mut String,
+    replacement: &mut Option<String>,
+) {
+    if path.is_empty() {
+        state.command_note(format!("Usage: {usage}"));
+        *replacement = None;
+        return;
+    }
+    let quoted = quote_path(path);
+    if prompt.trim().is_empty() {
+        *replacement = Some(quoted);
+    } else {
+        prompt.push('\n');
+        prompt.push_str(&quoted);
+    }
 }
 
 /// Commands may trail a prompt as whole lines or as the last tokens of its
@@ -1309,6 +1343,7 @@ enum SettingsRetry {
 #[derive(Default)]
 pub struct Interaction {
     pub mode: Mode,
+    pub latest_startup: Option<crate::profiling::Profile>,
     pub settings: Option<crate::settings::Window>,
     /// Jobs or agents list, drawn as a centered overlay.
     pub ops_panel: Option<OpsPanel>,
@@ -1316,7 +1351,13 @@ pub struct Interaction {
     pub agent_view: Option<AgentView>,
     /// Destructive branch/rewind action awaiting explicit confirmation.
     pub confirmation: Option<Confirmation>,
+    /// Template name fetched by a goal edit request.
+    goal_edit_name: Option<String>,
     pending: Option<(String, Pending)>,
+    submitted_command: Option<String>,
+    pending_command: Option<(String, String)>,
+    goal_completion_pending: Option<String>,
+    goal_completion_requested: bool,
     pending_window_at: Option<Instant>,
     login_attempt: Option<String>,
     history_requested: bool,
@@ -1330,7 +1371,7 @@ pub struct Interaction {
     account_focus: Option<(String, String)>,
     account_provider: Option<String>,
     /// Auth section to select when the settings snapshot arrives.
-    settings_section: Option<usize>,
+    settings_section: Option<&'static str>,
     /// Named section to select after the settings snapshot loads.
     settings_section_name: Option<&'static str>,
     /// Top-level settings tab a command asked for, applied with the snapshot.
@@ -1367,6 +1408,8 @@ pub struct Interaction {
     /// One-shot text inserted into the composer after a successful local
     /// command, such as the marker for a newly attached image.
     composer_insert: Option<String>,
+    /// Composer text filled after an asynchronous goal-template lookup.
+    pending_composer: Option<String>,
     /// Prompt retained while a server-backed trailing directive runs.
     deferred_prompt: Option<String>,
     /// Provider whose account windows the status line last requested.
@@ -1412,6 +1455,8 @@ pub struct Picker {
     pub focus: RailFocus,
     /// All-account dashboard rows. Present only for `PickerKind::Usage`.
     pub usage: Option<UsagePanel>,
+    /// Show the selected goal objective below the goals list.
+    pub expanded: bool,
 }
 impl Picker {
     /// Provider rows are derived from the full model list, not the filtered
@@ -1661,6 +1706,22 @@ pub struct Choice {
     pub model: Option<ModelMeta>,
     action: ChoiceAction,
 }
+
+impl Choice {
+    pub fn startup_details(&self) -> Option<Vec<String>> {
+        match &self.action {
+            ChoiceAction::StartupProfile(profile) => Some(profile.details()),
+            _ => None,
+        }
+    }
+    /// Full objective text for one goal-template row.
+    pub fn goal_objective(&self) -> Option<&str> {
+        match &self.action {
+            ChoiceAction::Goal { objective, .. } => Some(objective),
+            _ => None,
+        }
+    }
+}
 #[derive(Clone)]
 enum ChoiceAction {
     Send(Command, Pending),
@@ -1668,8 +1729,46 @@ enum ChoiceAction {
     AddModelInput(String),
     LoginCategory(LoginCategory),
     DefaultModel(String, Value),
+    StartupProfile(crate::profiling::Profile),
+    Goal {
+        name: String,
+        builtin: bool,
+        objective: String,
+    },
     Close,
 }
+/// Format one goal reply for the command result area.
+pub fn goal_result_note(message: &Value) -> Option<String> {
+    if let Some(reason) = message["error"]["message"].as_str()
+        && !reason.is_empty()
+    {
+        return Some(reason.into());
+    }
+    let value = if message.get("result").is_some() {
+        &message["result"]
+    } else {
+        message
+    };
+    if value.is_null() {
+        return Some("No goal is recorded.".into());
+    }
+    let status = value["status"].as_str()?;
+    let objective = value["objective"].as_str().unwrap_or("");
+    let turns = value["turns"].as_u64().unwrap_or(0);
+    let tokens = value["tokens"].as_u64().unwrap_or(0);
+    let max_tokens = value["budget"]["max_tokens"].as_u64().unwrap_or(0);
+    let current =
+        format!("Goal {status} · {turns} turns · {tokens}/{max_tokens} tokens · {objective}");
+    if let Some(previous_status) = value["previous_goal"]["status"].as_str() {
+        let previous_objective = value["previous_goal"]["objective"].as_str().unwrap_or("");
+        Some(format!(
+            "Previous goal ({previous_status}) · {previous_objective}\nNew goal:\n{current}"
+        ))
+    } else {
+        Some(current)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SendMode {
     /// Hold follow-ups until the current turn finishes, then send them as new prompts.
@@ -1724,7 +1823,15 @@ pub enum Pending {
     Compact,
     Goal {
         set: bool,
+        resume: bool,
     },
+    GoalList,
+    GoalCompletions,
+    GoalManage,
+    GoalEdit,
+    GoalSave,
+    GoalUpdate,
+    GoalDelete,
     Delegate,
     Steer,
     Mode,
@@ -1766,6 +1873,10 @@ impl Interaction {
     /// Consume one-shot text for the composer, such as an `/attach` marker.
     pub fn take_composer_insert(&mut self) -> Option<String> {
         self.composer_insert.take()
+    }
+    /// Consume composer text produced by an asynchronous response.
+    pub fn take_pending_composer(&mut self) -> Option<String> {
+        self.pending_composer.take()
     }
     /// Consume a prompt that waited for a server-backed trailing directive.
     pub fn take_deferred_prompt(&mut self) -> Option<String> {
@@ -2112,7 +2223,9 @@ impl Interaction {
         if accept {
             Some(confirmation.action)
         } else {
-            self.mode = Mode::Chat;
+            if !matches!(self.mode, Mode::Picker(_)) {
+                self.mode = Mode::Chat;
+            }
             None
         }
     }
@@ -2241,6 +2354,7 @@ impl Interaction {
             rail: Rail::default(),
             focus: RailFocus::Models,
             usage: None,
+            expanded: false,
             items,
         });
     }
@@ -2409,7 +2523,7 @@ impl Interaction {
         let favorite = !state.pages.favorite;
         state.pages.favorite_pending = true;
         self.favorite_session = Some(session.clone());
-        state.command_note("Saving favorite... Waiting for durable confirmation.");
+        state.note("Saving favorite...");
         Ok(Action {
             command: Command::SetFavorite(spore_protocol::FavoriteUpdate {
                 session,
@@ -2475,6 +2589,19 @@ impl Interaction {
             },
         })
     }
+    /// Fetch template names without opening a picker or adding command output.
+    pub fn refresh_goal_completions(&mut self, state: &ClientState) -> Option<Action> {
+        if !state.ready || self.goal_completion_requested || self.goal_completion_pending.is_some()
+        {
+            return None;
+        }
+        self.goal_completion_requested = true;
+        Some(Action {
+            command: Command::GoalList,
+            pending: Pending::GoalCompletions,
+        })
+    }
+
     pub fn refresh_settings(&mut self) -> Option<Action> {
         if !matches!(self.mode, Mode::Chat) || self.pending.is_some() {
             return None;
@@ -2607,11 +2734,25 @@ impl Interaction {
         !matches!(self.mode, Mode::Chat) && self.pending_window_deadline().is_none()
     }
 
+    /// Whether one command response is still outstanding. Background pollers
+    /// check this before they queue more work.
+    pub fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
     pub fn track(&mut self, id: String, pending: Pending) {
+        if matches!(pending, Pending::GoalCompletions) {
+            self.goal_completion_pending = Some(id);
+            return;
+        }
         if matches!(pending, Pending::QuotaRefresh) {
             self.quota_pending = Some(id);
             return;
         }
+        self.pending_command = self
+            .submitted_command
+            .take()
+            .map(|command| (id.clone(), command));
         if matches!(pending, Pending::Models)
             && let Mode::Picker(picker) = &self.mode
         {
@@ -2639,6 +2780,8 @@ impl Interaction {
                 | Pending::Mode
                 | Pending::ApprovalPolicy
                 | Pending::Goal { .. }
+                | Pending::GoalManage
+                | Pending::GoalEdit
         ) {
             self.wait("Please wait…");
         }
@@ -2653,59 +2796,76 @@ impl Interaction {
             picker.toggle_focus();
         }
     }
+    fn move_usage_row(picker: &mut Picker, delta: isize) {
+        let len = picker.visible().len();
+        if len == 0 {
+            picker.selected = 0;
+        } else if delta == 1 {
+            picker.selected = (picker.selected + 1).min(len - 1);
+        } else if delta == -1 {
+            picker.selected = picker.selected.saturating_sub(1);
+        } else {
+            picker.selected = picker.selected.saturating_add_signed(delta).min(len - 1);
+        }
+    }
+
+    fn move_provider_row(picker: &mut Picker, delta: isize) {
+        if delta == 1 {
+            picker.rail_down();
+        } else if delta == -1 {
+            picker.rail_up();
+        } else if delta < 0 {
+            picker.rail.selected = 0;
+            picker.selected = 0;
+        } else if delta > 0 {
+            picker.rail.selected = picker.rail_rows().len().saturating_sub(1);
+            picker.selected = 0;
+        }
+    }
+
+    fn move_model_row(picker: &mut Picker, delta: isize) -> bool {
+        if picker.kind != PickerKind::Models || picker.is_searching_all() {
+            return false;
+        }
+        if picker.focus == RailFocus::Providers {
+            Self::move_provider_row(picker, delta);
+            return true;
+        }
+        if delta == 1 {
+            picker.model_down();
+            return true;
+        }
+        if delta == -1 {
+            picker.model_up();
+            return true;
+        }
+        false
+    }
+
     pub fn move_selection(&mut self, delta: isize) {
-        if let Mode::Picker(picker) = &mut self.mode {
-            if picker.kind == PickerKind::Usage {
-                let len = picker.visible().len();
-                if len == 0 {
-                    picker.selected = 0;
-                } else if delta == 1 {
-                    picker.selected = (picker.selected + 1).min(len - 1);
-                } else if delta == -1 {
-                    picker.selected = picker.selected.saturating_sub(1);
-                } else {
-                    picker.selected = picker.selected.saturating_add_signed(delta).min(len - 1);
-                }
-                return;
-            }
-            if picker.kind == PickerKind::Models && !picker.is_searching_all() {
-                if picker.focus == RailFocus::Providers {
-                    if delta == 1 {
-                        picker.rail_down();
-                    } else if delta == -1 {
-                        picker.rail_up();
-                    } else if delta < 0 {
-                        picker.rail.selected = 0;
-                        picker.selected = 0;
-                    } else if delta > 0 {
-                        picker.rail.selected = picker.rail_rows().len().saturating_sub(1);
-                        picker.selected = 0;
-                    }
-                    return;
-                }
-                if delta == 1 {
-                    picker.model_down();
-                    return;
-                }
-                if delta == -1 {
-                    picker.model_up();
-                    return;
-                }
-            }
-            let len = picker.visible().len();
-            if len == 0 {
-                picker.selected = 0;
-            } else if delta == 1 {
-                picker.selected = (picker.selected + 1) % len;
-            } else if delta == -1 {
-                picker.selected = if picker.selected == 0 {
-                    len - 1
-                } else {
-                    picker.selected - 1
-                };
+        let Mode::Picker(picker) = &mut self.mode else {
+            return;
+        };
+        if picker.kind == PickerKind::Usage {
+            Self::move_usage_row(picker, delta);
+            return;
+        }
+        if Self::move_model_row(picker, delta) {
+            return;
+        }
+        let len = picker.visible().len();
+        if len == 0 {
+            picker.selected = 0;
+        } else if delta == 1 {
+            picker.selected = (picker.selected + 1) % len;
+        } else if delta == -1 {
+            picker.selected = if picker.selected == 0 {
+                len - 1
             } else {
-                picker.selected = picker.selected.saturating_add_signed(delta).min(len - 1);
-            }
+                picker.selected - 1
+            };
+        } else {
+            picker.selected = picker.selected.saturating_add_signed(delta).min(len - 1);
         }
     }
     /// Space on the usage dashboard expands or collapses the selected row's
@@ -2919,6 +3079,7 @@ impl Interaction {
             rail: Rail::default(),
             focus: RailFocus::Models,
             usage: None,
+            expanded: false,
         });
         None
     }
@@ -2974,6 +3135,7 @@ impl Interaction {
             rail: Rail::default(),
             focus: RailFocus::Models,
             usage: None,
+            expanded: false,
         });
         None
     }
@@ -3028,8 +3190,36 @@ impl Interaction {
                     rail: Rail::default(),
                     focus: RailFocus::Models,
                     usage: None,
+                    expanded: false,
                 });
                 None
+            }
+            ChoiceAction::StartupProfile(profile) => {
+                picker.title = "Startup timings".into();
+                picker.kind = PickerKind::ProfilingDetails;
+                picker.items = profile
+                    .details()
+                    .into_iter()
+                    .map(|label| Choice {
+                        label,
+                        model: None,
+                        action: ChoiceAction::Close,
+                    })
+                    .collect();
+                picker.selected = 0;
+                picker.filter.clear();
+                self.mode = Mode::Picker(picker);
+                None
+            }
+            ChoiceAction::Goal { name, .. } => {
+                self.mode = Mode::Chat;
+                Some(Action {
+                    command: Command::GoalSelect { name },
+                    pending: Pending::Goal {
+                        set: true,
+                        resume: false,
+                    },
+                })
             }
             ChoiceAction::Close => {
                 self.mode = Mode::Chat;
@@ -3037,7 +3227,149 @@ impl Interaction {
             }
         }
     }
+    fn selected_goal(&self) -> Option<(String, bool)> {
+        let Mode::Picker(picker) = &self.mode else {
+            return None;
+        };
+        if picker.kind != PickerKind::Goals {
+            return None;
+        }
+        let index = *picker.visible().get(picker.selected)?;
+        match &picker.items.get(index)?.action {
+            ChoiceAction::Goal { name, builtin, .. } => Some((name.clone(), *builtin)),
+            _ => None,
+        }
+    }
+
+    /// Expand or collapse the selected goal objective. Search keeps spaces.
+    pub fn toggle_goal_expansion(&mut self) -> bool {
+        let Mode::Picker(picker) = &mut self.mode else {
+            return false;
+        };
+        if picker.kind != PickerKind::Goals || picker.searching {
+            return false;
+        }
+        picker.expanded = !picker.expanded;
+        true
+    }
+
+    /// Ask for the selected custom template text, then prefill the composer for
+    /// an edit. Built-in templates are read-only.
+    pub fn edit_selected_goal(&mut self) -> Result<Action, &'static str> {
+        let (name, builtin) = self
+            .selected_goal()
+            .ok_or("No goal template is selected.")?;
+        if builtin {
+            return Err("Built-in goal templates cannot be edited.");
+        }
+        self.goal_edit_name = Some(name);
+        self.mode = Mode::Chat;
+        Ok(Action {
+            command: Command::GoalList,
+            pending: Pending::GoalEdit,
+        })
+    }
+
+    /// Delete the selected custom template after explicit confirmation.
+    pub fn delete_selected_goal(&mut self) -> Result<(), &'static str> {
+        let (name, builtin) = self
+            .selected_goal()
+            .ok_or("No goal template is selected.")?;
+        if builtin {
+            return Err("Built-in goal templates cannot be deleted.");
+        }
+        self.confirmation = Some(Confirmation {
+            prompt: format!("Delete the custom goal template '{name}'?"),
+            action: Action {
+                command: Command::GoalDelete { name },
+                pending: Pending::GoalDelete,
+            },
+        });
+        Ok(())
+    }
+
+    /// Close the goals menu and return the save command for the active goal.
+    pub fn create_goal(&mut self) -> Option<String> {
+        if !matches!(&self.mode, Mode::Picker(picker) if picker.kind == PickerKind::Goals) {
+            return None;
+        }
+        self.mode = Mode::Chat;
+        Some("/goal save ".into())
+    }
+
+    fn open_goal_picker(&mut self, goals: &[Value]) {
+        let items = goals
+            .iter()
+            .filter_map(|goal| {
+                let name = goal["name"].as_str()?.to_owned();
+                let title = goal["title"].as_str().unwrap_or(&name);
+                let builtin = goal["builtin"].as_bool().unwrap_or(false);
+                let objective = goal["objective"].as_str().unwrap_or("").to_owned();
+                Some(Choice {
+                    label: format!(
+                        "{} {name} · {}",
+                        if builtin { "★" } else { "·" },
+                        sanitize(title)
+                    ),
+                    model: None,
+                    action: ChoiceAction::Goal {
+                        name: name.clone(),
+                        builtin,
+                        objective,
+                    },
+                })
+            })
+            .collect();
+        self.mode = Mode::Picker(Picker {
+            title: format!("Goals · {} templates", goals.len()),
+            items,
+            selected: 0,
+            kind: PickerKind::Goals,
+            filter: String::new(),
+            searching: false,
+            rail: Rail::default(),
+            focus: RailFocus::Models,
+            usage: None,
+            expanded: false,
+        });
+    }
+
+    /// True while a goal command reply is expected.
+    pub fn pending_is_goal(&self) -> bool {
+        matches!(
+            self.pending.as_ref(),
+            Some((
+                _,
+                Pending::Goal { .. }
+                    | Pending::GoalList
+                    | Pending::GoalManage
+                    | Pending::GoalEdit
+                    | Pending::GoalSave
+                    | Pending::GoalUpdate
+                    | Pending::GoalDelete
+            ))
+        )
+    }
+
     pub fn submit(
+        &mut self,
+        text: &str,
+        state: &mut ClientState,
+    ) -> Result<Option<Action>, String> {
+        // Capture only a known command in chat, never hidden login/model input.
+        let first = text.split_whitespace().next().unwrap_or_default();
+        let known = command_spec(first).is_some()
+            || first
+                .strip_prefix('/')
+                .is_some_and(|name| command_spec(name).is_some());
+        let source = (matches!(self.mode, Mode::Chat) && known).then(|| sanitize(text.trim()));
+        let previous = std::mem::replace(&mut state.command_source, source);
+        let result = self.submit_input(text, state);
+        state.command_source = previous;
+        result
+    }
+
+    fn submit_input(
         &mut self,
         text: &str,
         state: &mut ClientState,
@@ -3104,31 +3436,117 @@ impl Interaction {
         }
         let parsed = parse_trailing_commands(text);
         if parsed.directives.is_empty() {
-            if has_skill_token(trimmed) {
-                return self.send_prompt(text, state);
-            }
-            // Unknown slash input is ordinary prompt text, matching pig/OpenCode:
-            // only known commands execute. `//` was handled as an escape above.
-            let first = trimmed.split_whitespace().next().unwrap_or_default();
-            if trimmed.starts_with('/') && command_spec(first).is_none() {
-                return self.send_prompt(text, state);
-            }
-            return self.submit_core(text, state);
+            return self.submit_without_directives(text, state);
         }
-        let mut prompt = parsed.prompt;
+        self.submit_directives(parsed, state)
+    }
+    fn submit_without_directives(
+        &mut self,
+        text: &str,
+        state: &mut ClientState,
+    ) -> Result<Option<Action>, String> {
+        let trimmed = text.trim();
+        if has_skill_token(trimmed) {
+            return self.send_prompt(text, state);
+        }
+        // Unknown slash input is ordinary prompt text. Known commands still execute.
+        let first = trimmed.split_whitespace().next().unwrap_or_default();
+        if trimmed.starts_with('/') && command_spec(first).is_none() {
+            return self.send_prompt(text, state);
+        }
+        self.submit_core(text, state)
+    }
+
+    fn validate_directive_prompt(parsed: &ParsedInput) -> Result<(), String> {
+        if parsed.prompt.is_empty() {
+            return Ok(());
+        }
+        for directive in &parsed.directives {
+            let Some(spec) = directive.split_whitespace().next().and_then(command_spec) else {
+                continue;
+            };
+            if requires_solo_prompt(spec.kind) {
+                return Err(format!(
+                    "{} must be sent alone; the prompt was retained.",
+                    spec.name
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn submit_bare_directive(
+        &mut self,
+        spec: &CommandSpec,
+        directive: &str,
+        prompt: &str,
+        state: &mut ClientState,
+    ) -> Result<Option<Action>, String> {
         if !prompt.is_empty() {
-            for directive in &parsed.directives {
-                let Some(spec) = directive.split_whitespace().next().and_then(command_spec) else {
-                    continue;
-                };
-                if requires_solo_prompt(spec.kind) {
-                    return Err(format!(
-                        "{} must be sent alone; the prompt was retained.",
-                        spec.name
-                    ));
-                }
-            }
+            return Ok(None);
         }
+        if !matches!(
+            spec.kind,
+            CommandKind::Btw | CommandKind::Request | CommandKind::Exec
+        ) {
+            self.ensure_command_allowed(spec, state)?;
+        }
+        self.submit_core(directive, state)
+    }
+
+    fn send_mode_directive(
+        &mut self,
+        spec: &CommandSpec,
+        directive: &str,
+        prompt: &str,
+        state: &mut ClientState,
+    ) -> Result<(), String> {
+        if directive.split_whitespace().nth(1).is_some() || prompt.trim().is_empty() {
+            let _ = self.submit_core(directive, state)?;
+        } else {
+            self.queue_once = spec.kind == CommandKind::SendQueue;
+            self.steer_once = spec.kind == CommandKind::SendSteer;
+        }
+        Ok(())
+    }
+
+    fn finish_directives(
+        &mut self,
+        prompt: String,
+        clear: bool,
+        replacement: Option<String>,
+        action: Option<Action>,
+        state: &mut ClientState,
+    ) -> Result<Option<Action>, String> {
+        if clear {
+            self.clear_composer = true;
+            return Ok(None);
+        }
+        if let Some(action) = action {
+            if !prompt.trim().is_empty() {
+                self.deferred_prompt = Some(prompt);
+            }
+            return Ok(Some(action));
+        }
+        if let Some(replacement) = replacement {
+            self.composer_replacement = Some(replacement);
+            return Ok(None);
+        }
+        if prompt.trim().is_empty() {
+            return Ok(None);
+        }
+        self.send_prompt(&prompt, state)
+    }
+
+    /// Run the directives that trail or lead a prompt, then send what is left
+    /// of the prompt.
+    fn submit_directives(
+        &mut self,
+        parsed: ParsedInput,
+        state: &mut ClientState,
+    ) -> Result<Option<Action>, String> {
+        Self::validate_directive_prompt(&parsed)?;
+        let mut prompt = parsed.prompt;
         let mut clear = false;
         let mut replacement = None;
         let mut action = None;
@@ -3148,18 +3566,7 @@ impl Interaction {
                 }
                 CommandKind::Fs => {
                     let path = directive.strip_prefix(spec.name).unwrap_or_default().trim();
-                    if path.is_empty() {
-                        state.command_note(format!("Usage: {}", spec.usage));
-                        replacement = None;
-                    } else {
-                        let quoted = quote_path(path);
-                        if prompt.trim().is_empty() {
-                            replacement = Some(quoted);
-                        } else {
-                            prompt.push('\n');
-                            prompt.push_str(&quoted);
-                        }
-                    }
+                    fs_directive(path, spec.usage, state, &mut prompt, &mut replacement);
                 }
                 CommandKind::Adhd => {
                     self.ensure_command_allowed(spec, state)?;
@@ -3168,18 +3575,14 @@ impl Interaction {
                     }
                 }
                 CommandKind::Help
+                | CommandKind::Profiling
                 | CommandKind::Hotkeys
                 | CommandKind::Session
                 | CommandKind::Attach => {
                     let _ = self.submit_core(&directive, state)?;
                 }
                 CommandKind::SendQueue | CommandKind::SendSteer => {
-                    if directive.split_whitespace().nth(1).is_some() || prompt.trim().is_empty() {
-                        let _ = self.submit_core(&directive, state)?;
-                    } else {
-                        self.queue_once = spec.kind == CommandKind::SendQueue;
-                        self.steer_once = spec.kind == CommandKind::SendSteer;
-                    }
+                    self.send_mode_directive(spec, &directive, &prompt, state)?;
                 }
                 CommandKind::New
                 | CommandKind::Resume
@@ -3206,38 +3609,15 @@ impl Interaction {
                 | CommandKind::Goal => {
                     // A remainder was rejected above. A bare interactive
                     // directive is a normal command and opens its menu.
-                    if prompt.is_empty() {
-                        if !matches!(
-                            spec.kind,
-                            CommandKind::Btw | CommandKind::Request | CommandKind::Exec
-                        ) {
-                            self.ensure_command_allowed(spec, state)?;
-                        }
-                        if let Some(result) = self.submit_core(&directive, state)? {
-                            return Ok(Some(result));
-                        }
+                    if let Some(result) =
+                        self.submit_bare_directive(spec, &directive, &prompt, state)?
+                    {
+                        return Ok(Some(result));
                     }
                 }
             }
         }
-        if clear {
-            self.clear_composer = true;
-            return Ok(None);
-        }
-        if let Some(action) = action {
-            if !prompt.trim().is_empty() {
-                self.deferred_prompt = Some(prompt);
-            }
-            return Ok(Some(action));
-        }
-        if let Some(replacement) = replacement {
-            self.composer_replacement = Some(replacement);
-            return Ok(None);
-        }
-        if prompt.trim().is_empty() {
-            return Ok(None);
-        }
-        self.send_prompt(&prompt, state)
+        self.finish_directives(prompt, clear, replacement, action, state)
     }
     /// Submit an automatic queued main follow-up. It keeps the one-shot queue
     /// override and stays on the main session even when the reader is on a
@@ -3342,7 +3722,7 @@ impl Interaction {
         // a later message while this one waits.
         let attachments = std::mem::take(&mut self.attachments);
         state.queued.push_back(QueuedPrompt::new(text, attachments));
-        state.command_note("Queued for after the current turn.");
+        state.note("Queued for after the current turn.");
         Ok(None)
     }
 
@@ -3404,7 +3784,51 @@ impl Interaction {
             pending: Pending::Turn,
         }))
     }
+    fn add_model_input(provider: &str, text: &str) -> Result<Option<Action>, String> {
+        let model = text.trim();
+        if model.is_empty()
+            || model.len() > 256
+            || model.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err("Enter a model identifier without spaces (at most 256 bytes).".into());
+        }
+        Ok(Some(Action {
+            command: Command::AddModel {
+                provider: provider.into(),
+                model: model.into(),
+            },
+            pending: Pending::Models,
+        }))
+    }
+
     fn submit_core(
+        &mut self,
+        text: &str,
+        state: &mut ClientState,
+    ) -> Result<Option<Action>, String> {
+        let known = text
+            .split_whitespace()
+            .next()
+            .and_then(command_spec)
+            .is_some();
+        let source = (matches!(self.mode, Mode::Chat) && known).then(|| {
+            state
+                .command_source
+                .clone()
+                .unwrap_or_else(|| sanitize(text.trim()))
+        });
+        let previous = std::mem::replace(&mut state.command_source, source.clone());
+        let result = self.submit_core_inner(text, state);
+        state.command_source = previous;
+        self.submitted_command = if matches!(result, Ok(Some(_))) {
+            source
+        } else {
+            None
+        };
+        result
+    }
+
+    fn submit_core_inner(
         &mut self,
         text: &str,
         state: &mut ClientState,
@@ -3413,20 +3837,7 @@ impl Interaction {
             return Err("Wait for the command to finish, or press Esc.".into());
         }
         if let Mode::ModelInput { provider } = &self.mode {
-            let model = text.trim();
-            if model.is_empty()
-                || model.len() > 256
-                || model.chars().any(|c| c.is_whitespace() || c.is_control())
-            {
-                return Err("Enter a model identifier without spaces (at most 256 bytes).".into());
-            }
-            return Ok(Some(Action {
-                command: Command::AddModel {
-                    provider: provider.clone(),
-                    model: model.into(),
-                },
-                pending: Pending::Models,
-            }));
+            return Self::add_model_input(provider, text);
         }
         if let Mode::Login {
             user_code: Some(_), ..
@@ -3478,24 +3889,125 @@ impl Interaction {
                 window.group = crate::settings::TAB_MODEL;
             }
         }
-        let (command, pending) = match spec.kind {
-            CommandKind::Exec => {
-                if !state.supports("exec") {
-                    return Err("This server does not support /exec.".into());
-                }
-                let command = trimmed.strip_prefix(spec.name).unwrap_or_default().trim();
-                if command.is_empty() || command.len() > 16_384 || command.contains('\0') {
-                    return Err(
-                        "Enter a command after /exec or ! (at most 16 KiB, without NUL).".into(),
-                    );
-                }
-                (
-                    Command::Exec {
-                        command: command.into(),
-                    },
-                    Pending::Exec,
+        self.submit_a(spec, words, trimmed, state)
+    }
+    fn exec_command(
+        spec: &CommandSpec,
+        trimmed: &str,
+        state: &ClientState,
+    ) -> Result<(Command, Pending), String> {
+        if !state.supports("exec") {
+            return Err("This server does not support /exec.".into());
+        }
+        let command = trimmed.strip_prefix(spec.name).unwrap_or_default().trim();
+        if command.is_empty() || command.len() > 16_384 || command.contains('\0') {
+            return Err("Enter a command after /exec or ! (at most 16 KiB, without NUL).".into());
+        }
+        Ok((
+            Command::Exec {
+                command: command.into(),
+            },
+            Pending::Exec,
+        ))
+    }
+
+    fn request_command(
+        spec: &CommandSpec,
+        trimmed: &str,
+        state: &ClientState,
+    ) -> Result<(Command, Pending), String> {
+        let text = trimmed.strip_prefix(spec.name).unwrap_or_default().trim();
+        if state.busy {
+            return Err("Cancel or finish the active turn before using /request.".into());
+        }
+        if text.is_empty() {
+            return Err("Enter a message after /request.".into());
+        }
+        Ok((Command::Request { text: text.into() }, Pending::Turn))
+    }
+
+    fn thinking_command(words: &[&str], state: &ClientState) -> Result<(Command, Pending), String> {
+        let effort = match words {
+            [_] => {
+                let levels = state.snapshot["reasoning_efforts"]
+                    .as_array()
+                    .filter(|levels| !levels.is_empty())
+                    .ok_or("This model has no selectable thinking levels.")?;
+                let current = &state.snapshot["reasoning_effort"];
+                let next = levels
+                    .iter()
+                    .position(|level| level == current)
+                    .map_or(0, |index| (index + 1) % levels.len());
+                Some(
+                    levels[next]
+                        .as_str()
+                        .ok_or("Invalid thinking levels.")?
+                        .to_owned(),
                 )
             }
+            [_, "default"] => None,
+            [_, level] => Some(if *level == "off" { "none" } else { level }.to_string()),
+            _ => return Err("Usage: /thinking [level|default]".into()),
+        };
+        Ok((Command::SetThinking { effort }, Pending::Thinking))
+    }
+
+    fn model_command(
+        &mut self,
+        spec: &CommandSpec,
+        words: &[&str],
+    ) -> Result<(Command, Pending), String> {
+        match words {
+            [_] => {
+                self.default_model_key = self.settings.as_ref().and_then(|window| {
+                    window
+                        .entries()
+                        .get(window.selected)
+                        .filter(|entry| {
+                            spore_protocol::settings::DEFAULT_MODEL_KEYS
+                                .contains(&entry.key.as_str())
+                                || matches!(
+                                    entry.key.as_str(),
+                                    "api_proxy.provider_model" | "pinned_model"
+                                )
+                        })
+                        .map(|entry| entry.key.clone())
+                });
+                Ok((Command::ListModels, Pending::Models))
+            }
+            [_, provider, model] => Ok((
+                Command::SelectModel {
+                    provider: (*provider).into(),
+                    model: (*model).into(),
+                },
+                Pending::Model,
+            )),
+            _ => Err(format!("Usage: {}", spec.usage)),
+        }
+    }
+
+    fn proxy_command(&mut self, words: &[&str]) -> Result<(Command, Pending), String> {
+        // Configuration opens the window instead of reaching the listener parser.
+        if words.len() == 2 && words[1] == "configure" {
+            self.settings = Some(crate::settings::Window::default());
+            self.settings_section = None;
+            self.settings_section_name = None;
+            self.settings_tab = Some(crate::settings::api_proxy_tab());
+            return Ok((Command::GetSettings, Pending::Settings));
+        }
+        let action = spore_protocol::api_proxy::parse(&words[1..]).map_err(str::to_string)?;
+        Ok((Command::ApiProxy(action), Pending::ApiProxy))
+    }
+
+    fn submit_a(
+        &mut self,
+        spec: &'static CommandSpec,
+        words: Vec<&str>,
+        trimmed: &str,
+        state: &mut ClientState,
+    ) -> Result<Option<Action>, String> {
+        let (command, pending) = match spec.kind {
+            CommandKind::Exec => Self::exec_command(spec, trimmed, state)?,
             CommandKind::Btw => {
                 // A side question is accepted during a turn: the server starts it
                 // as soon as the active turn finishes, because one application
@@ -3516,16 +4028,7 @@ impl Interaction {
                     Pending::Turn,
                 )
             }
-            CommandKind::Request => {
-                let text = trimmed.strip_prefix(spec.name).unwrap_or_default().trim();
-                if state.busy {
-                    return Err("Cancel or finish the active turn before using /request.".into());
-                }
-                if text.is_empty() {
-                    return Err("Enter a message after /request.".into());
-                }
-                (Command::Request { text: text.into() }, Pending::Turn)
-            }
+            CommandKind::Request => Self::request_command(spec, trimmed, state)?,
             CommandKind::New => {
                 if words.len() != 1 {
                     return Err(format!("Usage: {}", spec.usage));
@@ -3542,58 +4045,8 @@ impl Interaction {
                 ),
                 _ => return Err(format!("Usage: {}", spec.usage)),
             },
-            CommandKind::Thinking => {
-                let effort = match words.as_slice() {
-                    [_] => {
-                        let levels = state.snapshot["reasoning_efforts"]
-                            .as_array()
-                            .filter(|levels| !levels.is_empty())
-                            .ok_or("This model has no selectable thinking levels.")?;
-                        let current = &state.snapshot["reasoning_effort"];
-                        let next = levels
-                            .iter()
-                            .position(|level| level == current)
-                            .map_or(0, |index| (index + 1) % levels.len());
-                        Some(
-                            levels[next]
-                                .as_str()
-                                .ok_or("Invalid thinking levels.")?
-                                .to_owned(),
-                        )
-                    }
-                    [_, "default"] => None,
-                    [_, level] => Some(if *level == "off" { "none" } else { level }.to_string()),
-                    _ => return Err("Usage: /thinking [level|default]".into()),
-                };
-                (Command::SetThinking { effort }, Pending::Thinking)
-            }
-            CommandKind::Model => match words.as_slice() {
-                [_] => {
-                    self.default_model_key = self.settings.as_ref().and_then(|window| {
-                        window
-                            .entries()
-                            .get(window.selected)
-                            .filter(|entry| {
-                                spore_protocol::settings::DEFAULT_MODEL_KEYS
-                                    .contains(&entry.key.as_str())
-                                    || matches!(
-                                        entry.key.as_str(),
-                                        "api_proxy.provider_model" | "pinned_model"
-                                    )
-                            })
-                            .map(|entry| entry.key.clone())
-                    });
-                    (Command::ListModels, Pending::Models)
-                }
-                [_, provider, model] => (
-                    Command::SelectModel {
-                        provider: (*provider).into(),
-                        model: (*model).into(),
-                    },
-                    Pending::Model,
-                ),
-                _ => return Err(format!("Usage: {}", spec.usage)),
-            },
+            CommandKind::Thinking => Self::thinking_command(&words, state)?,
+            CommandKind::Model => self.model_command(spec, &words)?,
             CommandKind::Login => match words.as_slice() {
                 [_] => {
                     self.mode = Mode::Picker(Picker {
@@ -3605,6 +4058,7 @@ impl Interaction {
                         rail: Rail::default(),
                         focus: RailFocus::Models,
                         usage: None,
+                        expanded: false,
                         items: login_category_choices(),
                     });
                     return Ok(None);
@@ -3617,21 +4071,7 @@ impl Interaction {
                 ),
                 _ => return Err(format!("Usage: {}", spec.usage)),
             },
-            CommandKind::ApiProxy => {
-                // `configure` belongs to the window, not to the listener, so it
-                // never reaches the protocol parser.
-                if words.len() == 2 && words[1] == "configure" {
-                    self.settings = Some(crate::settings::Window::default());
-                    self.settings_section = None;
-                    self.settings_section_name = None;
-                    self.settings_tab = Some(crate::settings::api_proxy_tab());
-                    (Command::GetSettings, Pending::Settings)
-                } else {
-                    let action =
-                        spore_protocol::api_proxy::parse(&words[1..]).map_err(str::to_string)?;
-                    (Command::ApiProxy(action), Pending::ApiProxy)
-                }
-            }
+            CommandKind::ApiProxy => self.proxy_command(&words)?,
             CommandKind::Settings => {
                 if words.len() != 1 {
                     return Err(format!("Usage: {}", spec.usage));
@@ -3653,22 +4093,63 @@ impl Interaction {
                 ["/storage", "clean"] => (Command::CleanStorage, Pending::Storage),
                 _ => return Err(format!("Usage: {}", spec.usage)),
             },
-            CommandKind::Jobs => {
-                if words.len() != 1 {
-                    return Err(format!("Usage: {}", spec.usage));
-                }
-                (Command::ListJobs { session: None }, Pending::Jobs)
-            }
-            CommandKind::Agents => {
-                if words.len() != 1 {
-                    return Err(format!("Usage: {}", spec.usage));
-                }
-                (Command::ListAgents { session: None }, Pending::Agents)
-            }
+            _ => return self.submit_b(spec, words, trimmed, state),
+        };
+        self.finish_command(spec, command, pending, state)
+    }
+    fn attach_path(&mut self, path: &str, state: &mut ClientState) -> Result<(), String> {
+        if path.is_empty() {
+            let cleared = std::mem::take(&mut self.attachments).len();
+            state.command_note(format!("Cleared {cleared} pending attachment(s)."));
+            return Ok(());
+        }
+        if path.len() > 512 || path.contains(['\0', '\n']) {
+            return Err("Attachment path is invalid.".into());
+        }
+        if self.attachments.len() >= MAX_ATTACHMENTS {
+            return Err(format!(
+                "At most {MAX_ATTACHMENTS} attachments are allowed for one message."
+            ));
+        }
+        if self.attachments.iter().any(|pending| pending == path) {
+            state.command_note("Attachment is already pending.");
+            return Ok(());
+        }
+        self.attachments.push(path.into());
+        self.composer_insert = Some(format!("[Image {}] ", self.attachments.len()));
+        state.command_note(format!(
+            "Attachment pending: {path} ({} of {MAX_ATTACHMENTS}).",
+            self.attachments.len()
+        ));
+        Ok(())
+    }
+
+    fn submit_b(
+        &mut self,
+        spec: &'static CommandSpec,
+        words: Vec<&str>,
+        trimmed: &str,
+        state: &mut ClientState,
+    ) -> Result<Option<Action>, String> {
+        if matches!(
+            spec.kind,
+            CommandKind::Jobs
+                | CommandKind::Agents
+                | CommandKind::Clear
+                | CommandKind::Profiling
+                | CommandKind::Help
+                | CommandKind::Hotkeys
+                | CommandKind::Session
+                | CommandKind::Usage
+                | CommandKind::Compact
+        ) && words.len() != 1
+        {
+            return Err(format!("Usage: {}", spec.usage));
+        }
+        let (command, pending) = match spec.kind {
+            CommandKind::Jobs => (Command::ListJobs { session: None }, Pending::Jobs),
+            CommandKind::Agents => (Command::ListAgents { session: None }, Pending::Agents),
             CommandKind::Clear => {
-                if words.len() != 1 {
-                    return Err(format!("Usage: {}", spec.usage));
-                }
                 self.clear_composer = true;
                 return Ok(None);
             }
@@ -3683,42 +4164,47 @@ impl Interaction {
             }
             CommandKind::Attach => {
                 let path = trimmed.strip_prefix(spec.name).unwrap_or_default().trim();
-                if path.is_empty() {
-                    let cleared = std::mem::take(&mut self.attachments).len();
-                    state.command_note(format!("Cleared {cleared} pending attachment(s)."));
-                    return Ok(None);
+                self.attach_path(path, state)?;
+                return Ok(None);
+            }
+            CommandKind::Profiling => {
+                let mut profiles = crate::persistence::StateSearch::from_environment()
+                    .resolve()
+                    .map(|directory| crate::profiling::load(&directory))
+                    .unwrap_or_default();
+                if let Some(latest) = &self.latest_startup {
+                    profiles.retain(|profile| profile != latest);
+                    profiles.insert(0, latest.clone());
                 }
-                if path.len() > 512 || path.contains(['\0', '\n']) {
-                    return Err("Attachment path is invalid.".into());
-                }
-                if self.attachments.len() >= MAX_ATTACHMENTS {
-                    return Err(format!(
-                        "At most {MAX_ATTACHMENTS} attachments are allowed for one message."
-                    ));
-                }
-                if self.attachments.iter().any(|pending| pending == path) {
-                    state.command_note("Attachment is already pending.");
-                    return Ok(None);
-                }
-                self.attachments.push(path.into());
-                self.composer_insert = Some(format!("[Image {}] ", self.attachments.len()));
-                state.command_note(format!(
-                    "Attachment pending: {path} ({} of {MAX_ATTACHMENTS}).",
-                    self.attachments.len()
-                ));
+                self.mode = Mode::Picker(Picker {
+                    title: "Startup profiling".into(),
+                    items: profiles
+                        .into_iter()
+                        .take(20)
+                        .map(|profile| Choice {
+                            label: profile.label(),
+                            model: None,
+                            action: ChoiceAction::StartupProfile(profile),
+                        })
+                        .collect(),
+                    selected: 0,
+                    kind: PickerKind::Profiling,
+                    filter: String::new(),
+                    searching: false,
+                    rail: Rail::default(),
+                    focus: RailFocus::Models,
+                    usage: None,
+                    expanded: false,
+                });
                 return Ok(None);
             }
             CommandKind::Help => {
-                if words.len() != 1 {
-                    return Err(format!("Usage: {}", spec.usage));
-                }
-                state.command_note(help(CommandContext::Chat));
+                state.help_search = None;
+                state.help_match = None;
+                state.help_scroll = Some(0);
                 return Ok(None);
             }
             CommandKind::Hotkeys => {
-                if words.len() != 1 {
-                    return Err(format!("Usage: {}", spec.usage));
-                }
                 state.command_note(hotkeys());
                 return Ok(None);
             }
@@ -3740,6 +4226,7 @@ impl Interaction {
                     Command::SetApprovalPolicy { mode: None },
                     Pending::ApprovalPolicy,
                 ),
+                [_, "profile"] => (Command::ApprovalProfile, Pending::ApprovalPolicy),
                 [_, mode @ ("off" | "lax" | "strict")] => (
                     Command::SetApprovalPolicy {
                         mode: Some((*mode).into()),
@@ -3749,40 +4236,219 @@ impl Interaction {
                 _ => return Err(format!("Usage: {}", spec.usage)),
             },
             CommandKind::Session => {
-                if words.len() != 1 {
-                    return Err(format!("Usage: {}", spec.usage));
-                }
                 let summary = session_summary(state);
                 state.command_note(summary);
                 return Ok(None);
             }
             CommandKind::Usage => {
-                if words.len() != 1 {
-                    return Err(format!("Usage: {}", spec.usage));
-                }
                 self.settings = Some(crate::settings::Window::default());
-                self.settings_section = Some(1);
+                self.settings_tab = Some(crate::settings::TAB_AUTH);
+                self.settings_section = Some("Usage");
                 (Command::GetSettings, Pending::Settings)
             }
-            CommandKind::Compact => {
-                if words.len() != 1 {
-                    return Err(format!("Usage: {}", spec.usage));
-                }
-                (Command::Compact, Pending::Compact)
+            CommandKind::Compact => (Command::Compact, Pending::Compact),
+            _ => return self.submit_c(spec, words, trimmed, state),
+        };
+        self.finish_command(spec, command, pending, state)
+    }
+    fn set_send_mode(
+        &mut self,
+        spec: &CommandSpec,
+        words: &[&str],
+        state: &mut ClientState,
+    ) -> Result<(), String> {
+        match words {
+            [_] => {
+                return Err(format!(
+                    "Add {} after a message, or use {} always to change the send mode.",
+                    spec.name, spec.name,
+                ));
             }
-            CommandKind::Goal => match words.as_slice() {
-                [_] | [_, "status"] => (Command::GoalStatus, Pending::Goal { set: false }),
-                [_, "clear"] => (Command::GoalClear, Pending::Goal { set: false }),
-                [_, "resume"] => (Command::GoalResume, Pending::Goal { set: false }),
-                [_, "pause"] => (Command::GoalPause, Pending::Goal { set: false }),
-                [_, "set", objective @ ..] if !objective.is_empty() => (
-                    Command::GoalSet {
-                        objective: objective.join(" "),
-                    },
-                    Pending::Goal { set: true },
-                ),
-                _ => return Err(format!("Usage: {}", spec.usage)),
+            [_, "always"] => {}
+            _ => return Err(format!("Usage: {}", spec.usage)),
+        }
+        self.send_mode = if spec.kind == CommandKind::SendQueue {
+            state.command_note("Send mode: queue.");
+            SendMode::Queue
+        } else {
+            state.command_note("Send mode: steer (Enter steers the active turn).");
+            SendMode::Steer
+        };
+        Ok(())
+    }
+
+    fn submit_accounts(
+        &mut self,
+        spec: &CommandSpec,
+        words: &[&str],
+        state: &mut ClientState,
+    ) -> Result<Option<Action>, String> {
+        let provider = match words {
+            [_] => None,
+            [_, provider] if spore_protocol::providers::is_known(provider) => {
+                Some((*provider).to_owned())
+            }
+            _ => return Err(format!("Usage: {}", spec.usage)),
+        };
+        if provider.is_none() {
+            self.settings = Some(crate::settings::Window::default());
+            self.settings_tab = Some(crate::settings::TAB_AUTH);
+            self.settings_section = Some("Providers");
+            return Ok(Some(Action {
+                command: Command::GetSettings,
+                pending: Pending::Settings,
+            }));
+        }
+        self.account_provider = provider.clone();
+        self.finish_command(
+            spec,
+            Command::ListAccounts { provider },
+            Pending::Accounts,
+            state,
+        )
+    }
+
+    fn submit_branch(
+        &mut self,
+        spec: &CommandSpec,
+        trimmed: &str,
+        state: &mut ClientState,
+    ) -> Result<Option<Action>, String> {
+        if state.pages.detached {
+            state.note("Detached pages cannot be branched; open a prompt page first.");
+            return Ok(None);
+        }
+        let Some(session) = session_id(state) else {
+            state.note("Session is not ready; no branch was created.");
+            return Ok(None);
+        };
+        let Some(page) = current_page(state) else {
+            state.note("No confirmed page is selected; no branch was created.");
+            return Ok(None);
+        };
+        let name = trimmed.strip_prefix(spec.name).unwrap_or_default().trim();
+        if !name.is_empty() && !valid_branch_label(name) {
+            return Err("Branch name must be 1-80 printable characters without / or \\.".into());
+        }
+        self.finish_command(
+            spec,
+            Command::BranchSession {
+                session,
+                page,
+                name: (!name.is_empty()).then(|| name.to_owned()),
             },
+            Pending::Branch,
+            state,
+        )
+    }
+
+    fn submit_rewind(
+        &mut self,
+        spec: &CommandSpec,
+        trimmed: &str,
+        state: &mut ClientState,
+    ) -> Result<Option<Action>, String> {
+        let Some(session) = session_id(state) else {
+            state.note("Session is not ready; no rewind was started.");
+            return Ok(None);
+        };
+        let page = trimmed.strip_prefix(spec.name).unwrap_or_default().trim();
+        let (command, pending) = if page.is_empty() {
+            (Command::SessionTree { session }, Pending::RewindPicker)
+        } else {
+            let page = page
+                .parse::<u64>()
+                .ok()
+                .filter(|page| *page > 0)
+                .ok_or_else(|| format!("Usage: {}", spec.usage))?;
+            (Command::RewindSession { session, page }, Pending::Rewind)
+        };
+        self.finish_command(spec, command, pending, state)
+    }
+
+    fn goal_command(spec: &CommandSpec, words: &[&str]) -> Result<(Command, Pending), String> {
+        let result = match words {
+            [_] | [_, "status"] => (
+                Command::GoalStatus,
+                Pending::Goal {
+                    set: false,
+                    resume: false,
+                },
+            ),
+            [_, "clear"] => (
+                Command::GoalClear,
+                Pending::Goal {
+                    set: false,
+                    resume: false,
+                },
+            ),
+            [_, "resume"] => (
+                Command::GoalResume,
+                Pending::Goal {
+                    set: false,
+                    resume: true,
+                },
+            ),
+            [_, "pause"] => (
+                Command::GoalPause,
+                Pending::Goal {
+                    set: false,
+                    resume: false,
+                },
+            ),
+            [_, "list"] => (Command::GoalList, Pending::GoalList),
+            [_, "save", name] => (
+                Command::GoalSave {
+                    name: (*name).into(),
+                },
+                Pending::GoalSave,
+            ),
+            [_, "select"] => (Command::GoalList, Pending::GoalManage),
+            [_, "select", name] => (
+                Command::GoalSelect {
+                    name: (*name).into(),
+                },
+                Pending::Goal {
+                    set: true,
+                    resume: false,
+                },
+            ),
+            [_, "update", name, objective @ ..] if !objective.is_empty() => (
+                Command::GoalUpdate {
+                    name: (*name).into(),
+                    objective: objective.join(" "),
+                },
+                Pending::GoalUpdate,
+            ),
+            [_, "delete", name] => (
+                Command::GoalDelete {
+                    name: (*name).into(),
+                },
+                Pending::GoalDelete,
+            ),
+            [_, "set", objective @ ..] if !objective.is_empty() => (
+                Command::GoalSet {
+                    objective: objective.join(" "),
+                },
+                Pending::Goal {
+                    set: true,
+                    resume: false,
+                },
+            ),
+            _ => return Err(format!("Usage: {}", spec.usage)),
+        };
+        Ok(result)
+    }
+
+    fn submit_c(
+        &mut self,
+        spec: &'static CommandSpec,
+        words: Vec<&str>,
+        trimmed: &str,
+        state: &mut ClientState,
+    ) -> Result<Option<Action>, String> {
+        let (command, pending) = match spec.kind {
+            CommandKind::Goal => Self::goal_command(spec, &words)?,
             CommandKind::Delegate => match words.as_slice() {
                 [_] => (Command::SetDelegation { enabled: None }, Pending::Delegate),
                 [_, "on"] => (
@@ -3828,89 +4494,11 @@ impl Interaction {
                 _ => return Err(format!("Usage: {}", spec.usage)),
             },
             CommandKind::SendQueue | CommandKind::SendSteer => {
-                match words.as_slice() {
-                    [_] => {
-                        return Err(format!(
-                            "Add {} after a message, or use {} always to change the send mode.",
-                            spec.name, spec.name
-                        ));
-                    }
-                    [_, "always"] => {}
-                    _ => return Err(format!("Usage: {}", spec.usage)),
-                }
-                self.send_mode = if spec.kind == CommandKind::SendQueue {
-                    state.command_note("Send mode: queue.");
-                    SendMode::Queue
-                } else {
-                    state.command_note("Send mode: steer (Enter steers the active turn).");
-                    SendMode::Steer
-                };
-                return Ok(None);
+                return self.set_send_mode(spec, &words, state).map(|()| None);
             }
-            CommandKind::Accounts => {
-                let provider = match words.as_slice() {
-                    [_] => None,
-                    [_, provider] if spore_protocol::providers::is_known(provider) => {
-                        Some((*provider).to_owned())
-                    }
-                    _ => return Err(format!("Usage: {}", spec.usage)),
-                };
-                if provider.is_none() {
-                    self.settings = Some(crate::settings::Window::default());
-                    self.settings_section = Some(0);
-                    return Ok(Some(Action {
-                        command: Command::GetSettings,
-                        pending: Pending::Settings,
-                    }));
-                }
-                self.account_provider = provider.clone();
-                (Command::ListAccounts { provider }, Pending::Accounts)
-            }
-            CommandKind::Branch => {
-                if state.pages.detached {
-                    state.note("Detached pages cannot be branched; open a prompt page first.");
-                    return Ok(None);
-                }
-                let Some(session) = session_id(state) else {
-                    state.note("Session is not ready; no branch was created.");
-                    return Ok(None);
-                };
-                let Some(page) = current_page(state) else {
-                    state.note("No confirmed page is selected; no branch was created.");
-                    return Ok(None);
-                };
-                let name = trimmed.strip_prefix(spec.name).unwrap_or_default().trim();
-                if !name.is_empty() && !valid_branch_label(name) {
-                    return Err(
-                        "Branch name must be 1-80 printable characters without / or \\.".into(),
-                    );
-                }
-                (
-                    Command::BranchSession {
-                        session,
-                        page,
-                        name: (!name.is_empty()).then(|| name.to_owned()),
-                    },
-                    Pending::Branch,
-                )
-            }
-            CommandKind::Rewind => {
-                let Some(session) = session_id(state) else {
-                    state.note("Session is not ready; no rewind was started.");
-                    return Ok(None);
-                };
-                let page = trimmed.strip_prefix(spec.name).unwrap_or_default().trim();
-                if page.is_empty() {
-                    (Command::SessionTree { session }, Pending::RewindPicker)
-                } else {
-                    let page = page
-                        .parse::<u64>()
-                        .ok()
-                        .filter(|page| *page > 0)
-                        .ok_or_else(|| format!("Usage: {}", spec.usage))?;
-                    (Command::RewindSession { session, page }, Pending::Rewind)
-                }
-            }
+            CommandKind::Accounts => return self.submit_accounts(spec, &words, state),
+            CommandKind::Branch => return self.submit_branch(spec, trimmed, state),
+            CommandKind::Rewind => return self.submit_rewind(spec, trimmed, state),
             CommandKind::Tree => {
                 if words.len() != 1 {
                     return Err(format!("Usage: {}", spec.usage));
@@ -3921,7 +4509,19 @@ impl Interaction {
                 };
                 (Command::SessionTree { session }, Pending::Tree)
             }
+            // Every other kind is handled by an earlier stage.
+            _ => unreachable!("command kind handled by an earlier stage"),
         };
+        self.finish_command(spec, command, pending, state)
+    }
+    /// Hold a branch or rewind for confirmation when it would move work.
+    fn finish_command(
+        &mut self,
+        spec: &CommandSpec,
+        command: Command,
+        pending: Pending,
+        state: &mut ClientState,
+    ) -> Result<Option<Action>, String> {
         let action = Action { command, pending };
         let needs_confirmation = matches!(spec.kind, CommandKind::Branch | CommandKind::Rewind)
             && (state.busy || !state.queued.is_empty() || !self.attachments.is_empty());
@@ -3952,6 +4552,29 @@ impl Interaction {
     }
     /// Ignore stale replies after a menu has been dismissed.
     pub fn receive(&mut self, message: &Value, state: &mut ClientState) {
+        let source = self
+            .pending_command
+            .as_ref()
+            .filter(|(id, _)| message["id"].as_str() == Some(id.as_str()))
+            .map(|(_, command)| command.clone());
+        if source.is_some() {
+            self.pending_command = None;
+        }
+        let previous = std::mem::replace(&mut state.command_source, source);
+        self.receive_inner(message, state);
+        state.command_source = previous;
+    }
+
+    fn receive_inner(&mut self, message: &Value, state: &mut ClientState) {
+        if self.goal_completion_pending.is_some()
+            && message["id"].as_str() == self.goal_completion_pending.as_deref()
+        {
+            self.goal_completion_pending = None;
+            if let Some(goals) = message["result"]["goals"].as_array() {
+                state.goal_templates = goals.clone();
+            }
+            return;
+        }
         if self.quota_pending.is_some() && message["id"].as_str() == self.quota_pending.as_deref() {
             self.quota_pending = None;
             // Failed or malformed background replies leave the cache untouched.
@@ -3984,41 +4607,80 @@ impl Interaction {
             }
             return;
         }
-        if let Pending::Favorite {
+        if matches!(
+            pending,
+            Pending::Mode | Pending::Delegate | Pending::ApprovalPolicy | Pending::State
+        ) && message["result"]["deferred"] == true
+        {
+            // The server saved the value. The running turn keeps its own
+            // settings, so the footer must not claim the change yet.
+            state.command_note("Saved. The change applies when the current turn ends.");
+            return;
+        }
+        self.dispatch(message, state, pending);
+    }
+    /// Route a reply to the handler of the request it answers.
+    fn dispatch(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
+        match pending {
+            Pending::Favorite { .. } => self.receive_favorite(message, state, pending),
+            Pending::Page { .. } => self.receive_page(message, state, pending),
+            Pending::Settings => self.receive_settings(message, state, pending),
+            Pending::AuthUsage => self.receive_auth_usage(message, state, pending),
+            Pending::Usage => self.receive_usage(message, state, pending),
+            Pending::Compact => self.receive_compact(message, state, pending),
+            Pending::Accounts | Pending::AccountSelect | Pending::AccountLogout => {
+                self.receive_accounts(message, state, pending)
+            }
+            Pending::Delegate => self.receive_delegate(message, state, pending),
+            Pending::Steer => self.receive_steer(message, state, pending),
+            Pending::ApprovalPolicy => self.receive_approval_policy(message, state, pending),
+            Pending::Thinking => self.receive_thinking(message, state, pending),
+            Pending::Mode => self.receive_mode(message, state, pending),
+            Pending::Tree | Pending::RewindPicker => self.receive_tree(message, state, pending),
+            Pending::Jobs | Pending::Agents => self.receive_operations(message, state, pending),
+            Pending::JobOutput => self.receive_job_output(message, state, pending),
+            Pending::AgentDetail => self.receive_agent_detail(message, state, pending),
+            _ => self.receive_result(message, state, pending),
+        }
+    }
+    fn receive_favorite(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
+        let Pending::Favorite {
             prompt_id,
             favorite,
         } = pending
-        {
-            state.pages.favorite_pending = false;
-            let expected = self.favorite_session.take();
-            if let Some(error) = message.get("error") {
-                state.note(error["message"].as_str().unwrap_or("Favorite save failed"));
-                return;
-            }
-            let value = &message["result"];
-            if expected.as_deref() != value["session_id"].as_str()
-                || value["session_id"] != state.snapshot["session"]
-            {
-                return;
-            }
-            match serde_json::from_value::<spore_protocol::Page>(value["page"].clone()) {
-                Ok(page) if page.prompt_id == prompt_id && page.favorite == favorite => {
-                    if state.pages.prompt_id == Some(prompt_id) {
-                        state.pages.favorite = favorite;
-                    }
-                    if state.snapshot["page"]["prompt_id"] == prompt_id {
-                        state.snapshot["page"]["favorite"] = serde_json::json!(favorite);
-                    }
-                    state.command_note(if favorite {
-                        "Favorite saved."
-                    } else {
-                        "Favorite removed."
-                    });
-                }
-                _ => state.command_note("Invalid favorite confirmation; saved state is unknown."),
-            }
+        else {
+            return;
+        };
+        state.pages.favorite_pending = false;
+        let expected = self.favorite_session.take();
+        if let Some(error) = message.get("error") {
+            state.note(error["message"].as_str().unwrap_or("Favorite save failed"));
             return;
         }
+        let value = &message["result"];
+        if expected.as_deref() != value["session_id"].as_str()
+            || value["session_id"] != state.snapshot["session"]
+        {
+            return;
+        }
+        match serde_json::from_value::<spore_protocol::Page>(value["page"].clone()) {
+            Ok(page) if page.prompt_id == prompt_id && page.favorite == favorite => {
+                if state.pages.prompt_id == Some(prompt_id) {
+                    state.pages.favorite = favorite;
+                }
+                if state.snapshot["page"]["prompt_id"] == prompt_id {
+                    state.snapshot["page"]["favorite"] = serde_json::json!(favorite);
+                }
+                state.note(if favorite {
+                    "Favorite saved."
+                } else {
+                    "Favorite removed."
+                });
+            }
+            _ => state.note("Invalid favorite confirmation; saved state is unknown."),
+        }
+    }
+    fn receive_page(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
         if let Pending::Page {
             latest, submission, ..
         } = pending
@@ -4047,12 +4709,14 @@ impl Interaction {
                 // Shell output from the live transcript joins the page it was
                 // run on once that page is read back.
                 state.attach_live_execs();
+                state.attach_live_commands();
                 if let Some(notice) = message["result"]["notice"].as_str() {
                     state.note(notice);
                 }
             }
-            return;
         }
+    }
+    fn receive_settings(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
         if matches!(pending, Pending::Settings) {
             if message.get("error").is_none()
                 && serde_json::from_value::<spore_protocol::settings::Snapshot>(
@@ -4066,90 +4730,104 @@ impl Interaction {
                 let applied = window.saving;
                 window.saving = false;
                 if let Some(error) = message.get("error") {
-                    let reason = error["message"]
-                        .as_str()
-                        .unwrap_or("Settings request failed");
-                    // The server rejects a save whose revision moved. Refresh the
-                    // snapshot and save again instead of asking for a restart.
-                    if applied
-                        && !self.settings_retried
-                        && reason.contains("reload before applying")
-                    {
-                        self.settings_retried = true;
-                        self.settings_retry = SettingsRetry::Reload;
-                        window.message =
-                            "Settings changed on the server. Reloading and saving again.".into();
-                    } else {
-                        window.message = reason.into();
-                    }
+                    self.settings_error(applied, error);
                 } else {
-                    match serde_json::from_value(message["result"].clone()) {
-                        Ok(snapshot) => {
-                            let drafts = if applied {
-                                None
-                            } else {
-                                Some(std::mem::take(&mut window.drafts))
-                            };
-                            window.load(snapshot);
-                            if let Some(drafts) = drafts {
-                                window.drafts = drafts;
-                            }
-                            if let Some(tab) = self.settings_tab.take() {
-                                window.open_group(tab);
-                            }
-                            if let Some(section) = self.settings_section.take() {
-                                window.open_auth(section);
-                            }
-                            if let Some(section) = self.settings_section_name.take() {
-                                window.select_section(section);
-                            }
-                            if applied {
-                                self.settings_retried = false;
-                                // The server defers a save made while a turn owns the
-                                // agent; its message says when the values apply.
-                                window.message=message["result"]["message"]
-                                    .as_str()
-                                    .map(sanitize)
-                                    .unwrap_or_else(||"Saved. Startup defaults apply when the server restarts; interface changes apply now.".into());
-                            }
-                        }
-                        Err(_) => window.message = "Invalid settings snapshot".into(),
-                    }
+                    self.settings_snapshot(message, applied);
                 }
             }
-            return;
         }
-        if matches!(pending, Pending::AuthUsage) {
+    }
+    /// Show a settings error, retrying a save rejected for a stale revision.
+    fn settings_error(&mut self, applied: bool, error: &Value) {
+        let Some(window) = self.settings.as_mut() else {
+            return;
+        };
+        let reason = error["message"]
+            .as_str()
+            .unwrap_or("Settings request failed");
+        // The server rejects a save whose revision moved. Refresh the snapshot
+        // and save again instead of asking for a restart.
+        if applied && !self.settings_retried && reason.contains("reload before applying") {
+            self.settings_retried = true;
+            self.settings_retry = SettingsRetry::Reload;
+            window.message = "Settings changed on the server. Reloading and saving again.".into();
+        } else {
+            window.message = reason.into();
+        }
+    }
+    /// Load a settings snapshot, keeping drafts when this was a read.
+    fn settings_snapshot(&mut self, message: &Value, applied: bool) {
+        let Ok(snapshot) = serde_json::from_value(message["result"].clone()) else {
             if let Some(window) = self.settings.as_mut() {
-                // A failed response must not restart the automatic request on
-                // every event-loop iteration. Success clears this in set_usage.
-                // The user can retry with r, or invalidate changed accounts.
-                window.usage_requested = true;
-                if let Some(error) = message.get("error") {
-                    window.message = sanitize(
-                        error["message"]
-                            .as_str()
-                            .unwrap_or("Could not load account quotas"),
-                    );
-                } else if let Some(accounts) = message["result"].get("accounts") {
-                    match serde_json::from_value::<Vec<spore_protocol::UsageAccount>>(
-                        accounts.clone(),
-                    ) {
-                        Ok(accounts) => {
-                            // Keep the active windows so the status line can show
-                            // them next to the route that spends them.
-                            state.remember_quota(&accounts);
-                            window.set_usage(accounts);
-                            window.message.clear();
-                        }
-                        Err(_) => window.message = "Account quota response is invalid".into(),
-                    }
-                } else {
-                    window.message = "Account quota response is invalid".into();
-                }
+                window.message = "Invalid settings snapshot".into();
             }
             return;
+        };
+        let Some(window) = self.settings.as_mut() else {
+            return;
+        };
+        let drafts = if applied {
+            None
+        } else {
+            Some(std::mem::take(&mut window.drafts))
+        };
+        window.load(snapshot);
+        if let Some(drafts) = drafts {
+            window.drafts = drafts;
         }
+        if let Some(tab) = self.settings_tab.take() {
+            window.open_group(tab);
+        }
+        if let Some(section) = self.settings_section.take() {
+            window.select_section(section);
+        }
+        if let Some(section) = self.settings_section_name.take() {
+            window.select_section(section);
+        }
+        if applied {
+            self.settings_retried = false;
+            // The server defers a save made while a turn owns the agent; its
+            // message says when the values apply.
+            window.message = message["result"]["message"]
+                .as_str()
+                .map(sanitize)
+                .unwrap_or_else(|| {
+                    "Saved. Startup defaults apply when the server restarts; interface changes apply now.".into()
+                });
+        }
+    }
+    fn receive_auth_usage(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
+        if matches!(pending, Pending::AuthUsage)
+            && let Some(window) = self.settings.as_mut()
+        {
+            // A failed response must not restart the automatic request on
+            // every event-loop iteration. Success clears this in set_usage.
+            // The user can retry with r, or invalidate changed accounts.
+            window.usage_requested = true;
+            if let Some(error) = message.get("error") {
+                window.message = sanitize(
+                    error["message"]
+                        .as_str()
+                        .unwrap_or("Could not load account quotas"),
+                );
+            } else if let Some(accounts) = message["result"].get("accounts") {
+                match serde_json::from_value::<Vec<spore_protocol::UsageAccount>>(accounts.clone())
+                {
+                    Ok(accounts) => {
+                        // Keep the active windows so the status line can show
+                        // them next to the route that spends them.
+                        state.remember_quota(&accounts);
+                        window.set_usage(accounts);
+                        window.message.clear();
+                    }
+                    Err(_) => window.message = "Account quota response is invalid".into(),
+                }
+            } else {
+                window.message = "Account quota response is invalid".into();
+            }
+        }
+    }
+    fn receive_usage(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
         if matches!(pending, Pending::Usage) {
             if let Some(error) = message.get("error") {
                 state.note(error["message"].as_str().unwrap_or("Usage request failed"));
@@ -4175,9 +4853,11 @@ impl Interaction {
                 rail: Rail::default(),
                 focus: RailFocus::Models,
                 usage: Some(UsagePanel::from_accounts(&accounts)),
+                expanded: false,
             });
-            return;
         }
+    }
+    fn receive_compact(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
         if matches!(pending, Pending::Compact) {
             if let Some(error) = message.get("error") {
                 state.note(
@@ -4198,85 +4878,91 @@ impl Interaction {
             } else {
                 state.command_note("Nothing to compact: no older interaction.");
             }
-            return;
         }
-        if matches!(
+    }
+    fn account_selected(
+        &mut self,
+        value: &Value,
+        accounts: &[AccountSummary],
+        state: &mut ClientState,
+    ) {
+        let provider = value["selected"]["provider"].as_str().unwrap_or_default();
+        let account_id = value["selected"]["account_id"].as_str();
+        let label = accounts
+            .iter()
+            .find(|account| {
+                account.provider == provider
+                    && account_id.is_some_and(|id| account.account_id == id)
+            })
+            .map(account_label);
+        state.command_note(match label {
+            Some(label) => format!("Active account switched: {provider} · {label}"),
+            None => format!("Active account switched: {provider}"),
+        });
+        self.account_focus = None;
+        self.mode = if self.account_provider.is_some() {
+            Mode::Picker(self.account_picker(accounts, None))
+        } else {
+            Mode::Chat
+        };
+    }
+
+    fn receive_accounts(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
+        if !matches!(
             pending,
             Pending::Accounts | Pending::AccountSelect | Pending::AccountLogout
         ) {
-            let parsed = message["result"]["accounts"].as_array().and_then(|_| {
-                serde_json::from_value::<Vec<AccountSummary>>(message["result"]["accounts"].clone())
-                    .ok()
-            });
-            let accounts = match pending {
-                Pending::AccountLogout | Pending::AccountSelect => (!state.accounts.is_empty())
-                    .then(|| state.accounts.clone())
-                    .or(parsed),
-                _ => {
-                    parsed.or_else(|| (!state.accounts.is_empty()).then(|| state.accounts.clone()))
-                }
-            }
-            .unwrap_or_default();
-            if let Some(error) = message.get("error") {
-                state.note(
-                    error["message"]
-                        .as_str()
-                        .unwrap_or("Account request failed"),
-                );
-                if accounts.is_empty() && self.account_provider.is_none() {
-                    self.mode = Mode::Chat;
-                } else {
-                    self.mode =
-                        Mode::Picker(self.account_picker(&accounts, self.account_focus.as_ref()));
-                }
-                return;
-            }
-            if matches!(pending, Pending::AccountSelect) {
-                let provider = message["result"]["selected"]["provider"]
-                    .as_str()
-                    .unwrap_or_default();
-                let account_id = message["result"]["selected"]["account_id"].as_str();
-                let label = accounts
-                    .iter()
-                    .find(|account| {
-                        account.provider == provider
-                            && account_id.is_some_and(|id| account.account_id == id)
-                    })
-                    .map(account_label);
-                state.command_note(match label {
-                    Some(label) => format!("Active account switched: {provider} · {label}"),
-                    None => format!("Active account switched: {provider}"),
-                });
-                self.account_focus = None;
-                self.mode = if self.account_provider.is_some() {
-                    Mode::Picker(self.account_picker(&accounts, None))
-                } else {
-                    Mode::Chat
-                };
-                return;
-            }
-            if matches!(pending, Pending::AccountLogout)
-                && let Some((provider, account_id)) = self.account_focus.as_ref()
-            {
-                let label = accounts
-                    .iter()
-                    .find(|account| {
-                        account.provider == *provider && account.account_id == *account_id
-                    })
-                    .map(account_label);
-                state.command_note(match label {
-                    Some(label) => format!("Logged out: {provider} · {label}"),
-                    None => format!("Logged out: {provider}"),
-                });
-            }
-            if accounts.is_empty() && self.account_provider.is_none() {
-                self.mode = Mode::Chat;
-                state.note("No accounts available.");
-                return;
-            }
-            self.mode = Mode::Picker(self.account_picker(&accounts, self.account_focus.as_ref()));
             return;
         }
+        let parsed = message["result"]["accounts"].as_array().and_then(|_| {
+            serde_json::from_value::<Vec<AccountSummary>>(message["result"]["accounts"].clone())
+                .ok()
+        });
+        let accounts = match pending {
+            Pending::AccountLogout | Pending::AccountSelect => (!state.accounts.is_empty())
+                .then(|| state.accounts.clone())
+                .or(parsed),
+            _ => parsed.or_else(|| (!state.accounts.is_empty()).then(|| state.accounts.clone())),
+        }
+        .unwrap_or_default();
+        if let Some(error) = message.get("error") {
+            state.note(
+                error["message"]
+                    .as_str()
+                    .unwrap_or("Account request failed"),
+            );
+            if accounts.is_empty() && self.account_provider.is_none() {
+                self.mode = Mode::Chat;
+            } else {
+                self.mode =
+                    Mode::Picker(self.account_picker(&accounts, self.account_focus.as_ref()));
+            }
+            return;
+        }
+        if matches!(pending, Pending::AccountSelect) {
+            self.account_selected(&message["result"], &accounts, state);
+            return;
+        }
+        if matches!(pending, Pending::AccountLogout)
+            && let Some((provider, account_id)) = self.account_focus.as_ref()
+        {
+            let label = accounts
+                .iter()
+                .find(|account| account.provider == *provider && account.account_id == *account_id)
+                .map(account_label);
+            state.command_note(match label {
+                Some(label) => format!("Logged out: {provider} · {label}"),
+                None => format!("Logged out: {provider}"),
+            });
+        }
+        if accounts.is_empty() && self.account_provider.is_none() {
+            self.mode = Mode::Chat;
+            state.note("No accounts available.");
+            return;
+        }
+        self.mode = Mode::Picker(self.account_picker(&accounts, self.account_focus.as_ref()));
+    }
+    fn receive_delegate(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
         if matches!(pending, Pending::Delegate) {
             if let Some(error) = message.get("error") {
                 state.note(
@@ -4293,8 +4979,9 @@ impl Interaction {
             } else {
                 "Sub-agents: OFF"
             });
-            return;
         }
+    }
+    fn receive_steer(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
         if matches!(pending, Pending::Steer) {
             if let Some(error) = message.get("error") {
                 state.note(
@@ -4313,8 +5000,14 @@ impl Interaction {
             } else {
                 "Steering request accepted."
             });
-            return;
         }
+    }
+    fn receive_approval_policy(
+        &mut self,
+        message: &Value,
+        state: &mut ClientState,
+        pending: Pending,
+    ) {
         if matches!(pending, Pending::ApprovalPolicy) {
             if let Some(error) = message.get("error") {
                 state.note(
@@ -4324,13 +5017,19 @@ impl Interaction {
                 );
                 return;
             }
+            if let Some(entries) = message["result"]["entries"].as_array() {
+                let path = message["result"]["path"].as_str().unwrap_or("");
+                state.command_note(profile_note(entries, path));
+                return;
+            }
             let policy = message["result"]["approval_policy"]
                 .as_str()
                 .unwrap_or("lax");
             state.snapshot["approval_policy"] = serde_json::json!(policy);
             state.command_note(format!("Approval policy: {policy}."));
-            return;
         }
+    }
+    fn receive_thinking(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
         if matches!(pending, Pending::Thinking) {
             if let Some(error) = message.get("error") {
                 state.note(
@@ -4345,8 +5044,9 @@ impl Interaction {
                     .unwrap_or("default");
                 state.command_note(format!("Thinking level: {level}."));
             }
-            return;
         }
+    }
+    fn receive_mode(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
         if matches!(pending, Pending::Mode) {
             if let Some(error) = message.get("error") {
                 state.note(
@@ -4362,8 +5062,9 @@ impl Interaction {
                 .to_ascii_uppercase();
             state.snapshot["mode"] = serde_json::json!(mode.to_ascii_lowercase());
             state.command_note(format!("Tool mode: {mode}."));
-            return;
         }
+    }
+    fn receive_tree(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
         if matches!(pending, Pending::Tree | Pending::RewindPicker) {
             if let Some(error) = message.get("error") {
                 state.note(
@@ -4386,8 +5087,9 @@ impl Interaction {
                 return;
             }
             self.mode = Mode::Picker(view);
-            return;
         }
+    }
+    fn receive_operations(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
         if matches!(pending, Pending::Jobs | Pending::Agents) {
             if let Some(error) = message.get("error") {
                 state.note(
@@ -4408,97 +5110,99 @@ impl Interaction {
             };
             let session = session_id(state);
             self.rebuild_ops(kind, rows, session);
+        }
+    }
+    fn receive_job_output(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
+        if !matches!(pending, Pending::JobOutput) {
             return;
         }
-        if matches!(pending, Pending::JobOutput) {
-            if let Some(error) = message.get("error") {
-                state.note(
-                    error["message"]
-                        .as_str()
-                        .unwrap_or("Job output request failed"),
-                );
-                return;
-            }
-            let value = &message["result"];
-            // A refresh of the open view keeps its jobs panel and scroll.
-            let refreshed = self.agent_view.take().filter(|view| view.job);
-            let (panel, row) = match refreshed {
-                Some(view) => (
-                    view.back,
-                    Some((view.summary, view.scroll, view.follow, view.bottom)),
-                ),
-                None => (self.ops_panel.take(), None),
-            };
-            let selected = match (&row, &panel) {
-                (Some((summary, ..)), _) => Some(JobEntry {
-                    session_id: summary.session_id.clone(),
-                    id: summary.id.clone(),
-                    status: JobStatus::Running,
-                    command: summary.task.clone(),
-                    started_at: summary.started_at,
-                    finished_at: summary.finished_at,
-                }),
-                (None, Some(panel)) => panel.selected_row().and_then(|row| match row {
-                    OpsRow::Job(job) => Some(job.clone()),
-                    OpsRow::Agent(_) => None,
-                }),
-                (None, None) => None,
-            };
-            let Some(mut job) = selected else {
-                self.ops_panel = panel;
-                return;
-            };
-            // The server's summary is newer than the list row.
-            if let Ok(fresh) = serde_json::from_value::<JobStatus>(value["job"]["status"].clone()) {
-                job.status = fresh;
-            }
-            if let Some(finished) = value["job"]["finished_at"].as_u64() {
-                job.finished_at = finished;
-            }
-            let (scroll, follow, bottom) = row
-                .map(|(_, scroll, follow, bottom)| (scroll, follow, bottom))
-                .unwrap_or((0, true, std::cell::Cell::new(0)));
-            let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
-            let running = job.status == JobStatus::Running;
-            let (stdout, stderr) = (
-                text(&value["output"]["stdout"]),
-                text(&value["output"]["stderr"]),
+        if let Some(error) = message.get("error") {
+            state.note(
+                error["message"]
+                    .as_str()
+                    .unwrap_or("Job output request failed"),
             );
-            let mut output = stdout;
-            if running && output.is_empty() {
-                output = "Running. No output yet.".into();
-            } else if output.is_empty() && stderr.is_empty() && value["error"].is_null() {
-                output = "(no output)".into();
-            }
-            let error = [stderr, text(&value["error"])]
-                .into_iter()
-                .filter(|part| !part.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n");
-            self.ops_hits.borrow_mut().clear();
-            self.agent_view = Some(AgentView {
-                summary: AgentSummary {
-                    session_id: job.session_id,
-                    id: job.id,
-                    task: job.command,
-                    status: format!("{:?}", job.status).to_lowercase(),
-                    started_at: job.started_at,
-                    finished_at: job.finished_at,
-                    output,
-                    output_truncated: value["output"]["truncated"].as_bool() == Some(true),
-                    error: (!error.is_empty()).then_some(error),
-                },
-                transcript: Vec::new(),
-                scroll,
-                job: true,
-                back: panel,
-                follow: running && follow,
-                bottom,
-            });
-            self.job_refresh_at =
-                running.then(|| Instant::now() + std::time::Duration::from_secs(1));
             return;
         }
+        let value = &message["result"];
+        // A refresh of the open view keeps its jobs panel and scroll.
+        let refreshed = self.agent_view.take().filter(|view| view.job);
+        let (panel, row) = match refreshed {
+            Some(view) => (
+                view.back,
+                Some((view.summary, view.scroll, view.follow, view.bottom)),
+            ),
+            None => (self.ops_panel.take(), None),
+        };
+        let selected = match (&row, &panel) {
+            (Some((summary, ..)), _) => Some(JobEntry {
+                session_id: summary.session_id.clone(),
+                id: summary.id.clone(),
+                status: JobStatus::Running,
+                command: summary.task.clone(),
+                started_at: summary.started_at,
+                finished_at: summary.finished_at,
+            }),
+            (None, Some(panel)) => panel.selected_row().and_then(|row| match row {
+                OpsRow::Job(job) => Some(job.clone()),
+                OpsRow::Agent(_) => None,
+            }),
+            (None, None) => None,
+        };
+        let Some(mut job) = selected else {
+            self.ops_panel = panel;
+            return;
+        };
+        // The server's summary is newer than the list row.
+        if let Ok(fresh) = serde_json::from_value::<JobStatus>(value["job"]["status"].clone()) {
+            job.status = fresh;
+        }
+        if let Some(finished) = value["job"]["finished_at"].as_u64() {
+            job.finished_at = finished;
+        }
+        let (scroll, follow, bottom) = row
+            .map(|(_, scroll, follow, bottom)| (scroll, follow, bottom))
+            .unwrap_or((0, true, std::cell::Cell::new(0)));
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        let running = job.status == JobStatus::Running;
+        let (stdout, stderr) = (
+            text(&value["output"]["stdout"]),
+            text(&value["output"]["stderr"]),
+        );
+        let mut output = stdout;
+        if running && output.is_empty() {
+            output = "Running. No output yet.".into();
+        } else if output.is_empty() && stderr.is_empty() && value["error"].is_null() {
+            output = "(no output)".into();
+        }
+        let error = [stderr, text(&value["error"])]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.ops_hits.borrow_mut().clear();
+        self.agent_view = Some(AgentView {
+            summary: AgentSummary {
+                session_id: job.session_id,
+                id: job.id,
+                task: job.command,
+                status: format!("{:?}", job.status).to_lowercase(),
+                started_at: job.started_at,
+                finished_at: job.finished_at,
+                output,
+                output_truncated: value["output"]["truncated"].as_bool() == Some(true),
+                error: (!error.is_empty()).then_some(error),
+            },
+            transcript: Vec::new(),
+            scroll,
+            job: true,
+            back: panel,
+            follow: running && follow,
+            bottom,
+        });
+        self.job_refresh_at = running.then(|| Instant::now() + std::time::Duration::from_secs(1));
+    }
+    fn receive_agent_detail(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
         if matches!(pending, Pending::AgentDetail) {
             if let Some(error) = message.get("error") {
                 state.note(
@@ -4526,34 +5230,50 @@ impl Interaction {
                 follow: false,
                 bottom: std::cell::Cell::new(0),
             });
-            return;
         }
-        if message.get("error").is_some() {
-            if self.btw_pending && matches!(pending, Pending::Turn) {
-                // No side page was written, so its origin must not attach to a
-                // later answer.
-                self.btw_pending = false;
-                state.pages.clear_pending_detached();
-            }
-            if matches!(pending, Pending::Login | Pending::Challenge) {
-                self.restore_account_picker();
-            }
-            if matches!(pending, Pending::Login) {
-                self.login_attempt = None;
-            }
-            if matches!(pending, Pending::State | Pending::Turn)
-                && state.busy
-                && state.active_turn.is_none()
-            {
-                // Only a failed turn the client alone owns ends the busy state.
-                // A rejected side request must not mark a running main turn done.
-                state.busy = false;
-                state.status = "Ready".into();
-            }
-            self.return_picker = None;
-            return;
+    }
+    fn result_failed(&mut self, state: &mut ClientState, pending: Pending, message: &Value) {
+        if matches!(
+            pending,
+            Pending::Goal { .. }
+                | Pending::GoalList
+                | Pending::GoalManage
+                | Pending::GoalEdit
+                | Pending::GoalSave
+                | Pending::GoalUpdate
+                | Pending::GoalDelete
+        ) {
+            let reason = message["error"]["message"]
+                .as_str()
+                .filter(|text| !text.is_empty())
+                .unwrap_or("Goal request failed.");
+            state.command_block(reason);
         }
-        let value = &message["result"];
+        if self.btw_pending && matches!(pending, Pending::Turn) {
+            // No side page was written, so its origin must not attach to a
+            // later answer.
+            self.btw_pending = false;
+            state.pages.clear_pending_detached();
+        }
+        if matches!(pending, Pending::Login | Pending::Challenge) {
+            self.restore_account_picker();
+        }
+        if matches!(pending, Pending::Login) {
+            self.login_attempt = None;
+        }
+        if matches!(pending, Pending::State | Pending::Turn)
+            && state.busy
+            && state.active_turn.is_none()
+        {
+            // Only a failed turn the client alone owns ends the busy state.
+            // A rejected side request must not mark a running main turn done.
+            state.busy = false;
+            state.status = "Ready".into();
+        }
+        self.return_picker = None;
+    }
+
+    fn receive_turn_identity(&mut self, value: &Value, state: &mut ClientState, pending: Pending) {
         let detached = value["detached"].as_bool() == Some(true);
         if detached && let Some(session) = value["session"].as_str().filter(|s| !s.is_empty()) {
             // The side answer lands in the session its own agent writes, so the
@@ -4591,6 +5311,16 @@ impl Interaction {
             // view; the side answer is read from its own page instead.
             state.side_turn = Some(turn_id.to_owned());
         }
+    }
+
+    /// Handle the reply of a request that has no dedicated handler.
+    fn receive_result(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
+        if message.get("error").is_some() {
+            self.result_failed(state, pending, message);
+            return;
+        }
+        let value = &message["result"];
+        self.receive_turn_identity(value, state, pending);
         let show_result = matches!(pending, Pending::Login | Pending::Model);
         match pending {
             Pending::State
@@ -4605,6 +5335,7 @@ impl Interaction {
             | Pending::Usage
             | Pending::AuthUsage
             | Pending::QuotaRefresh
+            | Pending::GoalCompletions
             | Pending::Compact
             | Pending::Delegate
             | Pending::Steer
@@ -4617,65 +5348,84 @@ impl Interaction {
             | Pending::Agents
             | Pending::JobOutput
             | Pending::AgentDetail => {}
-            Pending::Storage => {
-                let count = |key: &str| value[key].as_u64().unwrap_or(0);
-                let (sessions, scratch, tools) = (
-                    count("sessions_deleted"),
-                    count("shell_entries_deleted"),
-                    count("tools_pruned"),
-                );
-                if sessions == 0 && scratch == 0 && tools == 0 {
-                    state.command_note("Storage clean: nothing to remove.");
+            Pending::Storage => report_storage(state, value),
+            Pending::ApiProxy => {
+                if state.proxy_polling {
+                    state.proxy_polling = false;
+                    if state.proxy_status.is_some() {
+                        state.proxy_status = Some(value.clone());
+                    }
                 } else {
-                    let mut line = format!(
-                        "Storage clean: {} freed · {sessions} session(s) · {scratch} scratch dir(s) · {tools} archived output(s)",
-                        crate::proxy_panel::human_bytes(count("bytes_freed")),
-                    );
-                    let live = count("live_skipped");
-                    if live > 0 {
-                        line.push_str(&format!(" · kept {live} live"));
-                    }
-                    if count("errors") > 0 {
-                        line.push_str(&format!(" · {} failed", count("errors")));
-                    }
-                    state.command_note(line);
+                    state.proxy_status = Some(value.clone());
+                    state.proxy_scroll = 0;
+                    let enabled = value["enabled"].as_bool().unwrap_or(false);
+                    let port = value["port"].as_u64().unwrap_or(0);
+                    state.command_note(if enabled {
+                        format!("API proxy running on 127.0.0.1:{port}. Esc closes status.")
+                    } else {
+                        "API proxy stopped. Esc closes status.".into()
+                    });
                 }
             }
-            Pending::ApiProxy => {
-                state.proxy_status = Some(value.clone());
-                state.proxy_scroll = 0;
-                let enabled = value["enabled"].as_bool().unwrap_or(false);
-                let port = value["port"].as_u64().unwrap_or(0);
-                state.command_note(if enabled {
-                    format!("API proxy running on 127.0.0.1:{port}. Esc closes status.")
+            Pending::Goal { set, resume } => {
+                self.receive_goal(state, value, set);
+                if resume && value["status"] == "active" {
+                    state.goal_resume_page = true;
+                }
+            }
+            Pending::GoalList => {
+                let goals = value["goals"].as_array().cloned().unwrap_or_default();
+                state.goal_templates = goals.clone();
+                let names = goals
+                    .iter()
+                    .filter_map(|goal| goal["name"].as_str())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                state.command_note(if names.is_empty() {
+                    "No goal templates.".into()
                 } else {
-                    "API proxy stopped. Esc closes status.".into()
+                    format!("Goal templates: {names}")
                 });
             }
-            Pending::Goal { set } => {
-                if value.get("cleared").and_then(Value::as_bool) == Some(true) {
-                    state.goal = None;
-                    state.command_note("Goal cleared.");
-                } else if value.is_null() {
-                    state.goal = None;
-                    state.command_note("No goal is recorded.");
-                } else if let Some(status) = value["status"].as_str() {
-                    let objective = value["objective"].as_str().unwrap_or("");
-                    let turns = value["turns"].as_u64().unwrap_or(0);
-                    let tokens = value["tokens"].as_u64().unwrap_or(0);
-                    let max_tokens = value["budget"]["max_tokens"].as_u64().unwrap_or(0);
-                    state.goal = Some(value.clone());
-                    state.command_note(format!(
-                        "Goal {status} · {turns} turns · {tokens}/{max_tokens} tokens · {objective}"
-                    ));
-                    if set && status == "active" {
-                        self.deferred_prompt = Some(format!(
-                            "{objective}\n\n<goal-controller>\nContinue working autonomously until the objective is complete or a real blocker prevents progress. Do not ask for confirmation between steps and do not end the turn after one item. When the objective is complete, end your final response with exactly `GOAL_COMPLETE: <durable output>`. If a real blocker prevents progress, end with exactly `GOAL_BLOCKED: <short reason>`.\n</goal-controller>"
-                        ));
+            Pending::GoalManage => {
+                let goals = value["goals"].as_array().cloned().unwrap_or_default();
+                state.goal_templates = goals.clone();
+                self.open_goal_picker(&goals);
+            }
+            Pending::GoalEdit => {
+                let name = self.goal_edit_name.take();
+                let goal = name.as_deref().and_then(|name| {
+                    value["goals"]
+                        .as_array()?
+                        .iter()
+                        .find(|goal| goal["name"].as_str() == Some(name))
+                });
+                match (name, goal.and_then(|goal| goal["objective"].as_str())) {
+                    (Some(name), Some(objective)) => {
+                        self.mode = Mode::Chat;
+                        self.pending_composer = Some(format!("/goal update {name} {objective}"));
+                        state.command_note(
+                            "Edit the objective text, then press Enter to save the template.",
+                        );
                     }
-                } else {
-                    state.command_note("Invalid goal response.");
+                    _ => state.command_note("No editable goal template with this name exists."),
                 }
+            }
+            Pending::GoalSave => {
+                self.goal_completion_requested = false;
+                let name = value["name"].as_str().unwrap_or("goal");
+                state.command_note(format!("Goal template saved: {name}"));
+            }
+            Pending::GoalUpdate => {
+                self.goal_completion_requested = false;
+                let name = value["name"].as_str().unwrap_or("goal");
+                state.command_note(format!("Goal template updated: {name}"));
+            }
+            Pending::GoalDelete => {
+                self.goal_completion_requested = false;
+                let name = value["deleted"].as_str().unwrap_or("goal");
+                state.command_note(format!("Goal template deleted: {name}"));
             }
             Pending::Branch | Pending::Rewind => {
                 self.history_requested = false;
@@ -4735,241 +5485,8 @@ impl Interaction {
                         .unwrap_or("Signed in. Use /model to select a route."),
                 );
             }
-            Pending::Challenge => {
-                let Some(provider) = value["provider"]
-                    .as_str()
-                    .filter(|provider| spore_protocol::providers::is_known(provider))
-                else {
-                    state.note("Invalid login provider.");
-                    return;
-                };
-                let mut user_code = None;
-                let mut expires_in = None;
-                let url = match value["method"].as_str() {
-                    Some("api_key") => None,
-                    Some("device") => {
-                        let Some(url) = ["url", "verification_url"]
-                            .into_iter()
-                            .filter_map(|field| value[field].as_str())
-                            .find(|url| {
-                                url.len() <= 4096
-                                    && !url.chars().any(char::is_control)
-                                    && (url.starts_with("https://") || url.starts_with("http://"))
-                            })
-                        else {
-                            state.note("Invalid device login URL.");
-                            return;
-                        };
-                        let Some(code) = value["user_code"].as_str().filter(|code| {
-                            !code.is_empty()
-                                && code.len() <= 256
-                                && !code.chars().any(char::is_control)
-                        }) else {
-                            state.note("Invalid device login code.");
-                            return;
-                        };
-                        let Some(expires) =
-                            value["expires_in"].as_u64().filter(|seconds| *seconds > 0)
-                        else {
-                            state.note("Invalid device login expiry.");
-                            return;
-                        };
-                        user_code = Some(code.into());
-                        expires_in = Some(expires);
-                        Some(url.into())
-                    }
-                    Some("oauth") => match value["url"].as_str().filter(|url| {
-                        url.len() <= 4096
-                            && !url.chars().any(char::is_control)
-                            && (url.starts_with("https://auth.openai.com/oauth/authorize?")
-                                || url.starts_with("https://claude.ai/oauth/authorize?"))
-                    }) {
-                        Some(url) => Some(url.into()),
-                        None => {
-                            state.note("Invalid login URL.");
-                            return;
-                        }
-                    },
-                    _ => {
-                        state.note("Invalid login method.");
-                        return;
-                    }
-                };
-                self.login_attempt = message["id"]
-                    .as_str()
-                    .filter(|_| url.is_some() || user_code.is_some())
-                    .map(str::to_owned);
-                if let Some(notice) = value["notice"].as_str() {
-                    state.note(notice);
-                }
-                self.mode = Mode::Login {
-                    provider: provider.into(),
-                    url,
-                    automatic: value["automatic"].as_bool().unwrap_or(false),
-                    user_code,
-                    expires_in,
-                };
-            }
-            Pending::Sessions | Pending::Models => {
-                let sessions = matches!(pending, Pending::Sessions);
-                let Some(values) = value[if sessions { "sessions" } else { "models" }].as_array()
-                else {
-                    state.note("Invalid menu response.");
-                    return;
-                };
-                let mut items: Vec<_> = values
-                    .iter()
-                    .take(if sessions { 128 } else { 2048 })
-                    .filter_map(|item| {
-                        let id = item["id"].as_str()?;
-                        let (label, command, model) = if sessions {
-                            let workspace = safe_text(item["workspace"].as_str().unwrap_or(""), 80);
-                            let path = safe_text(item["path"].as_str().unwrap_or(""), 80);
-                            let location = workspace
-                                .or(path)
-                                .or_else(|| safe_text(id, 80))
-                                .unwrap_or_default();
-                            let preview = safe_text(item["preview"].as_str().unwrap_or(""), 80);
-                            let label = safe_text(item["label"].as_str().unwrap_or(""), 80);
-                            let description = preview
-                                .or(label)
-                                .or_else(|| safe_text(id, 80))
-                                .unwrap_or_default();
-                            let messages = item["messages"].as_u64().unwrap_or(0);
-                            let current = if item["current"] == true {
-                                " · current"
-                            } else {
-                                ""
-                            };
-                            (
-                                format!(
-                                    "{location} · {} · {description} · {messages} msgs{current}",
-                                    safe_text(id, 80).unwrap_or_default()
-                                ),
-                                Command::Resume { session: id.into() },
-                                None,
-                            )
-                        } else {
-                            let provider = item["provider"].as_str()?;
-                            let mut label = item["label"].as_str().unwrap_or(id).to_owned();
-                            if state.snapshot["fallback"].as_str()
-                                == Some(format!("{provider}/{id}").as_str())
-                            {
-                                label.push_str(
-                                    if crate::theme::Theme::current(state.preferences.colors).ascii
-                                    {
-                                        " · [F] fallback"
-                                    } else {
-                                        " · ⚡ fallback"
-                                    },
-                                );
-                            }
-                            (
-                                label,
-                                Command::SelectModel {
-                                    provider: provider.into(),
-                                    model: id.into(),
-                                },
-                                Some(ModelMeta::parse(item, provider, id)),
-                            )
-                        };
-                        Some(Choice {
-                            label: sanitize(&label),
-                            model,
-                            action: ChoiceAction::Send(
-                                command,
-                                if sessions {
-                                    Pending::Resume
-                                } else {
-                                    Pending::Model
-                                },
-                            ),
-                        })
-                    })
-                    .collect();
-                if items.is_empty() {
-                    state.note("No entries available.");
-                    return;
-                }
-                let focus = if sessions {
-                    None
-                } else {
-                    self.model_focus.take()
-                };
-                let matches_pair = |choice: &Choice, provider: &Value, id: &Value| {
-                    choice.model.as_ref().is_some_and(|model| {
-                        provider.as_str() == Some(model.provider.as_str())
-                            && id.as_str() == Some(model.model_id.as_str())
-                    })
-                };
-                let mut selected = if sessions {
-                    values
-                        .iter()
-                        .take(items.len())
-                        .position(|v| v["current"] != true)
-                        .unwrap_or(0)
-                } else {
-                    items
-                        .iter()
-                        .position(|choice| {
-                            matches_pair(choice, &value["added"]["provider"], &value["added"]["id"])
-                        })
-                        .or_else(|| {
-                            items.iter().position(|choice| {
-                                focus.as_ref().is_some_and(|(provider, id)| {
-                                    choice.model.as_ref().is_some_and(|model| {
-                                        &model.provider == provider && &model.model_id == id
-                                    })
-                                })
-                            })
-                        })
-                        .or_else(|| {
-                            items.iter().position(|choice| {
-                                choice.model.as_ref().is_some_and(|model| model.current)
-                            })
-                        })
-                        .unwrap_or(0)
-                };
-                // The proxy route can follow whatever the session runs, which
-                // no model row represents.
-                let following = !sessions
-                    && self.default_model_key.as_deref() == Some("api_proxy.provider_model");
-                if following {
-                    selected += 1;
-                    items.insert(
-                        0,
-                        Choice {
-                            label: "current (follow the session model)".into(),
-                            model: None,
-                            action: ChoiceAction::DefaultModel(
-                                "api_proxy.provider_model".into(),
-                                Value::String("current".into()),
-                            ),
-                        },
-                    );
-                }
-                self.return_picker = None;
-                self.mode = Mode::Picker(Picker {
-                    title: if sessions {
-                        "Resume session"
-                    } else {
-                        "Select model · API routes use API billing"
-                    }
-                    .into(),
-                    items,
-                    selected,
-                    kind: if sessions {
-                        PickerKind::Sessions
-                    } else {
-                        PickerKind::Models
-                    },
-                    filter: String::new(),
-                    searching: false,
-                    rail: Rail::default(),
-                    focus: RailFocus::Models,
-                    usage: None,
-                });
-            }
+            Pending::Challenge => self.receive_challenge(message, state, value),
+            Pending::Sessions | Pending::Models => self.receive_menu(state, value, pending),
         }
         if show_result
             && let Some(window) = &mut self.settings
@@ -4977,6 +5494,133 @@ impl Interaction {
         {
             window.message = note.clone();
         }
+    }
+    fn receive_goal(&mut self, state: &mut ClientState, value: &Value, set: bool) {
+        if value.get("cleared").and_then(Value::as_bool) == Some(true) {
+            state.goal = None;
+            state.command_note("Goal cleared.");
+            return;
+        }
+        if value.is_null() {
+            state.goal = None;
+            state.command_note("No goal is recorded.");
+            return;
+        }
+        let Some(status) = value["status"].as_str() else {
+            state.command_note("Invalid goal response.");
+            return;
+        };
+        let objective = value["objective"].as_str().unwrap_or("");
+        state.goal = Some(value.clone());
+        let note = goal_result_note(value).unwrap_or_else(|| "Invalid goal response.".into());
+        state.command_block(note);
+        if set && status == "active" {
+            self.deferred_prompt = Some(format!(
+                "{objective}\n\n<goal-controller>\nContinue working autonomously until the objective is complete or a real blocker prevents progress. Do not ask for confirmation between steps and do not end the turn after one item. When the objective is complete, end your final response with exactly `GOAL_COMPLETE: <durable output>`. If a real blocker prevents progress, end with exactly `GOAL_BLOCKED: <short reason>`.\n</goal-controller>"
+            ));
+        }
+    }
+    /// Validate a login challenge and open the matching login mode.
+    fn receive_challenge(&mut self, message: &Value, state: &mut ClientState, value: &Value) {
+        let Some(provider) = value["provider"]
+            .as_str()
+            .filter(|provider| spore_protocol::providers::is_known(provider))
+        else {
+            state.note("Invalid login provider.");
+            return;
+        };
+        let (url, user_code, expires_in) = match challenge_target(value) {
+            Ok(target) => target,
+            Err(reason) => {
+                state.note(reason);
+                return;
+            }
+        };
+        self.login_attempt = message["id"]
+            .as_str()
+            .filter(|_| url.is_some() || user_code.is_some())
+            .map(str::to_owned);
+        if let Some(notice) = value["notice"].as_str() {
+            state.note(notice);
+        }
+        self.mode = Mode::Login {
+            provider: provider.into(),
+            url,
+            automatic: value["automatic"].as_bool().unwrap_or(false),
+            user_code,
+            expires_in,
+        };
+    }
+    /// Build the session or model picker from a menu reply.
+    fn receive_menu(&mut self, state: &mut ClientState, value: &Value, pending: Pending) {
+        let sessions = matches!(pending, Pending::Sessions);
+        let Some(values) = value[if sessions { "sessions" } else { "models" }].as_array() else {
+            state.note("Invalid menu response.");
+            return;
+        };
+        let mut items: Vec<_> = values
+            .iter()
+            .take(if sessions { 128 } else { 2048 })
+            .filter_map(|item| menu_choice(item, sessions, state))
+            .collect();
+        if items.is_empty() {
+            state.note("No entries available.");
+            return;
+        }
+        let focus = if sessions {
+            None
+        } else {
+            self.model_focus.take()
+        };
+        let mut selected = if sessions {
+            values
+                .iter()
+                .take(items.len())
+                .position(|v| v["current"] != true)
+                .unwrap_or(0)
+        } else {
+            model_selection(&items, value, focus.as_ref())
+        };
+        // The proxy route can follow whatever the session runs, which no model
+        // row represents.
+        let following =
+            !sessions && self.default_model_key.as_deref() == Some("api_proxy.provider_model");
+        if following {
+            selected += 1;
+            items.insert(
+                0,
+                Choice {
+                    label: "current (follow the session model)".into(),
+                    model: None,
+                    action: ChoiceAction::DefaultModel(
+                        "api_proxy.provider_model".into(),
+                        Value::String("current".into()),
+                    ),
+                },
+            );
+        }
+        self.return_picker = None;
+        self.mode = Mode::Picker(Picker {
+            title: if sessions {
+                "Resume session"
+            } else {
+                "Select model · API routes use API billing"
+            }
+            .into(),
+            items,
+            selected,
+            kind: if sessions {
+                PickerKind::Sessions
+            } else {
+                PickerKind::Models
+            },
+            filter: String::new(),
+            searching: false,
+            rail: Rail::default(),
+            focus: RailFocus::Models,
+            usage: None,
+            expanded: false,
+        });
     }
     /// Public instructions only; never include entered codes or API keys.
     pub fn instructions(&self) -> Vec<String> {
@@ -5027,6 +5671,244 @@ impl Interaction {
                 "This route uses API billing, not subscription access.".into(),
             ],
         }
+    }
+}
+
+/// Report the result of a storage clean pass in one command note.
+fn report_storage(state: &mut ClientState, value: &Value) {
+    let count = |key: &str| value[key].as_u64().unwrap_or(0);
+    let (sessions, scratch, tools) = (
+        count("sessions_deleted"),
+        count("shell_entries_deleted"),
+        count("tools_pruned"),
+    );
+    if sessions == 0 && scratch == 0 && tools == 0 {
+        state.command_note("Storage clean: nothing to remove.");
+        return;
+    }
+    let mut line = format!(
+        "Storage clean: {} freed · {sessions} session(s) · {scratch} scratch dir(s) · {tools} archived output(s)",
+        crate::proxy_panel::human_bytes(count("bytes_freed")),
+    );
+    let live = count("live_skipped");
+    if live > 0 {
+        line.push_str(&format!(" · kept {live} live"));
+    }
+    if count("errors") > 0 {
+        line.push_str(&format!(" · {} failed", count("errors")));
+    }
+    state.command_note(line);
+}
+
+type ChallengeTarget = (Option<String>, Option<String>, Option<u64>);
+
+/// The login URL, device code, and expiry of a challenge reply. The error is
+/// the note to show when the reply is not valid.
+fn challenge_target(value: &Value) -> Result<ChallengeTarget, &'static str> {
+    match value["method"].as_str() {
+        Some("api_key") => Ok((None, None, None)),
+        Some("device") => {
+            let url = ["url", "verification_url"]
+                .into_iter()
+                .filter_map(|field| value[field].as_str())
+                .find(|url| {
+                    url.len() <= 4096
+                        && !url.chars().any(char::is_control)
+                        && (url.starts_with("https://") || url.starts_with("http://"))
+                })
+                .ok_or("Invalid device login URL.")?;
+            let code = value["user_code"]
+                .as_str()
+                .filter(|code| {
+                    !code.is_empty() && code.len() <= 256 && !code.chars().any(char::is_control)
+                })
+                .ok_or("Invalid device login code.")?;
+            let expires = value["expires_in"]
+                .as_u64()
+                .filter(|seconds| *seconds > 0)
+                .ok_or("Invalid device login expiry.")?;
+            Ok((Some(url.into()), Some(code.into()), Some(expires)))
+        }
+        Some("oauth") => {
+            let url = value["url"]
+                .as_str()
+                .filter(|url| {
+                    url.len() <= 4096
+                        && !url.chars().any(char::is_control)
+                        && (url.starts_with("https://auth.openai.com/oauth/authorize?")
+                            || url.starts_with("https://claude.ai/oauth/authorize?"))
+                })
+                .ok_or("Invalid login URL.")?;
+            Ok((Some(url.into()), None, None))
+        }
+        _ => Err("Invalid login method."),
+    }
+}
+
+/// One row of the session or model picker, or `None` for an unusable entry.
+fn menu_choice(item: &Value, sessions: bool, state: &ClientState) -> Option<Choice> {
+    let id = item["id"].as_str()?;
+    let (label, command, model) = if sessions {
+        let workspace = safe_text(item["workspace"].as_str().unwrap_or(""), 80);
+        let path = safe_text(item["path"].as_str().unwrap_or(""), 80);
+        let location = workspace
+            .or(path)
+            .or_else(|| safe_text(id, 80))
+            .unwrap_or_default();
+        let preview = safe_text(item["preview"].as_str().unwrap_or(""), 80);
+        let label = safe_text(item["label"].as_str().unwrap_or(""), 80);
+        let description = preview
+            .or(label)
+            .or_else(|| safe_text(id, 80))
+            .unwrap_or_default();
+        let messages = item["messages"].as_u64().unwrap_or(0);
+        let current = if item["current"] == true {
+            " · current"
+        } else {
+            ""
+        };
+        (
+            format!(
+                "{location} · {} · {description} · {messages} msgs{current}",
+                safe_text(id, 80).unwrap_or_default()
+            ),
+            Command::Resume { session: id.into() },
+            None,
+        )
+    } else {
+        let provider = item["provider"].as_str()?;
+        let mut label = item["label"].as_str().unwrap_or(id).to_owned();
+        if state.snapshot["fallback"].as_str() == Some(format!("{provider}/{id}").as_str()) {
+            label.push_str(
+                if crate::theme::Theme::current(state.preferences.colors).ascii {
+                    " · [F] fallback"
+                } else {
+                    " · ⚡ fallback"
+                },
+            );
+        }
+        (
+            label,
+            Command::SelectModel {
+                provider: provider.into(),
+                model: id.into(),
+            },
+            Some(ModelMeta::parse(item, provider, id)),
+        )
+    };
+    Some(Choice {
+        label: sanitize(&label),
+        model,
+        action: ChoiceAction::Send(
+            command,
+            if sessions {
+                Pending::Resume
+            } else {
+                Pending::Model
+            },
+        ),
+    })
+}
+
+/// Which model row to select first: the one just added, the one the user was
+/// on, or the current route.
+fn model_selection(items: &[Choice], value: &Value, focus: Option<&(String, String)>) -> usize {
+    let matches_pair = |choice: &Choice, provider: &Value, id: &Value| {
+        choice.model.as_ref().is_some_and(|model| {
+            provider.as_str() == Some(model.provider.as_str())
+                && id.as_str() == Some(model.model_id.as_str())
+        })
+    };
+    items
+        .iter()
+        .position(|choice| matches_pair(choice, &value["added"]["provider"], &value["added"]["id"]))
+        .or_else(|| {
+            items.iter().position(|choice| {
+                focus.is_some_and(|(provider, id)| {
+                    choice
+                        .model
+                        .as_ref()
+                        .is_some_and(|model| &model.provider == provider && &model.model_id == id)
+                })
+            })
+        })
+        .or_else(|| {
+            items
+                .iter()
+                .position(|choice| choice.model.as_ref().is_some_and(|model| model.current))
+        })
+        .unwrap_or(0)
+}
+
+/// One compact line for the stored command profile. The file keeps the full
+/// history; the note stays within the single-line command result limit.
+fn profile_note(entries: &[serde_json::Value], path: &str) -> String {
+    let mut pass = 0;
+    let mut ask = 0;
+    let mut block = 0;
+    for entry in entries {
+        match entry["lax"].as_str() {
+            Some("pass") => pass += 1,
+            Some("ask") => ask += 1,
+            Some("block") => block += 1,
+            _ => {}
+        }
+    }
+    let mut note = format!(
+        "approval profile: {} commands · lax pass/ask/block {pass}/{ask}/{block} · file {path}",
+        entries.len()
+    );
+    for entry in entries.iter().rev().take(3) {
+        let mode = entry["mode"].as_str().unwrap_or("?");
+        let verdict = entry["lax"].as_str().unwrap_or("?");
+        let mut command = entry["command"]
+            .as_str()
+            .unwrap_or("")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if command.chars().count() > 40 {
+            command = command.chars().take(39).collect::<String>();
+            command.push('…');
+        }
+        note.push_str(&format!(" · [{mode} {verdict}] {command}"));
+    }
+    note
+}
+
+#[cfg(test)]
+mod profile_note_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn counts_verdicts_and_shows_the_newest_three() {
+        let entries = vec![
+            json!({"mode": "off", "lax": "pass", "command": "ls -la"}),
+            json!({"mode": "off", "lax": "ask", "command": "npm test"}),
+            json!({"mode": "lax", "lax": "ask", "command": "python x.py"}),
+            json!({"mode": "strict", "lax": "block", "command": "rm -rf /"}),
+            json!({"mode": "off", "lax": "pass", "command": "pwd"}),
+        ];
+        let note = profile_note(&entries, "/state/approval-profile.jsonl");
+        assert!(note.contains("5 commands"));
+        assert!(note.contains("lax pass/ask/block 2/2/1"));
+        assert!(note.contains("/state/approval-profile.jsonl"));
+        assert!(note.contains("[off pass] pwd"));
+        assert!(note.contains("[strict block] rm -rf /"));
+        assert!(!note.contains("ls -la"));
+    }
+
+    #[test]
+    fn long_commands_are_shortened_and_whitespace_is_flat() {
+        let entries = vec![json!({
+            "mode": "lax",
+            "lax": "ask",
+            "command": format!("echo {}\nmore", "x".repeat(80)),
+        })];
+        let note = profile_note(&entries, "file");
+        assert!(!note.contains('\n'));
+        assert!(note.contains('…'));
     }
 }
 

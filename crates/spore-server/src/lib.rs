@@ -209,6 +209,66 @@ fn apply_pending_selections(
     Ok(())
 }
 
+/// A runtime setting that changed while a turn owned the application. The
+/// value is already saved. The application takes it when the turn ends.
+enum Toggle {
+    Adhd(bool),
+    Mode(spore_policy::Mode),
+    ApprovalPolicy(spore_policy::approval_policy::Mode),
+    Delegation(bool),
+    Fallback(Option<spore_harness::roles::RoleRoute>),
+}
+
+/// Save one setting while a turn owns the application. The store needs only
+/// the saved configuration, so the turn is not involved.
+fn save_during_turn(
+    store: &spore_harness::settings_store::Store,
+    config: &Config,
+    key: &str,
+    value: Value,
+) -> Result<(), String> {
+    let revision = store
+        .snapshot(config)
+        .map_err(|error| error.to_string())?
+        .revision;
+    let update = spore_protocol::settings::Update {
+        revision,
+        changes: std::collections::BTreeMap::from([(key.to_owned(), value)]),
+    };
+    store
+        .apply(&update)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+/// Give the idle application every setting that changed during the turn, in
+/// the order the user sent them. Returns one message for each change that failed.
+async fn apply_toggles(app: &mut Application, toggles: &mut Vec<Toggle>) -> Vec<String> {
+    let mut failures = Vec::new();
+    for toggle in toggles.drain(..) {
+        let outcome = match toggle {
+            Toggle::Adhd(enabled) => {
+                app.set_adhd(enabled);
+                Ok(())
+            }
+            Toggle::Mode(mode) => app.set_mode_checked(mode),
+            Toggle::ApprovalPolicy(mode) => app
+                .set_approval_policy(mode)
+                .map_err(|error| error.to_string()),
+            Toggle::Delegation(enabled) => app
+                .set_delegation(enabled)
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string()),
+            Toggle::Fallback(route) => app.set_fallback(route).map_err(|error| error.to_string()),
+        };
+        if let Err(reason) = outcome {
+            failures.push(reason);
+        }
+    }
+    failures
+}
+
 /// Merge a saved settings update into the one the next interaction applies.
 /// Later values win, and restart keys accumulate so one replacement process
 /// picks all of them up.
@@ -217,7 +277,14 @@ fn defer_saved_settings(
     restart: &mut Option<Vec<String>>,
     update: &spore_protocol::settings::Update,
 ) {
-    let keys = spore_protocol::settings::restart_keys(&update.changes);
+    let mut keys = spore_protocol::settings::restart_keys(&update.changes);
+    if update
+        .changes
+        .get("pinned_model")
+        .is_some_and(Value::is_null)
+    {
+        keys.retain(|key| key != "pinned_model");
+    }
     if !keys.is_empty() {
         let merged = restart.get_or_insert_with(Vec::new);
         for key in keys {
@@ -260,8 +327,13 @@ fn apply_saved_settings(
         let pinned = value
             .as_str()
             .and_then(|label| spore_harness::roles::RoleRoute::parse(label).ok());
+        let unpinned = pinned.is_none();
         app.set_session_pin(pinned)
             .map_err(|error| error.to_string())?;
+        if unpinned {
+            app.refresh_route_after_unpin()
+                .map_err(|error| error.to_string())?;
+        }
     }
     if changes.keys().any(|key| {
         key.starts_with("default_models.") || matches!(key.as_str(), "provider" | "fallback")
@@ -334,6 +406,14 @@ struct LoopState {
     /// waits for the turn that owns the main application.
     side: Option<Application>,
     side_running: Option<Running>,
+    /// Writer for the session journal that stays usable while a turn owns the
+    /// application. Refreshed whenever the application returns.
+    journal: Option<spore_harness::sessions::JournalHandle>,
+    /// Shared handles that let the server tighten the running turn. The approval
+    /// guard and the tool policy live behind `Arc`, so a turn that owns the
+    /// application still sees a change.
+    guard: Option<std::sync::Arc<spore_policy::guard::Guard>>,
+    policy: Option<std::sync::Arc<std::sync::RwLock<spore_policy::ToolPolicy>>>,
 }
 
 impl LoopState {
@@ -343,6 +423,9 @@ impl LoopState {
             side_worker: application.worker().to_path_buf(),
             side: None,
             side_running: None,
+            journal: Some(application.journal_handle()),
+            guard: application.guard_handle(),
+            policy: Some(application.policy_handle()),
             application: Some(application),
             running: None,
             turn_account: None,
@@ -417,7 +500,13 @@ impl LoopState {
     fn take_application(&mut self) -> Option<Application> {
         self.application.take()
     }
-    fn set_application(&mut self, application: Application) {
+    fn set_application(&mut self, mut application: Application) {
+        // Records a handle wrote during the turn join the application's list
+        // before anything reads it.
+        application.sync_journal();
+        self.journal = Some(application.journal_handle());
+        self.guard = application.guard_handle();
+        self.policy = Some(application.policy_handle());
         self.application = Some(application);
     }
     fn running(&self) -> Option<&Running> {
@@ -478,6 +567,31 @@ impl HistoryCache {
         }
         &self.pages
     }
+}
+
+/// Save a favorite while a turn owns the application. The check runs on the
+/// cached records, and the write goes through the shared journal handle.
+fn favorite_during_turn(
+    journal: Option<&spore_harness::sessions::JournalHandle>,
+    cache: &mut HistoryCache,
+    update: &FavoriteUpdate,
+) -> Result<Value, String> {
+    let journal = journal.ok_or("session unavailable")?;
+    spore_harness::pages::validate_metadata(cache.records()).map_err(|error| error.to_string())?;
+    let mut page = spore_harness::pages::index(cache.records())
+        .into_iter()
+        .find(|page| page.prompt_id == update.prompt_id)
+        .ok_or("prompt identity does not exist")?;
+    if page.favorite != update.favorite {
+        let record =
+            json!({"type":"page_favorite","prompt_id":update.prompt_id,"favorite":update.favorite});
+        journal
+            .append(record.clone())
+            .map_err(|error| error.to_string())?;
+        cache.push(record);
+        page.favorite = update.favorite;
+    }
+    Ok(json!({"session_id":update.session,"page":page}))
 }
 
 fn login_notification(attempt: &str, status: &str, message: &str) -> Value {
@@ -608,11 +722,24 @@ fn goal_reported_step(
         _ => return Ok(None),
     }
     if complete {
+        let argument = clip_bytes(&argument, spore_harness::goals::MAX_OUTPUT_CHARS);
         goals.complete(std::slice::from_ref(&argument))?;
         return Ok(Some(GoalStep::Complete(argument)));
     }
+    // The goal store caps a stop reason at 200 bytes. A longer reason must not
+    // leave the goal active, or the idle fallback would restart it forever.
+    let argument = clip_bytes(&argument, 200);
     goals.stop(&argument)?;
     Ok(Some(GoalStep::Blocked(argument)))
+}
+
+/// The longest prefix of `text` that fits `limit` bytes and ends on a character boundary.
+fn clip_bytes(text: &str, limit: usize) -> String {
+    let mut end = text.len().min(limit);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].trim_end().to_owned()
 }
 
 /// The message that tells the user how a goal turn ended.
@@ -629,10 +756,23 @@ fn goal_notice(step: GoalStep) -> String {
     }
 }
 
+fn session_goals(
+    state_dir: &std::path::Path,
+    snapshot: &Value,
+) -> io::Result<spore_harness::goals::Goals> {
+    let session = snapshot["session"]
+        .as_str()
+        .filter(|session| !session.is_empty())
+        .ok_or_else(|| io::Error::other("the session identity is unavailable"))?;
+    spore_harness::goals::Goals::for_session(state_dir.to_path_buf(), session)
+}
+
 /// Notice for a turn that is retried automatically: it settles the goal only
 /// when it reports an outcome outright, because the work runs again.
 fn goal_reported_notice(app: &Application, text: &str) -> Option<String> {
-    let goals = spore_harness::goals::Goals::new(app.config.state_dir.clone());
+    let goals =
+        spore_harness::goals::Goals::for_session(app.config.state_dir.clone(), app.session_id())
+            .ok()?;
     match goal_reported_step(&goals, text) {
         Ok(Some(step)) => Some(goal_notice(step)),
         Ok(None) => None,
@@ -641,9 +781,10 @@ fn goal_reported_notice(app: &Application, text: &str) -> Option<String> {
 }
 
 /// Prompt that hands an unfinished goal back for its next turn.
-/// Prompt that hands an unfinished goal back for its next turn.
 fn idle_goal_prompt(app: &Application) -> Option<String> {
-    let goals = spore_harness::goals::Goals::new(app.config.state_dir.clone());
+    let goals =
+        spore_harness::goals::Goals::for_session(app.config.state_dir.clone(), app.session_id())
+            .ok()?;
     match goals.load() {
         Ok(Some(goal)) if goal.status == spore_harness::goals::Status::Active => {
             Some(continuation_prompt(&goal.objective))
@@ -684,13 +825,25 @@ fn goal_follow(
         .as_u64()
         .unwrap_or(0)
         .saturating_sub(previous["usage"]["output_tokens"].as_u64().unwrap_or(0));
-    let goals = spore_harness::goals::Goals::new(app.config.state_dir.clone());
+    let goals =
+        spore_harness::goals::Goals::for_session(app.config.state_dir.clone(), app.session_id())
+            .ok();
+    let Some(goals) = goals else {
+        return (
+            Some("Goal not advanced: session identity is invalid".into()),
+            None,
+        );
+    };
     match goal_step(&goals, text, status, tokens) {
         Ok(Some(GoalStep::Continue(prompt))) => (None, Some(prompt)),
         Ok(Some(step)) => (Some(goal_notice(step)), None),
         // A goal that cannot be advanced must say so, or the user sees a goal
-        // that quietly stops moving.
-        Err(error) => (Some(format!("Goal not advanced: {error}")), None),
+        // that quietly stops moving. It also pauses: an active goal would be
+        // restarted by the idle fallback and fail the same way again.
+        Err(error) => {
+            let _ = goals.pause();
+            (Some(format!("Goal not advanced and paused: {error}")), None)
+        }
         Ok(None) => (None, None),
     }
 }
@@ -705,9 +858,67 @@ fn session_scoped(event: &AgentEvent) -> bool {
         event,
         AgentEvent::PromptSaved { .. }
             | AgentEvent::ContextCommitted { .. }
+            | AgentEvent::ContextSize { .. }
             | AgentEvent::SteeringApplied { .. }
             | AgentEvent::SteeringRejected { .. }
     )
+}
+fn protocol_activity(activity: spore_models::RequestActivity) -> spore_protocol::RequestActivity {
+    use spore_models::RequestActivity as Source;
+    use spore_protocol::RequestActivity as Target;
+    match activity {
+        Source::WaitingForModel => Target::WaitingForModel,
+        Source::Thinking => Target::Thinking,
+        Source::Retrying => Target::Retrying,
+        Source::SwitchingAccount => Target::SwitchingAccount,
+        Source::SwitchingModel => Target::SwitchingModel,
+    }
+}
+
+/// First `limit` characters of a string argument.
+fn clipped(value: &Value, limit: usize) -> Option<String> {
+    value
+        .as_str()
+        .map(|text| text.chars().take(limit).collect())
+}
+
+/// Only bounded display-only preview fields and allowlisted numeric/identity
+/// fields cross this event surface, never arbitrary arguments. Write/edit text
+/// is truncated for rendering and is not the full tool input.
+fn display_arguments(arguments: &Value) -> Value {
+    let mut forwarded = json!({
+        "command": clipped(&arguments["command"], 2048),
+        "path": clipped(&arguments["path"], 2048),
+        "action": clipped(&arguments["action"], 32),
+        "id": clipped(&arguments["id"], 64),
+        "session": clipped(&arguments["session"], 128),
+        "timeout_ms": arguments["timeout_ms"].as_u64(),
+        "wait_ms": arguments["wait_ms"].as_u64(),
+        "content": clipped(&arguments["content"], 32768),
+        "old_text": clipped(&arguments["old_text"], 32768),
+        "new_text": clipped(&arguments["new_text"], 32768)
+    });
+    let mut edits = Vec::new();
+    let mut remaining = 32768usize;
+    if let Some(items) = arguments["edits"].as_array() {
+        let valid = items
+            .iter()
+            .filter_map(|item| Some((item["old_text"].as_str()?, item["new_text"].as_str()?)));
+        for (old_text, new_text) in valid.take(64) {
+            if remaining == 0 {
+                break;
+            }
+            let old_text: String = old_text.chars().take(remaining.min(8192)).collect();
+            remaining -= old_text.chars().count();
+            let new_text: String = new_text.chars().take(remaining.min(8192)).collect();
+            remaining -= new_text.chars().count();
+            edits.push(json!({"old_text": old_text, "new_text": new_text}));
+        }
+    }
+    if !edits.is_empty() {
+        forwarded["edits"] = Value::Array(edits);
+    }
+    forwarded
 }
 async fn forward(
     tx: &mpsc::Sender<Frame>,
@@ -730,32 +941,41 @@ async fn forward(
             model,
             role,
             thinking,
+            context_tokens,
         } => EventKind::Route {
             provider,
             model,
             role,
             thinking,
+            context_tokens,
         },
         AgentEvent::RequestActivity { activity } => EventKind::RequestActivity {
-            activity: match activity {
-                spore_models::RequestActivity::WaitingForModel => {
-                    spore_protocol::RequestActivity::WaitingForModel
-                }
-                spore_models::RequestActivity::Thinking => {
-                    spore_protocol::RequestActivity::Thinking
-                }
-                spore_models::RequestActivity::Retrying => {
-                    spore_protocol::RequestActivity::Retrying
-                }
-                spore_models::RequestActivity::SwitchingAccount => {
-                    spore_protocol::RequestActivity::SwitchingAccount
-                }
-                spore_models::RequestActivity::SwitchingModel => {
-                    spore_protocol::RequestActivity::SwitchingModel
-                }
-            },
+            activity: protocol_activity(activity),
         },
-        AgentEvent::ContextCompaction { active } => EventKind::ContextCompaction { active },
+        AgentEvent::ContextCompaction { active, stage } => {
+            EventKind::ContextCompaction { active, stage }
+        }
+        AgentEvent::CompactionReport {
+            elapsed_ms,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            reused,
+            fallback,
+            discarded,
+        } => EventKind::CompactionReport {
+            elapsed_ms,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            reused,
+            fallback,
+            discarded,
+        },
+        AgentEvent::ContextSize { tokens } => EventKind::ContextSize {
+            tokens,
+            estimated: true,
+        },
         AgentEvent::Elapsed { elapsed_ms } => EventKind::TurnElapsed { elapsed_ms },
         AgentEvent::SteeringApplied {
             id,
@@ -854,42 +1074,7 @@ async fn forward(
             name,
             arguments,
         } => {
-            // Only bounded display-only preview fields and allowlisted
-            // numeric/identity fields cross this event surface, never
-            // arbitrary arguments. Write/edit text is truncated for rendering
-            // and is not the full tool input.
-            let mut forwarded = json!({
-                "command": arguments["command"].as_str().map(|s| s.chars().take(2048).collect::<String>()),
-                "path": arguments["path"].as_str().map(|s| s.chars().take(2048).collect::<String>()),
-                "action": arguments["action"].as_str().map(|s| s.chars().take(32).collect::<String>()),
-                "id": arguments["id"].as_str().map(|s| s.chars().take(64).collect::<String>()),
-                "session": arguments["session"].as_str().map(|s| s.chars().take(128).collect::<String>()),
-                "timeout_ms": arguments["timeout_ms"].as_u64(),
-                "wait_ms": arguments["wait_ms"].as_u64(),
-                "content": arguments["content"].as_str().map(|s| s.chars().take(32768).collect::<String>()),
-                "old_text": arguments["old_text"].as_str().map(|s| s.chars().take(32768).collect::<String>()),
-                "new_text": arguments["new_text"].as_str().map(|s| s.chars().take(32768).collect::<String>())
-            });
-            let mut edits = Vec::new();
-            let mut remaining = 32768usize;
-            if let Some(items) = arguments["edits"].as_array() {
-                let valid = items.iter().filter_map(|item| {
-                    Some((item["old_text"].as_str()?, item["new_text"].as_str()?))
-                });
-                for (old_text, new_text) in valid.take(64) {
-                    if remaining == 0 {
-                        break;
-                    }
-                    let old_text: String = old_text.chars().take(remaining.min(8192)).collect();
-                    remaining -= old_text.chars().count();
-                    let new_text: String = new_text.chars().take(remaining.min(8192)).collect();
-                    remaining -= new_text.chars().count();
-                    edits.push(json!({"old_text": old_text, "new_text": new_text}));
-                }
-            }
-            if !edits.is_empty() {
-                forwarded["edits"] = Value::Array(edits);
-            }
+            let forwarded = display_arguments(&arguments);
             EventKind::ToolStarted {
                 id,
                 name,
@@ -992,6 +1177,571 @@ async fn job_notifications(
     Ok(())
 }
 
+/// Write queued frames to the output until the queue closes or a write fails.
+async fn write_frames<W: AsyncWrite + Unpin>(
+    mut output: W,
+    mut out_rx: mpsc::Receiver<Frame>,
+    stop: CancellationToken,
+) -> io::Result<()> {
+    while let Some(queued) = out_rx.recv().await {
+        let Frame { value, flushed } = queued;
+        let mut frame = serde_json::to_vec(&value).map_err(io::Error::other)?;
+        frame.push(b'\n');
+        if frame.len() > MAX_FRAME_BYTES {
+            stop.cancel();
+            return Err(io::Error::other(
+                "outgoing protocol frame exceeds size limit",
+            ));
+        }
+        let result = tokio::time::timeout(Duration::from_secs(3), async {
+            output.write_all(&frame).await?;
+            output.flush().await
+        })
+        .await;
+        let failure = match result {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => Some(error),
+            Err(_) => Some(io::Error::other("protocol output deadline exceeded")),
+        };
+        if let Some(error) = failure {
+            stop.cancel();
+            return Err(error);
+        }
+        if let Some(flushed) = flushed {
+            let _ = flushed.send(());
+        }
+    }
+    Ok(())
+}
+
+/// Cancel one background task and take its application back within three seconds.
+async fn settle_task<T>(
+    mut task: JoinHandle<(Application, T)>,
+    cancel: &CancellationToken,
+    state: &mut LoopState,
+) {
+    cancel.cancel();
+    match tokio::time::timeout(Duration::from_secs(3), &mut task).await {
+        Ok(Ok((app, _))) => state.set_application(app),
+        _ => {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+/// Forward decoded input frames until the stream ends or fails.
+async fn read_frames<R: AsyncRead + Unpin>(
+    input: R,
+    input_tx: mpsc::Sender<io::Result<Option<Vec<u8>>>>,
+) {
+    let mut input = BufReader::new(input);
+    loop {
+        let frame = read_frame(&mut input).await;
+        let done = matches!(&frame, Ok(None) | Err(_));
+        if input_tx.send(frame).await.is_err() || done {
+            break;
+        }
+    }
+}
+
+/// Start storage cleanup beside the request loop. It only touches journals no
+/// process holds open, and a slow state directory must not delay the greeting.
+fn spawn_storage_cleanup(app: &Application, state_dir: PathBuf) {
+    let policy = spore_harness::storage::Policy::from_config(&app.config);
+    let current = app.session_id().to_owned();
+    tokio::task::spawn_blocking(move || {
+        let report = spore_harness::storage::clean(&state_dir, &policy, Some(&current));
+        let changed = report.sessions_deleted > 0
+            || report.shell_entries_deleted > 0
+            || report.tools_pruned > 0;
+        if changed {
+            eprintln!("spore: {}", spore_harness::storage::summary(&report));
+        }
+    });
+}
+
+/// Build the first state snapshot with the startup timings and accounts.
+fn initial_snapshot(app: &Application) -> Value {
+    let started = std::time::Instant::now();
+    let mut snapshot = app.snapshot();
+    let mut steps = app.startup_steps.clone();
+    steps.push((
+        "Initial server snapshot",
+        started.elapsed().as_millis() as u64,
+    ));
+    snapshot["startup_steps"] = json!(steps);
+    if let Ok(accounts) = app.list_accounts(None) {
+        snapshot["accounts"] = json!(accounts);
+    }
+    snapshot
+}
+
+/// Send one notification with the next sequence number.
+async fn notify(
+    out_tx: &mpsc::Sender<Frame>,
+    sequence: &mut u64,
+    kind: EventKind,
+) -> io::Result<()> {
+    *sequence += 1;
+    send(
+        out_tx,
+        notification(&Event {
+            sequence: *sequence,
+            turn_id: None,
+            kind,
+        }),
+    )
+    .await
+}
+
+/// Apply the toggles that were sent during a turn once the application is idle.
+async fn apply_pending_toggles(
+    state: &mut LoopState,
+    toggles: &mut Vec<Toggle>,
+    snapshot: &mut Value,
+    out_tx: &mpsc::Sender<Frame>,
+    sequence: &mut u64,
+) -> io::Result<()> {
+    let Some(app) = state.application_mut() else {
+        return Ok(());
+    };
+    let failures = apply_toggles(app, toggles).await;
+    *snapshot = app.snapshot();
+    let kind = EventKind::State {
+        snapshot: snapshot.clone().into(),
+    };
+    notify(out_tx, sequence, kind).await?;
+    for reason in failures {
+        let message = format!("A setting saved during the turn could not apply: {reason}");
+        notify(out_tx, sequence, EventKind::Notice { message }).await?;
+    }
+    Ok(())
+}
+
+/// Journal a saved pin change before a restart can restore the old session route.
+async fn apply_pending_pin(
+    state: &mut LoopState,
+    pending_settings: &mut Option<spore_protocol::settings::Update>,
+    context: (
+        &mut api_proxy::control::Control,
+        &spore_harness::settings_store::Store,
+    ),
+    snapshot: &mut Value,
+    out_tx: &mpsc::Sender<Frame>,
+    sequence: &mut u64,
+) -> io::Result<()> {
+    let Ok(app) = state.idle_mut() else {
+        return Ok(());
+    };
+    let update = pending_settings.as_mut().expect("pending settings");
+    let value = update
+        .changes
+        .remove("pinned_model")
+        .expect("pending pin change");
+    let changes = std::collections::BTreeMap::from([("pinned_model".into(), value)]);
+    if update.changes.is_empty() {
+        *pending_settings = None;
+    }
+    match apply_saved_settings(app, &changes, context.0, context.1) {
+        Ok(()) => {
+            *snapshot = app.snapshot();
+            let kind = EventKind::State {
+                snapshot: snapshot.clone().into(),
+            };
+            notify(out_tx, sequence, kind).await
+        }
+        Err(reason) => {
+            let message = format!("The saved pinned-model change could not apply: {reason}");
+            notify(out_tx, sequence, EventKind::Notice { message }).await
+        }
+    }
+}
+
+/// Publish the result of a background compaction.
+async fn publish_compaction_outcome(
+    outcome: Result<CompactionOutcome, AppError>,
+    snapshot: &Value,
+    out_tx: &mpsc::Sender<Frame>,
+    sequence: &mut u64,
+) -> io::Result<()> {
+    match outcome {
+        Ok(CompactionOutcome::Compacted { through, .. }) => {
+            notify(out_tx, sequence, EventKind::ContextArchived { through }).await?;
+            let message = format!("Context compacted through page {through}.");
+            notify(out_tx, sequence, EventKind::Notice { message }).await?;
+            let kind = EventKind::State {
+                snapshot: snapshot.clone().into(),
+            };
+            notify(out_tx, sequence, kind).await
+        }
+        Ok(CompactionOutcome::Nothing) => {
+            let message = "No older interaction to compact.".to_string();
+            notify(out_tx, sequence, EventKind::Notice { message }).await
+        }
+        Err(error) => {
+            let message = format!("Compaction failed: {error}");
+            notify(out_tx, sequence, EventKind::Notice { message }).await
+        }
+    }
+}
+
+/// Start a prompt turn on the application and record it as the running turn.
+fn start_prompt_turn(
+    state: &mut LoopState,
+    app: Application,
+    prompt: String,
+    events_tx: &mpsc::Sender<AgentEvent>,
+) {
+    let turn = app.next_turn_id();
+    let cancel = CancellationToken::new();
+    let task_cancel = cancel.clone();
+    let tx = events_tx.clone();
+    let events = tx.clone();
+    let body = prompt.clone();
+    let task = tokio::spawn(guarded(app, Some(events), move |app| {
+        Box::pin(async move { app.prompt(&body, tx, task_cancel).await })
+    }));
+    state.set_running(Running {
+        task,
+        cancel,
+        turn,
+        prompt,
+    });
+}
+
+/// Continue the turn after quota moved the route to another account.
+async fn continue_after_switch(
+    state: &mut LoopState,
+    app: Application,
+    text: &str,
+    events_tx: &mpsc::Sender<AgentEvent>,
+    output: (&mpsc::Sender<Frame>, &mut u64),
+) -> io::Result<()> {
+    // The retried turn counts nothing towards the goal, but a terminal marker in
+    // it still settles the goal, and a settled goal leaves nothing to retry.
+    if let Some(message) = goal_reported_notice(&app, text) {
+        notify(output.0, output.1, EventKind::Notice { message }).await?;
+        state.set_application(app);
+        return Ok(());
+    }
+    let message = "Quota exhausted; switched accounts and continuing automatically. Set auto_continue_on_quota to false to stop this.".to_string();
+    notify(output.0, output.1, EventKind::Notice { message }).await?;
+    start_prompt_turn(state, app, AUTO_CONTINUE_PROMPT.to_string(), events_tx);
+    Ok(())
+}
+
+/// Count a finished turn towards the goal and start the next turn when due.
+async fn follow_goal_after_turn(
+    state: &mut LoopState,
+    app: Application,
+    finished: (&str, &str),
+    views: (&Value, &Value),
+    events_tx: &mpsc::Sender<AgentEvent>,
+    output: (&mpsc::Sender<Frame>, &mut u64),
+) -> io::Result<()> {
+    let (notice, next_prompt) = goal_follow(&app, finished.0, finished.1, views.0, views.1);
+    if let Some(message) = notice {
+        notify(output.0, output.1, EventKind::Notice { message }).await?;
+    }
+    match next_prompt {
+        Some(prompt) => start_prompt_turn(state, app, prompt, events_tx),
+        None => state.set_application(app),
+    }
+    Ok(())
+}
+
+/// Everything a deferred turn needs besides the loop state.
+struct DeferredContext<'a> {
+    settings_store: &'a spore_harness::settings_store::Store,
+    pending_selections: &'a mut std::collections::VecDeque<Command>,
+    snapshot: &'a mut Value,
+    history_cache: &'a mut HistoryCache,
+    events_tx: &'a mpsc::Sender<AgentEvent>,
+}
+
+/// Spawn one background application call and record it as the running turn.
+fn spawn_running<F>(
+    state: &mut LoopState,
+    app: Application,
+    prompt: String,
+    events_tx: &mpsc::Sender<AgentEvent>,
+    run: F,
+) where
+    F: for<'a> FnOnce(
+            &'a mut Application,
+            mpsc::Sender<AgentEvent>,
+            CancellationToken,
+        )
+            -> Pin<Box<dyn Future<Output = Result<String, AppError>> + Send + 'a>>
+        + Send
+        + 'static,
+{
+    let turn = app.next_turn_id();
+    let cancel = CancellationToken::new();
+    let task_cancel = cancel.clone();
+    let tx = events_tx.clone();
+    let events = tx.clone();
+    let task = tokio::spawn(guarded(app, Some(events), move |app| {
+        run(app, tx, task_cancel)
+    }));
+    state.set_running(Running {
+        task,
+        cancel,
+        turn,
+        prompt,
+    });
+}
+
+/// Start the turn that waited for compaction. A queued prompt starts even if
+/// compaction found nothing or failed.
+async fn start_deferred_turn(
+    state: &mut LoopState,
+    deferred: DeferredTurn,
+    context: DeferredContext<'_>,
+    output: (&mpsc::Sender<Frame>, &mut u64),
+) -> io::Result<()> {
+    let (out_tx, sequence) = output;
+    let Ok(mut app) = state.take_idle() else {
+        let reason = "the session is unavailable for the queued turn";
+        return send(
+            out_tx,
+            spore_protocol::error(Some(&deferred.id), -32000, reason),
+        )
+        .await;
+    };
+    if matches!(&deferred.command, Command::Prompt { .. }) && !context.pending_selections.is_empty()
+    {
+        if let Err(error) =
+            apply_pending_selections(&mut app, context.settings_store, context.pending_selections)
+        {
+            *context.snapshot = app.snapshot();
+            state.set_application(app);
+            let reason = format!("pending selection failed; interaction not started: {error}");
+            return send(
+                out_tx,
+                spore_protocol::error(Some(&deferred.id), -32000, &reason),
+            )
+            .await;
+        }
+        publish_selection_state(&app, context.snapshot, out_tx, sequence).await?;
+    }
+    state.side_config = app.config.clone();
+    context.history_cache.replace(app.display_records());
+    match deferred.command {
+        Command::Prompt { text, attachments } => {
+            if let Err(error) = app.attach_images(&attachments) {
+                state.set_application(app);
+                return send(
+                    out_tx,
+                    spore_protocol::error(Some(&deferred.id), -32000, &error.to_string()),
+                )
+                .await;
+            }
+            announce_route(
+                &mut app,
+                context.events_tx,
+                context.snapshot,
+                out_tx,
+                sequence,
+            )
+            .await?;
+            let accepted = json!({"accepted":true,"turn_id":app.next_turn_id()});
+            send(out_tx, result(&deferred.id, accepted)).await?;
+            let body = text.clone();
+            spawn_running(
+                state,
+                app,
+                text,
+                context.events_tx,
+                move |app, tx, cancel| Box::pin(async move { app.prompt(&body, tx, cancel).await }),
+            );
+        }
+        Command::Btw { text, .. } => {
+            let accepted = json!({"accepted":true,"turn_id":app.next_turn_id(),"detached":true});
+            send(out_tx, result(&deferred.id, accepted)).await?;
+            let body = text.clone();
+            spawn_running(
+                state,
+                app,
+                text,
+                context.events_tx,
+                move |app, tx, cancel| Box::pin(async move { app.btw(&body, tx, cancel).await }),
+            );
+        }
+        Command::Request { text } => {
+            let accepted = json!({"accepted":true,"turn_id":app.next_turn_id(),"detached":true});
+            send(out_tx, result(&deferred.id, accepted)).await?;
+            let body = text.clone();
+            spawn_running(
+                state,
+                app,
+                text,
+                context.events_tx,
+                move |app, tx, cancel| {
+                    Box::pin(async move { app.request(&body, tx, cancel).await })
+                },
+            );
+        }
+        _ => unreachable!("only turns are deferred during compaction"),
+    }
+    Ok(())
+}
+
+/// Update the cached snapshot and history from one agent event before it is forwarded.
+fn track_agent_event(
+    event: &mut AgentEvent,
+    state: &LoopState,
+    snapshot: &mut Value,
+    history_cache: &mut HistoryCache,
+) {
+    match event {
+        AgentEvent::PromptSaved {
+            prompt_id,
+            total,
+            archived,
+        } => {
+            let (prompt_id, archived) = (*prompt_id, *archived);
+            snapshot["page_count"] = json!(*total);
+            snapshot["page"] = json!(Page {
+                prompt_id,
+                index: total.saturating_sub(1),
+                archived,
+                favorite: false,
+                detached: false
+            });
+            // Mirror only a confirmed durable prompt in the read-only active cache.
+            if let Some(current) = &state.running
+                && prompt_id == history_cache.len() as u64 + 1
+            {
+                history_cache.push(
+                    json!({"type":"message","message":{"role":"user","text":current.prompt}}),
+                );
+            }
+            // Detached pages shift indices and totals beyond what the engine
+            // counted from user messages alone.
+            let pages = history_cache.pages();
+            if let Some(page) = pages.iter().find(|page| page.prompt_id == prompt_id) {
+                snapshot["page_count"] = json!(pages.len());
+                snapshot["page"] = json!(page);
+                *total = pages.len();
+            }
+        }
+        AgentEvent::BtwSaved {
+            prompt_id,
+            index,
+            total,
+        } => {
+            snapshot["page_count"] = json!(total);
+            snapshot["page"] = json!(Page {
+                prompt_id: *prompt_id,
+                index: *index,
+                archived: Some(false),
+                favorite: false,
+                detached: true
+            });
+        }
+        AgentEvent::ContextCommitted {
+            through,
+            active_from,
+            summary,
+            preserved_users,
+        } => {
+            // During a running turn this display cache may contain only the
+            // confirmed prompt, not the newly completed tool records. Do not
+            // install a checkpoint pointing past its cached journal. The owner
+            // refreshes the full cache from the session when the turn returns.
+            if *active_from <= history_cache.len() as u64 {
+                history_cache.push(json!({"type":"context_checkpoint","through":through,"active_from":active_from,"summary":summary,"preserved_users":preserved_users}));
+            }
+            snapshot["archived_through"] = json!(through);
+        }
+        AgentEvent::ContextSize { tokens } => {
+            snapshot["context_used"] = json!(tokens);
+            snapshot["context_estimated"] = json!(true);
+        }
+        _ => {}
+    }
+}
+
+/// Finish the running turn when its terminal event arrives. The state is
+/// restored before clients can react to completion.
+async fn finish_running_turn(
+    state: &mut LoopState,
+    event: AgentEvent,
+    cache: (&mut Value, &mut HistoryCache),
+    events_tx: &mpsc::Sender<AgentEvent>,
+    output: (&mpsc::Sender<Frame>, &mut u64),
+) -> io::Result<()> {
+    let Some(current) = state.take_running() else {
+        return Ok(());
+    };
+    let previous = cache.0.clone();
+    let (text, status) = match &event {
+        AgentEvent::Finished { text, status, .. } => (text.clone(), status.clone()),
+        _ => (String::new(), String::new()),
+    };
+    let (app, _) = current.task.await.map_err(io::Error::other)?;
+    *cache.0 = app.snapshot();
+    cache.1.replace(app.display_records());
+    let (notice, next_prompt) = goal_follow(&app, &text, &status, &previous, cache.0);
+    state.set_application(app);
+    forward(output.0, event, &current.turn, output.1).await?;
+    // This path takes the task before the completion arm runs, so the
+    // route-change notice must happen here or the footer keeps the old model.
+    if route_changed(&previous, cache.0) {
+        let kind = EventKind::State {
+            snapshot: cache.0.clone().into(),
+        };
+        notify(output.0, output.1, kind).await?;
+    }
+    if let Some(message) = notice {
+        notify(output.0, output.1, EventKind::Notice { message }).await?;
+    }
+    if let Some(prompt) = next_prompt
+        && let Some(app) = state.take_application()
+    {
+        start_prompt_turn(state, app, prompt, events_tx);
+    }
+    Ok(())
+}
+
+/// Settle every background task and shut the application down. Each failure is
+/// kept so the caller can report the first one after all cleanup ran.
+async fn settle_all_tasks(
+    state: &mut LoopState,
+    events_rx: &mut mpsc::Receiver<AgentEvent>,
+    output: (&mpsc::Sender<Frame>, &mut u64),
+) -> io::Result<()> {
+    if let Some(current) = state.take_running() {
+        settle_task(current.task, &current.cancel, state).await;
+        while let Ok(event) = events_rx.try_recv() {
+            let _ = forward(output.0, event, &current.turn, output.1).await;
+        }
+    }
+    if let Some(current) = state.compacting.take() {
+        settle_task(current.task, &current.cancel, state).await;
+    }
+    if let Some(current) = state.authenticating.take() {
+        settle_task(current.task, &current.cancel, state).await;
+    }
+    match state.take_application() {
+        Some(mut app) => app.shutdown().await.map_err(io::Error::other),
+        None => Ok(()),
+    }
+}
+
+/// Stop the writer task within four seconds.
+async fn stop_writer(mut writer: JoinHandle<io::Result<()>>) -> io::Result<io::Result<()>> {
+    match tokio::time::timeout(Duration::from_secs(4), &mut writer).await {
+        Ok(result) => result.map_err(io::Error::other),
+        Err(_) => {
+            writer.abort();
+            Err(io::Error::other("protocol writer did not stop"))
+        }
+    }
+}
+
 /// Serve one client until it stops or the session ends. The returned session
 /// name asks the caller to replace its process image so settings that are only
 /// read at launch take effect; the client stays connected across the restart.
@@ -1006,53 +1756,10 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let environment = application.environment.clone();
-    let (out_tx, mut out_rx) = mpsc::channel::<Frame>(EVENT_QUEUE_CAPACITY);
-    let writer_stop = stop.clone();
-    let mut writer = tokio::spawn(async move {
-        let mut output = output;
-        while let Some(queued) = out_rx.recv().await {
-            let Frame { value, flushed } = queued;
-            let mut frame = serde_json::to_vec(&value).map_err(io::Error::other)?;
-            frame.push(b'\n');
-            if frame.len() > MAX_FRAME_BYTES {
-                writer_stop.cancel();
-                return Err(io::Error::other(
-                    "outgoing protocol frame exceeds size limit",
-                ));
-            }
-            let result = tokio::time::timeout(Duration::from_secs(3), async {
-                output.write_all(&frame).await?;
-                output.flush().await
-            })
-            .await;
-            match result {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    writer_stop.cancel();
-                    return Err(error);
-                }
-                Err(_) => {
-                    writer_stop.cancel();
-                    return Err(io::Error::other("protocol output deadline exceeded"));
-                }
-            }
-            if let Some(flushed) = flushed {
-                let _ = flushed.send(());
-            }
-        }
-        Ok(())
-    });
+    let (out_tx, out_rx) = mpsc::channel::<Frame>(EVENT_QUEUE_CAPACITY);
+    let writer = tokio::spawn(write_frames(output, out_rx, stop.clone()));
     let (input_tx, mut input_rx) = mpsc::channel(8);
-    let reader = tokio::spawn(async move {
-        let mut input = BufReader::new(input);
-        loop {
-            let frame = read_frame(&mut input).await;
-            let done = matches!(&frame, Ok(None) | Err(_));
-            if input_tx.send(frame).await.is_err() || done {
-                break;
-            }
-        }
-    });
+    let reader = tokio::spawn(read_frames(input, input_tx));
     let exec_agent = application.exec_agent();
     let exec_cancel = stop.child_token();
     let mut exec_tasks = tokio::task::JoinSet::new();
@@ -1075,14 +1782,7 @@ where
         .config
         .state_dir
         .clone();
-    let mut snapshot = state.application().expect("application").snapshot();
-    if let Ok(accounts) = state
-        .application()
-        .expect("application")
-        .list_accounts(None)
-    {
-        snapshot["accounts"] = json!(accounts);
-    }
+    let mut snapshot = initial_snapshot(state.application().expect("application"));
     let settings_store = spore_harness::settings_store::Store::new(
         state
             .application()
@@ -1098,34 +1798,11 @@ where
         .map_err(io::Error::other)?;
     let mut history_cache =
         HistoryCache::new(state.application().expect("application").display_records());
-    // Storage cleanup runs beside the request loop: it only touches journals no
-    // process holds open, and a slow state directory must not delay the greeting.
-    {
-        let state_dir = state_dir.clone();
-        let policy = {
-            let config = &state.application().expect("application").config;
-            spore_harness::storage::Policy::from_config(config)
-        };
-        let current = state
-            .application()
-            .expect("application")
-            .session_id()
-            .to_owned();
-        tokio::task::spawn_blocking(move || {
-            let report = spore_harness::storage::clean(&state_dir, &policy, Some(&current));
-            if report.sessions_deleted > 0
-                || report.shell_entries_deleted > 0
-                || report.tools_pruned > 0
-            {
-                eprintln!("spore: {}", spore_harness::storage::summary(&report));
-            }
-        });
-    }
+    spawn_storage_cleanup(state.application().expect("application"), state_dir.clone());
     let mut initialized = false;
     let mut ids = RequestIds::new(100_000);
     let mut sequence = 0;
     let mut restart: Option<String> = None;
-    let mut deferred_favorite: Option<(String, FavoriteUpdate)> = None;
     // Bounded and connection-local. Accepted selections take effect before the
     // next primary interaction, never between tool/model calls of a running turn.
     let mut pending_selections = std::collections::VecDeque::<Command>::new();
@@ -1133,6 +1810,9 @@ where
     // interaction. A running turn keeps the configuration it started with.
     let mut pending_settings: Option<spore_protocol::settings::Update> = None;
     let mut pending_restart: Option<Vec<String>> = None;
+    // Runtime toggles sent during a turn. Each one is saved at once and reaches
+    // the application when the turn ends.
+    let mut pending_toggles: Vec<Toggle> = Vec::new();
     let mut deferred_turn: Option<DeferredTurn> = None;
     // A side question never waits for the main turn: it runs on the detached
     // side application, whose events arrive on their own channel.
@@ -1153,11 +1833,11 @@ where
     }
     let outcome: io::Result<()> = async {
         loop{
-            api_proxy.refresh(state.application().map(|app| &app.config).unwrap_or(&state.side_config));
-            if let Some(app)=state.application_mut() && let Some((id,update))=deferred_favorite.take() {
-                let reply=app.set_favorite(update);
-                snapshot=app.snapshot();history_cache.replace(app.display_records());
-                send(&out_tx,match reply {Ok(value)=>result(&id,value),Err(e)=>spore_protocol::error(Some(&id),-32000,&e.to_string())}).await?;
+            if !pending_toggles.is_empty() {
+                apply_pending_toggles(&mut state,&mut pending_toggles,&mut snapshot,&out_tx,&mut sequence).await?;
+            }
+            if pending_settings.as_ref().is_some_and(|update| update.changes.contains_key("pinned_model")) {
+                apply_pending_pin(&mut state,&mut pending_settings,(&mut api_proxy,&settings_store),&mut snapshot,&out_tx,&mut sequence).await?;
             }
             // A saved settings change that needs a fresh process waits until no
             // turn owns the application. The client keeps its streams across
@@ -1256,6 +1936,7 @@ where
                         sequence+=1;
                         send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::State{snapshot:snapshot.clone().into()}})).await?;
                     }
+                    let text=match &result{Ok(text)=>text.clone(),Err(_)=>String::new()};
                     if switched {
                         // The failure moved the route to another account, so the
                         // user does not have to retype the interrupted request.
@@ -1264,44 +1945,13 @@ where
                         let next_account=app.active_account_id();
                         if let Some(account)=&next_account{state.continued_accounts.push(account.clone());}
                         state.turn_account=next_account;
-                        let text=match &result{Ok(text)=>text.clone(),Err(_)=>String::new()};
-                        // The retried turn counts nothing towards the goal, but a
-                        // terminal marker in it still settles the goal, and a
-                        // settled goal leaves nothing to retry.
-                        match goal_reported_notice(&app,&text) {
-                            Some(message)=>{
-                                sequence+=1;
-                                send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::Notice{message}})).await?;
-                                state.set_application(app);
-                            }
-                            None=>{
-                                sequence+=1;
-                                send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::Notice{message:"Quota exhausted; switched accounts and continuing automatically. Set auto_continue_on_quota to false to stop this.".into()}})).await?;
-                                let turn=app.next_turn_id();let cancel=CancellationToken::new();let task_cancel=cancel.clone();let tx=events_tx.clone();
-                                let prompt=AUTO_CONTINUE_PROMPT.to_string();
-                                let events=tx.clone();let task=tokio::spawn(guarded(app,Some(events),move|app|Box::pin(async move{app.prompt(&prompt,tx,task_cancel).await})));
-                                state.set_running(Running{task,cancel,turn,prompt:AUTO_CONTINUE_PROMPT.to_string()});
-                            }
-                        }
+                        continue_after_switch(&mut state,app,&text,&events_tx,(&out_tx,&mut sequence)).await?;
                     } else {
                         // A goal is not finished because one turn ended: count
                         // the turn, honour a terminal marker, and otherwise
                         // start the next one, bounded by the goal budget.
-                        let text=match &result{Ok(text)=>text.clone(),Err(_)=>String::new()};
                         let status=match &result{Ok(_)=>"completed",Err(_) if current.cancel.is_cancelled()=>"cancelled",Err(_)=>"failed"};
-                        let (notice,next_prompt)=goal_follow(&app,&text,status,&previous,&snapshot);
-                        if let Some(message)=notice {
-                            sequence+=1;
-                            send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::Notice{message}})).await?;
-                        }
-                        if let Some(prompt)=next_prompt {
-                            let turn=app.next_turn_id();let cancel=CancellationToken::new();let task_cancel=cancel.clone();let tx=events_tx.clone();
-                            let events=tx.clone();let body=prompt.clone();
-                            let task=tokio::spawn(guarded(app,Some(events),move|app|Box::pin(async move{app.prompt(&body,tx,task_cancel).await})));
-                            state.set_running(Running{task,cancel,turn,prompt});
-                        } else {
-                            state.set_application(app);
-                        }
+                        follow_goal_after_turn(&mut state,app,(&text,status),(&previous,&snapshot),&events_tx,(&out_tx,&mut sequence)).await?;
                     }
                 }
                 completed=async{match &mut state.side_running{Some(r)=>(&mut r.task).await,None=>std::future::pending().await}}=>{
@@ -1314,79 +1964,11 @@ where
                 completed=async{match &mut state.compacting{Some(c)=>(&mut c.task).await,None=>std::future::pending().await}}=>{
                     state.compacting.take();
                     let (app,outcome)=completed.map_err(io::Error::other)?;
-                    sequence+=1;
-                    send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::ContextCompaction{active:false}})).await?;
+                    notify(&out_tx,&mut sequence,EventKind::ContextCompaction{active:false,stage:Some("complete".into())}).await?;
                     snapshot=app.snapshot();history_cache.replace(app.display_records());state.set_application(app);
-                    match outcome {
-                        Ok(CompactionOutcome::Compacted{through,..})=>{
-                            sequence+=1;
-                            send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::ContextArchived{through}})).await?;
-                            sequence+=1;
-                            send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::Notice{message:format!("Context compacted through page {through}.")}})).await?;
-                            sequence+=1;
-                            send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::State{snapshot:snapshot.clone().into()}})).await?;
-                        }
-                        Ok(CompactionOutcome::Nothing)=>{
-                            sequence+=1;
-                            send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::Notice{message:"No older interaction to compact.".into()}})).await?;
-                        }
-                        Err(error)=>{
-                            sequence+=1;
-                            send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::Notice{message:format!("Compaction failed: {error}")}})).await?;
-                        }
-                    }
+                    publish_compaction_outcome(outcome,&snapshot,&out_tx,&mut sequence).await?;
                     if let Some(deferred)=deferred_turn.take() {
-                        // A queued prompt starts even if compaction found nothing or failed.
-                        let Ok(mut app)=state.take_idle() else {
-                            send(&out_tx,spore_protocol::error(Some(&deferred.id),-32000,"the session is unavailable for the queued turn")).await?;
-                            continue;
-                        };
-                        if let Some((id,update))=deferred_favorite.take() {
-                            let reply=app.set_favorite(update);
-                            snapshot=app.snapshot();
-                            send(&out_tx,match reply {Ok(value)=>result(&id,value),Err(e)=>spore_protocol::error(Some(&id),-32000,&e.to_string())}).await?;
-                        }
-                        if matches!(&deferred.command,Command::Prompt{..}) && !pending_selections.is_empty() {
-                            if let Err(error)=apply_pending_selections(&mut app,&settings_store,&mut pending_selections) {
-                                snapshot=app.snapshot();
-                                state.set_application(app);
-                                send(&out_tx,spore_protocol::error(Some(&deferred.id),-32000,&format!("pending selection failed; interaction not started: {error}"))).await?;
-                                continue;
-                            }
-                            publish_selection_state(&app,&mut snapshot,&out_tx,&mut sequence).await?;
-                        }
-                        state.side_config=app.config.clone();
-                        history_cache.replace(app.display_records());
-                        match deferred.command {
-                            Command::Prompt{text,attachments}=>{
-                                if let Err(error)=app.attach_images(&attachments) {
-                                    send(&out_tx,spore_protocol::error(Some(&deferred.id),-32000,&error.to_string())).await?;
-                                    state.set_application(app);
-                                    continue;
-                                }
-                                let turn=app.next_turn_id();let cancel=CancellationToken::new();let task_cancel=cancel.clone();let tx=events_tx.clone();
-                                announce_route(&mut app,&tx,&mut snapshot,&out_tx,&mut sequence).await?;
-                                send(&out_tx,result(&deferred.id,json!({"accepted":true,"turn_id":turn}))).await?;
-                                let prompt=text.clone();
-                                let events=tx.clone();let task=tokio::spawn(guarded(app,Some(events),move|app|Box::pin(async move{app.prompt(&text,tx,task_cancel).await})));
-                                state.set_running(Running{task,cancel,turn,prompt});
-                            }
-                            Command::Btw{text,..}=>{
-                                let turn=app.next_turn_id();let cancel=CancellationToken::new();let task_cancel=cancel.clone();let tx=events_tx.clone();
-                                send(&out_tx,result(&deferred.id,json!({"accepted":true,"turn_id":turn,"detached":true}))).await?;
-                                let prompt=text.clone();
-                                let events=tx.clone();let task=tokio::spawn(guarded(app,Some(events),move|app|Box::pin(async move{app.btw(&text,tx,task_cancel).await})));
-                                state.set_running(Running{task,cancel,turn,prompt});
-                            }
-                            Command::Request{text}=>{
-                                let turn=app.next_turn_id();let cancel=CancellationToken::new();let task_cancel=cancel.clone();let tx=events_tx.clone();
-                                send(&out_tx,result(&deferred.id,json!({"accepted":true,"turn_id":turn,"detached":true}))).await?;
-                                let prompt=text.clone();
-                                let events=tx.clone();let task=tokio::spawn(guarded(app,Some(events),move|app|Box::pin(async move{app.request(&text,tx,task_cancel).await})));
-                                state.set_running(Running{task,cancel,turn,prompt});
-                            }
-                            _=>unreachable!("only turns are deferred during compaction"),
-                        }
+                        start_deferred_turn(&mut state,deferred,DeferredContext{settings_store:&settings_store,pending_selections:&mut pending_selections,snapshot:&mut snapshot,history_cache:&mut history_cache,events_tx:&events_tx},(&out_tx,&mut sequence)).await?;
                     }
                 }
                 completed=async{match &mut state.authenticating{Some(auth)=>(&mut auth.task).await,None=>std::future::pending().await}}=>{
@@ -1430,63 +2012,9 @@ where
                     }
                 }
                 Some(mut event)=events_rx.recv()=>{
-                    if let AgentEvent::PromptSaved {prompt_id,total,archived} = &event {
-                        let prompt_id=*prompt_id;let total=*total;let archived=*archived;
-                        snapshot["page_count"]=json!(total);
-                        snapshot["page"]=json!(Page { prompt_id,index:total.saturating_sub(1),archived,favorite:false,detached:false });
-                        if let Some(current)=&state.running {
-                            // Mirror only a confirmed durable prompt in the read-only active cache.
-                            if prompt_id == history_cache.len() as u64 + 1 {
-                                history_cache.push(json!({"type":"message","message":{"role":"user","text":current.prompt}}));
-                            }
-                        }
-                        // Detached pages shift indices and totals beyond what the engine
-                        // counted from user messages alone.
-                        let pages=history_cache.pages();
-                        if let Some(page)=pages.iter().find(|page|page.prompt_id==prompt_id) {
-                            snapshot["page_count"]=json!(pages.len());
-                            snapshot["page"]=json!(page);
-                            if let AgentEvent::PromptSaved {total,..}=&mut event {*total=pages.len();}
-                        }
-                    }
-                    if let AgentEvent::BtwSaved {prompt_id,index,total} = &event {
-                        snapshot["page_count"]=json!(total);
-                        snapshot["page"]=json!(Page { prompt_id:*prompt_id,index:*index,archived:Some(false),favorite:false,detached:true });
-                    }
-                    if let AgentEvent::ContextCommitted {through,active_from,summary} = &event {
-                        history_cache.push(json!({"type":"context_checkpoint","through":through,"active_from":active_from,"summary":summary}));
-                        snapshot["archived_through"] = json!(through);
-                    }
+                    track_agent_event(&mut event,&state,&mut snapshot,&mut history_cache);
                     if matches!(&event, AgentEvent::Finished { .. }) {
-                        // Restore authoritative state before clients can react to completion.
-                        if let Some(current)=state.take_running() {
-                            let previous=snapshot.clone();
-                            let (text,status)=match &event{AgentEvent::Finished{text,status,..}=>(text.clone(),status.clone()),_=>(String::new(),String::new())};
-                            let (app,_)=current.task.await.map_err(io::Error::other)?;
-                            snapshot=app.snapshot();history_cache.replace(app.display_records());
-                            let (notice,next_prompt)=goal_follow(&app,&text,&status,&previous,&snapshot);
-                            state.set_application(app);
-                            forward(&out_tx,event,&current.turn,&mut sequence).await?;
-                            // This branch takes the task before the completion
-                            // arm runs, so the route-change notice must happen
-                            // here or the footer keeps the old model forever.
-                            if route_changed(&previous,&snapshot) {
-                                sequence+=1;
-                                send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::State{snapshot:snapshot.clone().into()}})).await?;
-                            }
-                            if let Some(message)=notice {
-                                sequence+=1;
-                                send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::Notice{message}})).await?;
-                            }
-                            if let Some(prompt)=next_prompt
-                                && let Some(app)=state.take_application()
-                            {
-                                let turn=app.next_turn_id();let cancel=CancellationToken::new();let task_cancel=cancel.clone();let tx=events_tx.clone();
-                                let events=tx.clone();let body=prompt.clone();
-                                let task=tokio::spawn(guarded(app,Some(events),move|app|Box::pin(async move{app.prompt(&body,tx,task_cancel).await})));
-                                state.set_running(Running{task,cancel,turn,prompt});
-                            }
-                        }
+                        finish_running_turn(&mut state,event,(&mut snapshot,&mut history_cache),&events_tx,(&out_tx,&mut sequence)).await?;
                     } else if let Some(current)=&state.running {
                         forward(&out_tx,event,&current.turn,&mut sequence).await?;
                     }
@@ -1507,10 +2035,10 @@ where
                     if state.login_id.is_some() && matches!(request.command,Command::Prompt{..}|Command::Btw{..}|Command::Request{..}|Command::Exec{..}|Command::GoalResume) {
                         send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"Finish or cancel login before starting a turn.")).await?;continue;
                     }
-                    if state.authenticating.is_some() && !matches!(request.command,Command::Cancel|Command::LoginCancel|Command::State|Command::Shutdown|Command::GoalStatus|Command::GoalSet{..}|Command::GoalClear|Command::SetApprovalPolicy{..}) {
+                    if state.authenticating.is_some() && !matches!(request.command,Command::Cancel|Command::LoginCancel|Command::State|Command::Shutdown|Command::GoalStatus|Command::GoalSet{..}|Command::GoalClear|Command::SetApprovalPolicy{..}|Command::ApprovalProfile) {
                         send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"login is in progress; cancel or wait")).await?;continue;
                     }
-                    if state.compacting.is_some() && !matches!(request.command,Command::Cancel|Command::LoginCancel|Command::State|Command::Shutdown|Command::GoalStatus|Command::GoalSet{..}|Command::GoalClear|Command::SetApprovalPolicy{..}|Command::ApplySettings{..}) {
+                    if state.compacting.is_some() && !matches!(request.command,Command::Cancel|Command::LoginCancel|Command::State|Command::Shutdown|Command::GoalStatus|Command::GoalSet{..}|Command::GoalClear|Command::SetApprovalPolicy{..}|Command::ApplySettings{..}|Command::ApprovalProfile) {
                         if matches!(request.command,Command::Prompt{..}|Command::Request{..}) {
                             if deferred_turn.is_none() {
                                 deferred_turn=Some(DeferredTurn{id:request.id,command:request.command});
@@ -1520,6 +2048,11 @@ where
                             continue;
                         }
                         send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"compaction is in progress; cancel or wait")).await?;continue;
+                    }
+                    if matches!(&request.command, Command::GoalSet { .. } | Command::GoalSelect { .. })
+                        && state.running().is_some()
+                    {
+                        send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"a turn is active; cancel or wait before changing the goal")).await?;continue;
                     }
                     if matches!(&request.command, Command::SelectModel { .. } | Command::SelectAccount { .. })
                         && (state.running().is_some() || !pending_selections.is_empty())
@@ -1566,10 +2099,6 @@ where
                                 snapshot=app.snapshot();
                                 sequence+=1;
                                 send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::State{snapshot:snapshot.clone().into()}})).await?;
-                            }
-                            if let Some((id,update))=deferred_favorite.take() {
-                                let reply=app.set_favorite(update);snapshot=app.snapshot();
-                                send(&out_tx,match reply {Ok(value)=>result(&id,value),Err(e)=>spore_protocol::error(Some(&id),-32000,&e.to_string())}).await?;
                             }
                             if !pending_selections.is_empty() {
                                 if let Err(error)=apply_pending_selections(&mut app,&settings_store,&mut pending_selections) {
@@ -1625,7 +2154,7 @@ where
                             }
                             let mut app=match state.take_idle(){Ok(app)=>app,Err(reason)=>{send(&out_tx,spore_protocol::error(Some(&request.id),-32000,reason)).await?;continue;}};
                             sequence+=1;
-                            send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::ContextCompaction{active:true}})).await?;
+                            send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::ContextCompaction{active:true,stage:Some("preparing".into())}})).await?;
                             if app.config.compact_background {
                                 let cancel=CancellationToken::new();let task_cancel=cancel.clone();
                                 send(&out_tx,result(&request.id,json!({"accepted":true,"compacting":true}))).await?;
@@ -1636,7 +2165,7 @@ where
                             } else {
                                 let outcome=app.compact_now(CancellationToken::new()).await;
                                 sequence+=1;
-                                send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::ContextCompaction{active:false}})).await?;
+                                send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::ContextCompaction{active:false,stage:Some("complete".into())}})).await?;
                                 match outcome {
                                     Ok(CompactionOutcome::Compacted{through,active_from,..})=>{
                                         snapshot=app.snapshot();history_cache.replace(app.display_records());state.set_application(app);
@@ -1665,16 +2194,16 @@ where
                             if snapshot["session"]!=update.session {
                                 send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"stale favorite session identity")).await?;continue;
                             }
-                            if state.running().is_some() && !history_cache.pages().iter().any(|p|p.prompt_id==update.prompt_id) {
-                                send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"prompt identity does not exist")).await?;continue;
-                            }
                             if let Some(app)=state.application_mut() {
                                 let reply=app.set_favorite(update);
                                 snapshot=app.snapshot();history_cache.replace(app.display_records());
                                 send(&out_tx,match reply {Ok(value)=>result(&request.id,value),Err(e)=>spore_protocol::error(Some(&request.id),-32000,&e.to_string())}).await?;
-                            } else if state.running().is_some() && deferred_favorite.is_none() {
-                                deferred_favorite=Some((request.id,update));
-                            } else { send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"favorite update already pending or session unavailable")).await?; }
+                            } else if state.running().is_some() {
+                                // A turn owns the application, so the favorite goes through
+                                // the shared journal handle and does not wait for the turn.
+                                let reply=favorite_during_turn(state.journal.as_ref(),&mut history_cache,&update);
+                                send(&out_tx,match reply {Ok(value)=>result(&request.id,value),Err(e)=>spore_protocol::error(Some(&request.id),-32000,&e)}).await?;
+                            } else { send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"session unavailable")).await?; }
                         }
                         Command::ReadFavorite{session,prompt_id,direction}=>{
                             let records=state.application().map(|a|a.display_records()).unwrap_or(history_cache.records());
@@ -1826,25 +2355,59 @@ where
                             send(&out_tx, match response { Ok(value)=>result(&request.id,value), Err(error)=>spore_protocol::error(Some(&request.id),-32000,&error.to_string()) }).await?;
                         }
                         Command::GoalStatus=>{
-                            let goals=spore_harness::goals::Goals::new(state_dir.clone());
+                            let goals=match session_goals(&state_dir,&snapshot){Ok(goals)=>goals,Err(error)=>{send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?;continue;}};
                             match goals.load(){Ok(goal)=>send(&out_tx,result(&request.id,json!(goal))).await?,Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?}
                             continue;
                         }
                         Command::GoalSet{objective}=>{
                             if host_is_read_only(state.application(),&snapshot){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"read-only host inspection does not allow goal writes")).await?;continue;}
-                            let goals=spore_harness::goals::Goals::new(state_dir.clone());
-                            match goals.start(&objective,spore_harness::goals::Budget::default(),None){Ok(goal)=>send(&out_tx,result(&request.id,json!(goal))).await?,Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?}
+                            let goals=match session_goals(&state_dir,&snapshot){Ok(goals)=>goals,Err(error)=>{send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?;continue;}};
+                            match goals.replace(&objective,spore_harness::goals::Budget::default(),None){Ok(goal)=>send(&out_tx,result(&request.id,json!(goal))).await?,Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?}
+                            continue;
+                        }
+                        Command::GoalList=>{
+                            let templates=spore_harness::goals::GoalTemplates::new(state_dir.clone());
+                            match templates.list(){Ok(goals)=>send(&out_tx,result(&request.id,json!({"goals":goals}))).await?,Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?}
+                            continue;
+                        }
+                        Command::GoalSave{name}=>{
+                            if host_is_read_only(state.application(),&snapshot){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"read-only host inspection does not allow goal writes")).await?;continue;}
+                            let goals=match session_goals(&state_dir,&snapshot){Ok(goals)=>goals,Err(error)=>{send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?;continue;}};
+                            let current=match goals.load(){Ok(Some(goal))=>goal,Ok(None)=> {send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"no goal is recorded")).await?;continue;},Err(error)=>{send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?;continue;}};
+                            let templates=spore_harness::goals::GoalTemplates::new(state_dir.clone());
+                            let title=name.replace(['-','_']," ");
+                            match templates.save(&name,&title,&current.objective,current.budget){Ok(goal)=>send(&out_tx,result(&request.id,json!(goal))).await?,Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?}
+                            continue;
+                        }
+                        Command::GoalSelect{name}=>{
+                            if host_is_read_only(state.application(),&snapshot){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"read-only host inspection does not allow goal writes")).await?;continue;}
+                            let templates=spore_harness::goals::GoalTemplates::new(state_dir.clone());
+                            let template=match templates.get(&name){Ok(Some(goal))=>goal,Ok(None)=>{send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"no goal template with this name exists")).await?;continue;},Err(error)=>{send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?;continue;}};
+                            let goals=match session_goals(&state_dir,&snapshot){Ok(goals)=>goals,Err(error)=>{send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?;continue;}};
+                            match goals.replace(&template.objective,template.budget,None){Ok(goal)=>send(&out_tx,result(&request.id,json!(goal))).await?,Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?}
+                            continue;
+                        }
+                        Command::GoalUpdate{name,objective}=>{
+                            if host_is_read_only(state.application(),&snapshot){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"read-only host inspection does not allow goal writes")).await?;continue;}
+                            let templates=spore_harness::goals::GoalTemplates::new(state_dir.clone());
+                            match templates.update(&name,&objective){Ok(goal)=>send(&out_tx,result(&request.id,json!(goal))).await?,Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?}
+                            continue;
+                        }
+                        Command::GoalDelete{name}=>{
+                            if host_is_read_only(state.application(),&snapshot){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"read-only host inspection does not allow goal writes")).await?;continue;}
+                            let templates=spore_harness::goals::GoalTemplates::new(state_dir.clone());
+                            match templates.delete(&name){Ok(())=>send(&out_tx,result(&request.id,json!({"deleted":name}))).await?,Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?}
                             continue;
                         }
                         Command::GoalClear=>{
                             if host_is_read_only(state.application(),&snapshot){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"read-only host inspection does not allow goal writes")).await?;continue;}
-                            let goals=spore_harness::goals::Goals::new(state_dir.clone());
+                            let goals=match session_goals(&state_dir,&snapshot){Ok(goals)=>goals,Err(error)=>{send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?;continue;}};
                             match goals.clear(){Ok(()) => send(&out_tx,result(&request.id,json!({"cleared":true}))).await?,Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?}
                             continue;
                         }
                         Command::GoalPause=>{
                             if host_is_read_only(state.application(),&snapshot){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"read-only host inspection does not allow goal writes")).await?;continue;}
-                            let goals=spore_harness::goals::Goals::new(state_dir.clone());
+                            let goals=match session_goals(&state_dir,&snapshot){Ok(goals)=>goals,Err(error)=>{send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?;continue;}};
                             let paused=match goals.load(){
                                 Ok(Some(goal)) if goal.status==spore_harness::goals::Status::Active=>goals.pause(),
                                 Ok(Some(goal))=>Ok(goal),
@@ -1859,7 +2422,7 @@ where
                         }
                         Command::GoalResume=>{
                             if host_is_read_only(state.application(),&snapshot){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"read-only host inspection does not allow goal writes")).await?;continue;}
-                            let goals=spore_harness::goals::Goals::new(state_dir.clone());
+                            let goals=match session_goals(&state_dir,&snapshot){Ok(goals)=>goals,Err(error)=>{send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?;continue;}};
                             if state.application().is_none() && state.running().is_none(){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,LoopState::UNAVAILABLE)).await?;continue;}
                             let resumed=match goals.load(){
                                 Ok(Some(goal)) if goal.status==spore_harness::goals::Status::Active=>Ok(goal),
@@ -1973,6 +2536,17 @@ where
                             continue;
                         }
                         Command::SetAdhd{enabled}=>{
+                            if state.application().is_none() {
+                                match save_during_turn(&settings_store,&state.side_config,"adhd",json!(enabled)) {
+                                    Ok(())=>{
+                                        pending_toggles.push(Toggle::Adhd(enabled));
+                                        let mut reply=snapshot.clone();reply["deferred"]=json!(true);
+                                        send(&out_tx,result(&request.id,reply)).await?;
+                                    }
+                                    Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error)).await?,
+                                }
+                                continue;
+                            }
                             let Some(app)=state.application_mut() else {
                                 send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"wait for the active turn before using this command")).await?;continue;
                             };
@@ -1985,6 +2559,32 @@ where
                             continue;
                         }
                         Command::SetMode{mode}=>{
+                            if state.application().is_none() {
+                                let requested=match mode.as_str(){ "ask"=>spore_policy::Mode::Ask, "act"=>spore_policy::Mode::Act, _=>{send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"invalid tool mode")).await?;continue;} };
+                                let label=if requested==spore_policy::Mode::Act { "act" } else { "ask" };
+                                let read_only=host_is_read_only(None,&snapshot);
+                                if read_only && requested==spore_policy::Mode::Act {
+                                    send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"read-only host inspection does not permit ACT mode")).await?;continue;
+                                }
+                                if !read_only && let Err(error)=save_during_turn(&settings_store,&state.side_config,"mode",json!(label)) {
+                                    send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error)).await?;continue;
+                                }
+                                // ASK limits the next tool call of the running turn at once.
+                                // ACT waits for the turn to end, so a turn never gains power.
+                                let mut at_once=false;
+                                if requested==spore_policy::Mode::Ask && let Some(policy)=&state.policy && let Ok(mut live)=policy.write() {
+                                    *live=live.clone().with_mode(requested);
+                                    at_once=true;
+                                }
+                                pending_toggles.push(Toggle::Mode(requested));
+                                if at_once {
+                                    snapshot["mode"]=json!(label);
+                                    sequence+=1;
+                                    send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::State{snapshot:snapshot.clone().into()}})).await?;
+                                }
+                                send(&out_tx,result(&request.id,json!({"mode":label,"deferred":!at_once}))).await?;
+                                continue;
+                            }
                             let Some(app)=state.application_mut() else {
                                 send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"wait for the active turn before using this command")).await?;continue;
                             };
@@ -2013,10 +2613,29 @@ where
                                 send(&out_tx,result(&request.id,json!({"approval_policy":snapshot["approval_policy"]}))).await?;
                                 continue;
                             }
-                            if host_is_read_only(state.application(),&snapshot) {
-                                send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"read-only host inspection does not allow approval policy changes")).await?;continue;
-                            }
                             let mode=match mode.as_deref().and_then(spore_policy::approval_policy::Mode::parse){Some(mode)=>mode,None=>{send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"invalid approval policy mode")).await?;continue;}};
+                            if state.application().is_none() {
+                                use spore_policy::approval_policy::Mode as Policy;
+                                let current=snapshot["approval_policy"].as_str().and_then(Policy::parse).unwrap_or_default();
+                                if let Err(error)=spore_harness::approval_policy::save(&state_dir,mode) {
+                                    send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?;continue;
+                                }
+                                // A stricter policy reaches the running guard at once. A looser
+                                // one waits for the turn to end. A turn that started with
+                                // approvals off has no approval gate, so it also waits.
+                                let rank=|value:Policy|match value{Policy::Off=>0,Policy::Lax=>1,Policy::Strict=>2};
+                                let guard=state.guard.clone();
+                                let at_once=guard.is_some() && !host_is_read_only(None,&snapshot) && current!=Policy::Off && rank(mode)>rank(current);
+                                if at_once && let Some(guard)=&guard { guard.set_approval_policy(mode); }
+                                pending_toggles.push(Toggle::ApprovalPolicy(mode));
+                                if at_once {
+                                    snapshot["approval_policy"]=json!(mode.as_str());
+                                    sequence+=1;
+                                    send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::State{snapshot:snapshot.clone().into()}})).await?;
+                                }
+                                send(&out_tx,result(&request.id,json!({"approval_policy":mode.as_str(),"deferred":!at_once}))).await?;
+                                continue;
+                            }
                             let Some(app)=state.application_mut() else {
                                 send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"wait for the active turn before using this command")).await?;continue;
                             };
@@ -2027,7 +2646,38 @@ where
                             send(&out_tx,result(&request.id,json!({"approval_policy":mode.as_str()}))).await?;
                             continue;
                         }
+                        Command::ApprovalProfile=>{
+                            let profile=spore_policy::approval_profile::Profile::open(&state_dir);
+                            send(&out_tx,result(&request.id,json!({"entries":profile.entries(),"path":profile.path().to_string_lossy()}))).await?;
+                            continue;
+                        }
                         Command::SetDelegation{enabled}=>{
+                            if state.application().is_none() {
+                                let current=pending_toggles.iter().rev().find_map(|toggle|match toggle{Toggle::Delegation(value)=>Some(*value),_=>None}).unwrap_or_else(||snapshot["delegation"]["enabled"].as_bool().unwrap_or(false));
+                                let target=enabled.unwrap_or(!current);
+                                if host_is_read_only(None,&snapshot) {
+                                    if target {
+                                        send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"read-only host inspection does not permit delegation")).await?;
+                                    } else {
+                                        send(&out_tx,result(&request.id,json!({"enabled":false}))).await?;
+                                    }
+                                    continue;
+                                }
+                                if target && state.side_config.backend=="none" {
+                                    send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"delegation requires an isolated execution backend")).await?;continue;
+                                }
+                                if target && (state.side_config.max_agents==0 || state.side_config.max_agents>8) {
+                                    send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"max_agents must be 1 through 8 for delegation")).await?;continue;
+                                }
+                                match save_during_turn(&settings_store,&state.side_config,"delegation_enabled",json!(target)) {
+                                    Ok(())=>{
+                                        pending_toggles.push(Toggle::Delegation(target));
+                                        send(&out_tx,result(&request.id,json!({"enabled":target,"deferred":true}))).await?;
+                                    }
+                                    Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error)).await?,
+                                }
+                                continue;
+                            }
                             let Some(app)=state.application_mut() else {
                                 send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"wait for the active turn before using this command")).await?;continue;
                             };
@@ -2053,6 +2703,22 @@ where
                             continue;
                         }
                         Command::SetFallback{route}=>{
+                            if state.application().is_none() {
+                                let parsed=match route.as_deref(){
+                                    Some(route)=>match spore_harness::roles::RoleRoute::parse(route){Ok(route)=>Some(route),Err(error)=>{send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error)).await?;continue;}},
+                                    None=>None,
+                                };
+                                let (key,value)=Application::fallback_setting(&state.side_config,parsed.as_ref());
+                                match save_during_turn(&settings_store,&state.side_config,&key,value) {
+                                    Ok(())=>{
+                                        pending_toggles.push(Toggle::Fallback(parsed));
+                                        let mut reply=snapshot.clone();reply["deferred"]=json!(true);
+                                        send(&out_tx,result(&request.id,reply)).await?;
+                                    }
+                                    Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error)).await?,
+                                }
+                                continue;
+                            }
                             let Some(app)=state.application_mut() else {
                                 send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"wait for the active turn before using this command")).await?;continue;
                             };
@@ -2113,8 +2779,17 @@ where
                             }
                             send(&out_tx,match outcome{Ok(accounts)=>result(&request.id,json!({"accounts":accounts,"moved":{"provider":provider,"account_id":account_id,"delta":delta}})),Err(error)=>spore_protocol::error(Some(&request.id),-32000,&error.to_string())}).await?;
                         }
-                        Command::ListSessions|Command::SelectAccount{..}|Command::LogoutAccount{..}|Command::AddModel{..}|Command::SelectModel{..}|Command::SetThinking{..}|Command::Login{..}|Command::LoginComplete{..}=>{
-                            let credential_write=matches!(&request.command,Command::SelectAccount{..}|Command::LogoutAccount{..}|Command::AddModel{..}|Command::SelectModel{..}|Command::SetThinking{..}|Command::Login{..}|Command::LoginComplete{..});
+                        Command::ListSessions=>{
+                            let config=state.application().map(|app|&app.config).unwrap_or(&state.side_config);
+                            let session=snapshot["session"].as_str().unwrap_or_default();
+                            match spore_harness::application::interaction::list_sessions_at(config,session) {
+                                Ok(sessions)=>send(&out_tx,result(&request.id,json!({"sessions":sessions}))).await?,
+                                Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?,
+                            }
+                            continue;
+                        }
+                        Command::SelectAccount{..}|Command::LogoutAccount{..}|Command::AddModel{..}|Command::SelectModel{..}|Command::SetThinking{..}|Command::Login{..}|Command::LoginComplete{..}=>{
+                            let credential_write=true;
                             if credential_write && host_is_read_only(state.application(),&snapshot) {
                                 send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"read-only host inspection does not allow credential or model writes")).await?;continue;
                             }
@@ -2124,7 +2799,6 @@ where
                             let route_command=matches!(&request.command,Command::SelectModel{..}|Command::SetThinking{..}|Command::SelectAccount{..}|Command::LogoutAccount{..});
                             let accounts_command=matches!(&request.command,Command::ListAccounts{..}|Command::SelectAccount{..}|Command::LogoutAccount{..});
                             let outcome=match request.command {
-                                Command::ListSessions=>app.list_sessions().map(|sessions|json!({"sessions":sessions})),
                                 Command::SelectAccount{provider,account_id}=>apply_selection(app,&settings_store,&Command::SelectAccount{provider:provider.clone(),account_id:account_id.clone()}).and_then(|()|app.list_accounts(Some(&provider))).map(|accounts|json!({"accounts":accounts,"selected":{"provider":provider,"account_id":account_id}})),
                                 Command::LogoutAccount{provider,account_id}=>app.remove_account(&provider,&account_id).and_then(|()|app.list_accounts(Some(&provider))).map(|accounts|json!({"accounts":accounts,"removed":{"provider":provider,"account_id":account_id}})),
                                 Command::AddModel{provider,model}=>app.add_model(&provider,&model).map(|models|json!({"models":models,"added":{"provider":provider,"id":model}})),
@@ -2241,13 +2915,9 @@ where
                         }
                         Command::Request{text}=>{
                             if state.running().is_some(){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"wait for the active turn before creating a request")).await?;continue;}
-                            let Ok(mut app)=state.take_idle() else {
+                            let Ok(app)=state.take_idle() else {
                                 send(&out_tx,spore_protocol::error(Some(&request.id),-32000,LoopState::UNAVAILABLE)).await?;continue;
                             };
-                            if let Some((id,update))=deferred_favorite.take() {
-                                let reply=app.set_favorite(update);snapshot=app.snapshot();
-                                send(&out_tx,match reply {Ok(value)=>result(&id,value),Err(e)=>spore_protocol::error(Some(&id),-32000,&e.to_string())}).await?;
-                            }
                             history_cache.replace(app.display_records());
                             let turn=app.next_turn_id();let cancel=CancellationToken::new();let task_cancel=cancel.clone();let tx=events_tx.clone();
                             send(&out_tx,result(&request.id,json!({"accepted":true,"turn_id":turn,"detached":true}))).await?;
@@ -2269,59 +2939,15 @@ where
     while exec_tasks.join_next().await.is_some() {}
     let question_shutdown = questions.close().map_err(io::Error::other);
     let shutdown = environment.shutdown().await.map_err(io::Error::other);
-    let jobs_shutdown = if let Some(jobs) = &job_handle {
-        jobs.shutdown().await
-    } else {
-        Ok(())
+    let jobs_shutdown = match &job_handle {
+        Some(jobs) => jobs.shutdown().await,
+        None => Ok(()),
     };
-    if let Some(mut current) = state.take_running() {
-        current.cancel.cancel();
-        match tokio::time::timeout(Duration::from_secs(3), &mut current.task).await {
-            Ok(Ok((app, _))) => state.set_application(app),
-            _ => {
-                current.task.abort();
-                let _ = current.task.await;
-            }
-        }
-        while let Ok(event) = events_rx.try_recv() {
-            let _ = forward(&out_tx, event, &current.turn, &mut sequence).await;
-        }
-    }
-    if let Some(mut current) = state.compacting.take() {
-        current.cancel.cancel();
-        match tokio::time::timeout(Duration::from_secs(3), &mut current.task).await {
-            Ok(Ok((app, _))) => state.set_application(app),
-            _ => {
-                current.task.abort();
-                let _ = current.task.await;
-            }
-        }
-    }
-    if let Some(mut current) = state.authenticating.take() {
-        current.cancel.cancel();
-        match tokio::time::timeout(Duration::from_secs(3), &mut current.task).await {
-            Ok(Ok((app, _))) => state.set_application(app),
-            _ => {
-                current.task.abort();
-                let _ = current.task.await;
-            }
-        }
-    }
-    let cleanup = if let Some(mut app) = state.take_application() {
-        app.shutdown().await.map_err(io::Error::other)
-    } else {
-        Ok(())
-    };
+    let cleanup = settle_all_tasks(&mut state, &mut events_rx, (&out_tx, &mut sequence)).await;
     reader.abort();
     let _ = reader.await;
     drop(out_tx);
-    let written = match tokio::time::timeout(Duration::from_secs(4), &mut writer).await {
-        Ok(result) => result.map_err(io::Error::other)?,
-        Err(_) => {
-            writer.abort();
-            return Err(io::Error::other("protocol writer did not stop"));
-        }
-    };
+    let written = stop_writer(writer).await?;
     outcome?;
     shutdown?;
     question_shutdown?;
@@ -2356,6 +2982,118 @@ mod read_only_guard_tests {
 #[cfg(test)]
 mod deferred_selection_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_record_level_checkpoint_waits_for_complete_display_records() {
+        let root = tempfile::tempdir().unwrap();
+        let app = Application::open(
+            Config {
+                workspace: root.path().into(),
+                state_dir: root.path().join("state"),
+                backend: "none".into(),
+                delegation_enabled: false,
+                ..Default::default()
+            },
+            std::env::current_exe().unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        let mut state = LoopState::new(app);
+        let original = spore_models::Message::user("original instructions");
+        let records = vec![
+            json!({"type":"message","message":original}),
+            json!({"type":"message","message":spore_models::Message::assistant_text("confirmed progress")}),
+        ];
+        let mut cache = HistoryCache::new(&records);
+        let mut snapshot = json!({});
+        let mut event = AgentEvent::ContextCommitted {
+            through: 0,
+            active_from: 20,
+            summary: "summary".into(),
+            preserved_users: Some(vec![original.clone()]),
+        };
+        track_agent_event(&mut event, &state, &mut snapshot, &mut cache);
+        assert_eq!(cache.records(), records);
+        assert_eq!(snapshot["archived_through"], 0);
+        if let AgentEvent::ContextCommitted { active_from, .. } = &mut event {
+            *active_from = 2;
+        }
+        track_agent_event(&mut event, &state, &mut snapshot, &mut cache);
+        let restored = spore_harness::pages::restore(cache.records()).unwrap();
+        assert_eq!(restored[1], original);
+        assert_eq!(cache.pages()[0].archived, Some(false));
+        state.application_mut().unwrap().shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn saved_pin_is_applied_and_journaled_before_the_deferred_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("work");
+        std::fs::create_dir(&workspace).unwrap();
+        let app = Application::open(
+            spore_harness::config::Config {
+                workspace,
+                state_dir: root.path().join("state"),
+                backend: "none".into(),
+                delegation_enabled: false,
+                ..Default::default()
+            },
+            std::env::current_exe().unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        let mut control = api_proxy::control::Control::new(&app.config);
+        let store =
+            spore_harness::settings_store::Store::new(app.config.state_dir.join("settings.json"));
+        let mut snapshot = app.snapshot();
+        let update = spore_protocol::settings::Update {
+            revision: 0,
+            changes: std::collections::BTreeMap::from([(
+                "pinned_model".into(),
+                json!("opencode-go/hy4-flash"),
+            )]),
+        };
+        store.apply(&update).unwrap();
+        let mut pending = None;
+        let mut restart = None;
+        defer_saved_settings(&mut pending, &mut restart, &update);
+        assert!(
+            restart
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|key| key == "pinned_model")
+        );
+        let mut state = LoopState::new(app);
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut sequence = 0;
+        apply_pending_pin(
+            &mut state,
+            &mut pending,
+            (&mut control, &store),
+            &mut snapshot,
+            &tx,
+            &mut sequence,
+        )
+        .await
+        .unwrap();
+        assert!(pending.is_none());
+        assert_eq!(snapshot["provider"], "opencode-go");
+        assert_eq!(snapshot["model"], "hy4-flash");
+        assert_eq!(rx.recv().await.unwrap().value["params"]["event"], "state");
+        let app = state.application_mut().unwrap();
+        let record = app
+            .display_records()
+            .iter()
+            .rev()
+            .find(|record| record["type"] == "model")
+            .unwrap();
+        assert_eq!(record["model"], "hy4-flash");
+        assert_eq!(record["pinned"], true);
+        app.shutdown().await.unwrap();
+    }
 
     #[tokio::test]
     async fn pending_model_selection_changes_and_persists_only_when_applied() {
@@ -2445,7 +3183,10 @@ mod usage_mapping_tests {
         for active in [true, false] {
             forward(
                 &tx,
-                AgentEvent::ContextCompaction { active },
+                AgentEvent::ContextCompaction {
+                    active,
+                    stage: None,
+                },
                 "turn-1",
                 &mut sequence,
             )
@@ -2457,6 +3198,20 @@ mod usage_mapping_tests {
             assert_eq!(value["params"]["data"]["active"], active);
         }
         assert_eq!(sequence, 2);
+    }
+
+    #[tokio::test]
+    async fn compacted_context_size_is_forwarded_as_a_session_scoped_estimate() {
+        let event = AgentEvent::ContextSize { tokens: 3_000 };
+        assert!(session_scoped(&event));
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut sequence = 0;
+        forward(&tx, event, "main", &mut sequence).await.unwrap();
+        let value = rx.recv().await.unwrap().value;
+        assert_eq!(value["params"]["event"], "context_size");
+        assert_eq!(value["params"]["turn_id"], "main");
+        assert_eq!(value["params"]["data"]["tokens"], 3_000);
+        assert_eq!(value["params"]["data"]["estimated"], true);
     }
 
     #[tokio::test]
@@ -2809,6 +3564,19 @@ mod goal_markers {
     use super::*;
 
     #[test]
+    fn a_long_blocker_reason_stops_the_goal_instead_of_looping() {
+        let root = tempfile::tempdir().unwrap();
+        let goals = spore_harness::goals::Goals::new(root.path().to_path_buf());
+        goals.start("finish", Default::default(), None).unwrap();
+        let reason = "é".repeat(300);
+        let text = format!("stuck\nGOAL_BLOCKED: {reason}");
+        let step = goal_reported_step(&goals, &text).unwrap();
+        assert!(matches!(step, Some(GoalStep::Blocked(shown)) if shown.len() <= 200));
+        let goal = goals.load().unwrap().unwrap();
+        assert_eq!(goal.status, spore_harness::goals::Status::Stopped);
+    }
+
+    #[test]
     fn only_a_terminal_marker_line_counts() {
         assert_eq!(
             goal_marker("work done\nGOAL_COMPLETE: item one"),
@@ -2925,5 +3693,56 @@ mod panic_barrier {
         .await;
         assert_eq!((state, result.unwrap()), (8, 8));
         assert!(rx.try_recv().is_err(), "no failure event");
+    }
+}
+
+#[cfg(test)]
+mod command_contract_tests {
+
+    /// How the server treats one command while a turn owns the application.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum DuringTurn {
+        Runs,
+        Deferred,
+        Refused,
+    }
+
+    fn classify(method: &str) -> DuringTurn {
+        match method {
+            // Read-only work, live steering, and detached turns.
+            "initialize" | "cancel" | "login_cancel" | "approve" | "steer" | "state"
+            | "approve_tool" | "answer_question" | "read_tasks" | "update_tasks"
+            | "read_interaction" | "read_favorite" | "session_tree" | "jobs" | "list_jobs"
+            | "job_output" | "list_agents" | "agent_detail" | "usage" | "list_accounts"
+            | "goal_status" | "goal_set" | "goal_clear" | "goal_pause" | "goal_list"
+            | "goal_save" | "goal_select" | "goal_update" | "goal_delete" | "btw" | "exec"
+            | "list_sessions" | "list_models" | "get_settings" | "set_favorite"
+            | "clean_storage" | "login" | "login_complete" | "api_proxy" => DuringTurn::Runs,
+            // Saved now, applied when the turn or the next interaction ends.
+            "apply_settings"
+            | "select_model"
+            | "select_account"
+            | "set_adhd"
+            | "set_mode"
+            | "set_approval_policy"
+            | "set_delegation"
+            | "set_fallback" => DuringTurn::Deferred,
+            // These commands own the application or need a decision to run.
+            "prompt" | "new_session" | "resume" | "branch_session" | "rewind_session"
+            | "compact" | "request" | "goal_resume" | "move_account" | "logout_account"
+            | "add_model" | "set_thinking" | "shutdown" => DuringTurn::Refused,
+            other => panic!("unclassified command method {other}"),
+        }
+    }
+
+    #[test]
+    fn every_command_method_has_one_classification() {
+        let mut seen = std::collections::BTreeSet::new();
+        for method in spore_protocol::ALL_COMMAND_METHODS {
+            assert!(seen.insert(*method), "duplicate command method {method}");
+            let _ = classify(method);
+        }
+        assert!(seen.contains(&"set_favorite"));
+        assert!(seen.contains(&"goal_resume"));
     }
 }

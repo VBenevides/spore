@@ -181,27 +181,31 @@ fn wrap_logical_line(line: &str, width: usize, rows: &mut Vec<String>) {
     let mut current = String::new();
     let mut used = 0usize;
     for chunk in line.split_inclusive(' ') {
-        let mut rest = chunk;
-        loop {
-            if rest.is_empty() {
-                break;
-            }
-            let available = width.saturating_sub(used);
-            if display_width(rest) <= available {
-                current.push_str(rest);
-                used = used.saturating_add(display_width(rest));
-                break;
-            }
-            if used > 0 {
-                rows.push(std::mem::take(&mut current));
-                used = 0;
-                continue;
-            }
-            let (piece, tail) = split_at_width(rest, width);
-            current.push_str(piece);
+        // Measure a token once. Never rescan the whole remaining suffix per row.
+        let chunk_width = display_width(chunk);
+        if chunk_width <= width.saturating_sub(used) {
+            current.push_str(chunk);
+            used += chunk_width;
+            continue;
+        }
+        if used > 0 {
             rows.push(std::mem::take(&mut current));
             used = 0;
-            rest = tail;
+        }
+        if chunk_width <= width {
+            current.push_str(chunk);
+            used = chunk_width;
+            continue;
+        }
+        let token = Line::raw(chunk);
+        for grapheme in token.styled_graphemes(ratatui::style::Style::default()) {
+            let cells = display_width(grapheme.symbol);
+            if used.saturating_add(cells) > width && !current.is_empty() {
+                rows.push(std::mem::take(&mut current));
+                used = 0;
+            }
+            current.push_str(grapheme.symbol);
+            used = used.saturating_add(cells);
         }
     }
     rows.push(current);
@@ -209,18 +213,6 @@ fn wrap_logical_line(line: &str, width: usize, rows: &mut Vec<String>) {
 
 fn display_width(text: &str) -> usize {
     unicode_width::UnicodeWidthStr::width(text)
-}
-
-fn split_at_width(text: &str, width: usize) -> (&str, &str) {
-    let mut used = 0usize;
-    for (index, character) in text.char_indices() {
-        let character_width = unicode_width::UnicodeWidthChar::width(character).unwrap_or(0);
-        if used.saturating_add(character_width) > width {
-            return (&text[..index], &text[index..]);
-        }
-        used = used.saturating_add(character_width);
-    }
-    (text, "")
 }
 
 /// Screen position of the caret at the end of `text` for a composer `width`
@@ -325,62 +317,160 @@ pub fn notification(text: &str, theme: Theme) -> Paragraph<'static> {
     ]))
     .wrap(Wrap { trim: false })
 }
-/// The selectable tool approval prompt. The first row names the tool and its
-/// arguments, the second row holds the three choices with the highlighted one
-/// marked, so Enter always has a visible target.
-pub fn approval_prompt(
+/// Most argument rows the approval modal shows before it clips.
+const APPROVAL_ARGUMENT_ROWS: usize = 6;
+
+fn approval_argument_rows(arguments: &serde_json::Value, width: usize) -> Vec<String> {
+    let Some(fields) = arguments.as_object() else {
+        return vec!["No named arguments".into()];
+    };
+    let mut keys: Vec<_> = fields.keys().collect();
+    keys.sort_by_key(|key| {
+        (
+            match key.as_str() {
+                "command" => 0,
+                "path" => 1,
+                _ => 2,
+            },
+            *key,
+        )
+    });
+    keys.into_iter()
+        .flat_map(|key| {
+            let value = &fields[key];
+            let lower = key.to_ascii_lowercase();
+            let display = if [
+                "password",
+                "token",
+                "secret",
+                "api_key",
+                "authorization",
+                "credential",
+            ]
+            .iter()
+            .any(|word| lower.contains(word))
+            {
+                "[redacted]".into()
+            } else if matches!(key.as_str(), "content" | "old_text" | "new_text") {
+                format!("{} bytes", value.as_str().map_or(0, str::len))
+            } else if let Some(text) = value.as_str() {
+                sanitize(text)
+            } else if value.is_object() || value.is_array() {
+                "[structured value]".into()
+            } else {
+                value.to_string()
+            };
+            wrap_lines(&format!("{}: {display}", sanitize(key)), width)
+        })
+        .collect()
+}
+
+/// Centered rectangle of the approval modal. The height follows the wrapped
+/// arguments, and the choice rows always sit at the bottom.
+pub fn approval_modal_rect(screen: Rect, request: &spore_protocol::ApprovalRequest) -> Rect {
+    let width = theme::modal_width(screen.width).min(90).min(screen.width);
+    let inner = usize::from(width.saturating_sub(4).max(1));
+    let argument_rows = approval_argument_rows(&request.arguments, inner)
+        .len()
+        .clamp(1, APPROVAL_ARGUMENT_ROWS);
+    // Borders, tool row, label row, arguments, gap, three choices, hint.
+    let rows = u16::try_from(argument_rows).unwrap_or(1).saturating_add(9);
+    let height = rows.min(screen.height);
+    Rect::new(
+        screen.x + (screen.width - width) / 2,
+        screen.y + (screen.height - height) / 2,
+        width,
+        height,
+    )
+}
+
+/// Draws the approval modal and returns its rectangle for click hit-testing.
+pub fn draw_approval(
+    frame: &mut Frame,
     request: &spore_protocol::ApprovalRequest,
     cursor: usize,
-    width: usize,
     theme: Theme,
-) -> Vec<Line<'static>> {
-    let title = format!(
-        "Approve {}? {}",
-        sanitize(&request.name),
-        sanitize(&request.arguments.to_string())
-    );
-    let mut spans = Vec::new();
-    for (index, label) in crate::APPROVAL_CHOICES.iter().enumerate() {
-        if index > 0 {
-            spans.push(Span::raw("  "));
-        }
-        let text = if index == cursor {
-            format!("▶ [{label}]")
-        } else {
-            format!("[{label}]")
-        };
-        if index == cursor {
-            spans.push(Span::styled(text, theme.selected()));
-        } else {
-            spans.push(Span::styled(text, theme.style(Token::Muted)));
-        }
+) -> Rect {
+    let rect = approval_modal_rect(frame.area(), request);
+    let inner = panel(frame, rect, "Approval required", theme, Token::Cyan);
+    if inner.width == 0 || inner.height == 0 {
+        return rect;
     }
-    vec![
-        Line::styled(
-            ellipsize(&title, width, theme.ascii),
-            theme.style(Token::Text),
+    let width = usize::from(inner.width);
+    let text = theme.style(Token::Text);
+    let muted = theme.style(Token::Muted);
+    let mut lines = vec![Line::from(vec![
+        Span::styled("Tool  ", muted),
+        Span::styled(
+            ellipsize(&request.name, width.saturating_sub(6), theme.ascii),
+            text,
         ),
-        Line::from(spans),
-    ]
-}
-/// Maps a click column inside the approval prompt to a choice. The column is
-/// relative to the prompt area and the widths match `approval_prompt`, so a
-/// click answers the choice under the pointer.
-pub fn approval_choice_at(column: u16, cursor: usize) -> Option<usize> {
-    let mut start = 0u16;
-    for (index, label) in crate::APPROVAL_CHOICES.iter().enumerate() {
-        if index > 0 {
-            start = start.saturating_add(2);
+    ])];
+    lines.push(Line::styled("Arguments", muted));
+    let mut rows = approval_argument_rows(&request.arguments, width);
+    let budget = APPROVAL_ARGUMENT_ROWS.min(usize::from(inner.height.saturating_sub(7)));
+    if rows.len() > budget {
+        let shown = budget.saturating_sub(1);
+        let hidden = rows.len() - shown;
+        rows.truncate(shown);
+        if budget > 0 {
+            rows.push(ellipsize(
+                &format!("… {hidden} rows hidden"),
+                width,
+                theme.ascii,
+            ));
         }
-        let marker = if index == cursor { 2 } else { 0 };
-        let width = u16::try_from(label.chars().count()).unwrap_or(u16::MAX);
-        let end = start.saturating_add(width).saturating_add(2 + marker);
-        if column >= start && column < end {
-            return Some(index);
-        }
-        start = end;
     }
-    None
+    lines.extend(rows.into_iter().map(|row| Line::styled(row, text)));
+    frame.render_widget(Paragraph::new(lines), inner);
+    for (index, label) in crate::APPROVAL_CHOICES.iter().enumerate() {
+        let Some(row) = approval_choice_rect(rect, index) else {
+            continue;
+        };
+        let chosen = index == cursor;
+        let marker = if chosen { theme.marker() } else { " " };
+        let line = Line::styled(
+            ellipsize(&format!("{marker} {label}"), width, theme.ascii),
+            if chosen { theme.selected() } else { text },
+        );
+        frame.render_widget(Paragraph::new(line), row);
+    }
+    let hint = Rect::new(inner.x, inner.bottom().saturating_sub(1), inner.width, 1);
+    frame.render_widget(
+        Paragraph::new(ellipsize(
+            "Up/Down choose | Enter confirm | Esc deny",
+            width,
+            theme.ascii,
+        ))
+        .style(muted),
+        hint,
+    );
+    rect
+}
+
+/// One-row rectangle of a choice inside the approval modal `rect`. The three
+/// choices sit directly above the hint row at the bottom of the modal.
+pub fn approval_choice_rect(rect: Rect, index: usize) -> Option<Rect> {
+    let count = crate::APPROVAL_CHOICES.len();
+    if index >= count || rect.width < 3 || rect.height < 6 {
+        return None;
+    }
+    let inner_bottom = rect.bottom().saturating_sub(1);
+    let y = inner_bottom.checked_sub(u16::try_from(count + 1 - index).ok()?)?;
+    Some(Rect::new(
+        rect.x.saturating_add(1),
+        y,
+        rect.width.saturating_sub(2),
+        1,
+    ))
+}
+
+/// Maps a click to the choice row under the pointer inside the modal `rect`.
+pub fn approval_choice_at(rect: Rect, column: u16, row: u16) -> Option<usize> {
+    (0..crate::APPROVAL_CHOICES.len()).find(|index| {
+        approval_choice_rect(rect, *index)
+            .is_some_and(|choice| column >= choice.x && column < choice.right() && row == choice.y)
+    })
 }
 /// Clip display text to a cell budget with an ellipsis. The returned string is
 /// never wider than `width`, including ASCII mode and one-cell panes.
@@ -655,39 +745,198 @@ fn draw_model_picker(frame: &mut Frame, area: Rect, picker: &Picker, theme: Them
     );
 }
 
+/// Draw the rows of a picker and return its input line and key hint.
+fn draw_picker_body(
+    frame: &mut Frame,
+    rows: &[Rect],
+    p: &Picker,
+    theme: Theme,
+) -> (String, &'static str) {
+    if p.kind == PickerKind::Models {
+        draw_model_picker(frame, rows[0], p, theme);
+    } else if p.kind == PickerKind::Goals && p.expanded {
+        let panes = Layout::vertical([
+            Constraint::Percentage(55),
+            Constraint::Length(1),
+            Constraint::Min(1),
+        ])
+        .split(rows[0]);
+        frame.render_widget(
+            Paragraph::new(picker_rows(p, usize::from(panes[0].height), theme)),
+            panes[0],
+        );
+        if let Some(objective) = p
+            .visible()
+            .get(p.selected)
+            .and_then(|index| p.items[*index].goal_objective())
+        {
+            frame.render_widget(
+                Paragraph::new(format!("Objective: {}", sanitize(objective)))
+                    .wrap(Wrap { trim: false })
+                    .style(theme.style(Token::Muted)),
+                panes[2],
+            );
+        }
+    } else if p.kind == PickerKind::Profiling && rows[0].width >= 76 {
+        let columns = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(rows[0]);
+        frame.render_widget(
+            Paragraph::new(picker_rows(p, usize::from(columns[0].height), theme)),
+            columns[0],
+        );
+        if let Some(details) = p
+            .visible()
+            .get(p.selected)
+            .and_then(|index| p.items[*index].startup_details())
+        {
+            frame.render_widget(Paragraph::new(details.join("\n")), columns[1]);
+        }
+    } else {
+        frame.render_widget(
+            Paragraph::new(picker_rows(p, usize::from(rows[0].height), theme)),
+            rows[0],
+        );
+    }
+    let input = if p.kind == PickerKind::Profiling {
+        "Last 20 startup attempts".into()
+    } else {
+        format!("Search: {}", sanitize(&p.filter))
+    };
+    (input, picker_hint(p.kind, rows[3].width))
+}
+
+fn picker_hint(kind: PickerKind, width: u16) -> &'static str {
+    match kind {
+        PickerKind::Profiling => "Up/Down select · Enter show all timings · Esc close",
+        PickerKind::Accounts => "Enter switch · Alt+Up/Down reorder · X logout · Esc back",
+        PickerKind::Tree | PickerKind::Rewind => "Up/Down · Enter switch/resume · Esc close",
+        PickerKind::Goals => {
+            "Enter select · Space expand · a save current · e edit · d delete · Esc back"
+        }
+        PickerKind::Models if width >= 73 => {
+            "←/→ providers · ↑↓ models · Enter select · / search · a add · Esc back"
+        }
+        PickerKind::Models => "←/→ · ↑↓ · Enter select · Esc back",
+        _ => "Esc back | Enter select | arrows | / search",
+    }
+}
+
+fn draw_branch_confirmation(frame: &mut Frame, prompt: &str, theme: Theme) {
+    let rect = theme::panel_below(frame.area(), 22, theme::MODAL_RESERVED_TOP);
+    let inner = panel(frame, rect, "Confirm branch", theme, Token::Warning);
+    if inner.width < 16 || inner.height < 3 {
+        frame.render_widget(
+            Paragraph::new("Resize terminal. Esc cancels.").wrap(Wrap { trim: false }),
+            inner,
+        );
+        return;
+    }
+    let rows = Layout::vertical([
+        Constraint::Min(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .split(inner);
+    frame.render_widget(
+        Paragraph::new(sanitize(prompt)).wrap(Wrap { trim: false }),
+        rows[0],
+    );
+    frame.render_widget(
+        Paragraph::new("The original session is retained. Confirm to fork.")
+            .style(theme.style(Token::Muted)),
+        rows[1],
+    );
+    frame.render_widget(
+        Paragraph::new("Enter/y confirm · Esc/n cancel").style(theme.style(Token::Cyan)),
+        rows[2],
+    );
+}
+
+fn draw_mode_body(
+    frame: &mut Frame,
+    interaction: &Interaction,
+    editor: &Editor,
+    rows: &[Rect],
+    theme: Theme,
+) -> (String, &'static str) {
+    match &interaction.mode {
+        Mode::Picker(p) => draw_picker_body(frame, rows, p, theme),
+        Mode::Waiting(message) => {
+            frame.render_widget(
+                Paragraph::new(sanitize(message)).wrap(Wrap { trim: false }),
+                rows[0],
+            );
+            (
+                "Request pending. No selection has been confirmed.".into(),
+                "Esc back",
+            )
+        }
+        Mode::Login { url, .. } => {
+            let instructions = interaction.instructions();
+            frame.render_widget(
+                Paragraph::new(login_instruction_lines(&instructions, rows[0].width, theme)),
+                rows[0],
+            );
+            interaction.add_login_hits(login_instruction_hits(rows[0], &instructions));
+            let hint = if url.is_some() {
+                "O open · X copy · Esc cancel"
+            } else {
+                "Enter submits · Esc cancel"
+            };
+            interaction.add_login_hits(login_hint_hits(rows[3], hint));
+            (
+                format!("> {}", "*".repeat(editor.text().chars().count().min(128))),
+                hint,
+            )
+        }
+        _ => {
+            frame.render_widget(
+                Paragraph::new(
+                    interaction
+                        .instructions()
+                        .into_iter()
+                        .map(|s| Line::from(sanitize(&s)))
+                        .collect::<Vec<_>>(),
+                )
+                .wrap(Wrap { trim: false }),
+                rows[0],
+            );
+            let input = if interaction.masked() {
+                "*".repeat(editor.text().chars().count().min(128))
+            } else {
+                sanitize(&editor.text())
+            };
+            (format!("> {input}"), "Esc back | Enter submits")
+        }
+    }
+}
+
+fn draw_mode_cursor(frame: &mut Frame, interaction: &Interaction, editor: &Editor, area: Rect) {
+    use unicode_width::UnicodeWidthStr;
+    let cursor = match &interaction.mode {
+        Mode::Picker(p) if p.searching => Some(8 + p.filter.width()),
+        Mode::Login { .. } => Some(2 + editor.before_cursor().chars().count().min(128)),
+        Mode::ModelInput { .. } => Some(2 + editor.before_cursor().width()),
+        _ => None,
+    };
+    if let Some(columns) = cursor
+        && area.width > 0
+        && area.height > 0
+    {
+        let width = usize::from(area.width);
+        frame.set_cursor_position((
+            area.x + (columns % width) as u16,
+            area.y + (columns / width).min(usize::from(area.height - 1)) as u16,
+        ));
+    }
+}
+
 pub fn draw(frame: &mut Frame, interaction: &Interaction, editor: &Editor, state: &ClientState) {
     interaction.clear_login_hits();
     interaction.clear_ops_hits();
     let theme = Theme::current(state.preferences.colors);
     if let Some(confirmation) = &interaction.confirmation {
-        let rect = theme::panel_below(frame.area(), 22, theme::MODAL_RESERVED_TOP);
-        let inner = panel(frame, rect, "Confirm branch", theme, Token::Warning);
-        if inner.width < 16 || inner.height < 3 {
-            frame.render_widget(
-                Paragraph::new("Resize terminal. Esc cancels.").wrap(Wrap { trim: false }),
-                inner,
-            );
-            return;
-        }
-        let rows = Layout::vertical([
-            Constraint::Min(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-        ])
-        .split(inner);
-        frame.render_widget(
-            Paragraph::new(sanitize(&confirmation.prompt)).wrap(Wrap { trim: false }),
-            rows[0],
-        );
-        frame.render_widget(
-            Paragraph::new("The original session is retained. Confirm to fork.")
-                .style(theme.style(Token::Muted)),
-            rows[1],
-        );
-        frame.render_widget(
-            Paragraph::new("Enter/y confirm · Esc/n cancel").style(theme.style(Token::Cyan)),
-            rows[2],
-        );
+        draw_branch_confirmation(frame, &confirmation.prompt, theme);
         return;
     }
     if let Some(panel) = &interaction.ops_panel {
@@ -749,106 +998,11 @@ pub fn draw(frame: &mut Frame, interaction: &Interaction, editor: &Editor, state
         Constraint::Length(1),
     ])
     .split(inner);
-    let (input, hint) = match &interaction.mode {
-        Mode::Picker(p) => {
-            if p.kind == PickerKind::Models {
-                draw_model_picker(frame, rows[0], p, theme);
-            } else {
-                frame.render_widget(
-                    Paragraph::new(picker_rows(p, usize::from(rows[0].height), theme)),
-                    rows[0],
-                );
-            }
-            (
-                format!("Search: {}", sanitize(&p.filter)),
-                if p.kind == PickerKind::Accounts {
-                    "Enter switch · Alt+Up/Down reorder · X logout · Esc back"
-                } else if matches!(p.kind, PickerKind::Tree | PickerKind::Rewind) {
-                    "Up/Down · Enter switch/resume · Esc close"
-                } else if p.kind == PickerKind::Models {
-                    if rows[3].width >= 73 {
-                        "←/→ providers · ↑↓ models · Enter select · / search · a add · Esc back"
-                    } else {
-                        "←/→ · ↑↓ · Enter select · Esc back"
-                    }
-                } else {
-                    "Esc back | Enter select | arrows | / search"
-                },
-            )
-        }
-        Mode::Waiting(message) => {
-            frame.render_widget(
-                Paragraph::new(sanitize(message)).wrap(Wrap { trim: false }),
-                rows[0],
-            );
-            (
-                "Request pending. No selection has been confirmed.".into(),
-                "Esc back",
-            )
-        }
-        Mode::Login { url, .. } => {
-            let instructions = interaction.instructions();
-            frame.render_widget(
-                Paragraph::new(login_instruction_lines(&instructions, rows[0].width, theme)),
-                rows[0],
-            );
-            interaction.add_login_hits(login_instruction_hits(rows[0], &instructions));
-            let hint = if url.is_some() {
-                "O open · X copy · Esc cancel"
-            } else {
-                "Enter submits · Esc cancel"
-            };
-            interaction.add_login_hits(login_hint_hits(rows[3], hint));
-            (
-                format!("> {}", "*".repeat(editor.text().chars().count().min(128))),
-                hint,
-            )
-        }
-        _ => {
-            frame.render_widget(
-                Paragraph::new(
-                    interaction
-                        .instructions()
-                        .into_iter()
-                        .map(|s| Line::from(sanitize(&s)))
-                        .collect::<Vec<_>>(),
-                )
-                .wrap(Wrap { trim: false }),
-                rows[0],
-            );
-            (
-                format!(
-                    "> {}",
-                    if interaction.masked() {
-                        "*".repeat(editor.text().chars().count().min(128))
-                    } else {
-                        sanitize(&editor.text())
-                    }
-                ),
-                "Esc back | Enter submits",
-            )
-        }
-    };
+    let (input, hint) = draw_mode_body(frame, interaction, editor, &rows, theme);
     if let Some(note) = state.notes.back() {
         frame.render_widget(notification(note, theme), rows[1]);
     }
-    use unicode_width::UnicodeWidthStr;
-    let cursor = match &interaction.mode {
-        Mode::Picker(p) if p.searching => Some(8 + p.filter.width()),
-        Mode::Login { .. } => Some(2 + editor.before_cursor().chars().count().min(128)),
-        Mode::ModelInput { .. } => Some(2 + editor.before_cursor().width()),
-        _ => None,
-    };
-    if let Some(columns) = cursor
-        && rows[2].width > 0
-        && rows[2].height > 0
-    {
-        let width = usize::from(rows[2].width);
-        frame.set_cursor_position((
-            rows[2].x + (columns % width) as u16,
-            rows[2].y + (columns / width).min(usize::from(rows[2].height - 1)) as u16,
-        ));
-    }
+    draw_mode_cursor(frame, interaction, editor, rows[2]);
     frame.render_widget(
         Paragraph::new(input)
             .style(theme.selected())

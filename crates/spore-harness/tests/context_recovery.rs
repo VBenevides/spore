@@ -144,13 +144,14 @@ async fn every_compaction_path_summarizes_the_same_pruned_model_view() {
                     input_tokens: 22_000,
                     ..Default::default()
                 });
-                let (prepared, usage) = manager.speculate(&request, CancellationToken::new()).await;
+                let (prepared, _usage) =
+                    manager.speculate(&request, CancellationToken::new()).await;
                 assert_eq!(prepared.unwrap(), Some(split));
                 manager.compact_next();
                 let (result, reused_usage) =
                     manager.prepare(request, CancellationToken::new()).await;
-                assert!(reused_usage.is_empty());
-                (result, usage)
+                assert_eq!(reused_usage.len(), 1);
+                (result, reused_usage)
             }
         };
         let recovered = result.unwrap();
@@ -162,10 +163,25 @@ async fn every_compaction_path_summarizes_the_same_pruned_model_view() {
         );
         let requests = provider.requests();
         assert_eq!(requests.len(), 1, "{mode}");
-        let summarized: Vec<Message> = serde_json::from_str(&requests[0].messages[0].text).unwrap();
-        assert_eq!(summarized, view.messages[..split], "{mode}");
-        assert_eq!(summarized[0], original.messages[0]);
-        assert_ne!(summarized[2].text, original.messages[2].text);
+        assert_eq!(requests[0].system, original.system, "{mode}");
+        assert_eq!(
+            requests[0].messages[..split],
+            view.messages[..split],
+            "{mode}"
+        );
+        assert!(
+            requests[0]
+                .messages
+                .last()
+                .is_some_and(|message| message.text.contains("Summarize the following")),
+            "{mode}"
+        );
+        assert_eq!(view.messages[..split][0], original.messages[0], "{mode}");
+        assert_ne!(
+            view.messages[..split][2].text,
+            original.messages[2].text,
+            "{mode}"
+        );
         assert_eq!(
             original.messages[2].text.matches("stale-body-").count(),
             500
@@ -191,8 +207,16 @@ async fn disabled_pruning_preserves_full_summary_input() {
         .unwrap()
         .unwrap();
     let requests = provider.requests();
-    let summarized: Vec<Message> = serde_json::from_str(&requests[0].messages[0].text).unwrap();
-    assert_eq!(summarized, original.messages[..original.messages.len() - 1]);
+    assert_eq!(
+        requests[0].messages[..original.messages.len() - 1],
+        original.messages[..original.messages.len() - 1]
+    );
+    assert!(
+        requests[0]
+            .messages
+            .last()
+            .is_some_and(|message| message.text.contains("Summarize the following"))
+    );
 }
 
 #[tokio::test]
@@ -253,18 +277,17 @@ async fn summary_text_excludes_provider_replay_without_changing_normal_requests(
         };
         let calls = provider.requests();
         assert_eq!(calls.len(), 1);
-        let source = &calls[0].messages[0].text;
+        let prefix = manager.model_view(original.clone()).unwrap();
+        assert_eq!(calls[0].messages[..2], prefix.messages[..2]);
         assert!(
-            !source.contains("opaque-ciphertext"),
-            "replay data must not become prompt text"
+            !calls[0]
+                .messages
+                .iter()
+                .any(|message| message.text.contains("opaque-ciphertext"))
         );
-        assert!(!source.contains("function_call"));
-        assert!(source.len() < 1_000);
-        let summarized: Vec<Message> = serde_json::from_str(source).unwrap();
-        assert_eq!(summarized[0], original.messages[0]);
-        assert_eq!(summarized[1].text, original.messages[1].text);
-        assert!(summarized[1].provider_data.is_none());
-        assert_eq!(recovered.messages[1..], original.messages[2..]);
+        assert_eq!(calls[0].messages[1].provider_data, Some(replay.clone()));
+        assert_eq!(recovered.messages[1], original.messages[0]);
+        assert_eq!(recovered.messages[2..], original.messages[2..]);
         assert_eq!(original.messages[1].provider_data, Some(replay));
     }
 }
@@ -307,12 +330,11 @@ async fn speculative_summary_is_not_reused_after_effective_pruning_changes() {
     manager.compact_next();
     let (result, usage) = manager.prepare(request, CancellationToken::new()).await;
     assert!(result.unwrap().messages[0].text.contains("new view"));
-    assert_eq!(usage.len(), 1);
+    assert_eq!(usage.len(), 2);
     let calls = provider.requests();
     assert_eq!(calls.len(), 2);
-    assert_ne!(calls[0].messages[0].text, calls[1].messages[0].text);
-    let summarized: Vec<Message> = serde_json::from_str(&calls[1].messages[0].text).unwrap();
-    assert_eq!(summarized, expected.messages[..split]);
+    assert_ne!(calls[0].messages, calls[1].messages);
+    assert_eq!(calls[1].messages[..split], expected.messages[..split]);
 }
 
 #[tokio::test]
@@ -328,8 +350,10 @@ async fn summary_context_rejection_does_not_add_retry_requests() {
     assert!(usage.is_empty());
     let calls = provider.requests();
     assert_eq!(calls.len(), 1);
-    let source: Vec<Message> = serde_json::from_str(&calls[0].messages[0].text).unwrap();
-    assert_eq!(source, expected.messages[..expected.messages.len() - 1]);
+    assert_eq!(
+        calls[0].messages[..expected.messages.len() - 1],
+        expected.messages[..expected.messages.len() - 1]
+    );
     assert!(original.messages[2].text.contains("stale-body-"));
 }
 
@@ -449,6 +473,7 @@ async fn replay_metadata_does_not_trigger_startup_compaction() {
 async fn summary_activity_brackets_success_and_failure_without_transcript_notices() {
     for mode in ["prepare", "recover", "speculate"] {
         for outcome in [answer("summary", 10, 2), Outcome::ContextLimit] {
+            let succeeded = matches!(&outcome, Outcome::Reply(_));
             let provider = Arc::new(TypedProvider::new(vec![outcome]));
             let manager = ContextManager::new(provider).with_compact_reserve_tokens(0);
             let (tx, mut rx) = mpsc::channel(8);
@@ -467,24 +492,35 @@ async fn summary_activity_brackets_success_and_failure_without_transcript_notice
                         input_tokens: 22_000,
                         ..Default::default()
                     });
-                    let _ = manager.speculate_with_events(&request, cancel, tx).await;
+                    let _ = manager
+                        .speculate_with_events(&request, cancel.clone(), tx)
+                        .await;
+                    manager.wait_speculation().await;
                 }
             }
             assert!(
                 matches!(
                     rx.try_recv().unwrap(),
-                    AgentEvent::ContextCompaction { active: true }
+                    AgentEvent::ContextCompaction { active: true, .. }
                 ),
                 "{mode}"
             );
+            let mut rest = Vec::new();
+            while let Ok(event) = rx.try_recv() {
+                rest.push(event);
+            }
             assert!(
                 matches!(
-                    rx.try_recv().unwrap(),
-                    AgentEvent::ContextCompaction { active: false }
+                    rest.last(),
+                    Some(AgentEvent::ContextCompaction { active: false, .. })
                 ),
                 "{mode}"
             );
-            assert!(rx.try_recv().is_err());
+            let reports = rest
+                .iter()
+                .filter(|event| matches!(event, AgentEvent::CompactionReport { .. }))
+                .count();
+            assert_eq!(reports, usize::from(succeeded), "{mode}");
         }
     }
 }
@@ -513,7 +549,7 @@ async fn summary_activity_is_visible_while_the_provider_is_pending_and_stops_on_
         .unwrap();
     assert!(matches!(
         active,
-        AgentEvent::ContextCompaction { active: true }
+        AgentEvent::ContextCompaction { active: true, .. }
     ));
     assert!(!task.is_finished());
     cancel.cancel();
@@ -523,7 +559,7 @@ async fn summary_activity_is_visible_while_the_provider_is_pending_and_stops_on_
         .unwrap();
     assert!(matches!(
         stopped,
-        AgentEvent::ContextCompaction { active: false }
+        AgentEvent::ContextCompaction { active: false, .. }
     ));
     assert!(matches!(task.await.unwrap().0, Err(ModelError::Cancelled)));
 }
@@ -664,11 +700,12 @@ async fn context_limit_forces_one_compaction_and_retries_exactly_once() {
             .chain([Message::user("current task")])
             .collect::<Vec<_>>()
     );
-    assert_eq!(retry.messages.len(), 3);
+    assert_eq!(retry.messages.len(), 4);
+    assert_eq!(retry.messages[1], old_history()[0]);
     assert_eq!(retry.messages[0].role, "assistant");
     assert!(retry.messages[0].text.contains("Historical constraint"));
-    assert_eq!(retry.messages[1].text, "current task");
-    assert_eq!(retry.messages[2].text, "Continue the interrupted work");
+    assert_eq!(retry.messages[2].text, "current task");
+    assert_eq!(retry.messages[3].text, "Continue the interrupted work");
     assert_eq!(retry.max_output_tokens, 4_000);
 
     // The checkpoint covers exactly the older interaction and is durable before
@@ -726,6 +763,22 @@ async fn context_limit_forces_one_compaction_and_retries_exactly_once() {
             .count(),
         1
     );
+    let context_update = events
+        .iter()
+        .position(|event| matches!(event, AgentEvent::ContextSize { .. }))
+        .expect("committed recovery publishes the compacted size");
+    let commit = events
+        .iter()
+        .position(|event| matches!(event, AgentEvent::ContextCommitted { .. }))
+        .unwrap();
+    assert!(context_update > commit);
+    let estimated = store.records()[checkpoint_index]["context_tokens"]
+        .as_u64()
+        .unwrap();
+    assert!(estimated > 0);
+    assert!(
+        matches!(events[context_update], AgentEvent::ContextSize { tokens } if tokens == estimated)
+    );
     for notice in [
         "Model context limit reached; compacting older conversation.",
         "Context compacted; continuing the interrupted work.",
@@ -753,11 +806,12 @@ async fn context_limit_forces_one_compaction_and_retries_exactly_once() {
 
     // Durable history now contains the summary, the complete current
     // interaction, the recovery continuation, and the retried answer.
-    assert_eq!(history.len(), 4);
+    assert_eq!(history.len(), 5);
     assert!(history[0].text.contains("Historical constraint"));
-    assert_eq!(history[1].text, "current task");
-    assert_eq!(history[2].text, "Continue the interrupted work");
-    assert_eq!(history[3].text, "recovered answer");
+    assert_eq!(history[1], old_history()[0]);
+    assert_eq!(history[2].text, "current task");
+    assert_eq!(history[3].text, "Continue the interrupted work");
+    assert_eq!(history[4].text, "recovered answer");
 }
 
 #[tokio::test]
@@ -786,7 +840,8 @@ async fn a_second_context_limit_is_terminal_without_a_third_call() {
     assert_eq!(completion.remaining(), 1);
     assert_eq!(summaries.requests().len(), 1);
     let retry = &completion.requests()[1];
-    assert_eq!(retry.messages.len(), 3);
+    assert_eq!(retry.messages.len(), 4);
+    assert_eq!(retry.messages[1], old_history()[0]);
     assert_eq!(
         retry.messages.last().unwrap().text,
         "Continue the interrupted work"
@@ -1325,7 +1380,8 @@ async fn an_interaction_that_starts_over_the_limit_is_compacted_before_it_starts
     let sent = &completion.requests()[0];
     assert_eq!(sent.messages[0].role, "assistant");
     assert!(sent.messages[0].text.contains("never delete user files"));
-    assert_eq!(sent.messages[1].text, prompt);
+    assert_eq!(sent.messages[1].text, "Never delete user files.");
+    assert_eq!(sent.messages[2].text, prompt);
     assert!(
         !sent
             .messages
@@ -1342,9 +1398,10 @@ async fn an_interaction_that_starts_over_the_limit_is_compacted_before_it_starts
         1,
         "the finished interaction fits, so the boundary pass adds nothing"
     );
-    assert_eq!(history.len(), 3);
-    assert_eq!(history[1].text, prompt);
-    assert_eq!(history[2].text, "started under the limit");
+    assert_eq!(history.len(), 4);
+    assert_eq!(history[1], old_history()[0]);
+    assert_eq!(history[2].text, prompt);
+    assert_eq!(history[3].text, "started under the limit");
     assert!(events.iter().any(|event| matches!(
         event,
         AgentEvent::Finished { status, .. } if status == "completed"
@@ -1412,12 +1469,13 @@ async fn a_finished_interaction_compacts_before_the_turn_reports_completion() {
         .expect("the checkpoint exists");
     assert!(checkpoint > assistant);
 
-    // History is the summary plus the complete finished interaction.
-    assert_eq!(history.len(), 3);
+    // History preserves the original constraint beside the summary and tail.
+    assert_eq!(history.len(), 4);
     assert_eq!(history[0].role, "assistant");
     assert!(history[0].text.contains("never delete user files"));
-    assert_eq!(history[1].text, prompt);
-    assert_eq!(history[2].text, produced);
+    assert_eq!(history[1].text, "Never delete user files.");
+    assert_eq!(history[2].text, prompt);
+    assert_eq!(history[3].text, produced);
     assert_eq!(
         store
             .records()

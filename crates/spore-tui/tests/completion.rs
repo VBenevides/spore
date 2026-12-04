@@ -29,6 +29,58 @@ fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, M::NONE)
 }
 
+#[test]
+fn unchanged_input_reuses_the_directory_snapshot_until_an_explicit_refresh() {
+    let root = TempDir::new().unwrap();
+    fs::write(root.path().join("alpha.txt"), "x").unwrap();
+    let editor = editor("@alpha");
+    let mut completion = Completion::default();
+    completion.refresh_with_workspace(&editor, true, &[], Some(root.path()));
+    assert_eq!(completion.matches().len(), 1);
+    fs::write(root.path().join("alpha-two.txt"), "x").unwrap();
+    completion.refresh_with_workspace(&editor, true, &[], Some(root.path()));
+    assert_eq!(
+        completion.matches().len(),
+        1,
+        "no read without an input change"
+    );
+    let mut refreshed = editor;
+    assert!(completion.handle_key(
+        KeyEvent::new(KeyCode::Char('r'), M::CONTROL),
+        &mut refreshed
+    ));
+    completion.refresh_with_workspace(&refreshed, true, &[], Some(root.path()));
+    assert_eq!(completion.matches().len(), 2, "Ctrl+R reads again");
+    assert!(!completion.is_partial());
+}
+
+#[test]
+fn a_directory_over_the_entry_cap_reports_a_partial_list() {
+    let root = TempDir::new().unwrap();
+    for index in 0..4098 {
+        fs::write(root.path().join(format!("file-{index:05}.txt")), "").unwrap();
+    }
+    let editor = editor("@file");
+    let mut completion = Completion::default();
+    completion.refresh_with_workspace(&editor, true, &[], Some(root.path()));
+    assert!(completion.is_partial(), "the cut must be visible");
+    assert!(!completion.matches().is_empty());
+    let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+    let area = Rect::new(0, 0, 60, completion.popup_height());
+    terminal
+        .draw(|frame| spore_tui::completion::draw(frame, &completion, area, false))
+        .unwrap();
+    let text = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(text.contains("partial list"), "{text}");
+    assert!(text.contains("Ctrl+R refresh"), "{text}");
+}
+
 fn skill(name: &str, description: &str, model_invocable: bool) -> SkillSpec {
     SkillSpec {
         name: name.into(),
@@ -40,7 +92,7 @@ fn skill(name: &str, description: &str, model_invocable: bool) -> SkillSpec {
 #[test]
 fn tab_leaves_a_separator_for_all_commands_and_skills() {
     let skills = sample_skills();
-    for code in [KeyCode::Tab, KeyCode::Enter] {
+    for code in [KeyCode::Tab] {
         for spec in commands_in(CommandContext::Chat) {
             for prefix in ["/", "//", "hello //"] {
                 let input = format!("{prefix}{}", spec.name.trim_start_matches('/'));
@@ -225,6 +277,103 @@ fn rank_puts_prefix_matches_before_fuzzy_matches() {
 }
 
 #[test]
+fn literal_prefixes_outrank_skills_and_fuzzy_matches() {
+    let skills = [
+        skill("module-extra", "mod", true),
+        skill("todo-mod", "mod", true),
+        skill("other", "mod in the description", true),
+    ];
+    for prefix in ["/", "//", "draft //"] {
+        for query in ["mod", "MOD"] {
+            let (completion, _) = opened_with(&format!("{prefix}{query}"), &skills);
+            let names = labels(&completion);
+            assert_eq!(&names[..2], ["model", "mode"], "{prefix}{query}: {names:?}");
+            if prefix == "/" {
+                let module = names
+                    .iter()
+                    .position(|name| *name == "skill:module-extra")
+                    .unwrap();
+                let word = names
+                    .iter()
+                    .position(|name| *name == "skill:todo-mod")
+                    .unwrap();
+                let fuzzy = names
+                    .iter()
+                    .position(|name| *name == "skill:other")
+                    .unwrap();
+                assert!(module < word && word < fuzzy, "{names:?}");
+            } else {
+                assert!(completion.matches().iter().all(|item| !item.is_skill));
+            }
+        }
+    }
+}
+
+#[test]
+fn exact_skill_names_outrank_longer_prefixes() {
+    let skills = [
+        skill("review-extra", "Review more", true),
+        skill("review", "Review", true),
+        skill("todo-review", "Review a TODO", true),
+    ];
+    for input in [
+        "/review",
+        "/skill:review",
+        "draft /review",
+        "draft /skill:review",
+        "/REVIEW",
+    ] {
+        let (completion, _) = opened_with(input, &skills);
+        let names = labels(&completion);
+        assert_eq!(names[0], "skill:review", "{input}: {names:?}");
+        let longer = names
+            .iter()
+            .position(|name| *name == "skill:review-extra")
+            .unwrap();
+        assert!(longer > 0, "{input}: {names:?}");
+    }
+}
+
+#[test]
+fn command_alias_prefixes_outrank_skill_prefixes() {
+    let skills = [
+        skill("keys-helper", "Keyboard help", true),
+        skill("status-helper", "Status", true),
+    ];
+    for (query, expected) in [
+        ("keys", "hotkeys"),
+        ("KEYS", "hotkeys"),
+        ("status", "session"),
+        ("ke", "hotkeys"),
+    ] {
+        for prefix in ["/", "//", "draft //"] {
+            let (completion, _) = opened_with(&format!("{prefix}{query}"), &skills);
+            assert_eq!(completion.matches()[0].label, expected, "{prefix}{query}");
+        }
+    }
+}
+
+#[test]
+fn exact_names_outrank_prefixes_across_commands_and_skills() {
+    let skills = [
+        skill("mode-extra", "More modes", true),
+        skill("model", "Model skill", true),
+    ];
+    let (completion, _) = opened_with("/mode", &skills);
+    assert_eq!(completion.matches()[0].label, "mode");
+    let (completion, _) = opened_with("/model", &skills);
+    assert_eq!(
+        completion.matches()[0].label,
+        "model",
+        "commands win exact-name ties"
+    );
+    assert_eq!(completion.matches()[1].label, "skill:model");
+    let (completion, _) = opened_with("/mod", &[skill("mod", "Exact skill name", true)]);
+    assert_eq!(completion.matches()[0].label, "skill:mod");
+    assert_eq!(completion.matches()[1].label, "model");
+}
+
+#[test]
 fn a_skill_word_match_outranks_a_scattered_command_match() {
     let skills = [skill(
         "todo-solver",
@@ -276,7 +425,7 @@ fn up_and_down_wrap_around_matches() {
 fn accept_inserts_command_and_adds_space_for_every_command() {
     let (mut completion, mut editor) = opened("/res");
     assert_eq!(completion.matches()[0].label, "resume");
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "/resume ");
     assert!(!completion.is_open());
 
@@ -290,8 +439,21 @@ fn accept_inserts_command_and_adds_space_for_every_command() {
     let (mut completion, mut editor) = opened("//res");
     assert_eq!(completion.trigger(), Trigger::Command);
     assert_eq!(completion.matches()[0].label, "resume");
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "//resume ");
+    assert!(!completion.is_open());
+}
+
+#[test]
+fn enter_sends_and_never_inserts() {
+    let (mut completion, mut editor) = opened("/res");
+    assert!(!completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert_eq!(editor.text(), "/res");
+    assert!(completion.is_open());
+    let shift = KeyEvent::new(KeyCode::Enter, M::SHIFT);
+    assert!(!completion.handle_key(shift, &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
+    assert_eq!(editor.text(), "/resume ");
     assert!(!completion.is_open());
 }
 
@@ -314,6 +476,134 @@ fn unknown_prefix_opens_the_empty_state() {
     assert_eq!(completion.selected(), 0);
     assert_eq!(completion.visible_window(), (0, 0));
     assert_eq!(completion.popup_height(), 2);
+}
+
+#[test]
+fn spaces_open_all_finite_command_argument_lists() {
+    for (input, expected) in [
+        (
+            "/goal ",
+            vec![
+                "set", "select", "save", "update", "delete", "list", "status", "pause", "resume",
+                "clear",
+            ],
+        ),
+        ("/mode ", vec!["ask", "act"]),
+        (
+            "/approval-policy ",
+            vec!["status", "off", "lax", "strict", "profile"],
+        ),
+        ("/delegate ", vec!["on", "off", "status"]),
+        ("/adhd ", vec!["on", "off", "status"]),
+        ("/storage ", vec!["clean"]),
+        ("/send-queue ", vec!["always"]),
+        ("/send-steer ", vec!["always"]),
+        (
+            "/api-proxy ",
+            vec!["configure", "set", "status", "log", "enable", "disable"],
+        ),
+        (
+            "/goal select ",
+            vec!["solve", "quality", "review", "document"],
+        ),
+    ] {
+        let (completion, _) = opened(input);
+        assert!(completion.is_open(), "{input}");
+        assert_eq!(completion.trigger(), Trigger::Argument, "{input}");
+        assert_eq!(labels(&completion), expected, "{input}");
+    }
+}
+
+#[test]
+fn selected_subcommands_open_the_next_slot_without_submission() {
+    let (mut completion, mut editor) = opened("/goal sel");
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
+    assert_eq!(editor.text(), "/goal select ");
+    completion.refresh(&editor, true, &[]);
+    assert_eq!(
+        labels(&completion),
+        ["solve", "quality", "review", "document"]
+    );
+    editor.insert('r');
+    completion.refresh(&editor, true, &[]);
+    assert_eq!(labels(&completion), ["review"]);
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
+    assert_eq!(editor.text(), "/goal select review ");
+    completion.refresh(&editor, true, &[]);
+    assert!(!completion.is_open());
+}
+
+#[test]
+fn argument_options_use_server_templates_and_supported_thinking_levels() {
+    let mut state = ClientState::default();
+    state.goal_templates = vec![
+        json!({"name":"solve", "builtin":true}),
+        json!({"name":"custom", "builtin":false}),
+    ];
+    state.snapshot["reasoning_efforts"] = json!(["none", "high"]);
+    for (input, expected) in [
+        ("/goal select ", vec!["solve", "custom"]),
+        ("/goal update ", vec!["custom"]),
+        ("/goal delete ", vec!["custom"]),
+        ("/thinking ", vec!["default", "none", "high", "off"]),
+    ] {
+        let mut completion = Completion::default();
+        completion.refresh_for_state(&editor(input), true, &state);
+        assert_eq!(labels(&completion), expected, "{input}");
+        completion.refresh_for_state(&editor(input), false, &state);
+        assert!(
+            !completion.is_open(),
+            "a covered composer must not open options"
+        );
+    }
+}
+
+#[test]
+fn argument_completion_preserves_drafts_suffixes_and_free_text() {
+    let (mut completion, mut editor) = opened_at("draft //mode ac rest", 15, &[]);
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
+    assert_eq!(editor.text(), "draft //mode act rest");
+    assert_eq!(editor.before_cursor(), "draft //mode act ");
+    for text in [
+        "/goal set objective ",
+        "/goal save new-name ",
+        "/btw question ",
+        "prose /mode ",
+        "/goal select solve ",
+    ] {
+        assert!(
+            !opened(text).0.is_open(),
+            "free text opened options: {text}"
+        );
+    }
+    let (mut completion, mut editor) = opened("/mode ");
+    assert!(completion.handle_key(key(KeyCode::Esc), &mut editor));
+    completion.refresh(&editor, true, &[]);
+    assert!(!completion.is_open());
+    editor.insert('a');
+    completion.refresh(&editor, true, &[]);
+    assert!(completion.is_open());
+}
+
+#[test]
+fn proxy_key_completion_keeps_equals_attached_and_offers_valid_values() {
+    let (mut completion, mut editor) = opened("/api-proxy set compatibility");
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
+    assert_eq!(editor.text(), "/api-proxy set compatibility=");
+    completion.refresh(&editor, true, &[]);
+    assert_eq!(
+        labels(&completion),
+        [
+            "compatibility=auto",
+            "compatibility=openai",
+            "compatibility=anthropic",
+            "compatibility=both"
+        ]
+    );
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
+    assert_eq!(editor.text(), "/api-proxy set compatibility=auto ");
+    completion.refresh(&editor, true, &[]);
+    assert!(!labels(&completion).contains(&"compatibility="));
 }
 
 #[test]
@@ -374,7 +664,7 @@ fn line_start_double_slash_lists_commands_only() {
         Some("model")
     );
     assert!(completion.matches().iter().all(|item| !item.is_skill));
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "//model ");
     assert!(!completion.is_open());
 }
@@ -405,7 +695,7 @@ fn mid_text_slash_lists_skills_only() {
     assert!(completion.matches().iter().all(|item| item.is_skill));
     assert_eq!(completion.matches()[0].label, "skill:bug-analysis");
     assert_eq!(completion.matches()[0].insert, "/skill:bug-analysis");
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "hello /skill:bug-analysis ");
     assert!(!completion.is_open());
 }
@@ -421,7 +711,7 @@ fn mid_text_double_slash_lists_commands() {
         Some("model")
     );
     assert!(completion.matches().iter().all(|item| !item.is_skill));
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "hello //model ");
     assert!(!completion.is_open());
 }
@@ -465,20 +755,20 @@ fn token_at_the_cursor_preserves_surrounding_text() {
 
     let (mut completion, mut editor) = opened_at("hello /bu world", 9, &skills);
     assert_eq!(completion.trigger(), Trigger::Skill);
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "hello /skill:bug-analysis world");
     assert_eq!(editor.before_cursor(), "hello /skill:bug-analysis ");
     assert!(!completion.is_open());
 
     let (mut completion, mut editor) = opened_at("hello //mo rest", 10, &skills);
     assert_eq!(completion.trigger(), Trigger::Command);
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "hello //model rest");
     assert_eq!(editor.before_cursor(), "hello //model ");
 
     let (mut completion, mut editor) = opened_at("/bug world", 4, &skills);
     assert_eq!(completion.trigger(), Trigger::Combined);
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "/skill:bug-analysis world");
 }
 
@@ -609,7 +899,7 @@ fn snapshot_skills_render_slash_skill_completion_rows() {
     );
     assert!(completion.matches().iter().all(|item| !item.is_skill));
     assert_eq!(completion.matches()[0].insert, "//model");
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "hello //model ");
     assert!(!completion.is_open());
 }
@@ -676,7 +966,7 @@ fn popup_rows_use_typed_columns_without_descriptions() {
         rendered_row(&buffer, 0, 80)
     );
     assert!(
-        rendered_row(&buffer, 4, 80).contains("Tab/Enter insert · Esc close"),
+        rendered_row(&buffer, 4, 80).contains("Tab insert · Enter send · Esc close"),
         "{:?}",
         rendered_row(&buffer, 4, 80)
     );
@@ -851,7 +1141,7 @@ fn at_accepts_files_and_directories_without_a_trailing_space() {
     let workspace = root.path().join("workspace");
 
     let (mut completion, mut editor) = opened_ws("@src/ma", &workspace);
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "@src/main.rs");
     assert_eq!(editor.before_cursor(), "@src/main.rs");
     assert!(!completion.is_open());
@@ -879,7 +1169,7 @@ fn at_accepts_files_and_directories_without_a_trailing_space() {
     assert!(!completion.is_open());
 
     let (mut completion, mut editor) = opened_ws("@read", &workspace);
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "@README.md");
 }
 
@@ -890,17 +1180,17 @@ fn at_quotes_paths_with_spaces_and_escapes_quotes() {
 
     let (mut completion, mut editor) = opened_ws("@file", &workspace);
     assert_eq!(completion.matches()[0].label, "space file.txt");
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "@\"space file.txt\"");
 
     let (mut completion, mut editor) = opened_ws("@dir", &workspace);
     assert_eq!(completion.matches()[0].label, "space dir/");
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "@\"space dir/\"");
 
     let (mut completion, mut editor) = opened_ws("@quoted", &workspace);
     assert_eq!(completion.matches()[0].label, "quoted \"name\".txt");
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "@\"quoted \\\"name\\\".txt\"");
 }
 
@@ -924,12 +1214,12 @@ fn dot_slash_lists_the_workspace_and_inserts_the_prefix() {
     assert_eq!(labels(&completion), ["./lib.rs", "./main.rs"]);
     assert_eq!(completion.matches()[0].label, "./lib.rs");
     assert_eq!(completion.matches()[0].insert, "./src/lib.rs");
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "./src/lib.rs");
 
     let (mut completion, mut editor) = opened_ws("./read", &workspace);
     assert_eq!(completion.matches()[0].label, "README.md");
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "./README.md");
 
     let (completion, _) = opened_ws("./file", &workspace);
@@ -954,7 +1244,7 @@ fn parent_and_home_tokens_insert_their_own_prefixes() {
     assert_eq!(completion.query(), "sib");
     assert_eq!(completion.matches()[0].label, "sibling/");
     assert_eq!(completion.matches()[0].insert, "../sibling/");
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "../sibling/");
 
     let (completion, _) = opened_ws("../work", &workspace);
@@ -968,7 +1258,7 @@ fn parent_and_home_tokens_insert_their_own_prefixes() {
     assert_eq!(completion.trigger(), Trigger::Path);
     assert_eq!(completion.matches()[0].label, "notes.md");
     assert_eq!(completion.matches()[0].insert, "~/notes.md");
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "~/notes.md");
 
     let (completion, _) = opened_home("~/nest", &workspace, &home);
@@ -1164,7 +1454,7 @@ fn dot_slash_hidden_directory_lists_contents_directories_first() {
     assert_eq!(completion.query(), ".agent-work");
     assert_eq!(labels(&completion), [".agent-work/"]);
     assert_eq!(completion.matches()[0].insert, "./.agent-work/");
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "./.agent-work/");
 
     // A typed directory suffix lists only that directory's immediate children,
@@ -1197,7 +1487,7 @@ fn at_hidden_directory_lists_and_accepts_contents() {
     assert_eq!(completion.trigger(), Trigger::File);
     assert_eq!(labels(&completion), [".agent-work/"]);
     assert_eq!(completion.matches()[0].insert, "@.agent-work/");
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "@.agent-work/");
 
     // The slash moves the menu one level in; rows show `./name` but insert the
@@ -1211,7 +1501,7 @@ fn at_hidden_directory_lists_and_accepts_contents() {
     assert_eq!(labels(&completion), ["./subdir/"]);
     assert_eq!(completion.matches()[0].insert, "@.agent-work/subdir/");
     completion.move_selection(0);
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "@.agent-work/subdir/");
 }
 
@@ -1272,7 +1562,7 @@ fn hidden_paths_with_spaces_stay_quoted() {
         .position(|item| item.label == "./space notes.txt")
         .unwrap();
     completion.move_selection(spaced as isize);
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "@\".agent-work/space notes.txt\"");
 
     let (completion, _) = opened_ws("./.agent-work/", &workspace);
@@ -1349,14 +1639,14 @@ fn acceptance_preserves_the_suffix_and_cursor() {
 
     let (mut completion, mut editor) = opened_ws_at("hello @src world", 10, &workspace);
     assert_eq!(completion.trigger(), Trigger::File);
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "hello @src/ world");
     assert_eq!(editor.before_cursor(), "hello @src/");
     assert!(!completion.is_open());
 
     let (mut completion, mut editor) = opened_ws_at("x ./read y", 8, &workspace);
     assert_eq!(completion.trigger(), Trigger::Path);
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "x ./README.md y");
     assert_eq!(editor.before_cursor(), "x ./README.md");
     assert!(!completion.is_open());
@@ -1406,6 +1696,6 @@ fn fs_command_completes_workspace_paths_without_replacing_the_command() {
         labels.iter().any(|label| label.contains("references")),
         "{labels:?}"
     );
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "/fs references/");
 }

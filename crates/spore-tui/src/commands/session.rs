@@ -100,49 +100,85 @@ pub(super) enum TreeRows {
     Pages,
 }
 
+/// One branch row of the session tree. The current branch is a no-op choice.
+fn branch_choice(branch: &Value) -> Choice {
+    let session = branch["session"].as_str().unwrap_or_default();
+    let label = sanitize(branch["label"].as_str().unwrap_or(session));
+    let model = sanitize(branch["model"].as_str().unwrap_or(""));
+    let status = sanitize(branch["status"].as_str().unwrap_or("saved"));
+    let pages = branch["pages"].as_u64().unwrap_or(0);
+    let created = branch["created"].as_u64().unwrap_or(0);
+    let marker = if branch["current"] == true {
+        "●"
+    } else {
+        " "
+    };
+    let mut detail =
+        format!("{marker} {label} · {session} · {status} · {pages}p · created {created}");
+    if !model.is_empty() {
+        detail.push_str(&format!(" · {model}"));
+    }
+    let preview = sanitize(branch["preview"].as_str().unwrap_or(""));
+    if !preview.is_empty() {
+        detail.push_str(&format!(" · {preview}"));
+    }
+    let action = if branch["current"] == true {
+        ChoiceAction::Close
+    } else {
+        ChoiceAction::Send(
+            Command::Resume {
+                session: session.into(),
+            },
+            Pending::Resume,
+        )
+    };
+    Choice {
+        label: detail,
+        model: None,
+        action,
+    }
+}
+
+/// One page row of the rewind picker. The current and detached pages are no-ops.
+fn page_choice(page: &Value, current: &str) -> Choice {
+    let number = page["page"].as_u64().unwrap_or(0);
+    let prompt_id = page["prompt_id"].as_u64().unwrap_or(0);
+    let preview = sanitize(page["preview"].as_str().unwrap_or(""));
+    let marker = if page["current"] == true { "●" } else { " " };
+    let mut markers = String::new();
+    if page["favorite"] == true {
+        markers.push_str(" · favorite");
+    }
+    if page["archived"] == true {
+        markers.push_str(" · archived");
+    }
+    if page["detached"] == true {
+        markers.push_str(" · detached");
+    }
+    let action = if page["current"] == true || page["detached"] == true {
+        ChoiceAction::Close
+    } else {
+        ChoiceAction::Send(
+            Command::RewindSession {
+                session: current.into(),
+                page: number,
+            },
+            Pending::Rewind,
+        )
+    };
+    Choice {
+        label: format!("{marker} Page {number} · {preview} · prompt {prompt_id}{markers}"),
+        model: None,
+        action,
+    }
+}
+
 pub(super) fn tree_picker(tree: &Value, rows: TreeRows) -> Picker {
     let current = tree["current"].as_str().unwrap_or_default();
     let mut items = Vec::new();
     if matches!(rows, TreeRows::Both) {
         for branch in tree["branches"].as_array().into_iter().flatten() {
-            let session = branch["session"].as_str().unwrap_or_default();
-            if session.is_empty() {
-                continue;
-            }
-            let label = sanitize(branch["label"].as_str().unwrap_or(session));
-            let model = sanitize(branch["model"].as_str().unwrap_or(""));
-            let status = sanitize(branch["status"].as_str().unwrap_or("saved"));
-            let pages = branch["pages"].as_u64().unwrap_or(0);
-            let created = branch["created"].as_u64().unwrap_or(0);
-            let marker = if branch["current"] == true {
-                "●"
-            } else {
-                " "
-            };
-            let mut detail =
-                format!("{marker} {label} · {session} · {status} · {pages}p · created {created}");
-            if !model.is_empty() {
-                detail.push_str(&format!(" · {model}"));
-            }
-            let preview = sanitize(branch["preview"].as_str().unwrap_or(""));
-            if !preview.is_empty() {
-                detail.push_str(&format!(" · {preview}"));
-            }
-            let action = if branch["current"] == true {
-                ChoiceAction::Close
-            } else {
-                ChoiceAction::Send(
-                    Command::Resume {
-                        session: session.into(),
-                    },
-                    Pending::Resume,
-                )
-            };
-            items.push(Choice {
-                label: detail,
-                model: None,
-                action,
-            });
+            items.push(branch_choice(branch));
         }
     }
     let pages = tree["pages"]
@@ -150,36 +186,7 @@ pub(super) fn tree_picker(tree: &Value, rows: TreeRows) -> Picker {
         .map(Vec::as_slice)
         .unwrap_or_default();
     for page in pages {
-        let number = page["page"].as_u64().unwrap_or(0);
-        let prompt_id = page["prompt_id"].as_u64().unwrap_or(0);
-        let preview = sanitize(page["preview"].as_str().unwrap_or(""));
-        let marker = if page["current"] == true { "●" } else { " " };
-        let mut markers = String::new();
-        if page["favorite"] == true {
-            markers.push_str(" · favorite");
-        }
-        if page["archived"] == true {
-            markers.push_str(" · archived");
-        }
-        if page["detached"] == true {
-            markers.push_str(" · detached");
-        }
-        let action = if page["current"] == true || page["detached"] == true {
-            ChoiceAction::Close
-        } else {
-            ChoiceAction::Send(
-                Command::RewindSession {
-                    session: current.into(),
-                    page: number,
-                },
-                Pending::Rewind,
-            )
-        };
-        items.push(Choice {
-            label: format!("{marker} Page {number} · {preview} · prompt {prompt_id}{markers}"),
-            model: None,
-            action,
-        });
+        items.push(page_choice(page, current));
     }
     let selected = items
         .iter()
@@ -204,5 +211,6 @@ pub(super) fn tree_picker(tree: &Value, rows: TreeRows) -> Picker {
         rail: Rail::default(),
         focus: RailFocus::Models,
         usage: None,
+        expanded: false,
     }
 }

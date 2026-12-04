@@ -123,7 +123,7 @@ fn thinking_level(value: &str) -> Result<spore_models::ReasoningEffort, String> 
 }
 
 /// The settings-UI Default profile.
-const DEFAULT_TOOLS: [&str; 8] = spore_protocol::settings::DEFAULT_TOOLS;
+const DEFAULT_TOOLS: [&str; 9] = spore_protocol::settings::DEFAULT_TOOLS;
 
 fn tools_profile(value: &str) -> Result<Vec<String>, String> {
     let tools: &[&str] = match value {
@@ -247,437 +247,737 @@ async fn main() {
         std::process::exit(1);
     }
 }
-async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(String::as_str) == Some("--execution-worker") {
-        spore_policy::bubblewrap::worker_main().await?;
-        return Ok(());
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Values collected from the command line before any command runs.
+#[derive(Default)]
+struct Cli {
+    overrides: Overrides,
+    shell_environment: BTreeMap<String, String>,
+    profile: Option<Profile>,
+    command: Option<(String, Kind)>,
+    prompt_command: Option<(String, Option<PathBuf>)>,
+    recovery: Option<(String, String)>,
+    prompt_id: Option<u64>,
+    tool_call: Option<String>,
+    decision: Option<spore_harness::recovery::Decision>,
+    evidence: Option<PathBuf>,
+    expected_records: Option<u64>,
+    branch_page: Option<u64>,
+    branch_name: Option<String>,
+    select: Option<String>,
+    remove: Option<String>,
+    method: Option<String>,
+    refresh: bool,
+    read_only_requested: bool,
+    read_only_reason: Option<String>,
+    resume: Option<String>,
+    session: Option<String>,
+    tokens: Option<u64>,
+    retries: Option<u32>,
+    goal_command: Option<String>,
+    goal_operand: Option<String>,
+}
+
+impl Cli {
+    fn has_inspect_fields(&self) -> bool {
+        self.prompt_id.is_some()
+            || self.tool_call.is_some()
+            || self.decision.is_some()
+            || self.evidence.is_some()
     }
-    if args
-        .iter()
-        .any(|argument| argument == "-V" || argument == "--version")
-    {
-        println!("spore-server {}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
+    fn has_reconciliation_fields(&self) -> bool {
+        self.has_inspect_fields()
+            || self.expected_records.is_some()
+            || self.branch_page.is_some()
+            || self.branch_name.is_some()
     }
-    if args.iter().any(|arg| arg == "-h" || arg == "--help") {
-        eprint!("{}", help::TEXT);
-        return Ok(());
-    }
-    let mut config = initial_config(&args)?;
-    let mut overrides = Overrides::default();
-    let mut shell_environment = BTreeMap::new();
-    let mut profile = None;
-    let mut index = 0;
-    let mut command = None;
-    let mut prompt_command = None;
-    let mut recovery = None;
-    let mut prompt_id = None;
-    let mut tool_call = None;
-    let mut decision = None;
-    let mut evidence = None;
-    let mut expected_records = None;
-    let mut branch_page = None;
-    let mut branch_name = None;
-    let mut select = None;
-    let mut remove = None;
-    let mut method = None;
-    let mut refresh = false;
-    let mut read_only_requested = false;
-    let mut read_only_reason: Option<String> = None;
-    let mut resume = None;
-    let mut tokens = None;
-    let mut retries = None;
-    let mut goal_command = None;
-    let mut goal_operand = None;
-    if args.first().is_some_and(|arg| arg.as_str() == "goal") {
-        let mut position = 1;
-        goal_command = Some(
-            args.get(position)
-                .filter(|arg| !arg.starts_with("--"))
-                .map_or_else(
-                    || "status".to_string(),
-                    |arg| {
-                        position += 1;
-                        arg.clone()
-                    },
-                ),
-        );
-        if let Some(operand) = args.get(position).filter(|arg| !arg.starts_with("--")) {
-            goal_operand = Some(operand.clone());
-            position += 1;
-        }
-        index = position;
-    }
-    if args.first().is_some_and(|arg| arg.as_str() == "prompt") {
-        let action = args
-            .get(1)
-            .map(String::as_str)
-            .ok_or("prompt needs show, set FILE, or reset")?;
-        match action {
-            "show" | "reset" => {
-                prompt_command = Some((action.to_string(), None));
-                index = 2;
-            }
-            "set" => {
-                let file = args
-                    .get(2)
+}
+
+/// Parse the leading subcommand and return the index of the first flag.
+fn parse_subcommand(args: &[String], cli: &mut Cli) -> Result<usize, BoxError> {
+    let Some(first) = args.first().map(String::as_str) else {
+        return Ok(0);
+    };
+    match first {
+        "goal" => {
+            let mut position = 1;
+            cli.goal_command = Some(
+                args.get(position)
                     .filter(|arg| !arg.starts_with("--"))
-                    .ok_or("prompt set needs a FILE")?;
-                prompt_command = Some(("set".to_string(), Some(PathBuf::from(file.as_str()))));
-                index = 3;
+                    .map_or_else(
+                        || "status".to_string(),
+                        |arg| {
+                            position += 1;
+                            arg.clone()
+                        },
+                    ),
+            );
+            if let Some(operand) = args.get(position).filter(|arg| !arg.starts_with("--")) {
+                cli.goal_operand = Some(operand.clone());
+                position += 1;
             }
-            other => {
-                return Err(format!(
-                    "unknown prompt command {other}; use show, set FILE, or reset"
-                )
-                .into());
-            }
+            Ok(position)
+        }
+        "prompt" => parse_prompt_subcommand(args, cli),
+        "inspect" | "reconcile" | "branch" => {
+            cli.recovery = Some((
+                first.to_string(),
+                args.get(1)
+                    .ok_or("recovery command needs a session identity")?
+                    .clone(),
+            ));
+            Ok(2)
+        }
+        "login" | "logout" | "key" | "accounts" | "models" => {
+            cli.command = Some((
+                first.to_string(),
+                provider(
+                    args.get(1)
+                        .ok_or("authentication command needs a provider")?,
+                )?,
+            ));
+            Ok(2)
+        }
+        _ => Ok(0),
+    }
+}
+
+fn parse_prompt_subcommand(args: &[String], cli: &mut Cli) -> Result<usize, BoxError> {
+    let action = args
+        .get(1)
+        .map(String::as_str)
+        .ok_or("prompt needs show, set FILE, or reset")?;
+    match action {
+        "show" | "reset" => {
+            cli.prompt_command = Some((action.to_string(), None));
+            Ok(2)
+        }
+        "set" => {
+            let file = args
+                .get(2)
+                .filter(|arg| !arg.starts_with("--"))
+                .ok_or("prompt set needs a FILE")?;
+            cli.prompt_command = Some(("set".to_string(), Some(PathBuf::from(file.as_str()))));
+            Ok(3)
+        }
+        other => {
+            Err(format!("unknown prompt command {other}; use show, set FILE, or reset").into())
         }
     }
-    if args
-        .first()
-        .is_some_and(|arg| ["inspect", "reconcile", "branch"].contains(&arg.as_str()))
-    {
-        recovery = Some((
-            args[0].clone(),
-            args.get(1)
-                .ok_or("recovery command needs a session identity")?
-                .clone(),
-        ));
-        index = 2;
-    }
-    if args
-        .first()
-        .is_some_and(|arg| ["login", "logout", "key", "accounts", "models"].contains(&arg.as_str()))
-    {
-        command = Some((
-            args[0].clone(),
-            provider(
-                args.get(1)
-                    .ok_or("authentication command needs a provider")?,
-            )?,
-        ));
-        index = 2;
-    }
-    while index < args.len() {
-        let flag = &args[index];
-        if flag == "--act" || flag == "--ask" {
+}
+
+/// Apply a flag that takes no value. Returns false for any other flag.
+fn parse_switch(flag: &str, config: &mut Config, cli: &mut Cli) -> bool {
+    match flag {
+        "--act" | "--ask" => {
             let mode = if flag == "--act" {
                 Mode::Act
             } else {
                 Mode::Ask
             };
             config.mode = mode;
-            overrides.mode = Some(mode);
-            index += 1;
-            continue;
+            cli.overrides.mode = Some(mode);
         }
-        if flag == "--delegate" || flag == "--no-delegate" {
+        "--delegate" | "--no-delegate" => {
             let enabled = flag == "--delegate";
             config.delegation_enabled = enabled;
-            overrides.delegation_enabled = Some(enabled);
-            index += 1;
-            continue;
+            cli.overrides.delegation_enabled = Some(enabled);
         }
-        if flag == "--clean-env" {
-            config.inherit_environment = false;
-            index += 1;
-            continue;
+        "--clean-env" => config.inherit_environment = false,
+        "--read-only-host" => {
+            cli.read_only_requested = true;
+            cli.read_only_reason = Some("started with --read-only-host".to_string());
         }
-        if flag == "--read-only-host" {
-            read_only_requested = true;
-            read_only_reason = Some("started with --read-only-host".to_string());
-            index += 1;
-            continue;
-        }
-        if flag == "--refresh" {
-            refresh = true;
-            index += 1;
-            continue;
-        }
-        if flag == "--auto-resume" || flag == "--no-auto-resume" {
-            config.auto_resume = flag == "--auto-resume";
-            index += 1;
-            continue;
-        }
-        if flag == "--adhd" || flag == "--no-adhd" {
-            config.adhd = flag == "--adhd";
-            index += 1;
-            continue;
-        }
-        if flag == "--reasoning-trace" || flag == "--no-reasoning-trace" {
+        "--refresh" => cli.refresh = true,
+        "--auto-resume" | "--no-auto-resume" => config.auto_resume = flag == "--auto-resume",
+        "--adhd" | "--no-adhd" => config.adhd = flag == "--adhd",
+        "--reasoning-trace" | "--no-reasoning-trace" => {
             config.reasoning_trace = flag == "--reasoning-trace";
-            index += 1;
-            continue;
         }
-        if flag == "--advisor" || flag == "--no-advisor" {
-            config.advisor.enabled = flag == "--advisor";
+        "--advisor" | "--no-advisor" => config.advisor.enabled = flag == "--advisor",
+        _ => return false,
+    }
+    true
+}
+
+fn parse_decision(value: &str) -> Result<spore_harness::recovery::Decision, BoxError> {
+    match value {
+        "completed" => Ok(spore_harness::recovery::Decision::Completed),
+        "not-run" => Ok(spore_harness::recovery::Decision::NotRun),
+        _ => Err("decision must be completed or not-run".into()),
+    }
+}
+
+/// Apply the flags that select recovery and account operations.
+fn parse_operation_flag(flag: &str, value: &str, cli: &mut Cli) -> Result<bool, BoxError> {
+    match flag {
+        "--expected-records" => cli.expected_records = Some(value.parse::<u64>()?),
+        "--page" => {
+            cli.branch_page = Some(
+                value
+                    .parse::<u64>()
+                    .map_err(|_| "page must be a positive integer")?
+                    .max(1),
+            );
+        }
+        "--name" => cli.branch_name = Some(value.to_string()),
+        "--prompt-id" => cli.prompt_id = Some(value.parse::<u64>()?),
+        "--tool-call" => cli.tool_call = Some(value.to_string()),
+        "--decision" => cli.decision = Some(parse_decision(value)?),
+        "--evidence" => cli.evidence = Some(PathBuf::from(value)),
+        "--select" => cli.select = Some(value.to_string()),
+        "--remove" => cli.remove = Some(value.to_string()),
+        "--method" => cli.method = Some(value.to_string()),
+        "--tokens" => cli.tokens = Some(value.parse::<u64>()?),
+        "--retries" => cli.retries = Some(value.parse::<u32>()?),
+        "--resume" => cli.resume = Some(value.to_string()),
+        "--session" => cli.session = Some(value.to_string()),
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+/// Apply the flags that select the model route and roles.
+fn parse_route_flag(flag: &str, value: &str, config: &mut Config) -> Result<bool, BoxError> {
+    match flag {
+        "--provider" => config.provider = Some(provider(value)?),
+        "--model" => config.model = Some(value.to_string()),
+        "--thinking-level" => config.reasoning_effort = Some(thinking_level(value)?),
+        "--role" => {
+            let (role, route) = value.split_once('=').ok_or(INVALID_ROLE_ASSIGNMENT)?;
+            let role = Role::parse(role)?;
+            let route = RoleRoute::parse(route)?;
+            config.roles.insert(role.as_str().into(), route);
+        }
+        "--prewalk" => config.prewalk = Prewalk::parse(value)?,
+        "--prewalk-into" => config.prewalk_into = Role::parse(value)?,
+        "--advisor-role" => config.advisor.role = Role::parse(value)?,
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+/// Apply a flag that takes one value.
+fn parse_valued(
+    flag: &str,
+    value: &str,
+    config: &mut Config,
+    cli: &mut Cli,
+) -> Result<(), BoxError> {
+    if parse_operation_flag(flag, value, cli)? || parse_route_flag(flag, value, config)? {
+        return Ok(());
+    }
+    match flag {
+        "--config" => {}
+        "--container-image" => config.container_image = Some(value.to_string()),
+        "--workspace" => config.workspace = PathBuf::from(value),
+        "--backend" => {
+            config.backend = value.to_string();
+            cli.overrides.backend = Some(value.to_string());
+        }
+        "--profile" => cli.profile = Some(Profile::parse(value)?),
+        "--permission-mode" => config.permission_mode = Some(PermissionMode::parse(value)?),
+        "--approval-policy" => {
+            config.approval_policy = Some(
+                spore_policy::approval_policy::Mode::parse(value)
+                    .ok_or("approval policy must be off, lax, or strict")?,
+            );
+        }
+        "--tools-profile" => {
+            config.tools = tools_profile(value)?;
+            cli.overrides.tools = Some(config.tools.clone());
+        }
+        "--max-agents" => config.max_agents = value.parse()?,
+        "--sandbox-scan-limit" => {
+            config.sandbox_scan_limit = value
+                .parse()
+                .map_err(|_| "sandbox scan limit must be a positive integer")?;
+        }
+        "--state-dir" => config.state_dir = PathBuf::from(value),
+        "--shell-env" => shell_environment_entry(&mut cli.shell_environment, value)?,
+        "--shell-home" => config.shell_home = Some(parse_shell_home(value)?),
+        "--read-only" => config.read_only_roots.push(value.into()),
+        "--script" => config.script = Some(value.into()),
+        _ => return Err(format!("unknown option {flag}").into()),
+    }
+    Ok(())
+}
+
+fn parse_arguments(args: &[String], config: &mut Config, cli: &mut Cli) -> Result<(), BoxError> {
+    let mut index = parse_subcommand(args, cli)?;
+    while index < args.len() {
+        let flag = &args[index];
+        if parse_switch(flag, config, cli) {
             index += 1;
             continue;
         }
         let value = args.get(index + 1).ok_or("option requires a value")?;
-        match flag.as_str() {
-            "--config" => {}
-            "--container-image" => config.container_image = Some(value.clone()),
-            "--expected-records" => expected_records = Some(value.parse::<u64>()?),
-            "--page" => {
-                branch_page = Some(
-                    value
-                        .parse::<u64>()
-                        .map_err(|_| "page must be a positive integer")?
-                        .max(1),
-                )
-            }
-            "--name" => branch_name = Some(value.clone()),
-            "--prompt-id" => prompt_id = Some(value.parse::<u64>()?),
-            "--tool-call" => tool_call = Some(value.clone()),
-            "--decision" => {
-                decision = Some(match value.as_str() {
-                    "completed" => spore_harness::recovery::Decision::Completed,
-                    "not-run" => spore_harness::recovery::Decision::NotRun,
-                    _ => return Err("decision must be completed or not-run".into()),
-                })
-            }
-            "--evidence" => evidence = Some(PathBuf::from(value)),
-            "--select" => select = Some(value.clone()),
-            "--remove" => remove = Some(value.clone()),
-            "--method" => method = Some(value.clone()),
-            "--tokens" => tokens = Some(value.parse::<u64>()?),
-            "--retries" => retries = Some(value.parse::<u32>()?),
-            "--workspace" => config.workspace = PathBuf::from(value),
-            "--backend" => {
-                config.backend = value.clone();
-                overrides.backend = Some(value.clone());
-            }
-            "--profile" => profile = Some(Profile::parse(value)?),
-            "--permission-mode" => config.permission_mode = Some(PermissionMode::parse(value)?),
-            "--approval-policy" => {
-                config.approval_policy = Some(
-                    spore_policy::approval_policy::Mode::parse(value)
-                        .ok_or("approval policy must be off, lax, or strict")?,
-                )
-            }
-            "--tools-profile" => {
-                config.tools = tools_profile(value)?;
-                overrides.tools = Some(config.tools.clone());
-            }
-            "--max-agents" => config.max_agents = value.parse()?,
-            "--sandbox-scan-limit" => {
-                config.sandbox_scan_limit = value
-                    .parse()
-                    .map_err(|_| "sandbox scan limit must be a positive integer")?
-            }
-            "--provider" => config.provider = Some(provider(value)?),
-            "--model" => config.model = Some(value.clone()),
-            "--thinking-level" => config.reasoning_effort = Some(thinking_level(value)?),
-            "--role" => {
-                let (role, route) = value.split_once('=').ok_or(INVALID_ROLE_ASSIGNMENT)?;
-                let role = Role::parse(role)?;
-                let route = RoleRoute::parse(route)?;
-                config.roles.insert(role.as_str().into(), route);
-            }
-            "--prewalk" => config.prewalk = Prewalk::parse(value)?,
-            "--prewalk-into" => config.prewalk_into = Role::parse(value)?,
-            "--advisor-role" => config.advisor.role = Role::parse(value)?,
-            "--state-dir" => config.state_dir = PathBuf::from(value),
-            "--shell-env" => shell_environment_entry(&mut shell_environment, value)?,
-            "--shell-home" => config.shell_home = Some(parse_shell_home(value)?),
-            "--read-only" => config.read_only_roots.push(value.into()),
-            "--script" => config.script = Some(value.into()),
-            "--resume" => resume = Some(value.clone()),
-            _ => return Err(format!("unknown option {flag}").into()),
-        }
+        parse_valued(flag, value, config, cli)?;
         index += 2;
     }
-    apply_shell_environment(&mut config, shell_environment)?;
-    if let Some(selected) = profile {
-        selected.apply(&mut config, &overrides);
+    Ok(())
+}
+
+fn run_prompt_command(
+    config: &mut Config,
+    cli: &Cli,
+    action: &str,
+    file: Option<PathBuf>,
+) -> Result<(), BoxError> {
+    if cli.recovery.is_some() || cli.resume.is_some() {
+        return Err("prompt commands cannot run a session or recovery operation".into());
     }
-    // Forced host inspection wins over every explicit flag and profile, and it
-    // must be in place before validation and state preparation.
-    if let Some(reason) = &read_only_reason {
+    if cli.has_reconciliation_fields() {
+        return Err("prompt commands do not accept reconciliation fields".into());
+    }
+    match action {
+        "show" => {
+            config.prepare_state()?;
+            let view = prompt::view(config)?;
+            print_prompt_text(&view.system)?;
+        }
+        "set" => {
+            let path = file.ok_or("prompt set needs a FILE")?;
+            let text = read_prompt_file(&path)?;
+            config.prepare_state()?;
+            prompt::set(config, &text)?;
+            println!(
+                "System prompt customization set at {}.",
+                prompt::customization_path(config).display()
+            );
+        }
+        "reset" => {
+            config.prepare_state()?;
+            if prompt::reset(config)? {
+                println!("System prompt customization removed.");
+            } else {
+                println!("No system prompt customization was present.");
+            }
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
+fn run_branch(config: &Config, cli: &Cli, session: &str) -> Result<(), BoxError> {
+    if cli.has_inspect_fields() {
+        return Err("branch does not accept reconciliation fields".into());
+    }
+    let expected = cli
+        .expected_records
+        .ok_or("branch requires --expected-records to confirm the complete source boundary")?;
+    let output = match cli.branch_page {
+        Some(page) => {
+            let fork = spore_harness::branching::create_page(
+                &config.state_dir,
+                session,
+                page,
+                expected,
+                cli.branch_name.as_deref(),
+            )?;
+            serde_json::json!({
+                "session":fork.session,
+                "source":fork.source,
+                "page":fork.page,
+                "prompt_id":fork.prompt_id,
+                "records":fork.records,
+                "label":fork.label,
+                "tools_replayed":false
+            })
+        }
+        None => {
+            if cli.branch_name.is_some() {
+                return Err("--name requires --page".into());
+            }
+            let id = spore_harness::branching::create(&config.state_dir, session, expected)?;
+            serde_json::json!({"session":id,"source":session,"tools_replayed":false})
+        }
+    };
+    println!("{output}");
+    Ok(())
+}
+
+fn run_recovery(config: &Config, cli: &Cli, action: &str, session: &str) -> Result<(), BoxError> {
+    if cli.command.is_some() || cli.resume.is_some() || config.script.is_some() {
+        return Err("recovery commands cannot run a provider, prompt, or login".into());
+    }
+    if action == "branch" {
+        return run_branch(config, cli, session);
+    }
+    if cli.expected_records.is_some() || cli.branch_page.is_some() || cli.branch_name.is_some() {
+        return Err("--expected-records, --page, and --name require branch".into());
+    }
+    let mut journal = spore_harness::recovery::open(&config.state_dir, session)?;
+    if action == "inspect" {
+        if cli.has_inspect_fields() {
+            return Err("inspect does not accept reconciliation fields".into());
+        }
+        use spore_agent::SessionStore;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&spore_harness::recovery::inspect(journal.records())?)?
+        );
+        return Ok(());
+    }
+    let path = cli
+        .evidence
+        .as_ref()
+        .ok_or("reconcile requires --evidence with a reviewed text file")?;
+    let text = spore_harness::recovery::read_evidence(path)?;
+    spore_harness::recovery::reconcile(
+        &mut journal,
+        cli.prompt_id.ok_or("reconcile requires --prompt-id")?,
+        cli.tool_call
+            .as_deref()
+            .ok_or("reconcile requires --tool-call")?,
+        cli.decision
+            .clone()
+            .ok_or("reconcile requires --decision")?,
+        &text,
+    )?;
+    println!("Reconciliation saved. No tool was replayed.");
+    Ok(())
+}
+
+/// Prepare state. A failure that only a read-only host can avoid forces that mode.
+fn prepare_state_with_fallback(
+    config: &mut Config,
+    read_only_reason: &mut Option<String>,
+) -> Result<(), BoxError> {
+    let Err(error) = config.prepare_state() else {
+        return Ok(());
+    };
+    let Some(reason) = read_only_fallback_reason(&error.to_string(), read_only_reason.is_some())
+    else {
+        return Err(error.into());
+    };
+    *read_only_reason = Some(reason.to_string());
+    config.force_read_only_host(reason.to_string());
+    config.prepare_state()?;
+    Ok(())
+}
+
+fn run_goal(config: &Config, cli: &Cli, action: &str) -> Result<(), BoxError> {
+    let session = cli
+        .session
+        .as_deref()
+        .ok_or("goal commands need --session SESSION")?;
+    let goals = spore_harness::goals::Goals::for_session(config.state_dir.clone(), session)?;
+    let defaults = spore_harness::goals::Budget::default();
+    let budget = spore_harness::goals::Budget {
+        max_tokens: cli.tokens.unwrap_or(defaults.max_tokens),
+        max_retries: cli.retries.unwrap_or(defaults.max_retries),
+    };
+    let operand = cli.goal_operand.as_deref();
+    let goal = match action {
+        "status" => goals.load()?,
+        "start" => Some(goals.start(
+            operand.ok_or("goal start needs an objective")?,
+            budget,
+            None,
+        )?),
+        "complete" => Some(
+            goals.complete(
+                operand
+                    .map(|output| vec![output.to_string()])
+                    .as_deref()
+                    .ok_or("goal complete needs one durable output")?,
+            )?,
+        ),
+        "pause" => Some(goals.pause()?),
+        "resume" => Some(goals.resume()?),
+        "stop" => Some(goals.stop(operand.unwrap_or("stopped by operator"))?),
+        other => return Err(format!("unknown goal command {other}").into()),
+    };
+    match goal {
+        Some(goal) => println!("{}", serde_json::to_string(&goal)?),
+        None => println!("null"),
+    }
+    Ok(())
+}
+
+/// Reject credential and model writes while the host is read-only.
+fn check_read_only_command(cli: &Cli) -> Result<(), BoxError> {
+    if !(cli.read_only_requested || cli.read_only_reason.is_some()) {
+        return Ok(());
+    }
+    let Some((action, _)) = &cli.command else {
+        return Ok(());
+    };
+    let writes = match action.as_str() {
+        "logout" | "key" => true,
+        "accounts" => cli.select.is_some() || cli.remove.is_some(),
+        "models" => cli.refresh,
+        _ => true,
+    };
+    if writes {
+        return Err("read-only host inspection does not allow credential or model writes".into());
+    }
+    Ok(())
+}
+
+fn reject_method(cli: &Cli) -> Result<(), BoxError> {
+    if cli.method.is_some() {
+        return Err("--method requires login opencode-go".into());
+    }
+    Ok(())
+}
+
+async fn read_stdin_line(stop: &CancellationToken) -> Result<String, BoxError> {
+    let mut reader = BufReader::new(tokio::io::stdin().take(16385));
+    let mut line = String::new();
+    tokio::select! {
+        _ = stop.cancelled() => return Err("cancelled".into()),
+        result = reader.read_line(&mut line) => { result?; }
+    }
+    Ok(line)
+}
+
+async fn run_key(
+    cli: &Cli,
+    kind: Kind,
+    stop: &CancellationToken,
+    config: &Config,
+) -> Result<(), BoxError> {
+    if cli.method.is_some() {
+        return Err(
+            "unsupported login method; use `login opencode-go --method oauth` for OAuth".into(),
+        );
+    }
+    if kind.subscription() {
+        return Err("use login for subscription providers".into());
+    }
+    eprintln!("Read API key from stdin; do not put it in a command argument.");
+    let line = read_stdin_line(stop).await?;
+    let key = spore_models::auth::resolve_key(Some(line.trim()), None, None)?;
+    let account = credential_store(&config.state_dir)
+        .upsert_account(kind.credential_id(), Credential::api_key(key.expose()))?;
+    eprintln!("API key saved as {}.", account.id);
+    Ok(())
+}
+
+fn run_accounts(cli: &Cli, kind: Kind, config: &Config) -> Result<(), BoxError> {
+    reject_method(cli)?;
+    let store = credential_store(&config.state_dir);
+    let id = kind.credential_id();
+    match (&cli.select, &cli.remove) {
+        (Some(_), Some(_)) => Err("accounts accepts one of --select or --remove".into()),
+        (Some(account), None) => {
+            store.select(id, Some(account))?;
+            println!("Selected {account} for {id}.");
+            Ok(())
+        }
+        (None, Some(account)) => {
+            if !store.remove_account(id, account)? {
+                return Err("account does not exist".into());
+            }
+            println!("Removed {account} from {id}. Secret material was deleted.");
+            Ok(())
+        }
+        (None, None) => {
+            println!("{}", serde_json::to_string(&store.summaries(id)?)?);
+            Ok(())
+        }
+    }
+}
+
+async fn run_models(
+    cli: &Cli,
+    kind: Kind,
+    stop: &CancellationToken,
+    config: &Config,
+) -> Result<(), BoxError> {
+    reject_method(cli)?;
+    if cli.select.is_some() || cli.remove.is_some() {
+        return Err("models accepts only --refresh".into());
+    }
+    let environment = std::env::var(kind.api_key_variable()).ok();
+    let token =
+        spore_harness::model_discovery::credential(kind, &config.state_dir, environment).ok();
+    let report = spore_harness::model_discovery::list(
+        kind,
+        &config.state_dir,
+        token,
+        config.endpoint.as_deref(),
+        cli.refresh,
+        stop.clone(),
+    )
+    .await?;
+    println!("{}", serde_json::to_string(&report)?);
+    Ok(())
+}
+
+async fn run_login(
+    cli: &Cli,
+    kind: Kind,
+    stop: &CancellationToken,
+    config: &Config,
+) -> Result<(), BoxError> {
+    if cli.select.is_some() || cli.remove.is_some() || cli.refresh {
+        return Err("--select, --remove, and --refresh require a command".into());
+    }
+    if kind == Kind::OpenCodeGo {
+        let method = cli.method.as_deref().unwrap_or("oauth");
+        if method != "oauth" {
+            return Err(format!(
+                "unsupported login method {method} for opencode-go; use oauth or `key opencode-go` for an API key"
+            )
+            .into());
+        }
+        spore_server::opencode_go_login::login_opencode_go(
+            config,
+            &mut std::io::stdout(),
+            stop.clone(),
+        )
+        .await?;
+        println!("OpenCode Go connected.");
+        return Ok(());
+    }
+    if cli.method.is_some() {
+        return Err("--method is only supported for login opencode-go".into());
+    }
+    let flow = OAuthFlow::begin(kind)?;
+    eprintln!(
+        "Open this URL in your browser:\n{}\nPaste the full redirect URL or code#state here. Do not paste it into the agent conversation.",
+        flow.authorization_url()
+    );
+    let input = read_stdin_line(stop).await?;
+    let credentials = flow.exchange(&input, stop.clone()).await?;
+    let account =
+        credential_store(&config.state_dir).upsert_account(kind.credential_id(), credentials)?;
+    eprintln!("Subscription login saved as {}.", account.id);
+    Ok(())
+}
+
+async fn run_auth(
+    cli: &Cli,
+    action: &str,
+    kind: Kind,
+    stop: &CancellationToken,
+    config: &Config,
+) -> Result<(), BoxError> {
+    match action {
+        "logout" => {
+            reject_method(cli)?;
+            credential_store(&config.state_dir).remove(kind.credential_id())?;
+            eprintln!("Credentials removed for {}.", kind.credential_id());
+            Ok(())
+        }
+        "key" => run_key(cli, kind, stop, config).await,
+        "accounts" => run_accounts(cli, kind, config),
+        "models" => run_models(cli, kind, stop, config).await,
+        _ => run_login(cli, kind, stop, config).await,
+    }
+}
+
+/// Open the application. A failure that only a read-only host can avoid retries read-only.
+async fn open_application(
+    mut config: Config,
+    cli: &mut Cli,
+    opening: std::time::Instant,
+) -> Result<(Application, Option<u64>), BoxError> {
+    let worker = std::env::current_exe()?;
+    let error = match Application::open(config.clone(), worker.clone(), cli.resume.as_deref()).await
+    {
+        Ok(application) => return Ok((application, None)),
+        Err(error) => error,
+    };
+    let Some(reason) =
+        read_only_fallback_reason(&error.to_string(), cli.read_only_reason.is_some())
+    else {
+        return Err(error.into());
+    };
+    cli.read_only_reason = Some(reason.to_string());
+    config.force_read_only_host(reason.to_string());
+    config.validate()?;
+    let fallback_ms = Some(opening.elapsed().as_millis() as u64);
+    Ok((Application::open(config, worker, None).await?, fallback_ms))
+}
+
+/// Apply the profile and the forced read-only posture to the configuration.
+fn finalize_config(config: &mut Config, cli: &Cli) {
+    if let Some(selected) = cli.profile {
+        selected.apply(config, &cli.overrides);
+    }
+    // Forced host inspection wins over every explicit flag and profile.
+    if let Some(reason) = &cli.read_only_reason {
         config.force_read_only_host(reason.clone());
     }
+}
+
+/// Handle a version or help request. Returns true when the request ended the run.
+fn answer_information_request(args: &[String]) -> bool {
+    if args.iter().any(|arg| arg == "-V" || arg == "--version") {
+        println!("spore-server {}", env!("CARGO_PKG_VERSION"));
+        return true;
+    }
+    if args.iter().any(|arg| arg == "-h" || arg == "--help") {
+        eprint!("{}", help::TEXT);
+        return true;
+    }
+    false
+}
+
+/// Add the startup timings and print the startup warnings.
+fn announce_startup(application: &mut Application, cli: &Cli, timings: (u64, u64, Option<u64>)) {
+    let (configuration_ms, preparation_ms, fallback_ms) = timings;
+    let mut steps = vec![
+        (
+            "Server configuration",
+            configuration_ms.saturating_sub(preparation_ms),
+        ),
+        ("Initial state preparation", preparation_ms),
+    ];
+    if let Some(ms) = fallback_ms {
+        steps.push(("Initial backend attempt and fallback", ms));
+    }
+    application.startup_steps.splice(..0, steps);
+    if application.read_only_host() {
+        eprintln!(
+            "READ-ONLY HOST INSPECTION: {}; backend none; tools read+inspect; ACT unavailable",
+            application
+                .read_only_reason()
+                .or(cli.read_only_reason.as_deref())
+                .unwrap_or("read-only mode is enforced")
+        );
+    }
+    if !application.environment.isolation().filesystem {
+        eprintln!("UNSANDBOXED: commands run with host-user permissions.");
+    }
+}
+
+async fn run() -> Result<(), BoxError> {
+    let startup = std::time::Instant::now();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--execution-worker") {
+        spore_policy::bubblewrap::worker_main().await?;
+        return Ok(());
+    }
+    if answer_information_request(&args) {
+        return Ok(());
+    }
+    let mut config = initial_config(&args)?;
+    let mut cli = Cli::default();
+    parse_arguments(&args, &mut config, &mut cli)?;
+    apply_shell_environment(&mut config, std::mem::take(&mut cli.shell_environment))?;
+    // The read-only posture must be in place before validation and state preparation.
+    finalize_config(&mut config, &cli);
     config.validate()?;
-    if let Some((action, file)) = prompt_command {
-        if recovery.is_some() || resume.is_some() {
-            return Err("prompt commands cannot run a session or recovery operation".into());
-        }
-        if prompt_id.is_some()
-            || tool_call.is_some()
-            || decision.is_some()
-            || evidence.is_some()
-            || expected_records.is_some()
-            || branch_page.is_some()
-            || branch_name.is_some()
-        {
-            return Err("prompt commands do not accept reconciliation fields".into());
-        }
-        match action.as_str() {
-            "show" => {
-                config.prepare_state()?;
-                let view = prompt::view(&config)?;
-                print_prompt_text(&view.system)?;
-            }
-            "set" => {
-                let path = file.ok_or("prompt set needs a FILE")?;
-                let text = read_prompt_file(&path)?;
-                config.prepare_state()?;
-                prompt::set(&config, &text)?;
-                println!(
-                    "System prompt customization set at {}.",
-                    prompt::customization_path(&config).display()
-                );
-            }
-            "reset" => {
-                config.prepare_state()?;
-                if prompt::reset(&config)? {
-                    println!("System prompt customization removed.");
-                } else {
-                    println!("No system prompt customization was present.");
-                }
-            }
-            _ => unreachable!(),
-        }
-        return Ok(());
+    if let Some((action, file)) = cli.prompt_command.take() {
+        return run_prompt_command(&mut config, &cli, &action, file);
     }
-    if let Some((action, session)) = recovery {
-        if command.is_some() || resume.is_some() || config.script.is_some() {
-            return Err("recovery commands cannot run a provider, prompt, or login".into());
-        }
-        if action == "branch" {
-            if prompt_id.is_some()
-                || tool_call.is_some()
-                || decision.is_some()
-                || evidence.is_some()
-            {
-                return Err("branch does not accept reconciliation fields".into());
-            }
-            let expected = expected_records.ok_or(
-                "branch requires --expected-records to confirm the complete source boundary",
-            )?;
-            let output = match branch_page {
-                Some(page) => {
-                    let fork = spore_harness::branching::create_page(
-                        &config.state_dir,
-                        &session,
-                        page,
-                        expected,
-                        branch_name.as_deref(),
-                    )?;
-                    serde_json::json!({
-                        "session":fork.session,
-                        "source":fork.source,
-                        "page":fork.page,
-                        "prompt_id":fork.prompt_id,
-                        "records":fork.records,
-                        "label":fork.label,
-                        "tools_replayed":false
-                    })
-                }
-                None => {
-                    if branch_name.is_some() {
-                        return Err("--name requires --page".into());
-                    }
-                    let id =
-                        spore_harness::branching::create(&config.state_dir, &session, expected)?;
-                    serde_json::json!({"session":id,"source":session,"tools_replayed":false})
-                }
-            };
-            println!("{}", output);
-            return Ok(());
-        }
-        if expected_records.is_some() || branch_page.is_some() || branch_name.is_some() {
-            return Err("--expected-records, --page, and --name require branch".into());
-        }
-        let mut journal = spore_harness::recovery::open(&config.state_dir, &session)?;
-        if action == "inspect" {
-            if prompt_id.is_some()
-                || tool_call.is_some()
-                || decision.is_some()
-                || evidence.is_some()
-            {
-                return Err("inspect does not accept reconciliation fields".into());
-            }
-            use spore_agent::SessionStore;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&spore_harness::recovery::inspect(
-                    journal.records()
-                )?)?
-            );
-        } else {
-            let path = evidence.ok_or("reconcile requires --evidence with a reviewed text file")?;
-            let text = spore_harness::recovery::read_evidence(&path)?;
-            spore_harness::recovery::reconcile(
-                &mut journal,
-                prompt_id.ok_or("reconcile requires --prompt-id")?,
-                &tool_call.ok_or("reconcile requires --tool-call")?,
-                decision.ok_or("reconcile requires --decision")?,
-                &text,
-            )?;
-            println!("Reconciliation saved. No tool was replayed.");
-        }
-        return Ok(());
+    if let Some((action, session)) = cli.recovery.take() {
+        return run_recovery(&config, &cli, &action, &session);
     }
-    if prompt_id.is_some()
-        || tool_call.is_some()
-        || decision.is_some()
-        || evidence.is_some()
-        || expected_records.is_some()
-        || branch_page.is_some()
-        || branch_name.is_some()
-    {
+    if cli.has_reconciliation_fields() {
         return Err("reconciliation fields require the reconcile command".into());
     }
-    if let Err(error) = config.prepare_state() {
-        if let Some(reason) =
-            read_only_fallback_reason(&error.to_string(), read_only_reason.is_some())
-        {
-            read_only_reason = Some(reason.to_string());
-            config.force_read_only_host(reason.to_string());
-            config.prepare_state()?;
-        } else {
-            return Err(error.into());
-        }
-    }
-    if let Some(action) = goal_command {
-        let goals = spore_harness::goals::Goals::new(config.state_dir.clone());
-        let budget = spore_harness::goals::Budget {
-            max_tokens: tokens.unwrap_or(spore_harness::goals::Budget::default().max_tokens),
-            max_retries: retries.unwrap_or(spore_harness::goals::Budget::default().max_retries),
-        };
-        let goal = match action.as_str() {
-            "status" => goals.load()?,
-            "start" => Some(
-                goals.start(
-                    goal_operand
-                        .as_deref()
-                        .ok_or("goal start needs an objective")?,
-                    budget,
-                    None,
-                )?,
-            ),
-            "complete" => Some(
-                goals.complete(
-                    goal_operand
-                        .as_deref()
-                        .map(|output| vec![output.to_string()])
-                        .as_deref()
-                        .ok_or("goal complete needs one durable output")?,
-                )?,
-            ),
-            "pause" => Some(goals.pause()?),
-            "resume" => Some(goals.resume()?),
-            "stop" => Some(goals.stop(goal_operand.as_deref().unwrap_or("stopped by operator"))?),
-            other => return Err(format!("unknown goal command {other}").into()),
-        };
-        match goal {
-            Some(goal) => println!("{}", serde_json::to_string(&goal)?),
-            None => println!("null"),
-        }
-        return Ok(());
+    let preparation = std::time::Instant::now();
+    prepare_state_with_fallback(&mut config, &mut cli.read_only_reason)?;
+    let preparation_ms = preparation.elapsed().as_millis() as u64;
+    if let Some(action) = cli.goal_command.take() {
+        return run_goal(&config, &cli, &action);
     }
     let stop = CancellationToken::new();
     let signal = stop.clone();
@@ -686,179 +986,26 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             signal.cancel();
         }
     });
-    if (read_only_requested || read_only_reason.is_some())
-        && let Some((action, _)) = &command
-    {
-        let writes = match action.as_str() {
-            "logout" | "key" => true,
-            "accounts" => select.is_some() || remove.is_some(),
-            "models" => refresh,
-            _ => true,
-        };
-        if writes {
-            return Err(
-                "read-only host inspection does not allow credential or model writes".into(),
-            );
-        }
-    }
-    if let Some((action, kind)) = command {
-        let store = credential_store(&config.state_dir);
-        let mut reader = BufReader::new(tokio::io::stdin().take(16385));
-        match action.as_str() {
-            "logout" => {
-                if method.is_some() {
-                    return Err("--method requires login opencode-go".into());
-                }
-                store.remove(kind.credential_id())?;
-                eprintln!("Credentials removed for {}.", kind.credential_id());
-            }
-            "key" => {
-                if method.is_some() {
-                    return Err(
-                        "unsupported login method; use `login opencode-go --method oauth` for OAuth"
-                            .into(),
-                    );
-                }
-                if kind.subscription() {
-                    return Err("use login for subscription providers".into());
-                }
-                eprintln!("Read API key from stdin; do not put it in a command argument.");
-                let mut line = String::new();
-                tokio::select! {_=stop.cancelled()=>return Err("cancelled".into()),result=reader.read_line(&mut line)=>{result?;}}
-                let key = spore_models::auth::resolve_key(Some(line.trim()), None, None)?;
-                let account = store
-                    .upsert_account(kind.credential_id(), Credential::api_key(key.expose()))?;
-                eprintln!("API key saved as {}.", account.id);
-            }
-            "accounts" => {
-                if method.is_some() {
-                    return Err("--method requires login opencode-go".into());
-                }
-                if select.is_some() && remove.is_some() {
-                    return Err("accounts accepts one of --select or --remove".into());
-                }
-                let id = kind.credential_id();
-                match (select, remove) {
-                    (Some(account), None) => {
-                        store.select(id, Some(&account))?;
-                        println!("Selected {account} for {id}.");
-                    }
-                    (None, Some(account)) => {
-                        if !store.remove_account(id, &account)? {
-                            return Err("account does not exist".into());
-                        }
-                        println!("Removed {account} from {id}. Secret material was deleted.");
-                    }
-                    (None, None) => {
-                        println!("{}", serde_json::to_string(&store.summaries(id)?)?);
-                    }
-                    (Some(_), Some(_)) => unreachable!(),
-                }
-            }
-            "models" => {
-                if method.is_some() {
-                    return Err("--method requires login opencode-go".into());
-                }
-                if select.is_some() || remove.is_some() {
-                    return Err("models accepts only --refresh".into());
-                }
-                let environment = std::env::var(kind.api_key_variable()).ok();
-                let token = spore_harness::model_discovery::credential(
-                    kind,
-                    &config.state_dir,
-                    environment,
-                )
-                .ok();
-                let report = spore_harness::model_discovery::list(
-                    kind,
-                    &config.state_dir,
-                    token,
-                    config.endpoint.as_deref(),
-                    refresh,
-                    stop.clone(),
-                )
-                .await?;
-                println!("{}", serde_json::to_string(&report)?);
-            }
-            _ => {
-                if select.is_some() || remove.is_some() || refresh {
-                    return Err("--select, --remove, and --refresh require a command".into());
-                }
-                if kind == Kind::OpenCodeGo {
-                    let method = method.as_deref().unwrap_or("oauth");
-                    if method != "oauth" {
-                        return Err(format!(
-                            "unsupported login method {method} for opencode-go; use oauth or `key opencode-go` for an API key"
-                        )
-                        .into());
-                    }
-                    spore_server::opencode_go_login::login_opencode_go(
-                        &config,
-                        &mut std::io::stdout(),
-                        stop.clone(),
-                    )
-                    .await?;
-                    println!("OpenCode Go connected.");
-                } else {
-                    if method.is_some() {
-                        return Err("--method is only supported for login opencode-go".into());
-                    }
-                    let flow = OAuthFlow::begin(kind)?;
-                    eprintln!(
-                        "Open this URL in your browser:\n{}\nPaste the full redirect URL or code#state here. Do not paste it into the agent conversation.",
-                        flow.authorization_url()
-                    );
-                    let mut input = String::new();
-                    tokio::select! {_=stop.cancelled()=>return Err("cancelled".into()),result=reader.read_line(&mut input)=>{result?;}}
-                    let credentials = flow.exchange(&input, stop.clone()).await?;
-                    let account = store.upsert_account(kind.credential_id(), credentials)?;
-                    eprintln!("Subscription login saved as {}.", account.id);
-                }
-            }
-        }
+    check_read_only_command(&cli)?;
+    if let Some((action, kind)) = cli.command.take() {
+        run_auth(&cli, &action, kind, &stop, &config).await?;
         handler.abort();
         return Ok(());
     }
     spore_harness::settings_store::apply_defaults(&mut config, &args)?;
-    overrides.apply(&mut config);
-    if let Some(selected) = profile {
-        selected.apply(&mut config, &overrides);
-    }
+    cli.overrides.apply(&mut config);
     // Settings and the second profile application must not widen a forced
     // host-inspection posture.
-    if let Some(reason) = &read_only_reason {
-        config.force_read_only_host(reason.clone());
-    }
+    finalize_config(&mut config, &cli);
     config.validate()?;
-    let worker = std::env::current_exe()?;
-    let application =
-        match Application::open(config.clone(), worker.clone(), resume.as_deref()).await {
-            Ok(application) => application,
-            Err(error) => {
-                if let Some(reason) =
-                    read_only_fallback_reason(&error.to_string(), read_only_reason.is_some())
-                {
-                    read_only_reason = Some(reason.to_string());
-                    config.force_read_only_host(reason.to_string());
-                    config.validate()?;
-                    Application::open(config, worker, None).await?
-                } else {
-                    return Err(error.into());
-                }
-            }
-        };
-    if application.read_only_host() {
-        eprintln!(
-            "READ-ONLY HOST INSPECTION: {}; backend none; tools read+inspect; ACT unavailable",
-            application
-                .read_only_reason()
-                .or(read_only_reason.as_deref())
-                .unwrap_or("read-only mode is enforced")
-        );
-    }
-    if !application.environment.isolation().filesystem {
-        eprintln!("UNSANDBOXED: commands run with host-user permissions.");
-    }
+    let opening = std::time::Instant::now();
+    let (mut application, fallback_ms) = open_application(config, &mut cli, opening).await?;
+    let configuration_ms = (opening - startup).as_millis() as u64;
+    announce_startup(
+        &mut application,
+        &cli,
+        (configuration_ms, preparation_ms, fallback_ms),
+    );
     let result =
         spore_server::serve(application, tokio::io::stdin(), tokio::io::stdout(), stop).await;
     handler.abort();
@@ -942,7 +1089,7 @@ mod tests {
             return;
         }
         let parser = include_str!("main.rs");
-        let needle = concat!("if flag == \"", "--read-only-host", "\"");
+        let needle = concat!("\"", "--read-only-host", "\" =>");
         assert!(parser.contains(needle), "main.rs does not parse the flag");
     }
 

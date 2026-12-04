@@ -22,6 +22,7 @@ The default `~/.spore` layout is:
 
 - `config.yml` — the seeded YAML configuration used when no explicit `--config` file is selected. A fresh file has no provider or model (`provider` and `model` are null); select them with `/login` and `/model` or explicit launch flags.
 - `sessions/` — new session journals.
+- `sessions/<session>/command-output.json` — bounded local command-result blocks written by the TUI, separate from the journal and model context.
 - `sessions/<session>/images/` — images stored for one session. Journals reference them as `spore-session://<session>/<name>` instead of embedding base64 payloads.
 - `shell/` — the state-owned default HOME and TMPDIR for shell commands under `backend: none`. It is created with owner-only permissions (`0700`). `--shell-home` or `shell_home` selects a different absolute directory; an explicitly configured shell home is not automatically session-owned. Session scratch under `shell/<session-id>/` is deleted with its session. See [shell environment](shell-environment.md).
 - `agent/` — optional persistent prompt overrides: `SYSTEM.md` replaces the native base prompt, `APPEND_SYSTEM.md` appends after the effective base, and `AGENT.md` replaces reviewed project instruction text. All three are optional. When present, each must be a real owner-only regular file in the owner-only `agent/` directory, with UTF-8 text, no NUL bytes, and at most 16 KiB. Symbolic links, unsafe permissions, nonregular files, invalid encoding, and oversized files stop prompt composition instead of being ignored. See [system prompt customization](prompt.md) and [reviewed project instructions](instructions.md).
@@ -42,6 +43,23 @@ New session journals are always written under `sessions/`. Legacy journals direc
 Session images are stored next to their journal: `sessions/<session>/images/` for a canonical journal and `<session>/images/` for a legacy root journal. At startup, after preparing the state layout and before loading history, Spore deletes regular image files under `sessions/*/images/` whose modification time is at least three days old, removes empty image directories, and evicts least-recently-used images while retained session images exceed 256 MiB. Symlinks are never followed, non-image files are kept, and per-file failures are ignored. Journal records keep the `spore-session://<session>/<name>` reference and reload the bytes when present; a pruned or missing file drops that image part without failing the session.
 
 Application snapshots include the absolute `state_dir` so a client can create and write the session image directory. The state directory is created with owner-only permissions (`0700`), and the session and `images/` directories must also remain real owner-only directories.
+
+## Local command display state
+
+The TUI writes command results to `sessions/<session>/command-output.json` using the snapshot's `state_dir` and session identity. This JSON file is display state, not a session journal. It does not change the server's ownership of journals or enter a provider request.
+
+Each block stores its result text, an optional command header, page identity, submission counter, and position anchor. Old blocks without a header remain readable. The TUI reloads blocks when it changes session identity. Results that arrive before a page exists attach to the saved interaction once its page is confirmed.
+
+The store retains at most 128 blocks and 1 MiB of serialized JSON. Result text is bounded to 64 KiB, and command text to 16 KiB. Writes use owner-only atomic replacement through the TUI persistence layer. Invalid session IDs and symlink targets are refused. Automatic notices remain transient and are not written to this file.
+
+| Component | Responsibility | Interface and ownership |
+| --- | --- | --- |
+| [Command routing](../crates/spore-tui/src/commands.rs) | Associate results with explicit commands | Local calls and matched JSON-RPC response IDs |
+| [Command output store](../crates/spore-tui/src/command_output.rs) | Bound, anchor, save, and reload blocks | TUI-owned `command-output.json` |
+| [Persistence helpers](../crates/spore-tui/src/persistence.rs) | Validate private reads and atomic writes | Local filesystem, separate from server journals |
+| [Transcript rendering](../crates/spore-tui/src/client/render.rs) | Insert visible blocks on their owning page | Display-only sections and cache signatures |
+
+See [command results and automatic notices](tui.md#command-results-and-automatic-notices) for the visible behavior.
 
 ## Storage retention
 

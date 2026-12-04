@@ -1,6 +1,6 @@
 mod catalog;
 mod fallback;
-mod interaction;
+pub mod interaction;
 pub(crate) mod names;
 mod providers;
 
@@ -70,12 +70,12 @@ pub enum AppError {
 }
 
 impl AppError {
-    /// A typed quota rejection ended the turn, so another route or account may
+    /// A quota-shaped rejection ended the turn, so another route or account may
     /// serve a continuation. Local failures never count as quota.
     pub fn is_quota(&self) -> bool {
         match self {
-            Self::Model(error) => quota_model(error),
-            Self::Agent(error) => quota_error(error),
+            Self::Model(error) => quota_ended_model(error),
+            Self::Agent(error) => quota_ended(error),
             _ => false,
         }
     }
@@ -253,11 +253,14 @@ pub struct Application {
     pub config: Config,
     /// Pin the project file list for this application, independent of cache expiry.
     project_snapshot: String,
+    pub startup_steps: Vec<(&'static str, u64)>,
     /// Program used for backend workers; kept so a detached application can be
     /// opened with the same worker as this one.
     worker: PathBuf,
     read_only_host: bool,
     read_only_reason: Option<String>,
+    /// Mode a session without its own record starts in. It follows the saved setting.
+    default_mode: spore_policy::Mode,
     pub environment: Arc<dyn ExecutionEnvironment>,
     agent: Agent,
     provider: Arc<dyn Provider>,
@@ -336,8 +339,31 @@ fn usage_totals(records: &[Value]) -> (u64, u64, u64, u64) {
             )
         })
 }
-/// The latest regular provider request is the measured conversation context.
-/// Compaction and speculation records are auxiliary and never replace it.
+/// A checkpoint invalidates the previous request's measurement. Its local
+/// estimate applies until the next regular provider request reports usage.
+pub(crate) fn last_context_size(records: &[Value]) -> Option<(u64, bool)> {
+    for record in records.iter().rev() {
+        if record["type"] == "context_checkpoint_reset" {
+            return None;
+        }
+        if record["type"] == "context_checkpoint" {
+            return record["context_tokens"]
+                .as_u64()
+                .map(|tokens| (tokens, true));
+        }
+        if regular_usage(record)
+            && let Some((input, _, read, write)) = usage_values(record)
+        {
+            let tokens = input.saturating_add(read).saturating_add(write);
+            if tokens > 0 {
+                return Some((tokens, false));
+            }
+        }
+    }
+    None
+}
+
+/// Latest measured regular prompt, used by historical page token deltas.
 pub(crate) fn last_prompt_tokens(records: &[Value]) -> Option<u64> {
     records
         .iter()
@@ -378,6 +404,9 @@ pub(crate) fn context_manager(provider: Arc<dyn Provider>, config: &Config) -> A
             .with_compact_threshold_percent(config.compact_threshold_percent)
             .with_compact_after_tokens(config.compact_after_tokens)
             .with_compact_background(config.compact_background)
+            .with_compact_parallel_prepare(config.compact_parallel_prepare)
+            .with_compact_keep_recent_tokens(config.compact_keep_recent_tokens)
+            .with_compact_summary_tokens(config.compact_summary_tokens)
             .with_stale_tool_chars(config.stale_tool_chars),
     )
 }
@@ -451,6 +480,12 @@ pub fn api_proxy_provider(config: &Config, route: &str) -> Result<Arc<dyn Provid
             "select a model before enabling API requests".into(),
         ));
     }
+    if config.api_proxy.reasoning_level != "default" {
+        config.reasoning_effort = Some(
+            serde_json::from_value(serde_json::json!(config.api_proxy.reasoning_level))
+                .map_err(|_| AppError::Config("Invalid proxy reasoning level".into()))?,
+        );
+    }
     config.default_models = None;
     route_provider(&config, kind, config.model_id(), config.endpoint.clone())
 }
@@ -462,6 +497,8 @@ type ProviderBundle = (
 );
 
 fn provider(config: &Config) -> Result<ProviderBundle, AppError> {
+    let mut config = config.clone();
+    config.resolve_reasoning();
     if let Some(path) = &config.script {
         if config.reasoning_effort.is_some() {
             return Err(AppError::Config(
@@ -480,13 +517,13 @@ fn provider(config: &Config) -> Result<ProviderBundle, AppError> {
         let endpoint = (config.provider == Some(pinned.provider))
             .then(|| config.endpoint.clone())
             .flatten();
-        let primary = route_provider(config, pinned.provider, &pinned.model, endpoint)?;
+        let primary = route_provider(&config, pinned.provider, &pinned.model, endpoint)?;
         return Ok((primary, None, vec![]));
     }
     let Some(kind) = config.provider else {
         return Ok((Arc::new(UnconfiguredProvider), None, vec![]));
     };
-    let primary = route_provider(config, kind, config.model_id(), config.endpoint.clone())?;
+    let primary = route_provider(&config, kind, config.model_id(), config.endpoint.clone())?;
     let defaults = config.effective_default_models();
     let routes: Vec<_> = defaults.routes().map(|(_, route)| route.clone()).collect();
     let Some(current) = routes
@@ -511,8 +548,14 @@ fn provider(config: &Config) -> Result<ProviderBundle, AppError> {
         {
             continue;
         }
+        let thinking = crate::reasoning::resolve_reasoning_effort(
+            route.provider,
+            &config.state_dir,
+            &route.model,
+            route.thinking,
+        );
         let mut route_config = config.clone();
-        route_config.reasoning_effort = route.thinking;
+        route_config.reasoning_effort = thinking;
         let endpoint = (route.provider == kind)
             .then(|| config.endpoint.clone())
             .flatten();
@@ -522,9 +565,13 @@ fn provider(config: &Config) -> Result<ProviderBundle, AppError> {
             &route.model,
             endpoint,
         )?);
-        available.push(route.clone());
+        available.push(crate::default_models::DefaultModel {
+            provider: route.provider,
+            model: route.model.clone(),
+            thinking,
+        });
         roles.push(slot_name(&defaults, route.provider, &route.model));
-        thinkings.push(route.thinking);
+        thinkings.push(thinking);
     }
     if providers.len() == 1 {
         return Ok((providers.remove(0), None, vec![]));
@@ -569,8 +616,21 @@ fn quota_model(error: &ModelError) -> bool {
     }
 }
 
-fn quota_error(error: &AgentError) -> bool {
-    matches!(error, AgentError::Model(error) if quota_model(error))
+/// Quota-shaped failures that end the turn. A provider can report exhaustion as
+/// an in-band rate-limit rejection after the stream opened, so that status also
+/// counts. Those rejections may follow partial output, so they move the next
+/// turn instead of replaying the request on another route.
+fn quota_ended(error: &AgentError) -> bool {
+    matches!(error, AgentError::Model(error) if quota_ended_model(error))
+}
+
+fn quota_ended_model(error: &ModelError) -> bool {
+    match error {
+        ModelError::Quota => true,
+        ModelError::ProviderRejected { status, .. } => matches!(status, 402 | 429),
+        ModelError::RetryExhausted { source, .. } => quota_ended_model(source),
+        _ => false,
+    }
 }
 
 /// The selected route could not serve the request at admission, so no model
@@ -659,13 +719,16 @@ fn execution_profile(config: &Config, session: Option<&str>) -> ExecutionProfile
     // Backend none already runs shell commands on the host, so file tools may
     // reach host paths too. Read-only host inspection stays confined.
     let host_paths = config.backend == "none" && !config.read_only_host();
-    let (environment, home) = if config.backend == "none" {
+    let (mut environment, home) = if config.backend == "none" {
         (config.shell_environment.clone(), config.shell_home.clone())
     } else {
         // Host shell paths are not mounted into sandbox backends, and each
         // sandbox backend keeps its own non-inherited environment policy.
         (BTreeMap::new(), None)
     };
+    for (key, value) in crate::git_identity::resolve(&config.workspace, &config.git).environment() {
+        environment.insert(key.into(), value);
+    }
     ExecutionProfile {
         workspace: config.workspace.clone(),
         read_only_roots: config.read_only_roots.clone(),
@@ -681,6 +744,86 @@ fn execution_profile(config: &Config, session: Option<&str>) -> ExecutionProfile
         network: config.sandbox_network,
         quota: config.quota,
         ..Default::default()
+    }
+}
+
+/// Workspace-relative attachment labels. Absolute host paths, control
+/// characters, and parent traversal are never shown.
+fn visible_image_labels(message: &Message) -> Vec<&str> {
+    message
+        .images
+        .iter()
+        .filter_map(|image| image.source.as_deref())
+        .filter(|source| {
+            !source.is_empty()
+                && source.len() <= 1024
+                && !source.chars().any(char::is_control)
+                && !source.starts_with('/')
+                && !source.split('/').any(|part| part == "..")
+        })
+        .take(spore_models::MAX_IMAGES_PER_MESSAGE)
+        .collect()
+}
+
+/// Compaction settings while a batch of changes is applied.
+struct CompactionValues {
+    reserve: usize,
+    percent: usize,
+    after: usize,
+    background: bool,
+    parallel: bool,
+    keep_recent: usize,
+    summary_tokens: usize,
+}
+
+impl CompactionValues {
+    /// Apply one change. Other keys and values of the wrong type are ignored.
+    fn apply(&mut self, key: &str, value: &serde_json::Value) {
+        use crate::config::{
+            MAX_COMPACT_AFTER_TOKENS, MAX_COMPACT_RESERVE_TOKENS, MAX_COMPACT_SUMMARY_TOKENS,
+            MAX_COMPACT_THRESHOLD_PERCENT, MIN_COMPACT_THRESHOLD_PERCENT,
+        };
+        match key {
+            "compact_reserve_tokens" => {
+                if let Some(tokens) = value.as_u64() {
+                    self.reserve = tokens.min(MAX_COMPACT_RESERVE_TOKENS as u64) as usize;
+                }
+            }
+            "compact_threshold_percent" => {
+                if let Some(value) = value.as_u64() {
+                    self.percent = value.clamp(
+                        MIN_COMPACT_THRESHOLD_PERCENT as u64,
+                        MAX_COMPACT_THRESHOLD_PERCENT as u64,
+                    ) as usize;
+                }
+            }
+            "compact_after_tokens" => {
+                if let Some(tokens) = value.as_u64() {
+                    self.after = tokens.min(MAX_COMPACT_AFTER_TOKENS as u64) as usize;
+                }
+            }
+            "compact_parallel_prepare" => {
+                if let Some(enabled) = value.as_bool() {
+                    self.parallel = enabled;
+                }
+            }
+            "compact_background" => {
+                if let Some(enabled) = value.as_bool() {
+                    self.background = enabled;
+                }
+            }
+            "compact_keep_recent_tokens" => {
+                if let Some(tokens) = value.as_u64() {
+                    self.keep_recent = tokens.min(MAX_COMPACT_AFTER_TOKENS as u64) as usize;
+                }
+            }
+            "compact_summary_tokens" => {
+                if let Some(tokens) = value.as_u64() {
+                    self.summary_tokens = tokens.min(MAX_COMPACT_SUMMARY_TOKENS as u64) as usize;
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -715,32 +858,51 @@ impl Application {
         Ok(seeded)
     }
 
-    pub async fn open(
-        mut config: Config,
-        worker: PathBuf,
-        resume: Option<&str>,
-    ) -> Result<Self, AppError> {
-        let worker_path = worker.clone();
-        config.validate().map_err(AppError::Config)?;
-        config.prepare_state()?;
-        // A launch flag wins over the persisted policy. Forced read-only host
-        // inspection always uses strict and refuses to lower it.
-        let approval_policy = if config.read_only_host {
-            spore_policy::approval_policy::Mode::Strict
-        } else {
-            config
-                .launch_approval_policy()
-                .unwrap_or_else(|| crate::approval_policy::load(&config.state_dir))
-        };
-        // Build the guard after state preparation so relative workspace and
-        // read-only roots are checked against their canonical paths.
-        let guard = Some(Arc::new(
-            Guard::new(config.guard_policy()).map_err(AppError::Config)?,
-        ));
-        if let Some(guard) = &guard {
-            guard.set_approval_policy(approval_policy);
+    /// Select an available default unless a script or explicit override owns the route.
+    fn select_available_default(
+        config: &mut Config,
+        defaults: &crate::default_models::DefaultModels,
+    ) {
+        if config.script.is_some() || config.default_model_override || config.pinned_model.is_some()
+        {
+            return;
         }
-        let _ = crate::attachments::prune_session_images(&config.sessions_dir());
+        let route = defaults
+            .routes()
+            .find(|(_, route)| route_available(route.provider, &config.state_dir))
+            .or_else(|| defaults.routes().next())
+            .map(|(_, route)| route);
+        let Some(route) = route else {
+            if config.default_models.is_some() {
+                config.provider = None;
+                config.model = None;
+                config.reasoning_effort = None;
+            }
+            return;
+        };
+        let materialize_model = config.default_models.is_some()
+            || config.model.is_some()
+            || config.provider != Some(route.provider)
+            || config.model_id() != route.model;
+        if config.provider != Some(route.provider) {
+            config.endpoint = None;
+        }
+        config.provider = Some(route.provider);
+        if materialize_model {
+            config.model = Some(route.model.clone());
+        }
+        config.reasoning_effort = route.thinking;
+    }
+
+    /// Choose the starting model route. Returns the primary provider, model,
+    /// and endpoint that the configuration named before any override.
+    fn select_route(
+        config: &mut Config,
+    ) -> (
+        Option<spore_models::http::Kind>,
+        Option<String>,
+        Option<String>,
+    ) {
         let defaults = config.effective_default_models();
         if config.default_models.is_none() {
             config.launch_default_models = Some(defaults.clone());
@@ -761,38 +923,18 @@ impl Application {
             config.model = Some(pinned.model.clone());
         }
         // Known quota cooldowns are handled without making a billed probe.
-        if config.script.is_none()
-            && !config.default_model_override
-            && config.pinned_model.is_none()
-        {
-            if let Some(route) = defaults
-                .routes()
-                .find(|(_, route)| route_available(route.provider, &config.state_dir))
-                .or_else(|| defaults.routes().next())
-                .map(|(_, route)| route)
-            {
-                let materialize_model = config.default_models.is_some()
-                    || config.model.is_some()
-                    || config.provider != Some(route.provider)
-                    || config.model_id() != route.model;
-                if config.provider != Some(route.provider) {
-                    config.endpoint = None;
-                }
-                config.provider = Some(route.provider);
-                if materialize_model {
-                    config.model = Some(route.model.clone());
-                }
-                config.reasoning_effort = route.thinking;
-            } else if config.default_models.is_some() {
-                config.provider = None;
-                config.model = None;
-                config.reasoning_effort = None;
-            }
-        }
-        // The session is reserved before the backend starts so the execution
-        // profile can name the scratch directory that the session owns.
-        let mut auto_resumed = false;
-        let (id, mut session) = match resume {
+        Self::select_available_default(config, &defaults);
+        config.resolve_reasoning();
+        (primary_provider, primary_model, primary_endpoint)
+    }
+
+    /// Open the resumed session, the newest session when auto-resume applies,
+    /// or a new one. The flag tells whether auto-resume attached.
+    fn open_session(
+        config: &Config,
+        resume: Option<&str>,
+    ) -> Result<(String, Session, bool), AppError> {
+        match resume {
             Some(id) => {
                 if !valid_id(id) {
                     return Err(AppError::Config("invalid session identifier".into()));
@@ -801,58 +943,185 @@ impl Application {
                 if !path.is_file() {
                     return Err(AppError::Config("session does not exist".into()));
                 }
-                (id.to_owned(), Session::open(&path)?)
+                Ok((id.to_owned(), Session::open(&path)?, false))
             }
             None if config.auto_resume && config.script.is_none() => {
-                match auto_resume_session(&config) {
-                    Some((id, session)) => {
-                        auto_resumed = true;
-                        (id, session)
+                match auto_resume_session(config) {
+                    Some((id, session)) => Ok((id, session, true)),
+                    None => {
+                        let (id, session) = names::create(&config.sessions_dir())?;
+                        Ok((id, session, false))
                     }
-                    None => names::create(&config.sessions_dir())?,
                 }
             }
-            None => names::create(&config.sessions_dir())?,
+            None => {
+                let (id, session) = names::create(&config.sessions_dir())?;
+                Ok((id, session, false))
+            }
+        }
+    }
+
+    /// Build the sandbox backend that the configuration names.
+    fn build_backend(
+        config: &Config,
+        worker: PathBuf,
+    ) -> Result<Box<dyn spore_policy::ExecutionBackend>, AppError> {
+        if !matches!(config.backend.as_str(), "bubblewrap" | "docker" | "podman") {
+            return Ok(select_backend_with_worker(&config.backend, worker)?);
+        }
+        let mut backend = spore_policy::bubblewrap::BubblewrapBackend::with_scan_limit(
+            worker,
+            config.sandbox_scan_limit,
+        )?;
+        if config.backend != "bubblewrap" {
+            backend = backend.with_container(spore_policy::container::Runtime::new(
+                &config.backend,
+                config
+                    .container_image
+                    .as_deref()
+                    .ok_or_else(|| AppError::Config("container image is required".into()))?,
+            )?);
+        }
+        Ok(Box::new(backend))
+    }
+
+    fn has_tool(config: &Config, name: &str) -> bool {
+        config.tools.iter().any(|tool| tool == name)
+    }
+
+    fn launch_approval_mode(config: &Config) -> spore_policy::approval_policy::Mode {
+        let preferred = if config.read_only_host {
+            config.approval_policy
+        } else {
+            config.launch_approval_policy()
         };
-        let backend: Box<dyn spore_policy::ExecutionBackend> =
-            if matches!(config.backend.as_str(), "bubblewrap" | "docker" | "podman") {
-                let mut backend = spore_policy::bubblewrap::BubblewrapBackend::with_scan_limit(
-                    worker,
-                    config.sandbox_scan_limit,
-                )?;
-                if config.backend != "bubblewrap" {
-                    backend = backend.with_container(spore_policy::container::Runtime::new(
-                        &config.backend,
-                        config.container_image.as_deref().ok_or_else(|| {
-                            AppError::Config("container image is required".into())
-                        })?,
-                    )?);
-                }
-                Box::new(backend)
-            } else {
-                select_backend_with_worker(&config.backend, worker)?
-            };
-        let backend: Arc<dyn spore_policy::ExecutionBackend> = Arc::from(backend);
+        preferred.unwrap_or_else(|| crate::approval_policy::load(&config.state_dir))
+    }
+
+    fn initialize_session(config: Config, session: &mut Session) -> Result<Config, AppError> {
+        if !session.records().is_empty() {
+            let mut config = interaction::session_config(&config, session.records())?;
+            config.resolve_reasoning();
+            return Ok(config);
+        }
+        session.append(
+            json!({"type":"session","workspace":config.workspace,"page_context_version":1}),
+        )?;
+        if config.script.is_none() && config.provider.is_some() {
+            session.append(json!({"type":"model","provider":config.provider,"model":config.model_id(),"thinking":config.reasoning_effort,"pinned":config.pinned_model.is_some()}))?;
+        }
+        Ok(config)
+    }
+
+    fn configured_tools(
+        config: &Config,
+        tasks: &Option<crate::tasks::Tasks>,
+        questions: &crate::questions::Questions,
+        workers: &Option<Arc<crate::workers::Workers>>,
+    ) -> Vec<Arc<dyn spore_agent::Tool>> {
+        let mut tools: Vec<_> = spore_tools::builtins()
+            .into_iter()
+            .filter(|tool| config.tools.contains(&tool.definition().name))
+            .collect();
+        if config.read_only_host {
+            tools.push(spore_tools::inspect());
+        }
+        if let Some(tasks) = tasks {
+            tools.push(Arc::new(tasks.clone()));
+        }
+        if Self::has_tool(config, "ask_user_question") {
+            tools.push(Arc::new(questions.clone()));
+        }
+        if Self::has_tool(config, "debugger") {
+            tools.push(Arc::new(crate::debugger::Debugger::new(config.clone())));
+        }
+        if Self::has_tool(config, "browser") {
+            tools.push(Arc::new(crate::browser::Browser::new(config.clone())));
+        }
+        if let Some(workers) = workers {
+            tools.push(Arc::new(crate::workers::CodeWorker::new(workers.clone())));
+        }
+        if Self::has_tool(config, "lsp") {
+            tools.push(Arc::new(crate::lsp::Lsp::new(config.clone())));
+        }
+        if Self::has_tool(config, "mcp") {
+            tools.push(Arc::new(crate::mcp::Mcp::new(config.clone())));
+        }
+        if Self::has_tool(config, "resources") {
+            tools.push(Arc::new(crate::resources::Resources::new(config.clone())));
+        }
+        for (name, search) in [("web_search", true), ("url_context", false)] {
+            if Self::has_tool(config, name) {
+                tools.push(Arc::new(crate::web::Web {
+                    search,
+                    enabled: config.web_network,
+                }));
+            }
+        }
+        tools
+    }
+
+    fn open_guard(
+        config: &Config,
+        approval_policy: spore_policy::approval_policy::Mode,
+    ) -> Result<Option<Arc<Guard>>, AppError> {
+        let guard = Guard::new(config.guard_policy()).map_err(AppError::Config)?;
+        guard.set_approval_policy(if config.read_only_host {
+            spore_policy::approval_policy::Mode::Strict
+        } else {
+            approval_policy
+        });
+        Ok(Some(Arc::new(guard)))
+    }
+
+    pub async fn open(
+        mut config: Config,
+        worker: PathBuf,
+        resume: Option<&str>,
+    ) -> Result<Self, AppError> {
+        let mut started = std::time::Instant::now();
+        let mut startup_steps = Vec::new();
+        let mut mark = |name| {
+            let now = std::time::Instant::now();
+            startup_steps.push((name, now.duration_since(started).as_millis() as u64));
+            started = now;
+        };
+        let worker_path = worker.clone();
+        config.resolve_reasoning();
+        config.validate().map_err(AppError::Config)?;
+        config.prepare_state()?;
+        // User approval preferences are independent of forced read-only tools.
+        // The read-only guard retains strict enforcement below.
+        let approval_policy = Self::launch_approval_mode(&config);
+        // Build the guard after state preparation so relative workspace and
+        // read-only roots are checked against their canonical paths.
+        let guard = Self::open_guard(&config, approval_policy)?;
+        let _ = crate::attachments::prune_session_images(&config.sessions_dir());
+        mark("State and guard preparation");
+        let (primary_provider, primary_model, primary_endpoint) = Self::select_route(&mut config);
+        mark("Model route selection");
+        // The session is reserved before the backend starts so the execution
+        // profile can name the scratch directory that the session owns.
+        let (id, mut session, auto_resumed) = Self::open_session(&config, resume)?;
+        mark("Session open");
+        let default_mode = config.mode;
+        let backend: Arc<dyn spore_policy::ExecutionBackend> =
+            Arc::from(Self::build_backend(&config, worker)?);
         let profile = execution_profile(&config, Some(&id));
         let environment = backend.create(profile.clone()).await?;
-        if session.records().is_empty() {
-            session.append(
-                json!({"type":"session","workspace":config.workspace,"page_context_version":1}),
-            )?;
-            if config.script.is_none() && config.provider.is_some() {
-                session.append(json!({"type":"model","provider":config.provider,"model":config.model_id(),"thinking":config.reasoning_effort,"pinned":config.pinned_model.is_some()}))?;
-            }
-        } else {
-            config = interaction::session_config(&config, session.records())?;
-        }
+        mark("Execution environment");
+        config = Self::initialize_session(config, &mut session)?;
+        config.resolve_reasoning();
         let (provider, fallback_used, fallback_routes) = provider(&config)?;
         if session.records()[0]["workspace"] != json!(config.workspace) {
             return Err(AppError::Config(
                 "session belongs to another workspace".into(),
             ));
         }
+        mark("Provider setup");
         let history = session.history()?;
-        let jobs = if config.tools.iter().any(|name| name == "jobs") {
+        mark("History load");
+        let jobs = if Self::has_tool(&config, "jobs") {
             Some(crate::jobs::Manager::open(
                 config.state_dir.clone(),
                 &id,
@@ -861,56 +1130,15 @@ impl Application {
         } else {
             None
         };
-        let tasks = if config.tools.iter().any(|name| name == "todo") {
+        let tasks = if Self::has_tool(&config, "todo") {
             Some(crate::tasks::Tasks::open(config.state_dir.clone(), &id)?)
         } else {
             None
         };
         let questions = crate::questions::Questions::new(&id);
-        let mut tools: Vec<_> = spore_tools::builtins()
-            .into_iter()
-            .filter(|tool| config.tools.contains(&tool.definition().name))
-            .collect();
-        if config.read_only_host {
-            tools.push(spore_tools::inspect());
-        }
-        if let Some(tasks) = &tasks {
-            tools.push(Arc::new(tasks.clone()));
-        }
-        if config.tools.iter().any(|name| name == "ask_user_question") {
-            tools.push(Arc::new(questions.clone()));
-        }
-        if config.tools.iter().any(|name| name == "debugger") {
-            tools.push(Arc::new(crate::debugger::Debugger::new(config.clone())));
-        }
-        if config.tools.iter().any(|name| name == "browser") {
-            tools.push(Arc::new(crate::browser::Browser::new(config.clone())));
-        }
-        let workers = config
-            .tools
-            .iter()
-            .any(|name| name == "code_worker")
+        let workers = Self::has_tool(&config, "code_worker")
             .then(|| Arc::new(crate::workers::Workers::new(environment.clone())));
-        if let Some(workers) = &workers {
-            tools.push(Arc::new(crate::workers::CodeWorker::new(workers.clone())));
-        }
-        if config.tools.iter().any(|name| name == "lsp") {
-            tools.push(Arc::new(crate::lsp::Lsp::new(config.clone())));
-        }
-        if config.tools.iter().any(|name| name == "mcp") {
-            tools.push(Arc::new(crate::mcp::Mcp::new(config.clone())));
-        }
-        if config.tools.iter().any(|name| name == "resources") {
-            tools.push(Arc::new(crate::resources::Resources::new(config.clone())));
-        }
-        for (name, search) in [("web_search", true), ("url_context", false)] {
-            if config.tools.iter().any(|tool| tool == name) {
-                tools.push(Arc::new(crate::web::Web {
-                    search,
-                    enabled: config.web_network,
-                }));
-            }
-        }
+        let mut tools = Self::configured_tools(&config, &tasks, &questions, &workers);
         if let Some(jobs) = &jobs {
             tools.push(Arc::new(crate::jobs::JobTool::new(
                 jobs.handle(),
@@ -931,7 +1159,7 @@ impl Application {
         };
         let mut tools = crate::diagnostics::wrap(&config, tools);
         if let Some(jobs) = &jobs
-            && config.tools.iter().any(|tool| tool == "checks")
+            && Self::has_tool(&config, "checks")
         {
             let checks = crate::checks::Checks::new(config.clone(), jobs.handle());
             tools = crate::checks::wrap(&checks, tools);
@@ -953,10 +1181,14 @@ impl Application {
         };
         let model = provider.model();
         let context = context_manager(provider.clone(), &config);
-        let policy = ToolPolicy::new(config.mode, config.effective_tools()).with_guard(
-            PermissionMode::Guarded,
-            guard.as_ref().expect("guard").clone(),
-        );
+        let policy = ToolPolicy::new(config.mode, config.effective_tools())
+            .with_guard(
+                PermissionMode::Guarded,
+                guard.as_ref().expect("guard").clone(),
+            )
+            .with_profile(Arc::new(spore_policy::approval_profile::Profile::open(
+                &config.state_dir,
+            )));
         let approvals = crate::approvals::Approvals::with_grants(
             &id,
             &json!({"mode":config.mode,"tools":config.effective_tools(),"backend":config.backend,"delegation_enabled":config.delegation_enabled,"max_agents":config.max_agents}),
@@ -969,19 +1201,23 @@ impl Application {
             .with_retries(config.provider_retries)?
             .with_context(context.clone());
         agent.set_reasoning_trace(config.reasoning_trace);
-        if approval_policy != spore_policy::approval_policy::Mode::Off {
-            agent = agent.with_approvals(Arc::new(approvals.clone()));
-        }
+        // Download tools require approval even when ordinary approvals are off.
+        agent = agent.with_approvals(Arc::new(approvals.clone()));
+        mark("Tools and modules");
         // Discovery failure degrades to no completion metadata; it never blocks
         // startup. Metadata is cached once and ordered for deterministic output.
         let mut skills = crate::resources::Resources::new(config.clone())
             .skills()
             .unwrap_or_default();
         skills.sort_by(|left, right| left.name.cmp(&right.name));
+        let project_snapshot = crate::prompt::project_snapshot(&config.workspace);
+        mark("Workspace context");
         Ok(Self {
-            project_snapshot: crate::prompt::project_snapshot(&config.workspace),
+            project_snapshot,
+            startup_steps,
             read_only_host: config.read_only_host(),
             read_only_reason: config.read_only_reason().map(str::to_owned),
+            default_mode,
             config,
             worker: worker_path,
             environment,
@@ -1070,6 +1306,54 @@ impl Application {
     }
     pub fn display_records(&self) -> &[Value] {
         self.session.records()
+    }
+    /// A writer for the session journal that stays usable while a turn owns
+    /// this application. It stops working after the session changes.
+    pub fn journal_handle(&self) -> crate::sessions::JournalHandle {
+        self.session.handle()
+    }
+    /// Merge records a journal handle wrote while a turn owned the application.
+    pub fn sync_journal(&mut self) {
+        self.session.sync_external();
+    }
+    /// The approval guard. It stays usable while a turn owns the application.
+    pub fn guard_handle(&self) -> Option<Arc<Guard>> {
+        self.guard.clone()
+    }
+    /// The live tool policy of the agent. A host can tighten it during a turn.
+    pub fn policy_handle(&self) -> Arc<std::sync::RwLock<spore_policy::ToolPolicy>> {
+        self.agent.policy_handle()
+    }
+    /// The setting that stores a fallback route, and its new value. The key
+    /// matches what `set_fallback` saves, so a deferred change persists the same
+    /// way an immediate one does.
+    pub fn fallback_setting(
+        config: &Config,
+        route: Option<&crate::roles::RoleRoute>,
+    ) -> (String, Value) {
+        match config.default_models.as_ref() {
+            Some(defaults) => {
+                let secondary = route.map(|route| {
+                    let thinking = defaults
+                        .secondary
+                        .as_ref()
+                        .filter(|prior| {
+                            prior.provider == route.provider && prior.model == route.model
+                        })
+                        .and_then(|prior| prior.thinking);
+                    crate::default_models::DefaultModel {
+                        provider: route.provider,
+                        model: route.model.clone(),
+                        thinking,
+                    }
+                });
+                ("default_models.secondary".into(), json!(secondary))
+            }
+            None => (
+                "fallback".into(),
+                route.map_or(Value::Null, |route| json!(route.label())),
+            ),
+        }
     }
     pub fn set_favorite(
         &mut self,
@@ -1177,7 +1461,20 @@ impl Application {
     /// Apply an ASK/ACT policy change to the running agent.
     pub fn set_mode(&mut self, mode: spore_policy::Mode) {
         self.config.mode = mode;
+        self.default_mode = mode;
         self.agent.set_policy(self.tool_policy());
+        if let Some(pool) = &self.delegation {
+            pool.set_mode(mode);
+        }
+        // The mode belongs to the session. A failed write only loses the restore.
+        let label = if mode == spore_policy::Mode::Act {
+            "act"
+        } else {
+            "ask"
+        };
+        if !self.read_only_host {
+            let _ = self.session.append(json!({"type":"mode","mode":label}));
+        }
     }
     pub fn approval_policy(&self) -> spore_policy::approval_policy::Mode {
         self.approval_policy
@@ -1186,15 +1483,16 @@ impl Application {
         &mut self,
         mode: spore_policy::approval_policy::Mode,
     ) -> Result<(), AppError> {
-        if self.read_only_host && mode != spore_policy::approval_policy::Mode::Strict {
-            return Err(AppError::Config(
-                "read-only host inspection requires the strict approval policy".into(),
-            ));
-        }
         crate::approval_policy::save(&self.config.state_dir, mode)?;
         if let Some(guard) = &self.guard {
-            guard.set_approval_policy(mode);
+            guard.set_approval_policy(if self.read_only_host {
+                spore_policy::approval_policy::Mode::Strict
+            } else {
+                mode
+            });
         }
+        self.agent
+            .set_approvals(Some(Arc::new(self.approvals.clone())));
         self.approval_policy = mode;
         Ok(())
     }
@@ -1262,6 +1560,7 @@ impl Application {
                         });
             }
             self.config.fallback = route;
+            self.config.resolve_reasoning();
             return Ok(());
         };
         defaults.secondary = route.map(|route| {
@@ -1276,6 +1575,7 @@ impl Application {
                 thinking,
             }
         });
+        config.resolve_reasoning();
         if config.script.is_some() {
             self.config = config;
             return Ok(());
@@ -1289,6 +1589,11 @@ impl Application {
         self.agent.set_provider(provider, context.clone());
         self.context = context;
         self.config = config;
+        // Each session keeps its own ASK/ACT mode.
+        self.agent.set_policy(self.tool_policy());
+        if let Some(pool) = &self.delegation {
+            pool.set_mode(self.config.mode);
+        }
         self.fallback_used = fallback_used;
         self.fallback_routes = fallback_routes;
         Ok(())
@@ -1325,6 +1630,7 @@ impl Application {
                 config.reasoning_effort = route.thinking;
             }
         }
+        config.resolve_reasoning();
         let (provider, fallback_used, fallback_routes) = provider(&config)?;
         let context = context_manager(provider.clone(), &config);
         if config.provider != self.config.provider || config.model != self.config.model {
@@ -1346,18 +1652,25 @@ impl Application {
         Ok(())
     }
 
+    /// The next default route that can serve. A pinned session starts at the
+    /// first slot, because the pinned route does not need a slot.
     fn next_default_route(&self) -> Option<crate::default_models::DefaultModel> {
-        if self.config.script.is_some() || self.config.pinned_model.is_some() {
+        if self.config.script.is_some() {
             return None;
         }
         let defaults = self.config.effective_default_models();
         let routes: Vec<_> = defaults.routes().map(|(_, route)| route).collect();
-        let current = routes.iter().position(|route| {
-            self.config.provider == Some(route.provider) && self.config.model_id() == route.model
-        })?;
+        let skip = if self.config.pinned_model.is_some() {
+            0
+        } else {
+            routes.iter().position(|route| {
+                self.config.provider == Some(route.provider)
+                    && self.config.model_id() == route.model
+            })? + 1
+        };
         routes
             .into_iter()
-            .skip(current + 1)
+            .skip(skip)
             .find(|route| {
                 !(self.config.provider == Some(route.provider)
                     && self.config.model_id() == route.model)
@@ -1366,9 +1679,18 @@ impl Application {
             .cloned()
     }
 
+    /// Move to the next default route. A pinned session drops its pin for the
+    /// rest of the session only. The saved setting stays unchanged.
     fn switch_to_fallback(&mut self) -> bool {
-        self.next_default_route()
-            .is_some_and(|route| self.select_default_route(&route).is_ok())
+        let Some(route) = self.next_default_route() else {
+            return false;
+        };
+        let pinned = self.config.pinned_model.take();
+        if self.select_default_route(&route).is_ok() {
+            return true;
+        }
+        self.config.pinned_model = pinned;
+        false
     }
 
     /// Move back to a higher-priority route once it has quota again. Every turn
@@ -1485,12 +1807,9 @@ impl Application {
             .map(|account| account.id)
     }
 
-    pub fn snapshot(&self) -> Value {
-        // The snapshot has to stay inside one protocol frame, so it cannot
-        // carry the whole transcript. It must still start at the prompt that
-        // opened the current interaction: without it, jumping to the first
-        // line of a reopened session stops in tool output and the question the
-        // user asked is not in the client at all.
+    /// Indexes of the history messages that fit one protocol frame, oldest
+    /// first. The newest messages and the open interaction are kept.
+    fn snapshot_indexes(&self) -> Vec<usize> {
         let end = self.history.len();
         let prompt = self
             .history
@@ -1522,7 +1841,11 @@ impl Application {
             chosen.push(prompt);
         }
         chosen.reverse();
-        let truncated = chosen.len() < end;
+        chosen
+    }
+
+    /// Render the chosen messages with their skill envelopes and image labels.
+    fn snapshot_messages(&self, chosen: Vec<usize>) -> Vec<Value> {
         let mut messages = Vec::new();
         let mut skill_budget = 128 * 1024usize;
         for index in chosen {
@@ -1541,30 +1864,32 @@ impl Application {
                     skills.push(json!({"name":name,"text":body}));
                 }
             }
-            let images: Vec<&str> = message
-                .images
-                .iter()
-                .filter_map(|image| image.source.as_deref())
-                .filter(|source| {
-                    !source.is_empty()
-                        && source.len() <= 1024
-                        && !source.chars().any(char::is_control)
-                        && !source.starts_with('/')
-                        && !source.split('/').any(|part| part == "..")
-                })
-                .take(spore_models::MAX_IMAGES_PER_MESSAGE)
-                .collect();
+            let images = visible_image_labels(message);
             messages.push(json!({"role":message.role,"text":text.chars().take(Self::SNAPSHOT_MESSAGE_CHARS).collect::<String>(),"is_error":message.is_error,"skills":skills,"images":images}));
         }
+        messages
+    }
+
+    pub fn snapshot(&self) -> Value {
+        // The snapshot has to stay inside one protocol frame, so it cannot
+        // carry the whole transcript. It must still start at the prompt that
+        // opened the current interaction: without it, jumping to the first
+        // line of a reopened session stops in tool output and the question the
+        // user asked is not in the client at all.
+        let end = self.history.len();
+        let chosen = self.snapshot_indexes();
+        let truncated = chosen.len() < end;
+        let messages = self.snapshot_messages(chosen);
         let (input_tokens, output_tokens, cache_read_tokens, cache_write_tokens) =
             usage_totals(self.session.records());
         let prompt_tokens = input_tokens
             .saturating_add(cache_read_tokens)
             .saturating_add(cache_write_tokens);
+        let active_model = self.provider.model();
         let context_limit =
-            (self.model.context_tokens > 0).then_some(self.model.context_tokens as u64);
+            (active_model.context_tokens > 0).then_some(active_model.context_tokens as u64);
         let compact_limit = self.context.compaction_limit();
-        let context_used = last_prompt_tokens(self.session.records());
+        let context_used = last_context_size(self.session.records());
         let history_bytes = serde_json::to_vec(&self.history).map_or(0, |bytes| bytes.len());
         let pages = crate::pages::index(self.session.records());
         let inspection_tools = if self.read_only_host {
@@ -1591,11 +1916,17 @@ impl Application {
         if let Some(limit) = context_limit {
             snapshot["context_limit"] = json!(limit);
         }
+        snapshot["compact_policy"] = json!({
+            "percent": self.config.compact_threshold_percent,
+            "absolute": self.config.compact_after_tokens,
+            "reserve": self.config.compact_reserve_tokens,
+        });
         if compact_limit > 0 && compact_limit != usize::MAX {
             snapshot["compact_limit"] = json!(compact_limit);
         }
-        if let Some(used) = context_used {
+        if let Some((used, estimated)) = context_used {
             snapshot["context_used"] = json!(used);
+            snapshot["context_estimated"] = json!(estimated);
             if let Some(limit) = context_limit {
                 snapshot["context_percent"] = json!(used as f64 * 100.0 / limit as f64);
             }
@@ -1610,59 +1941,43 @@ impl Application {
         &mut self,
         changes: &std::collections::BTreeMap<String, serde_json::Value>,
     ) {
-        let mut reserve = self.config.compact_reserve_tokens;
-        let mut percent = self.config.compact_threshold_percent;
-        let mut after = self.config.compact_after_tokens;
-        let mut background = self.config.compact_background;
+        let mut settings = CompactionValues {
+            reserve: self.config.compact_reserve_tokens,
+            percent: self.config.compact_threshold_percent,
+            after: self.config.compact_after_tokens,
+            background: self.config.compact_background,
+            parallel: self.config.compact_parallel_prepare,
+            keep_recent: self.context.recent_budget(),
+            summary_tokens: self.context.summary_tokens(),
+        };
         for (key, value) in changes {
-            if !matches!(
-                key.as_str(),
-                "compact_reserve_tokens"
-                    | "compact_threshold_percent"
-                    | "compact_after_tokens"
-                    | "compact_background"
-            ) {
-                continue;
-            }
             let value = if value.is_null() {
                 spore_protocol::settings::default_value(key)
             } else {
                 value.clone()
             };
-            match key.as_str() {
-                "compact_reserve_tokens" => {
-                    if let Some(tokens) = value.as_u64() {
-                        reserve =
-                            tokens.min(crate::config::MAX_COMPACT_RESERVE_TOKENS as u64) as usize;
-                    }
-                }
-                "compact_threshold_percent" => {
-                    if let Some(value) = value.as_u64() {
-                        percent = value.clamp(
-                            crate::config::MIN_COMPACT_THRESHOLD_PERCENT as u64,
-                            crate::config::MAX_COMPACT_THRESHOLD_PERCENT as u64,
-                        ) as usize;
-                    }
-                }
-                "compact_after_tokens" => {
-                    if let Some(tokens) = value.as_u64() {
-                        after = tokens.min(crate::config::MAX_COMPACT_AFTER_TOKENS as u64) as usize;
-                    }
-                }
-                "compact_background" => {
-                    if let Some(enabled) = value.as_bool() {
-                        background = enabled;
-                    }
-                }
-                _ => unreachable!("compaction key was filtered"),
-            }
+            settings.apply(key, &value);
         }
+        let CompactionValues {
+            reserve,
+            percent,
+            after,
+            background,
+            parallel,
+            keep_recent,
+            summary_tokens,
+        } = settings;
         self.config.compact_reserve_tokens = reserve;
         self.config.compact_threshold_percent = percent;
         self.config.compact_after_tokens = after;
         self.config.compact_background = background;
+        self.config.compact_parallel_prepare = parallel;
+        self.context.update_parallel_prepare(parallel);
+        self.config.compact_keep_recent_tokens = keep_recent;
+        self.config.compact_summary_tokens = summary_tokens;
         self.context
-            .update_compaction(reserve, percent, after, background);
+            .update_compaction(reserve, percent, after, background, keep_recent);
+        self.context.update_summary_tokens(summary_tokens);
     }
     /// Apply saved storage bounds in this process, so an explicit cleanup uses
     /// them without waiting for the next start.
@@ -1740,6 +2055,8 @@ impl Application {
             "through":checkpoint.through,
             "active_from":checkpoint.active_from,
             "summary":checkpoint.summary,
+            "preserved_users":checkpoint.preserved_users,
+            "context_tokens":prepared.estimated_tokens(),
         }))?;
         self.history = self.session.history()?;
         Ok(CompactionOutcome::Compacted {
@@ -1831,6 +2148,120 @@ impl Application {
         self.maybe_switch_to_fallback(events).await;
     }
 
+    async fn report_admission_failure(events: &mpsc::Sender<AgentEvent>, text: String) {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            events.send(AgentEvent::Started).await?;
+            events
+                .send(AgentEvent::Finished {
+                    text,
+                    status: "failed".into(),
+                    prompt_id: None,
+                    elapsed_ms: None,
+                })
+                .await
+        })
+        .await;
+    }
+
+    async fn handle_quota_ending(
+        &mut self,
+        result: &Result<String, AgentError>,
+        events: &mpsc::Sender<AgentEvent>,
+    ) {
+        if !result.as_ref().is_err_and(quota_ended) {
+            if result.is_err() {
+                reset_quota_fallback(&self.fallback_used);
+            }
+            return;
+        }
+        let ended = format!(
+            "{}/{}",
+            interaction::route_name(
+                self.config
+                    .provider
+                    .unwrap_or(spore_models::http::Kind::Codex)
+            ),
+            self.config.model_id()
+        );
+        let message = if self.switch_to_fallback() {
+            format!(
+                "Quota ended for {ended}. Switched to {}/{} for the next turn and the rest of this session.",
+                interaction::route_name(
+                    self.config
+                        .provider
+                        .unwrap_or(spore_models::http::Kind::Codex)
+                ),
+                self.config.model_id(),
+            )
+        } else {
+            reset_quota_fallback(&self.fallback_used);
+            format!("Quota ended for {ended}. No other listed model has quota.")
+        };
+        let _ = events.send(AgentEvent::Notice { message }).await;
+    }
+
+    fn record_turn_usage(&self, before: (u64, u64, u64, u64)) {
+        let after = usage_totals(self.session.records());
+        let input = after.0.saturating_sub(before.0);
+        let output = after.1.saturating_sub(before.1);
+        if input == 0 && output == 0 {
+            return;
+        }
+        let provider = self
+            .config
+            .provider
+            .unwrap_or(spore_models::http::Kind::Codex)
+            .credential_id();
+        let account = crate::state::credential_store(&self.config.state_dir)
+            .active(provider, spore_models::auth::now())
+            .ok()
+            .flatten()
+            .map(|account| account.id);
+        let _ = crate::usage_history::UsageHistory::new(&self.config.state_dir).record(
+            spore_models::auth::now(),
+            provider,
+            account.as_deref(),
+            input,
+            output,
+        );
+    }
+
+    async fn retry_prompt_route(
+        &mut self,
+        history: &[Message],
+        system: &mut String,
+        events: &mpsc::Sender<AgentEvent>,
+    ) -> bool {
+        let current = self
+            .config
+            .provider
+            .unwrap_or(spore_models::http::Kind::Codex);
+        let previous = format!(
+            "{}/{}",
+            interaction::route_name(current),
+            self.config.model_id()
+        );
+        if !self.switch_to_fallback() {
+            return false;
+        }
+        self.history = history.to_vec();
+        if let Ok(next) = crate::prompt::system_with_snapshot(&self.config, &self.project_snapshot)
+        {
+            *system = next;
+        }
+        let message = format!(
+            "Route {previous} cannot serve this request; retried with {}/{}. Set auto_continue_on_quota to false to stop automatic route changes.",
+            interaction::route_name(
+                self.config
+                    .provider
+                    .unwrap_or(spore_models::http::Kind::Codex)
+            ),
+            self.config.model_id(),
+        );
+        let _ = events.send(AgentEvent::Notice { message }).await;
+        true
+    }
+
     pub async fn prompt(
         &mut self,
         text: &str,
@@ -1838,43 +2269,21 @@ impl Application {
         cancel: CancellationToken,
     ) -> Result<String, AppError> {
         if self.no_model_selected() {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), async {
-                events.send(AgentEvent::Started).await?;
-                events
-                    .send(AgentEvent::Finished {
-                        text: NO_MODEL_SELECTED.into(),
-                        status: "failed".into(),
-                        prompt_id: None,
-                        elapsed_ms: None,
-                    })
-                    .await
-            })
-            .await;
+            Self::report_admission_failure(&events, NO_MODEL_SELECTED.into()).await;
             return Err(AppError::Config(NO_MODEL_SELECTED.into()));
         }
-        // Manual `/skill:<name>` mentions are expanded once into envelopes. The
-        // expanded prompt is both stored and sent; no second injection follows.
-        let (prompt, skills) = crate::resources::expand_mentions(&self.config, text);
         self.prepare_route(&events).await;
-        let (mut history, mut system) = match self.session.history().and_then(|history| {
-            crate::prompt::system_with_snapshot(&self.config, &self.project_snapshot)
-                .map(|system| (history, system))
-        }) {
+        let prepared = self.session.recover_context_checkpoint().and_then(|_| {
+            self.session.history().and_then(|history| {
+                crate::prompt::system_with_snapshot(&self.config, &self.project_snapshot)
+                    .map(|system| (history, system))
+            })
+        });
+        let (mut history, mut system) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
                 // Even admission failures must release the client's active turn.
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(3), async {
-                    events.send(AgentEvent::Started).await?;
-                    events
-                        .send(AgentEvent::Finished {
-                            text: error.to_string(),
-                            status: "failed".into(),
-                            prompt_id: None,
-                            elapsed_ms: None,
-                        })
-                        .await
-                })
-                .await;
+                Self::report_admission_failure(&events, error.to_string()).await;
                 return Err(error.into());
             }
         };
@@ -1889,6 +2298,23 @@ impl Application {
                 })
                 .await;
         }
+        if self
+            .session
+            .records()
+            .iter()
+            .rev()
+            .take_while(|record| {
+                record["type"] != "usage" && record["type"] != "context_checkpoint"
+            })
+            .any(|record| record["type"] == "context_checkpoint_reset")
+        {
+            self.context.use_full_context_once();
+            send_event(&events, AgentEvent::Notice {
+                message: "Invalid context checkpoint ignored. Continuing in a new interaction with the original conversation; completed tools will not be replayed.".into(),
+            }).await?;
+        }
+        let (prompt, skills) =
+            crate::resources::expand_mentions_with_history(&self.config, text, &history);
         self.history = history;
         if self.config.delegation_enabled {
             system.push_str(&crate::delegation::instructions(self.config.max_agents));
@@ -1932,77 +2358,20 @@ impl Application {
                 && self.config.auto_continue_on_quota
                 && outcome.as_ref().is_err_and(route_unavailable)
                 && !cancel.is_cancelled()
+                && self
+                    .retry_prompt_route(&prepared_history, &mut system, &notice_events)
+                    .await
             {
-                let current = self
-                    .config
-                    .provider
-                    .unwrap_or(spore_models::http::Kind::Codex);
-                let previous = format!(
-                    "{}/{}",
-                    interaction::route_name(current),
-                    self.config.model_id()
-                );
-                if self.switch_to_fallback() {
-                    retried = true;
-                    self.history = prepared_history.clone();
-                    if let Ok(next) =
-                        crate::prompt::system_with_snapshot(&self.config, &self.project_snapshot)
-                    {
-                        system = next;
-                    }
-                    let message = format!(
-                        "Route {previous} cannot serve this request; retried with {}/{}. Set auto_continue_on_quota to false to stop automatic route changes.",
-                        interaction::route_name(
-                            self.config
-                                .provider
-                                .unwrap_or(spore_models::http::Kind::Codex)
-                        ),
-                        self.config.model_id()
-                    );
-                    let _ = notice_events.send(AgentEvent::Notice { message }).await;
-                    continue;
-                }
+                retried = true;
+                continue;
             }
             break outcome;
         };
-        if result.as_ref().is_err_and(quota_error) && self.switch_to_fallback() {
-            let fallback = self.config.fallback.clone();
-            if let Some(fallback) = fallback {
-                let message = format!(
-                    "Quota exhausted; switched to {}/{} for the next turn.",
-                    interaction::route_name(fallback.provider),
-                    fallback.model
-                );
-                let _ = notice_events.send(AgentEvent::Notice { message }).await;
-            }
-        } else if result.is_err() {
-            reset_quota_fallback(&self.fallback_used);
-        }
+        self.handle_quota_ending(&result, &notice_events).await;
         // Record one bounded local-dashboard interaction for the tokens this
         // turn actually billed. Attribution uses the route/account selected at
         // turn start; a failed history write never fails the turn.
-        let after = usage_totals(self.session.records());
-        let input = after.0.saturating_sub(before.0);
-        let output = after.1.saturating_sub(before.1);
-        if input > 0 || output > 0 {
-            let provider = self
-                .config
-                .provider
-                .unwrap_or(spore_models::http::Kind::Codex)
-                .credential_id();
-            let account = crate::state::credential_store(&self.config.state_dir)
-                .active(provider, spore_models::auth::now())
-                .ok()
-                .flatten()
-                .map(|account| account.id);
-            let _ = crate::usage_history::UsageHistory::new(&self.config.state_dir).record(
-                spore_models::auth::now(),
-                provider,
-                account.as_deref(),
-                input,
-                output,
-            );
-        }
+        self.record_turn_usage(before);
         if result.is_ok() && self.config.provider == Some(spore_models::http::Kind::OpenCodeGo) {
             // A completed Go turn is evidence that the account is active; make
             // the next /model listing reconcile the discovered catalog.
@@ -2061,7 +2430,8 @@ impl Application {
                 )
                 .await?;
             }
-            let (prompt, skills) = crate::resources::expand_mentions(&self.config, text);
+            let (prompt, skills) =
+                crate::resources::expand_mentions_with_history(&self.config, text, &history);
             for skill in skills {
                 send_event(
                     &events,
@@ -2259,6 +2629,49 @@ impl Application {
             }
         }
     }
+    fn configure_new_session_route(&self, config: &mut Config) {
+        let defaults = self.config.effective_default_models();
+        if let Some((_, route)) = defaults
+            .routes()
+            .find(|(_, route)| route_available(route.provider, &config.state_dir))
+            .or_else(|| defaults.routes().next())
+        {
+            config.provider = Some(route.provider);
+            config.model = Some(route.model.clone());
+            config.reasoning_effort = route.thinking;
+            config.default_model_override = false;
+        }
+        config.endpoint = if config.provider == self.primary_provider {
+            self.primary_endpoint.clone()
+        } else {
+            None
+        };
+    }
+
+    async fn select_session_tools(&mut self, selected: &str) -> Result<(), AppError> {
+        let task_transition = self
+            .tasks
+            .as_ref()
+            .map(|tasks| tasks.prepare(selected))
+            .transpose()?;
+        if let Some(jobs) = &self.jobs {
+            jobs.select(selected).await?;
+        }
+        if let Some(workers) = &self.workers {
+            workers.shutdown().await;
+        }
+        if let Some(delegation) = &self.delegation {
+            delegation.select_session(selected).await?;
+        }
+        if let (Some(tasks), Some(next)) = (&self.tasks, task_transition) {
+            tasks.commit(next)?;
+        }
+        self.questions.select(selected)?;
+        self.approvals.select(selected)?;
+        self.agent.reset_tool_session();
+        Ok(())
+    }
+
     pub async fn switch_session(&mut self, id: Option<&str>) -> Result<(), AppError> {
         let (selected, mut session) = match id {
             Some(id) => {
@@ -2286,25 +2699,13 @@ impl Application {
         }
         let history = session.history()?;
         // Validate the destination route before changing the active session.
-        let mut config = interaction::session_config(&self.config, session.records())?;
+        let mut base = self.config.clone();
+        base.mode = self.default_mode;
+        let mut config = interaction::session_config(&base, session.records())?;
         if id.is_none() && config.script.is_none() {
-            let defaults = self.config.effective_default_models();
-            if let Some((_, route)) = defaults
-                .routes()
-                .find(|(_, route)| route_available(route.provider, &config.state_dir))
-                .or_else(|| defaults.routes().next())
-            {
-                config.provider = Some(route.provider);
-                config.model = Some(route.model.clone());
-                config.reasoning_effort = route.thinking;
-                config.default_model_override = false;
-            }
-            config.endpoint = if config.provider == self.primary_provider {
-                self.primary_endpoint.clone()
-            } else {
-                None
-            };
+            self.configure_new_session_route(&mut config);
         }
+        config.resolve_reasoning();
         let (provider, fallback_used, fallback_routes) = provider(&config)?;
         if id.is_none() && config.script.is_none() {
             session.append(json!({
@@ -2313,26 +2714,7 @@ impl Application {
             }))?;
         }
         let context = context_manager(provider.clone(), &config);
-        let task_transition = self
-            .tasks
-            .as_ref()
-            .map(|tasks| tasks.prepare(&selected))
-            .transpose()?;
-        if let Some(jobs) = &self.jobs {
-            jobs.select(&selected).await?;
-        }
-        if let Some(workers) = &self.workers {
-            workers.shutdown().await;
-        }
-        if let Some(delegation) = &self.delegation {
-            delegation.select_session(&selected).await?;
-        }
-        if let (Some(tasks), Some(next)) = (&self.tasks, task_transition) {
-            tasks.commit(next)?;
-        }
-        self.questions.select(&selected)?;
-        self.approvals.select(&selected)?;
-        self.agent.reset_tool_session();
+        self.select_session_tools(&selected).await?;
         self.session = session;
         self.session_id = selected;
         self.history = history;
@@ -2409,6 +2791,10 @@ mod execution_profile_tests {
             delegation_enabled: false,
             inherit_environment: false,
             shell_home: Some(home.clone()),
+            git: crate::git_identity::GitIdentity {
+                name: Some("Agent User".into()),
+                email: Some("agent@example.test".into()),
+            },
             ..Default::default()
         };
         config
@@ -2418,7 +2804,13 @@ mod execution_profile_tests {
             .shell_environment
             .insert("GOPATH".into(), "/tmp/go".into());
         let profile = execution_profile(&config, None);
-        assert_eq!(profile.environment, config.shell_environment);
+        assert_eq!(profile.environment["PATH"], "/usr/bin");
+        assert_eq!(profile.environment["GOPATH"], "/tmp/go");
+        assert_eq!(profile.environment["GIT_AUTHOR_NAME"], "Agent User");
+        assert_eq!(
+            profile.environment["GIT_COMMITTER_EMAIL"],
+            "agent@example.test"
+        );
         assert!(!profile.inherit_environment);
         assert_eq!(profile.home, Some(home));
         // Inheritance is on by default for the host backend only.
@@ -2466,13 +2858,23 @@ mod execution_profile_tests {
             let mut config = Config {
                 backend: backend.into(),
                 shell_home: Some(PathBuf::from("/tmp/trusted-shell-home")),
+                git: crate::git_identity::GitIdentity {
+                    name: Some("Agent User".into()),
+                    email: Some("agent@example.test".into()),
+                },
                 ..Default::default()
             };
             config
                 .shell_environment
                 .insert("PATH".into(), "/usr/bin".into());
             let profile = execution_profile(&config, None);
-            assert!(profile.environment.is_empty(), "{backend}");
+            assert_eq!(profile.environment.len(), 4, "{backend}");
+            assert!(!profile.environment.contains_key("PATH"), "{backend}");
+            assert_eq!(profile.environment["GIT_AUTHOR_NAME"], "Agent User");
+            assert_eq!(
+                profile.environment["GIT_AUTHOR_EMAIL"],
+                "agent@example.test"
+            );
             assert!(!profile.inherit_environment, "{backend}");
             assert!(!profile.host_paths, "{backend}");
             assert!(profile.home.is_none(), "{backend}");
@@ -2576,14 +2978,36 @@ mod usage_totals_tests {
             json!({"type":"usage","usage":{"input_tokens":7,"output_tokens":1,"cache_read_tokens":2,"cache_write_tokens":1}}),
         ];
         assert_eq!(usage_totals(&records), (17, 3, 5, 5));
-        assert_eq!(last_prompt_tokens(&records), Some(10));
+        assert_eq!(last_context_size(&records), Some((10, false)));
+    }
+
+    #[test]
+    fn committed_context_replaces_stale_usage_until_a_regular_request_is_measured() {
+        let mut records = vec![
+            json!({"type":"usage","usage":{"input_tokens":300_000}}),
+            json!({"type":"usage","source":"compaction","usage":{"input_tokens":350_000}}),
+            json!({"type":"context_checkpoint","context_tokens":3_000}),
+        ];
+        assert_eq!(last_context_size(&records), Some((3_000, true)));
+        records
+            .push(json!({"type":"usage","source":"speculation","usage":{"input_tokens":400_000}}));
+        assert_eq!(last_context_size(&records), Some((3_000, true)));
+        records
+            .push(json!({"type":"usage","usage":{"input_tokens":4_000,"cache_read_tokens":200}}));
+        assert_eq!(last_context_size(&records), Some((4_200, false)));
+        records.push(json!({"type":"context_checkpoint"}));
+        assert_eq!(
+            last_context_size(&records),
+            None,
+            "old checkpoints must not revive stale measurements"
+        );
     }
 
     #[test]
     fn absent_usage_has_no_invented_context_measurement() {
         let records = vec![json!({"type":"session"})];
         assert_eq!(usage_totals(&records), (0, 0, 0, 0));
-        assert_eq!(last_prompt_tokens(&records), None);
+        assert_eq!(last_context_size(&records), None);
     }
 }
 
@@ -2697,6 +3121,33 @@ mod worker_lifecycle_tests {
         );
     }
 
+    #[tokio::test]
+    async fn session_switch_replaces_and_releases_the_owned_context_manager() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("work");
+        std::fs::create_dir(&workspace).unwrap();
+        let config = Config {
+            workspace,
+            state_dir: root.path().join("state"),
+            backend: "none".into(),
+            delegation_enabled: false,
+            ..Default::default()
+        };
+        let mut app = Application::open(config, std::env::current_exe().unwrap(), None)
+            .await
+            .unwrap();
+        let previous = app.context.clone();
+        let released = Arc::downgrade(&previous);
+        app.switch_session(None).await.unwrap();
+        assert!(!Arc::ptr_eq(&previous, &app.context));
+        drop(previous);
+        assert!(
+            released.upgrade().is_none(),
+            "the replaced context manager must not survive the session switch"
+        );
+        app.shutdown().await.unwrap();
+    }
+
     /// Build a message for snapshot window tests.
     fn snapshot_message(role: &str, text: &str) -> Message {
         Message {
@@ -2759,7 +3210,7 @@ mod worker_lifecycle_tests {
 #[cfg(test)]
 mod context_wiring_tests {
     use super::*;
-    use crate::config::ContextPruneConfig;
+    use crate::config::{ContextPruneConfig, DEFAULT_KEEP_RECENT_TOKENS};
     use spore_agent::ContextPass;
     use spore_models::{
         Message, Reply, Request, ToolCall,
@@ -2897,13 +3348,13 @@ mod context_wiring_tests {
         assert!(app.config.compact_background);
         assert_eq!(
             app.context.compaction_settings(),
-            (20_000, 75, 12_000, true)
+            (20_000, 75, 12_000, true, DEFAULT_KEEP_RECENT_TOKENS)
         );
         let rebuilt = context_manager(Arc::new(ScriptedProvider::new(vec![])), &app.config);
-        let (reserve, percent, after, background) = rebuilt.compaction_settings();
+        let (reserve, percent, after, background, keep_recent) = rebuilt.compaction_settings();
         assert_eq!(
-            (reserve, percent, after, background),
-            (20_000, 75, 12_000, true)
+            (reserve, percent, after, background, keep_recent),
+            (20_000, 75, 12_000, true, DEFAULT_KEEP_RECENT_TOKENS)
         );
         assert_eq!(
             crate::context::compaction_limit(100_000, reserve, percent, after),
@@ -2943,9 +3394,9 @@ mod context_wiring_tests {
         );
         let (prepared, usage) = manager.prepare(request, CancellationToken::new()).await;
         let prepared = prepared.unwrap();
-        assert_eq!(prepared.messages.len(), 2);
+        assert_eq!(prepared.messages.len(), 3);
         assert!(prepared.messages[0].text.contains("summary text"));
-        assert_eq!(prepared.messages[1].text, "current task");
+        assert_eq!(prepared.messages[2].text, "current task");
         assert_eq!(usage.len(), 1);
         assert_eq!(summary.requests().len(), 1);
     }
@@ -3078,7 +3529,7 @@ mod quota_error_tests {
     use super::*;
 
     #[test]
-    fn typed_quota_rejections_are_the_only_continuation_signal() {
+    fn typed_quota_and_rate_limit_rejections_continue_but_local_failures_do_not() {
         assert!(AppError::Model(ModelError::Quota).is_quota());
         assert!(
             AppError::Model(ModelError::RetryExhausted {
@@ -3088,6 +3539,14 @@ mod quota_error_tests {
             .is_quota()
         );
         assert!(AppError::Agent(AgentError::Model(ModelError::Quota)).is_quota());
+        assert!(
+            AppError::Agent(AgentError::Model(ModelError::ProviderRejected {
+                status: 429,
+                message: "provider rejected the request".into(),
+                retry_after: None,
+            }))
+            .is_quota()
+        );
         assert!(!AppError::Model(ModelError::Provider("pay the bill".into())).is_quota());
         assert!(!AppError::Config("no model".into()).is_quota());
         assert!(
@@ -3097,5 +3556,35 @@ mod quota_error_tests {
             })
             .is_quota()
         );
+    }
+
+    #[test]
+    fn in_band_rate_limit_ends_the_turn_but_other_rejections_do_not() {
+        let rejected = |status| {
+            AgentError::Model(ModelError::ProviderRejected {
+                status,
+                message: "provider rejected the request".into(),
+                retry_after: None,
+            })
+        };
+        assert!(quota_ended(&rejected(429)));
+        assert!(quota_ended(&rejected(402)));
+        assert!(quota_ended(&AgentError::Model(ModelError::Quota)));
+        assert!(quota_ended(&AgentError::Model(
+            ModelError::RetryExhausted {
+                attempts: 3,
+                source: Box::new(ModelError::ProviderRejected {
+                    status: 429,
+                    message: "provider rejected the request".into(),
+                    retry_after: None,
+                }),
+            }
+        )));
+        assert!(!quota_ended(&rejected(401)));
+        assert!(!quota_ended(&rejected(500)));
+        assert!(!quota_ended(&AgentError::Model(ModelError::Provider(
+            "ordinary failure".into()
+        ))));
+        assert!(!quota_ended(&AgentError::Stopped("cancelled".into())));
     }
 }

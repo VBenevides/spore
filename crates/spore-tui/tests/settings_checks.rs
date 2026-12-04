@@ -7,7 +7,7 @@ use spore_tui::settings::{Effect, ToolProfile, Window};
 fn setting(key: &str, kind: &str, value: Value, options: Vec<Value>) -> Setting {
     Setting {
         key: key.into(),
-        group: GROUPS[3].into(),
+        group: GROUPS[2].into(),
         value,
         saved: None,
         source: "default".into(),
@@ -30,7 +30,7 @@ fn window(entries: Vec<Setting>) -> Window {
         revision: 2,
         entries,
     });
-    window.group = 3;
+    window.group = 2;
     window
 }
 
@@ -46,13 +46,29 @@ fn tools(names: &[&str]) -> Vec<Value> {
     names.iter().map(|name| json!(name)).collect()
 }
 
+// Exercise the shared checkbox/dependency engine directly. Tools now use
+// inline catalog rows; modules still use this multi-select surface.
 fn open_tools(window: &mut Window) {
-    window.selected = window
+    let entry = window
         .entries()
-        .iter()
-        .position(|entry| entry.key == "tools")
+        .into_iter()
+        .find(|entry| entry.key == "tools")
         .unwrap();
-    assert!(matches!(window.key(key(KeyCode::Enter)), Effect::None));
+    let choices = entry.choices.clone();
+    let value = window.drafts.get("tools").unwrap_or(&entry.value);
+    let checked = choices
+        .iter()
+        .map(|choice| value.as_array().is_some_and(|items| items.contains(choice)))
+        .collect();
+    window.checks = Some(spore_tui::settings::CheckMenu {
+        key: "tools".into(),
+        title: "Select Enabled tools".into(),
+        selected: 0,
+        choices,
+        checked,
+        filter: String::new(),
+        note: String::new(),
+    });
 }
 
 fn render(window: &Window, width: u16, height: u16) -> String {
@@ -80,13 +96,8 @@ fn tools_open_as_checkboxes_and_apply_a_stable_array() {
             vec![json!("ext-a"), json!("ext-b")],
         ),
     ]);
-    window.selected = window
-        .entries()
-        .iter()
-        .position(|entry| entry.key == "tools")
-        .unwrap();
-    assert!(matches!(window.key(key(KeyCode::Enter)), Effect::None));
-    let menu = window.checks.as_ref().expect("tools checkbox menu");
+    open_tools(&mut window);
+    let menu = window.checks.as_ref().expect("tools dependency model");
     assert_eq!(menu.choices.len(), TOOL_CHOICES.len());
     assert_eq!(menu.checked_count(), 1);
     assert!(menu.checked[0]);
@@ -115,7 +126,7 @@ fn tools_open_as_checkboxes_and_apply_a_stable_array() {
 #[test]
 fn clearing_bash_clears_jobs_and_checks() {
     let mut window = window(vec![tool_settings(json!(["bash", "jobs", "checks"]))]);
-    window.key(key(KeyCode::Enter));
+    open_tools(&mut window);
     for c in "bash".chars() {
         window.key(key(KeyCode::Char(c)));
     }
@@ -140,7 +151,7 @@ fn clearing_bash_clears_jobs_and_checks() {
 #[test]
 fn unknown_and_mcp_call_names_are_not_offered() {
     let mut window = window(vec![tool_settings(json!(["read", "mcp__fixture__touch"]))]);
-    window.key(key(KeyCode::Enter));
+    open_tools(&mut window);
     let menu = window.checks.as_ref().unwrap();
     assert_eq!(menu.choices.len(), TOOL_CHOICES.len());
     assert!(
@@ -179,7 +190,7 @@ fn modules_and_rendering_use_the_same_checkbox_surface() {
 #[test]
 fn checkbox_menu_renders_at_narrow_width_and_escape_cancels() {
     let mut window = window(vec![tool_settings(json!(["read"]))]);
-    window.key(key(KeyCode::Enter));
+    open_tools(&mut window);
     let backend = TestBackend::new(60, 20);
     let mut terminal = Terminal::new(backend).unwrap();
     terminal
@@ -203,7 +214,7 @@ fn checkbox_menu_renders_at_narrow_width_and_escape_cancels() {
 #[test]
 fn page_keys_and_filter_move_inside_the_checkbox_menu() {
     let mut window = window(vec![tool_settings(json!([]))]);
-    window.key(key(KeyCode::Enter));
+    open_tools(&mut window);
     window.key(key(KeyCode::End));
     assert_eq!(
         window.checks.as_ref().unwrap().selected,
@@ -233,6 +244,7 @@ fn tool_profiles_match_exact_order_insensitive_sets() {
     let default = tools(&[
         "ask_user_question",
         "web_search",
+        "resources",
         "read",
         "discover_tools",
         "bash",
@@ -289,7 +301,7 @@ fn p_cycles_profiles_and_enter_applies_exact_preset_arrays() {
     window.key(key(KeyCode::Char('p')));
     let menu = window.checks.as_ref().unwrap();
     assert_eq!(menu.profile(), Some(ToolProfile::Default));
-    assert_eq!(menu.checked_count(), 8);
+    assert_eq!(menu.checked_count(), 9);
     assert_eq!(menu.note, "Default profile applied.");
     let Effect::Apply(update) = window.key(key(KeyCode::Enter)) else {
         panic!("expected apply");
@@ -304,7 +316,8 @@ fn p_cycles_profiles_and_enter_applies_exact_preset_arrays() {
             "jobs",
             "discover_tools",
             "ask_user_question",
-            "web_search"
+            "web_search",
+            "resources"
         ]),
         "Default applies exactly the preset in choices order"
     );
@@ -368,7 +381,7 @@ fn manual_toggle_after_a_preset_derives_custom() {
     );
     window.key(key(KeyCode::Char(' ')));
     let menu = window.checks.as_ref().unwrap();
-    assert_eq!(menu.checked_count(), 7);
+    assert_eq!(menu.checked_count(), 8);
     assert_eq!(menu.profile(), Some(ToolProfile::Custom));
     let Effect::Apply(update) = window.key(key(KeyCode::Enter)) else {
         panic!("expected apply");
@@ -382,7 +395,8 @@ fn manual_toggle_after_a_preset_derives_custom() {
             "jobs",
             "discover_tools",
             "ask_user_question",
-            "web_search"
+            "web_search",
+            "resources"
         ])
     );
 }
@@ -414,7 +428,7 @@ fn the_tools_menu_draws_minimal_and_optional_sections() {
     use spore_protocol::settings::MINIMAL_TOOL_CHOICES;
 
     let mut window = window(vec![tool_settings(json!(["discover_tools"]))]);
-    window.key(key(KeyCode::Enter));
+    open_tools(&mut window);
     let menu = window.checks.as_ref().unwrap();
     let position = |name: &str| {
         menu.choices
@@ -461,7 +475,7 @@ fn the_tools_menu_draws_minimal_and_optional_sections() {
 #[test]
 fn a_space_press_on_a_disabled_optional_row_enables_discovery_and_the_row() {
     let mut window = window(vec![tool_settings(json!(["read"]))]);
-    window.key(key(KeyCode::Enter));
+    open_tools(&mut window);
     for c in "web_search".chars() {
         window.key(key(KeyCode::Char(c)));
     }
@@ -499,7 +513,7 @@ fn turning_discovery_off_clears_every_optional_row() {
         "web_search",
         "ask_user_question"
     ]))]);
-    window.key(key(KeyCode::Enter));
+    open_tools(&mut window);
     let menu = window.checks.as_mut().unwrap();
     let index = menu
         .choices

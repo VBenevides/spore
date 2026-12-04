@@ -219,10 +219,52 @@ fn the_general_tab_owns_storage_workspace_and_startup_keys() {
     }
     assert_eq!(
         group("backend"),
-        GROUPS[3],
+        GROUPS[2],
         "the sandbox joins the merged tab"
     );
-    assert_eq!(GROUPS[3], "Tools & execution");
+    assert_eq!(GROUPS[2], "AI Capabilities");
+}
+
+#[test]
+fn git_identity_settings_are_general_text_with_inherit_default() {
+    use spore_protocol::settings::{
+        GROUPS, RESETTABLE, default_value, group, kind, max_length, title,
+    };
+
+    for (key, name, max) in [("git.name", "Name", 256), ("git.email", "Email", 254)] {
+        assert_eq!(group(key), GROUPS[0]);
+        assert_eq!(kind(key), "text");
+        assert_eq!(title(key), name);
+        assert_eq!(max_length(key), max);
+        assert_eq!(default_value(key), json!(null));
+        assert!(RESETTABLE.contains(&key));
+    }
+    for changes in [
+        json!({"git.name":"Agent User"}),
+        json!({"git.email":"agent@example.test"}),
+        json!({"git.name":null}),
+        json!({"git.email":null}),
+        json!({"git.name":""}),
+        json!({"git.email":""}),
+        json!({"git.name":"Agent User", "git.email":""}),
+    ] {
+        let update: Update =
+            serde_json::from_value(json!({"revision":1,"changes":changes.clone()})).unwrap();
+        update
+            .validate()
+            .unwrap_or_else(|error| panic!("{changes}: {error}"));
+    }
+    for changes in [
+        json!({"git.name":"bad\nname"}),
+        json!({"git.email":"missing-at"}),
+        json!({"git.email":"two@@example.test"}),
+        json!({"git.email":"space @example.test"}),
+        json!({"git.email":true}),
+    ] {
+        let update: Update =
+            serde_json::from_value(json!({"revision":1,"changes":changes.clone()})).unwrap();
+        assert!(update.validate().is_err(), "{changes}");
+    }
 }
 
 #[test]
@@ -246,7 +288,7 @@ fn permission_mode_is_a_nullable_resettable_enum() {
     );
     assert_eq!(kind("permission_mode"), "enum");
     assert_eq!(title("permission_mode"), "Permission mode");
-    assert_eq!(group("permission_mode"), GROUPS[3]);
+    assert_eq!(group("permission_mode"), GROUPS[2]);
 
     for mode in [
         json!(null),
@@ -348,6 +390,10 @@ fn sandbox_network_and_read_only_roots_are_typed_and_bounded() {
         json!({"read_only_roots":["/", "/tmp/reference", "/var/lib/spore"]}),
         json!({"read_only_roots":[boundary]}),
         json!({"read_only_roots":exactly_32}),
+        json!({"compact_keep_recent_tokens":20_000}),
+        json!({"compact_keep_recent_tokens":0}),
+        json!({"compact_summary_tokens":16_384}),
+        json!({"compact_summary_tokens":0}),
         json!({"session_retention_days":7}),
         json!({"session_retention_days":0}),
         json!({"session_retention_days":null}),
@@ -371,6 +417,9 @@ fn every_config_key_is_either_live_or_restarted() {
         "compact_reserve_tokens",
         "compact_threshold_percent",
         "compact_after_tokens",
+        "compact_keep_recent_tokens",
+        "compact_summary_tokens",
+        "compact_parallel_prepare",
         "compact_background",
         // A restart cannot resume this session name in the new state directory.
         "state_dir",

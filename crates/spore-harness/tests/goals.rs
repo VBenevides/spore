@@ -182,6 +182,101 @@ fn the_default_allows_fifty_million_tokens_and_has_no_turn_limit() {
 }
 
 #[test]
+fn explicit_replacement_returns_the_old_goal_and_starts_fresh() {
+    for status in [
+        Status::Active,
+        Status::Paused,
+        Status::Stopped,
+        Status::Completed,
+    ] {
+        let root = dir();
+        let goals = reopen(&root);
+        goals
+            .start("old objective", Budget::default(), Some("old-tasks".into()))
+            .unwrap();
+        goals.record_turn(120).unwrap();
+        match status {
+            Status::Active => {}
+            Status::Paused => {
+                goals.pause().unwrap();
+            }
+            Status::Stopped => {
+                goals.stop("old blocker").unwrap();
+            }
+            Status::Completed => {
+                goals.complete(&["old output".into()]).unwrap();
+            }
+        }
+        let old = goals.load().unwrap().unwrap();
+        let changed = goals
+            .replace("new objective", Budget::default(), None)
+            .unwrap();
+        let previous = changed.previous_goal.unwrap();
+        assert_eq!(previous.id, old.id);
+        assert_eq!(previous.status, status);
+        assert_eq!(previous.objective, "old objective");
+        assert_eq!(previous.tokens, 120);
+        assert_eq!(previous.turns, 1);
+        assert_eq!(previous.outputs, old.outputs);
+        assert_ne!(changed.goal.id, previous.id);
+        let current = reopen(&root).load().unwrap().unwrap();
+        assert_eq!(current.id, changed.goal.id);
+        assert_eq!(current.status, Status::Active);
+        assert_eq!(current.objective, "new objective");
+        assert_eq!((current.turns, current.tokens, current.retries), (0, 0, 0));
+        assert!(current.outputs.is_empty());
+        assert!(current.task_digest.is_none());
+        assert!(current.stop_reason.is_none());
+        assert!(!current.resume_forbidden);
+    }
+}
+
+#[test]
+fn invalid_replacements_leave_the_existing_goal_file_unchanged() {
+    let root = dir();
+    let goals = reopen(&root);
+    let first = goals.replace("first", Budget::default(), None).unwrap();
+    assert!(first.previous_goal.is_none());
+    let before = std::fs::read(goals.path()).unwrap();
+    for objective in [
+        "".to_owned(),
+        "x".repeat(spore_harness::goals::MAX_OBJECTIVE_CHARS + 1),
+    ] {
+        assert!(goals.replace(&objective, Budget::default(), None).is_err());
+        assert_eq!(std::fs::read(goals.path()).unwrap(), before);
+    }
+    assert!(
+        goals
+            .replace(
+                "valid objective",
+                Budget {
+                    max_tokens: 0,
+                    ..Budget::default()
+                },
+                None
+            )
+            .is_err()
+    );
+    assert_eq!(std::fs::read(goals.path()).unwrap(), before);
+}
+
+#[test]
+fn replacing_one_sessions_goal_preserves_another_sessions_goal() {
+    let root = dir();
+    let first = Goals::for_session(root.path().into(), "first").unwrap();
+    let second = Goals::for_session(root.path().into(), "second").unwrap();
+    first.start("old first", Budget::default(), None).unwrap();
+    let other = second
+        .start("keep second", Budget::default(), None)
+        .unwrap();
+    first.replace("new first", Budget::default(), None).unwrap();
+    let unchanged = second.load().unwrap().unwrap();
+    assert_eq!(unchanged.id, other.id);
+    assert_eq!(unchanged.objective, "keep second");
+    assert_eq!(unchanged.status, Status::Active);
+}
+
+#[test]
 fn only_one_goal_is_open_and_inputs_are_bounded() {
     let root = dir();
     let goals = reopen(&root);

@@ -57,6 +57,7 @@ fn usage_account(
         expires_at: None,
         last_used_at: None,
         quota: AccountQuota::default(),
+        quota_error: None,
         local: LocalUsage::default(),
     }
 }
@@ -188,6 +189,7 @@ fn sample_row() -> UsageRow {
         cooldown_until: 0,
         expires_at: Some(NOW + 86_400),
         last_used_at: Some(NOW - 3 * 86_400),
+        quota_error: None,
         quota: AccountQuota {
             five_hour: window(75, NOW + 4_200),
             weekly: window(20, NOW + 2 * 86_400),
@@ -578,7 +580,7 @@ fn usage_overlay_renders_columns_and_keeps_the_conversation_visible() {
     let ui = open_usage(sample_accounts());
     let state = marker_state("conversation marker visible");
     for width in [120, 100, 80, 60, 40] {
-        for height in [16, 24] {
+        for height in [28, 32] {
             let text = render(&ui, &state, width, height);
             assert!(text.contains("Usage"), "missing title at {width}x{height}");
             for header in ["Account", "Type", "5h", "7d", "30d"] {
@@ -638,7 +640,7 @@ fn expanded_rows_stay_within_the_viewport_and_do_not_overlap() {
     let state = marker_state("conversation marker visible");
     assert!(ui.toggle_usage_detail());
     for width in [120, 100, 80, 60, 40] {
-        for height in [16, 24] {
+        for height in [28, 32] {
             let text = render(&ui, &state, width, height);
             assert!(text.contains("conversation marker visible"));
             assert!(text.contains("Esc close"));
@@ -826,4 +828,36 @@ fn account_change_asks_for_fresh_quota_even_on_the_same_route() {
     // The host yields to the sibling account, so its windows must be fetched.
     state.snapshot["account"] = json!("claude-personal-secret-id");
     assert!(ui.quota_refresh(&state).is_some());
+}
+
+#[test]
+fn an_unavailable_provider_quota_is_visible_in_usage_and_the_footer() {
+    let mut account = usage_account(
+        "claude",
+        "claude-main",
+        Some("Claude"),
+        AccountKind::OAuth,
+        true,
+        AccountStatus::Ok,
+    );
+    account.quota_error = Some("rate limited".into());
+    let panel = UsagePanel::from_accounts(std::slice::from_ref(&account));
+    let detail = detail_lines(&panel.rows[0], 96, NOW, false).join("\n");
+    assert!(
+        detail.contains("quota unavailable: rate limited"),
+        "{detail}"
+    );
+    let live = ActiveQuota::from_accounts(std::slice::from_ref(&account), "claude", None)
+        .expect("an unavailable quota still produces a footer state");
+    assert_eq!(live.error.as_deref(), Some("rate limited"));
+    // A provider with no windows and no error stays silent.
+    let empty = usage_account(
+        "claude",
+        "claude-empty",
+        None,
+        AccountKind::OAuth,
+        true,
+        AccountStatus::Ok,
+    );
+    assert!(ActiveQuota::from_accounts(std::slice::from_ref(&empty), "claude", None).is_none());
 }

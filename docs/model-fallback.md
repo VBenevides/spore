@@ -30,7 +30,10 @@ default_models:
 
 Slots are optional. Null clears a slot; an explicitly empty `default_models`
 object selects no model. Each route has its own thinking level, which is validated against that
-model before saving. Unsupported levels do not overwrite the saved configuration.
+model before saving. Stale saved levels that the model no longer supports are
+resolved to the highest supported level when configuration loads; a route whose
+model has no reasoning plan clears its thinking level instead of blocking
+startup.
 Adding an API route explicitly permits API billing when Spore reaches that slot.
 Credentials remain separate and must be connected through `/login`.
 
@@ -69,7 +72,9 @@ A context-limit rejection, cancellation, validation error, or tool failure never
 causes a same-turn route retry. A retry is safe only before any model output or
 tool effect is committed. Spore never replays a partial stream. Route changes
 preserve the conversation and reset an explicit endpoint when the provider changes.
-The context budget reserves the smallest limits of all available routes.
+The footer and model metadata follow the active route. A quota fallback skips a
+route whose context or output limit cannot hold the prepared request, so the
+active model window is not reduced to the smallest route in the chain.
 
 Explicit `--provider` or `--model` launch flags override the session route without
 changing the saved defaults. `/model` changes only the current session and does

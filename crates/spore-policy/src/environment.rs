@@ -24,6 +24,10 @@ pub const ALLOWED_SHELL_ENVIRONMENT: &[&str] = &[
     "CXX",
     "PKG_CONFIG_PATH",
     "LD_LIBRARY_PATH",
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
 ];
 
 /// Reject shell environment keys and values that are not explicitly permitted.

@@ -262,6 +262,63 @@ fn join_shell_path(prefix: &str, path: &str) -> String {
 
 /// Detect a command that only reads file contents through `cat` or `sed -n`.
 /// Such commands are better served by the `read` tool, which creates a receipt.
+/// Track the directory that a `cd` segment selects.
+fn change_prefix(prefix: &mut String, target: &str) {
+    if target.is_empty() || target == "." {
+        prefix.clear();
+    } else if target.starts_with('/') || prefix.is_empty() {
+        *prefix = target.to_owned();
+    } else {
+        *prefix = format!("{prefix}/{target}");
+    }
+}
+
+fn cat_read(tokens: &[&str], prefix: &str) -> Option<ShellRead> {
+    let paths = tokens[1..]
+        .iter()
+        .filter(|token| !token.starts_with('-'))
+        .map(|token| unquote(token))
+        .collect::<Vec<_>>();
+    if paths.len() != 1 || paths[0].is_empty() || paths[0] == "-" {
+        return None;
+    }
+    Some(ShellRead {
+        path: join_shell_path(prefix, paths[0]),
+        offset: 1,
+        limit: 2000,
+    })
+}
+
+/// A `sed -n 'A,Bp' FILE` segment as a bounded read.
+fn sed_read(tokens: &[&str], prefix: &str) -> Option<ShellRead> {
+    if tokens.iter().any(|token| sed_writes_in_place(token))
+        || !tokens.iter().any(|token| token.starts_with("-n"))
+    {
+        return None;
+    }
+    let mut range = None;
+    let mut paths = Vec::new();
+    for token in &tokens[1..] {
+        let token = unquote(token);
+        if token.starts_with('-') {
+            continue;
+        }
+        match sed_range(token).filter(|_| range.is_none()) {
+            Some(parsed) => range = Some(parsed),
+            None => paths.push(token),
+        }
+    }
+    let (start, end) = range?;
+    if paths.len() != 1 || paths[0].is_empty() {
+        return None;
+    }
+    Some(ShellRead {
+        path: join_shell_path(prefix, paths[0]),
+        offset: start,
+        limit: end.saturating_sub(start).saturating_add(1).min(2000),
+    })
+}
+
 fn simple_shell_reads(command: &str) -> Option<Vec<ShellRead>> {
     if command.is_empty() || command.contains(['|', '>', '<', '`', '\n']) || command.contains("$(")
     {
@@ -277,65 +334,13 @@ fn simple_shell_reads(command: &str) -> Option<Vec<ShellRead>> {
         let tokens = segment.split_whitespace().collect::<Vec<_>>();
         let program = unquote(tokens.first()?);
         match program {
-            "cd" => {
-                let target = tokens.get(1).map(|token| unquote(token)).unwrap_or("");
-                if target.is_empty() || target == "." {
-                    prefix.clear();
-                } else if target.starts_with('/') || prefix.is_empty() {
-                    prefix = target.to_owned();
-                } else {
-                    prefix = format!("{prefix}/{target}");
-                }
-            }
+            "cd" => change_prefix(
+                &mut prefix,
+                tokens.get(1).map_or("", |token| unquote(token)),
+            ),
             "echo" => {}
-            "cat" => {
-                let paths = tokens[1..]
-                    .iter()
-                    .filter(|token| !token.starts_with('-'))
-                    .map(|token| unquote(token))
-                    .collect::<Vec<_>>();
-                if paths.len() != 1 || paths[0].is_empty() || paths[0] == "-" {
-                    return None;
-                }
-                reads.push(ShellRead {
-                    path: join_shell_path(&prefix, paths[0]),
-                    offset: 1,
-                    limit: 2000,
-                });
-            }
-            "sed" => {
-                if tokens.iter().any(|token| sed_writes_in_place(token))
-                    || !tokens
-                        .iter()
-                        .any(|token| *token == "-n" || token.starts_with("-n"))
-                {
-                    return None;
-                }
-                let mut range = None;
-                let mut paths = Vec::new();
-                for token in &tokens[1..] {
-                    let token = unquote(token);
-                    if token.starts_with('-') {
-                        continue;
-                    }
-                    if range.is_none()
-                        && let Some(parsed) = sed_range(token)
-                    {
-                        range = Some(parsed);
-                    } else {
-                        paths.push(token);
-                    }
-                }
-                let (start, end) = range?;
-                if paths.len() != 1 || paths[0].is_empty() {
-                    return None;
-                }
-                reads.push(ShellRead {
-                    path: join_shell_path(&prefix, paths[0]),
-                    offset: start,
-                    limit: end.saturating_sub(start).saturating_add(1).min(2000),
-                });
-            }
+            "cat" => reads.push(cat_read(&tokens, &prefix)?),
+            "sed" => reads.push(sed_read(&tokens, &prefix)?),
             _ => return None,
         }
     }
@@ -442,7 +447,55 @@ async fn record_shell_read_receipts(
     notes
 }
 
-fn push_shell_status(rendered: &mut String, command: &str, status: ShellStatus) {
+/// First line that looks like the cause of a failure, else the last non-empty
+/// line. The error preview shows it above the bounded output, so a truncated or
+/// filtered result still names what failed.
+fn failure_evidence(stdout: &str, stderr: &str) -> Option<String> {
+    const MARKERS: [&str; 5] = ["error", "failed", "panic", "fatal", "denied"];
+    fn marker(text: &str) -> Option<String> {
+        text.lines()
+            .map(str::trim)
+            .find(|line| {
+                !line.is_empty()
+                    && MARKERS
+                        .iter()
+                        .any(|marker| line.to_ascii_lowercase().contains(marker))
+            })
+            .map(str::to_owned)
+    }
+    fn last(text: &str) -> Option<String> {
+        text.lines()
+            .map(str::trim)
+            .rev()
+            .find(|line| !line.is_empty())
+            .map(str::to_owned)
+    }
+    let line = marker(stderr)
+        .or_else(|| marker(stdout))
+        .or_else(|| last(stderr))
+        .or_else(|| last(stdout))?;
+    Some(if line.chars().count() > 160 {
+        let mut line = line.chars().take(159).collect::<String>();
+        line.push('…');
+        line
+    } else {
+        line
+    })
+}
+
+/// A `|` that is not part of `||`.
+fn has_pipeline(command: &str) -> bool {
+    command.split("||").any(|part| part.contains('|'))
+}
+
+fn push_shell_status(
+    rendered: &mut String,
+    command: &str,
+    status: ShellStatus,
+    exit_code: i32,
+    stdout: &str,
+    stderr: &str,
+) {
     writeln!(rendered, "status: {}", status.label()).expect("writing to a String cannot fail");
     match status {
         ShellStatus::NoMatch => {
@@ -451,14 +504,22 @@ fn push_shell_status(rendered: &mut String, command: &str, status: ShellStatus) 
         ShellStatus::SigPipe => {
             rendered.push_str("note: a pipeline reader exited early; output may be truncated\n")
         }
-        ShellStatus::Failed
-            if command.contains(';') || command.contains("&&") || command.contains("||") =>
-        {
-            rendered.push_str(
-                "note: a compound shell's final or short-circuited command determined this status\n",
-            );
+        ShellStatus::Failed => {
+            if let Some(evidence) = failure_evidence(stdout, stderr) {
+                writeln!(rendered, "failure: exit {exit_code} · {evidence}")
+                    .expect("writing to a String cannot fail");
+            }
+            if has_pipeline(command) {
+                rendered.push_str(
+                    "note: a pipeline determines this status; with pipefail, the rightmost failing stage decides\n",
+                );
+            } else if command.contains(';') || command.contains("&&") || command.contains("||") {
+                rendered.push_str(
+                    "note: a compound shell's final or short-circuited command determined this status\n",
+                );
+            }
         }
-        ShellStatus::Ok | ShellStatus::Failed => {}
+        ShellStatus::Ok => {}
     }
 }
 
@@ -700,6 +761,40 @@ fn edit_failure(path: &str, receipts: &[Receipt], error: ExecutionError) -> Exec
     }
 }
 
+fn single_edit_pair(has_old_text: bool, has_new_text: bool) -> Result<(), ExecutionError> {
+    let message = match (has_old_text, has_new_text) {
+        (true, true) => return Ok(()),
+        (true, false) => "edit is missing new_text; provide both old_text and new_text",
+        (false, true) => "edit is missing old_text; provide both old_text and new_text",
+        (false, false) => "edit requires either old_text and new_text, or a non-empty edits array",
+    };
+    Err(ExecutionError::Denied(message.into()))
+}
+
+fn validate_edit_entry(index: usize, edit: &Value) -> Result<(), ExecutionError> {
+    let edit = edit.as_object().ok_or_else(|| {
+        ExecutionError::Denied(format!(
+            "edits[{index}] must be an object with old_text and new_text"
+        ))
+    })?;
+    if let Some(key) = edit
+        .keys()
+        .find(|key| !["old_text", "new_text"].contains(&key.as_str()))
+    {
+        return Err(ExecutionError::Denied(format!(
+            "edits[{index}] has unexpected field {key:?}; only old_text and new_text are allowed"
+        )));
+    }
+    for field in ["old_text", "new_text"] {
+        if !edit.get(field).is_some_and(Value::is_string) {
+            return Err(ExecutionError::Denied(format!(
+                "edits[{index}] is missing string field {field}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn validate_edit_arguments(map: &serde_json::Map<String, Value>) -> Result<bool, ExecutionError> {
     if let Some(key) = map
         .keys()
@@ -712,18 +807,7 @@ fn validate_edit_arguments(map: &serde_json::Map<String, Value>) -> Result<bool,
     let has_old_text = map.contains_key("old_text");
     let has_new_text = map.contains_key("new_text");
     if !map.contains_key("edits") {
-        return match (has_old_text, has_new_text) {
-            (true, true) => Ok(false),
-            (true, false) => Err(ExecutionError::Denied(
-                "edit is missing new_text; provide both old_text and new_text".into(),
-            )),
-            (false, true) => Err(ExecutionError::Denied(
-                "edit is missing old_text; provide both old_text and new_text".into(),
-            )),
-            (false, false) => Err(ExecutionError::Denied(
-                "edit requires either old_text and new_text, or a non-empty edits array".into(),
-            )),
-        };
+        return single_edit_pair(has_old_text, has_new_text).map(|()| false);
     }
     if has_old_text || has_new_text {
         return Err(ExecutionError::Denied(
@@ -743,28 +827,150 @@ fn validate_edit_arguments(map: &serde_json::Map<String, Value>) -> Result<bool,
         )));
     }
     for (index, edit) in edits.iter().enumerate() {
-        let edit = edit.as_object().ok_or_else(|| {
-            ExecutionError::Denied(format!(
-                "edits[{index}] must be an object with old_text and new_text"
-            ))
-        })?;
-        if let Some(key) = edit
-            .keys()
-            .find(|key| !["old_text", "new_text"].contains(&key.as_str()))
-        {
-            return Err(ExecutionError::Denied(format!(
-                "edits[{index}] has unexpected field {key:?}; only old_text and new_text are allowed"
-            )));
-        }
-        for field in ["old_text", "new_text"] {
-            if !edit.get(field).is_some_and(Value::is_string) {
-                return Err(ExecutionError::Denied(format!(
-                    "edits[{index}] is missing string field {field}"
-                )));
-            }
-        }
+        validate_edit_entry(index, edit)?;
     }
     Ok(true)
+}
+
+/// Fill the optional arguments of each built-in tool.
+fn apply_defaults(name: &str, map: &mut serde_json::Map<String, Value>) {
+    match name {
+        "read" => {
+            map.entry("offset").or_insert(json!(1));
+            map.entry("limit").or_insert(json!(200));
+        }
+        "ast_search" => {
+            map.entry("limit").or_insert(json!(100));
+        }
+        "search" => {
+            map.entry("kind").or_insert(json!("text"));
+            map.entry("limit").or_insert(json!(100));
+            map.entry("exclude").or_insert(json!([]));
+            map.entry("regex").or_insert(json!(false));
+            map.entry("case_insensitive").or_insert(json!(false));
+        }
+        _ => {}
+    }
+}
+
+/// Remove the `reduce_output` flag. It defaults to on and must be boolean.
+fn take_reduce_output(map: &mut serde_json::Map<String, Value>) -> Result<bool, ExecutionError> {
+    match map.remove("reduce_output") {
+        Some(Value::Bool(value)) => Ok(value),
+        None => Ok(true),
+        _ => Err(ExecutionError::Denied(
+            "reduce_output must be boolean".into(),
+        )),
+    }
+}
+
+fn optional_text<'a>(
+    map: &'a serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<&'a str>, ExecutionError> {
+    match map.get(key) {
+        Some(Value::String(text)) => Ok(Some(text.as_str())),
+        Some(_) => Err(ExecutionError::Denied(format!(
+            "inspect argument \"{key}\" must be a string"
+        ))),
+        None => Ok(None),
+    }
+}
+
+/// Validate the `inspect` arguments and build the host inspection.
+fn parse_inspection(arguments: &Value) -> Result<(&str, Inspection), ExecutionError> {
+    let map = arguments.as_object().ok_or_else(|| {
+        ExecutionError::Denied(
+            "inspect arguments must be an object with an \"operation\" field".into(),
+        )
+    })?;
+    if let Some(field) = map
+        .keys()
+        .find(|key| !["operation", "path", "unit"].contains(&key.as_str()))
+    {
+        return Err(ExecutionError::Denied(format!(
+            "inspect does not accept argument {field:?}; expected only \"operation\", optional \"path\" for list_dir, and optional \"unit\" for systemctl_status"
+        )));
+    }
+    let expected = inspect_operation_list();
+    let name = match map.get("operation") {
+        Some(Value::String(name)) => name.as_str(),
+        Some(_) => {
+            return Err(ExecutionError::Denied(format!(
+                "inspect argument \"operation\" must be a string; expected one of: {expected}"
+            )));
+        }
+        None => {
+            return Err(ExecutionError::Denied(format!(
+                "inspect is missing required argument \"operation\"; expected one of: {expected}"
+            )));
+        }
+    };
+    let path = optional_text(map, "path")?;
+    let unit = optional_text(map, "unit")?;
+    if !INSPECT_OPERATIONS.contains(&name) {
+        return Err(ExecutionError::Denied(format!(
+            "inspect operation {name:?} is not supported; expected one of: {expected}"
+        )));
+    }
+    if name != "list_dir" && path.is_some() {
+        return Err(ExecutionError::Denied(format!(
+            "inspect operation {name:?} does not accept \"path\"; only list_dir accepts \"path\""
+        )));
+    }
+    if name != "systemctl_status" && unit.is_some() {
+        return Err(ExecutionError::Denied(format!(
+            "inspect operation {name:?} does not accept \"unit\"; only systemctl_status accepts \"unit\""
+        )));
+    }
+    let command = match name {
+        "uname" => Inspection::Uname,
+        "whoami" => Inspection::WhoAmI,
+        "id" => Inspection::Id,
+        "os_release" => Inspection::OsRelease,
+        "disk_usage" => Inspection::DiskUsage,
+        "memory" => Inspection::Memory,
+        "uptime" => Inspection::Uptime,
+        "processes" => Inspection::Processes,
+        "list_dir" => {
+            let path = path.ok_or_else(|| {
+                ExecutionError::Denied(format!(
+                    "inspect operation \"list_dir\" requires argument \"path\"; expected an absolute path under one of: {}",
+                    spore_policy::inspection::LIST_DIR_ROOTS.join(", ")
+                ))
+            })?;
+            spore_policy::inspection::validate_list_dir_path(path).map_err(|reason| {
+                ExecutionError::Denied(format!(
+                    "inspect argument \"path\" is not allowed for list_dir: {reason}"
+                ))
+            })?;
+            Inspection::ListDir {
+                path: path.to_owned(),
+            }
+        }
+        "systemctl_status" => {
+            let unit = unit.ok_or_else(|| {
+                ExecutionError::Denied(
+                    "inspect operation \"systemctl_status\" requires argument \"unit\"; expected a unit name such as \"nginx.service\""
+                        .into(),
+                )
+            })?;
+            spore_policy::inspection::validate_systemctl_unit(unit).map_err(|reason| {
+                ExecutionError::Denied(format!(
+                    "inspect argument \"unit\" is not allowed for systemctl_status: {reason}"
+                ))
+            })?;
+            Inspection::SystemctlStatus {
+                unit: unit.to_owned(),
+            }
+        }
+        _ => {
+            return Err(ExecutionError::Denied(format!(
+                "inspect operation {name:?} is not supported; expected one of: {expected}"
+            )));
+        }
+    };
+    Ok((name, command))
 }
 
 struct Builtin(&'static str, Receipts);
@@ -872,118 +1078,22 @@ impl Tool for Builtin {
             .unwrap_or("")
             .to_owned();
         let receipt_path = receipt_key(environment, &path);
-        let mut edit_receipt: Vec<Receipt> = Vec::new();
-        let mut edit_receipt_explicit = false;
-        let mut edit_event = 0u64;
+        let mut edit = EditState::default();
         let mut read_event = 0u64;
-        let mut edit_batch = false;
         if self.0 == "edit" {
-            edit_batch = validate_edit_arguments(&map)?;
-            let (receipts, event) = self
-                .1
-                .lock()
-                .map_err(|_| ExecutionError::Denied("read receipt lock failed".into()))?
-                .begin_mutation(&receipt_path);
-            let receipts = if receipts.is_empty() {
-                vec![internal_read_receipt(environment, &path, cancel.clone()).await?]
-            } else {
-                edit_receipt_explicit = true;
-                receipts
-            };
-            let first = receipts
-                .first()
-                .ok_or_else(|| ExecutionError::Denied("edit has no read range".into()))?;
-            map.insert("expected_sha256".into(), json!(first.version.clone()));
-            map.insert("read_start".into(), json!(first.start));
-            map.insert("read_end".into(), json!(first.end));
-            map.insert(
-                "read_ranges".into(),
-                json!(
-                    receipts
-                        .iter()
-                        .map(|receipt| json!({"start":receipt.start,"end":receipt.end}))
-                        .collect::<Vec<_>>()
-                ),
-            );
-            edit_event = event;
-            edit_receipt = receipts;
-        } else if self.0 == "read" {
-            read_event = self
-                .1
-                .lock()
-                .map_err(|_| ExecutionError::Denied("read receipt lock failed".into()))?
-                .begin_read(&receipt_path);
-        } else if self.0 == "write" {
-            let _ = self
-                .1
-                .lock()
-                .map_err(|_| ExecutionError::Denied("read receipt lock failed".into()))?
-                .begin_mutation(&receipt_path);
-        }
-        if self.0 == "read" {
-            map.entry("offset").or_insert(json!(1));
-            map.entry("limit").or_insert(json!(200));
-        }
-        if self.0 == "ast_search" {
-            map.entry("limit").or_insert(json!(100));
-        }
-        if self.0 == "search" {
-            map.entry("kind").or_insert(json!("text"));
-            map.entry("limit").or_insert(json!(100));
-            map.entry("exclude").or_insert(json!([]));
-            map.entry("regex").or_insert(json!(false));
-            map.entry("case_insensitive").or_insert(json!(false));
-        }
-        let reduce_output = if self.0 == "bash" {
-            map.entry("timeout_ms").or_insert(json!(120_000));
-            match map.remove("reduce_output") {
-                Some(Value::Bool(value)) => value,
-                None => true,
-                _ => {
-                    return Err(ExecutionError::Denied(
-                        "reduce_output must be boolean".into(),
-                    ));
-                }
-            }
+            edit = self
+                .begin_edit(&mut map, environment, &path, &receipt_path, &cancel)
+                .await?;
         } else {
-            false
-        };
-        let reduction = reduce_output
-            .then(|| {
-                map.get("command")
-                    .and_then(Value::as_str)
-                    .and_then(reduction::classify)
-            })
-            .flatten();
-        let shell_command = (self.0 == "bash")
-            .then(|| {
-                map.get("command")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            })
-            .flatten();
-        map.insert(
-            "operation".into(),
-            json!(match self.0 {
-                "bash" => "shell",
-                "edit" if edit_batch => "verified_edit_batch",
-                "edit" => "verified_edit",
-                name => name,
-            }),
-        );
-        let operation: Operation = match serde_json::from_value(Value::Object(map)) {
+            read_event = self.begin_plain_receipt(&receipt_path)?;
+        }
+        apply_defaults(self.0, &mut map);
+        let (reduction, shell_command) = self.shell_request(&mut map)?;
+        let operation = match self.parse_operation(map, &edit) {
             Ok(operation) => operation,
             Err(error) => {
-                restore_edit_receipt(
-                    &self.1,
-                    &receipt_path,
-                    &edit_receipt,
-                    edit_receipt_explicit,
-                    edit_event,
-                );
-                return Err(ExecutionError::Denied(format!(
-                    "arguments do not match the tool schema: {error}"
-                )));
+                edit.restore(&self.1, &receipt_path);
+                return Err(error);
             }
         };
         if let Operation::Shell {
@@ -991,196 +1101,442 @@ impl Tool for Builtin {
             timeout_ms,
         } = operation
         {
-            if command.is_empty() {
-                return Err(ExecutionError::Denied(
-                    "shell command must not be empty".into(),
-                ));
-            }
-            if command.len() > 65_536 {
-                return Err(ExecutionError::Denied(format!(
-                    "shell command is {} bytes; the maximum is 65536",
-                    command.len()
-                )));
-            }
-            if sleep_polling_denied(command) {
-                return Err(ExecutionError::Denied(SLEEP_POLLING_MESSAGE.into()));
-            }
-            if !(1..=MAX_COMMAND_TIMEOUT_MS).contains(&timeout_ms) {
-                return Err(ExecutionError::Denied(format!(
-                    "shell timeout_ms must be between 1 and {MAX_COMMAND_TIMEOUT_MS}; got {timeout_ms}. Use jobs for commands that need longer than {MAX_COMMAND_TIMEOUT_MS} ms."
-                )));
-            }
+            validate_shell_request(command, timeout_ms)?;
         }
         // Shell reads of files the `read` tool can access either become edit
         // receipts when the output is complete, or are redirected to `read`
         // when it is truncated. Probe before running so the denial path has no
         // side effects.
-        let shell_reads = match operation {
-            Operation::Shell { ref command, .. } => match simple_shell_reads(command) {
-                Some(reads) if readable_shell_paths(environment, &reads, &cancel).await => {
-                    Some(reads)
-                }
-                _ => None,
-            },
-            _ => None,
-        };
-        let operation = match operation {
-            Operation::Shell {
-                command,
-                timeout_ms,
-            } => match spore_policy::inspection::classify(&command) {
-                Some(command) => Operation::Inspect {
-                    command,
-                    timeout_ms,
-                },
-                None => Operation::Shell {
-                    command,
-                    timeout_ms,
-                },
-            },
-            operation => operation,
-        };
+        let shell_reads = probe_shell_reads(&operation, environment, &cancel).await;
+        let operation = classify_inspection(operation);
         let mut output = match environment.execute(operation, cancel.clone()).await {
             Ok(output) => output,
             Err(error) => {
-                restore_edit_receipt(
-                    &self.1,
-                    &receipt_path,
-                    &edit_receipt,
-                    edit_receipt_explicit,
-                    edit_event,
-                );
-                return Err(if self.0 == "edit" {
-                    edit_failure(&path, &edit_receipt, error)
-                } else {
-                    error
-                });
+                edit.restore(&self.1, &receipt_path);
+                return Err(self.failure_error(&path, &edit, error));
             }
         };
-        if self.0 == "read"
-            && output.exit_code == 0
-            && let Some(receipt) = parse_read_receipt(&output.stdout)
-        {
-            let mut book = self
-                .1
-                .lock()
-                .map_err(|_| ExecutionError::Denied("read receipt lock failed".into()))?;
-            book.record_read(&receipt_path, receipt, read_event);
+        if output.exit_code == 0 {
+            self.record_success(
+                environment,
+                &path,
+                &receipt_path,
+                &edit,
+                (&output.stdout, read_event),
+                &cancel,
+            )
+            .await?;
         }
-        if self.0 == "edit" && output.exit_code == 0 && edit_receipt_explicit {
-            // A successful edit changes the version but leaves the previously
-            // read, unedited ranges meaningful. Carry those ranges forward so a
-            // separate follow-up edit does not need a redundant reread.
-            if let Ok(fingerprint) = environment
-                .execute(
-                    Operation::Fingerprint { path: path.clone() },
-                    cancel.clone(),
-                )
-                .await
-                && fingerprint.exit_code == 0
-            {
-                let version = fingerprint.stdout.trim().to_owned();
-                if version.len() == 64
-                    && version
-                        .bytes()
-                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-                    && let Ok(mut book) = self.1.lock()
-                {
-                    for receipt in &edit_receipt {
-                        if receipt.start == 1 && receipt.end == 0 {
-                            continue;
-                        }
-                        book.record_read(
-                            &receipt_path,
-                            Receipt {
-                                version: version.clone(),
-                                start: receipt.start,
-                                end: receipt.end,
-                            },
-                            edit_event,
-                        );
-                    }
-                }
-            }
+        if let Some(profile) = reduction {
+            note_reduction_failure(profile, &mut output);
         }
-        if let Some(profile) = reduction
-            && let Err(error) = reduction::reduce(profile, &mut output)
-        {
-            output.stderr.push_str(&format!(
-                "\nOutput reduction failed. Raw output is unchanged: {error}"
-            ));
+        let rendered = self
+            .render_result(
+                &output,
+                shell_command.as_deref(),
+                shell_reads.as_deref(),
+                environment,
+                &cancel,
+            )
+            .await?;
+        if rendered.failed {
+            edit.restore(&self.1, &receipt_path);
+            return Err(ExecutionError::Failed(rendered.text));
         }
+        if matches!(self.0, "search" | "ast_search") {
+            return Ok(output.stdout);
+        }
+        Ok(rendered.text)
+    }
+}
+
+/// Append a note when the output reduction fails. The raw output stays unchanged.
+fn note_reduction_failure(profile: reduction::Profile, output: &mut spore_policy::ExecutionOutput) {
+    if let Err(error) = reduction::reduce(profile, output) {
+        output.stderr.push_str(&format!(
+            "\nOutput reduction failed. Raw output is unchanged: {error}"
+        ));
+    }
+}
+
+impl Builtin {
+    /// Name the failed edit path in an edit error.
+    fn failure_error(&self, path: &str, edit: &EditState, error: ExecutionError) -> ExecutionError {
+        if self.0 == "edit" {
+            edit_failure(path, &edit.receipts, error)
+        } else {
+            error
+        }
+    }
+
+    /// Record receipts after a call that exited with zero.
+    async fn record_success(
+        &self,
+        environment: &dyn ExecutionEnvironment,
+        path: &str,
+        receipt_path: &str,
+        edit: &EditState,
+        read: (&str, u64),
+        cancel: &CancellationToken,
+    ) -> Result<(), ExecutionError> {
+        if self.0 == "read" {
+            self.record_read_output(receipt_path, read.0, read.1)?;
+        }
+        if self.0 == "edit" && edit.explicit {
+            self.carry_receipts_forward(environment, path, receipt_path, edit, cancel)
+                .await;
+        }
+        Ok(())
+    }
+}
+
+/// The rendered result of one call and whether it failed.
+struct Rendered {
+    text: String,
+    failed: bool,
+}
+
+impl Builtin {
+    /// Render the output. Shell reads that the `read` tool serves become edit
+    /// receipts when the output is complete.
+    async fn render_result(
+        &self,
+        output: &spore_policy::ExecutionOutput,
+        shell_command: Option<&str>,
+        shell_reads: Option<&[ShellRead]>,
+        environment: &dyn ExecutionEnvironment,
+        cancel: &CancellationToken,
+    ) -> Result<Rendered, ExecutionError> {
         // Keep stderr and its recovery reference before the bounded stdout preview.
         let truncated =
             output.truncated || output.stdout.len() > 48_000 || output.stderr.len() > 12_000;
         let mut receipt_notes = Vec::new();
         if output.exit_code == 0
-            && let Some(reads) = &shell_reads
+            && let Some(reads) = shell_reads
         {
             if truncated {
                 return Err(ExecutionError::Denied(shell_read_denial(reads)));
             }
-            receipt_notes = record_shell_read_receipts(environment, &self.1, reads, &cancel).await;
+            receipt_notes = record_shell_read_receipts(environment, &self.1, reads, cancel).await;
         }
-        let mut rendered = String::with_capacity(
-            64 + output.stderr.len().min(12_000) + output.stdout.len().min(48_000),
+        let status = shell_command.map(|command| shell_status(command, output.exit_code));
+        let text = render_output(
+            shell_command,
+            status,
+            shell_reads.is_none(),
+            &receipt_notes,
+            output,
+            truncated,
         );
-        let status = shell_command
-            .as_deref()
-            .map(|command| shell_status(command, output.exit_code));
-        if let (Some(command), Some(status)) = (shell_command.as_deref(), status) {
-            push_shell_status(&mut rendered, command, status);
-            if matches!(status, ShellStatus::Ok) && test_command(command) {
-                rendered.push_str(
-                    "note: check passed. Stop when the requested behavior is implemented; report optional tests, changelogs, or adjacent changes as follow-ups.\n",
-                );
-            }
-            if shell_reads.is_none() && file_read_command(command) {
-                rendered.push_str(
-                    "note: shell file reads do not create edit receipts; use `read` for files you intend to edit\n",
-                );
-            }
-        }
-        for note in &receipt_notes {
-            rendered.push_str(note);
-        }
-        writeln!(rendered, "exit_code: {}", output.exit_code)
-            .expect("writing to a String cannot fail");
-        if truncated {
-            rendered.push_str("truncated: true\n");
-        }
-        let has_stderr = !output.stderr.trim().is_empty();
-        if has_stderr {
-            rendered.push_str("stderr:\n");
-            push_preview(&mut rendered, &output.stderr, 12_000);
-        }
-        if !output.stdout.trim().is_empty() {
-            if has_stderr && !rendered.ends_with('\n') {
-                rendered.push('\n');
-            }
-            rendered.push_str("stdout:\n");
-            push_preview(&mut rendered, &output.stdout, 48_000);
-        }
         let failed = match status {
             Some(ShellStatus::Ok | ShellStatus::NoMatch | ShellStatus::SigPipe) => false,
             Some(ShellStatus::Failed) => true,
             None => output.exit_code != 0,
         };
-        if failed {
-            restore_edit_receipt(
-                &self.1,
-                &receipt_path,
-                &edit_receipt,
-                edit_receipt_explicit,
-                edit_event,
-            );
-            return Err(ExecutionError::Failed(rendered));
-        }
-        if matches!(self.0, "search" | "ast_search") {
-            return Ok(output.stdout);
-        }
-        Ok(rendered)
+        Ok(Rendered { text, failed })
     }
+}
+
+impl Builtin {
+    /// Prepare shell arguments. Returns the output reduction profile and the command.
+    fn shell_request(
+        &self,
+        map: &mut serde_json::Map<String, Value>,
+    ) -> Result<(Option<reduction::Profile>, Option<String>), ExecutionError> {
+        if self.0 != "bash" {
+            return Ok((None, None));
+        }
+        map.entry("timeout_ms").or_insert(json!(120_000));
+        let reduce_output = take_reduce_output(map)?;
+        let command = map.get("command").and_then(Value::as_str);
+        let reduction = if reduce_output {
+            command.and_then(reduction::classify)
+        } else {
+            None
+        };
+        Ok((reduction, command.map(str::to_owned)))
+    }
+
+    /// Build the typed operation from the prepared arguments.
+    fn parse_operation(
+        &self,
+        mut map: serde_json::Map<String, Value>,
+        edit: &EditState,
+    ) -> Result<Operation, ExecutionError> {
+        map.insert(
+            "operation".into(),
+            json!(match self.0 {
+                "bash" => "shell",
+                "edit" if edit.batch => "verified_edit_batch",
+                "edit" => "verified_edit",
+                name => name,
+            }),
+        );
+        serde_json::from_value(Value::Object(map)).map_err(|error| {
+            ExecutionError::Denied(format!("arguments do not match the tool schema: {error}"))
+        })
+    }
+
+    /// Open the receipt event for a plain read or write call.
+    fn begin_plain_receipt(&self, receipt_path: &str) -> Result<u64, ExecutionError> {
+        if self.0 != "read" && self.0 != "write" {
+            return Ok(0);
+        }
+        let mut book = self
+            .1
+            .lock()
+            .map_err(|_| ExecutionError::Denied("read receipt lock failed".into()))?;
+        Ok(if self.0 == "read" {
+            book.begin_read(receipt_path)
+        } else {
+            let _ = book.begin_mutation(receipt_path);
+            0
+        })
+    }
+
+    /// Record the receipt of a complete read result.
+    fn record_read_output(
+        &self,
+        receipt_path: &str,
+        stdout: &str,
+        event: u64,
+    ) -> Result<(), ExecutionError> {
+        let Some(receipt) = parse_read_receipt(stdout) else {
+            return Ok(());
+        };
+        let mut book = self
+            .1
+            .lock()
+            .map_err(|_| ExecutionError::Denied("read receipt lock failed".into()))?;
+        book.record_read(receipt_path, receipt, event);
+        Ok(())
+    }
+}
+
+/// Find shell reads that the `read` tool can serve.
+async fn probe_shell_reads(
+    operation: &Operation,
+    environment: &dyn ExecutionEnvironment,
+    cancel: &CancellationToken,
+) -> Option<Vec<ShellRead>> {
+    let Operation::Shell { command, .. } = operation else {
+        return None;
+    };
+    let reads = simple_shell_reads(command)?;
+    readable_shell_paths(environment, &reads, cancel)
+        .await
+        .then_some(reads)
+}
+
+/// Route read-only shell commands to the inspection operation.
+fn classify_inspection(operation: Operation) -> Operation {
+    let Operation::Shell {
+        command,
+        timeout_ms,
+    } = operation
+    else {
+        return operation;
+    };
+    match spore_policy::inspection::classify(&command) {
+        Some(command) => Operation::Inspect {
+            command,
+            timeout_ms,
+        },
+        None => Operation::Shell {
+            command,
+            timeout_ms,
+        },
+    }
+}
+
+/// The read receipts consumed by one edit call and how to give them back.
+#[derive(Default)]
+struct EditState {
+    receipts: Vec<Receipt>,
+    explicit: bool,
+    event: u64,
+    batch: bool,
+}
+
+impl EditState {
+    fn restore(&self, book: &Receipts, path: &str) {
+        restore_edit_receipt(book, path, &self.receipts, self.explicit, self.event);
+    }
+}
+
+impl Builtin {
+    /// Take the read receipts for an edit and add them to the arguments.
+    async fn begin_edit(
+        &self,
+        map: &mut serde_json::Map<String, Value>,
+        environment: &dyn ExecutionEnvironment,
+        path: &str,
+        receipt_path: &str,
+        cancel: &CancellationToken,
+    ) -> Result<EditState, ExecutionError> {
+        let batch = validate_edit_arguments(map)?;
+        let (receipts, event) = self
+            .1
+            .lock()
+            .map_err(|_| ExecutionError::Denied("read receipt lock failed".into()))?
+            .begin_mutation(receipt_path);
+        let explicit = !receipts.is_empty();
+        let receipts = if explicit {
+            receipts
+        } else {
+            vec![internal_read_receipt(environment, path, cancel.clone()).await?]
+        };
+        let first = receipts
+            .first()
+            .ok_or_else(|| ExecutionError::Denied("edit has no read range".into()))?;
+        map.insert("expected_sha256".into(), json!(first.version.clone()));
+        map.insert("read_start".into(), json!(first.start));
+        map.insert("read_end".into(), json!(first.end));
+        map.insert(
+            "read_ranges".into(),
+            json!(
+                receipts
+                    .iter()
+                    .map(|receipt| json!({"start":receipt.start,"end":receipt.end}))
+                    .collect::<Vec<_>>()
+            ),
+        );
+        Ok(EditState {
+            receipts,
+            explicit,
+            event,
+            batch,
+        })
+    }
+
+    /// A successful edit changes the version but leaves the previously read,
+    /// unedited ranges meaningful. Carry those ranges forward so a separate
+    /// follow-up edit does not need a redundant reread.
+    async fn carry_receipts_forward(
+        &self,
+        environment: &dyn ExecutionEnvironment,
+        path: &str,
+        receipt_path: &str,
+        edit: &EditState,
+        cancel: &CancellationToken,
+    ) {
+        let Ok(fingerprint) = environment
+            .execute(
+                Operation::Fingerprint {
+                    path: path.to_owned(),
+                },
+                cancel.clone(),
+            )
+            .await
+        else {
+            return;
+        };
+        if fingerprint.exit_code != 0 {
+            return;
+        }
+        let version = fingerprint.stdout.trim().to_owned();
+        if version.len() != 64
+            || !version
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return;
+        }
+        let Ok(mut book) = self.1.lock() else {
+            return;
+        };
+        for receipt in &edit.receipts {
+            if receipt.start == 1 && receipt.end == 0 {
+                continue;
+            }
+            book.record_read(
+                receipt_path,
+                Receipt {
+                    version: version.clone(),
+                    start: receipt.start,
+                    end: receipt.end,
+                },
+                edit.event,
+            );
+        }
+    }
+}
+
+fn validate_shell_request(command: &str, timeout_ms: u64) -> Result<(), ExecutionError> {
+    if command.is_empty() {
+        return Err(ExecutionError::Denied(
+            "shell command must not be empty".into(),
+        ));
+    }
+    if command.len() > 65_536 {
+        return Err(ExecutionError::Denied(format!(
+            "shell command is {} bytes; the maximum is 65536",
+            command.len()
+        )));
+    }
+    if sleep_polling_denied(command) {
+        return Err(ExecutionError::Denied(SLEEP_POLLING_MESSAGE.into()));
+    }
+    if !(1..=MAX_COMMAND_TIMEOUT_MS).contains(&timeout_ms) {
+        return Err(ExecutionError::Denied(format!(
+            "shell timeout_ms must be between 1 and {MAX_COMMAND_TIMEOUT_MS}; got {timeout_ms}. Use jobs for commands that need longer than {MAX_COMMAND_TIMEOUT_MS} ms."
+        )));
+    }
+    Ok(())
+}
+
+/// Render the model-visible text of one tool result.
+fn render_output(
+    shell_command: Option<&str>,
+    status: Option<ShellStatus>,
+    plain_read: bool,
+    receipt_notes: &[String],
+    output: &spore_policy::ExecutionOutput,
+    truncated: bool,
+) -> String {
+    let mut rendered = String::with_capacity(
+        64 + output.stderr.len().min(12_000) + output.stdout.len().min(48_000),
+    );
+    if let (Some(command), Some(status)) = (shell_command, status) {
+        push_shell_status(
+            &mut rendered,
+            command,
+            status,
+            output.exit_code,
+            &output.stdout,
+            &output.stderr,
+        );
+        if matches!(status, ShellStatus::Ok) && test_command(command) {
+            rendered.push_str(
+                "note: check passed. Stop when the requested behavior is implemented; report optional tests, changelogs, or adjacent changes as follow-ups.\n",
+            );
+        }
+        if plain_read && file_read_command(command) {
+            rendered.push_str(
+                "note: shell file reads do not create edit receipts; use `read` for files you intend to edit\n",
+            );
+        }
+    }
+    for note in receipt_notes {
+        rendered.push_str(note);
+    }
+    writeln!(rendered, "exit_code: {}", output.exit_code).expect("writing to a String cannot fail");
+    if truncated {
+        rendered.push_str("truncated: true\n");
+    }
+    let has_stderr = !output.stderr.trim().is_empty();
+    if has_stderr {
+        rendered.push_str("stderr:\n");
+        push_preview(&mut rendered, &output.stderr, 12_000);
+    }
+    if !output.stdout.trim().is_empty() {
+        if has_stderr && !rendered.ends_with('\n') {
+            rendered.push('\n');
+        }
+        rendered.push_str("stdout:\n");
+        push_preview(&mut rendered, &output.stdout, 48_000);
+    }
+    rendered
 }
 
 const INSPECT_OPERATIONS: [&str; 10] = [
@@ -1261,113 +1617,7 @@ impl Tool for Inspect {
         environment: &dyn ExecutionEnvironment,
         cancel: CancellationToken,
     ) -> Result<String, ExecutionError> {
-        let map = arguments.as_object().ok_or_else(|| {
-            ExecutionError::Denied(
-                "inspect arguments must be an object with an \"operation\" field".into(),
-            )
-        })?;
-        if let Some(field) = map
-            .keys()
-            .find(|key| !["operation", "path", "unit"].contains(&key.as_str()))
-        {
-            return Err(ExecutionError::Denied(format!(
-                "inspect does not accept argument {field:?}; expected only \"operation\", optional \"path\" for list_dir, and optional \"unit\" for systemctl_status"
-            )));
-        }
-        let expected = inspect_operation_list();
-        let name = match map.get("operation") {
-            Some(Value::String(name)) => name.as_str(),
-            Some(_) => {
-                return Err(ExecutionError::Denied(format!(
-                    "inspect argument \"operation\" must be a string; expected one of: {expected}"
-                )));
-            }
-            None => {
-                return Err(ExecutionError::Denied(format!(
-                    "inspect is missing required argument \"operation\"; expected one of: {expected}"
-                )));
-            }
-        };
-        let path = match map.get("path") {
-            Some(Value::String(path)) => Some(path.as_str()),
-            Some(_) => {
-                return Err(ExecutionError::Denied(
-                    "inspect argument \"path\" must be a string".into(),
-                ));
-            }
-            None => None,
-        };
-        let unit = match map.get("unit") {
-            Some(Value::String(unit)) => Some(unit.as_str()),
-            Some(_) => {
-                return Err(ExecutionError::Denied(
-                    "inspect argument \"unit\" must be a string".into(),
-                ));
-            }
-            None => None,
-        };
-        if !INSPECT_OPERATIONS.contains(&name) {
-            return Err(ExecutionError::Denied(format!(
-                "inspect operation {name:?} is not supported; expected one of: {expected}"
-            )));
-        }
-        if name != "list_dir" && path.is_some() {
-            return Err(ExecutionError::Denied(format!(
-                "inspect operation {name:?} does not accept \"path\"; only list_dir accepts \"path\""
-            )));
-        }
-        if name != "systemctl_status" && unit.is_some() {
-            return Err(ExecutionError::Denied(format!(
-                "inspect operation {name:?} does not accept \"unit\"; only systemctl_status accepts \"unit\""
-            )));
-        }
-        let command = match name {
-            "uname" => Inspection::Uname,
-            "whoami" => Inspection::WhoAmI,
-            "id" => Inspection::Id,
-            "os_release" => Inspection::OsRelease,
-            "disk_usage" => Inspection::DiskUsage,
-            "memory" => Inspection::Memory,
-            "uptime" => Inspection::Uptime,
-            "processes" => Inspection::Processes,
-            "list_dir" => {
-                let path = path.ok_or_else(|| {
-                    ExecutionError::Denied(format!(
-                        "inspect operation \"list_dir\" requires argument \"path\"; expected an absolute path under one of: {}",
-                        spore_policy::inspection::LIST_DIR_ROOTS.join(", ")
-                    ))
-                })?;
-                spore_policy::inspection::validate_list_dir_path(path).map_err(|reason| {
-                    ExecutionError::Denied(format!(
-                        "inspect argument \"path\" is not allowed for list_dir: {reason}"
-                    ))
-                })?;
-                Inspection::ListDir {
-                    path: path.to_owned(),
-                }
-            }
-            "systemctl_status" => {
-                let unit = unit.ok_or_else(|| {
-                    ExecutionError::Denied(
-                        "inspect operation \"systemctl_status\" requires argument \"unit\"; expected a unit name such as \"nginx.service\""
-                            .into(),
-                    )
-                })?;
-                spore_policy::inspection::validate_systemctl_unit(unit).map_err(|reason| {
-                    ExecutionError::Denied(format!(
-                        "inspect argument \"unit\" is not allowed for systemctl_status: {reason}"
-                    ))
-                })?;
-                Inspection::SystemctlStatus {
-                    unit: unit.to_owned(),
-                }
-            }
-            _ => {
-                return Err(ExecutionError::Denied(format!(
-                    "inspect operation {name:?} is not supported; expected one of: {expected}"
-                )));
-            }
-        };
+        let (name, command) = parse_inspection(&arguments)?;
         let output = environment
             .execute(
                 Operation::Inspect {

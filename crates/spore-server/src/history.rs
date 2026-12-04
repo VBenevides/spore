@@ -37,173 +37,79 @@ pub fn read(
         )
     };
     let page_records = &records[start..end];
+    let context = PieceContext {
+        page_records,
+        prompt_id: pages[index].prompt_id,
+        elapsed_ms,
+        tokens,
+    };
     let pieces = page_records
         .iter()
         .enumerate()
-        .flat_map(|(position, record)| {
-            if record["type"] == "tool_outcome"
-                && page_records[..position]
-                    .iter()
-                    .any(|r| r["type"] == "tool_intent" && r["id"] == record["id"])
-            {
-                return Vec::new();
-            }
-            if let Some(message) = record.get("message") {
-                let role = if message["is_error"] == true {
-                    "ERROR"
-                } else {
-                    match message["role"].as_str().unwrap_or("") {
-                        "user" => "USER",
-                        "tool" => "TOOL RESULT",
-                        _ => "ASSISTANT",
-                    }
-                };
-                let images = message_images(message);
-                if role == "USER" {
-                    let mut pieces: Vec<(String, Vec<String>)> =
-                        user_pieces(message["text"].as_str().unwrap_or(""))
-                            .into_iter()
-                            .map(|piece| (piece, Vec::new()))
-                            .collect();
-                    // Attachments belong to the visible user text. Skill
-                    // envelopes share the message but never own the image.
-                    if let Some(index) = pieces
-                        .iter()
-                        .rposition(|(piece, _)| piece.starts_with("USER\n"))
-                        .or_else(|| pieces.len().checked_sub(1))
-                    {
-                        pieces[index].1 = images;
-                    }
-                    return pieces;
-                }
-                vec![(
-                    format!("{role}\n{}\n\n", message["text"].as_str().unwrap_or("")),
-                    images,
-                )]
-            } else if record["type"] == "btw_message" {
-                vec![
-                    (
-                        format!("USER\n{}\n\n", record["prompt"].as_str().unwrap_or("")),
-                        Vec::new(),
-                    ),
-                    (
-                        format!("ASSISTANT\n{}\n\n", record["reply"].as_str().unwrap_or("")),
-                        Vec::new(),
-                    ),
-                ]
-            } else if record["type"] == "tool_intent" {
-                let args = page_records[..position]
-                    .iter()
-                    .rev()
-                    .filter_map(|r| r["message"]["tool_calls"].as_array())
-                    .flatten()
-                    .find(|c| c["id"] == record["id"])
-                    .map(|c| &c["arguments"]);
-                let name = record["name"].as_str().unwrap_or("tool");
-                let detail = args
-                    .and_then(|a| {
-                        a["command"]
-                            .as_str()
-                            .map(|s| format!(" $ {s}"))
-                            .or_else(|| a["path"].as_str().map(|s| format!(" {s}")))
-                    })
-                    .unwrap_or_default();
-                let outcome = page_records[position + 1..]
-                    .iter()
-                    .find(|r| r["type"] == "tool_outcome" && r["id"] == record["id"]);
-                let outcome_text = outcome
-                    .and_then(|r| r["message"]["text"].as_str())
-                    .unwrap_or("");
-                let status = outcome.map_or("running", |r| {
-                    if r["message"]["is_error"] == true {
-                        "failed"
-                    } else {
-                        "completed"
-                    }
-                });
-                let preview = if matches!(name, "write" | "edit") {
-                    args.and_then(|args| spore_protocol::preview::tool_preview(name, args))
-                } else {
-                    None
-                };
-                let text = if let Some(mut preview) = preview {
-                    preview = preview.replacen(" · running", &format!(" · {status}"), 1);
-                    if name == "edit"
-                        && status == "completed"
-                        && let Some(ranges) = spore_protocol::preview::match_ranges(outcome_text)
-                    {
-                        preview = spore_protocol::preview::number_preview(&preview, &ranges);
-                    }
-                    if status == "failed" {
-                        spore_protocol::preview::append_error_output(&mut preview, outcome_text);
-                    }
-                    format!(
-                        "{} {}\n\n",
-                        if status == "failed" { "ERROR" } else { "TOOL" },
-                        clip_preview(preview)
-                    )
-                } else {
-                    format!(
-                        "{}{}{detail} · {status}\n{outcome_text}\n\n",
-                        if status == "failed" {
-                            "ERROR\n"
-                        } else {
-                            "TOOL "
-                        },
-                        name
-                    )
-                };
-                vec![(
-                    text,
-                    outcome.map_or_else(Vec::new, |r| message_images(&r["message"])),
-                )]
-            } else if record["type"] == "reasoning" {
-                vec![(
-                    format!(
-                        "THINKING
-{}\n\n",
-                        record["text"].as_str().unwrap_or("")
-                    ),
-                    Vec::new(),
-                )]
-            } else if record["type"] == "tool_reconciliation" {
-                vec![(
-                    format!(
-                        "TOOL RECONCILIATION\nUser-reported {} for tool {}. No replay.\n{}\n\n",
-                        record["decision"].as_str().unwrap_or("unknown"),
-                        record["tool_id"].as_str().unwrap_or("unknown"),
-                        record["evidence"].as_str().unwrap_or("")
-                    ),
-                    Vec::new(),
-                )]
-            } else if record["type"] == "steering" {
-                vec![(
-                    format!(
-                        "USER STEERING\n{}\n\n",
-                        record["text"].as_str().unwrap_or("")
-                    ),
-                    Vec::new(),
-                )]
-            } else if record["type"] == "interaction_timing"
-                && record["prompt_id"] == pages[index].prompt_id
-            {
-                elapsed_ms
-                    .map(|ms| {
-                        (
-                            format!(
-                                "[request-timer]\n{}\n\n",
-                                spore_protocol::timer::body(ms, tokens)
-                            ),
-                            Vec::new(),
-                        )
-                    })
-                    .into_iter()
-                    .collect()
-            } else {
-                Vec::new()
-            }
-        })
+        .flat_map(|(position, record)| record_pieces(&context, position, record))
         .collect::<Vec<_>>();
+    let window = chunk_pieces(pieces, offset, tail)?;
+    let (text, blocks, count, more, start_offset) = (
+        window.text,
+        window.blocks,
+        window.count,
+        window.more,
+        window.start_offset,
+    );
+    Ok(
+        json!({"elapsed_ms":elapsed_ms,"prompt_id":pages[index].prompt_id,"total":pages.len(),"favorite":pages[index].favorite,"archived":pages[index].archived,"detached":detached,"index":index,"previous":index.checked_sub(1),"next":(index<latest).then_some(index+1),"latest":latest,"offset":start_offset,"next_offset":more.then_some(start_offset+count),"text":text,"blocks":blocks}),
+    )
+}
+/// One window of display text and its blocks.
+struct Window {
+    text: String,
+    blocks: Vec<Value>,
+    count: usize,
+    more: bool,
+    start_offset: usize,
+}
+
+fn block_kind(header: &str) -> &'static str {
+    if header == "USER" || header == "USER STEERING" {
+        "user"
+    } else if header == "ERROR" || header.starts_with("ERROR ") {
+        "error"
+    } else if header == "[request-timer]" {
+        "timer"
+    } else if header == "SKILL" || header.starts_with("SKILL ") {
+        "skill"
+    } else if header == "THINKING" {
+        "thinking"
+    } else if header.starts_with("TOOL") {
+        "tool"
+    } else {
+        "assistant"
+    }
+}
+
+/// Remove the role header from the first block of a window, and the trailing
+/// separators from a skill block.
+fn clean_body(mut body: String, header: &str, kind: &str, at_start: bool) -> String {
+    if at_start
+        && !header.starts_with("TOOL ")
+        && !header.starts_with("ERROR ")
+        && !header.starts_with("SKILL ")
+    {
+        body = body
+            .strip_prefix(&format!("{header}\n"))
+            .unwrap_or(&body)
+            .to_owned();
+    }
+    if kind == "skill" {
+        // The replay block is the same shape as a live skill entry: name,
+        // newline, verified body. Block separators are not body.
+        body = body.trim_end_matches(&['\n', '\r'][..]).to_owned();
+    }
+    body
+}
+
+/// Cut the pieces into one window of at most `PAGE_CHUNK_CHARS` characters.
+fn chunk_pieces(pieces: Vec<Piece>, offset: usize, tail: bool) -> Result<Window, String> {
     let total: usize = pieces.iter().map(|(piece, _)| piece.chars().count()).sum();
     let mut remaining = if tail {
         total.saturating_sub(PAGE_CHUNK_CHARS)
@@ -211,86 +117,242 @@ pub fn read(
         offset
     };
     let start_offset = remaining;
-    let mut text = String::new();
-    let mut count = 0;
-    let mut more = false;
-    let mut blocks = Vec::new();
+    let mut window = Window {
+        text: String::new(),
+        blocks: Vec::new(),
+        count: 0,
+        more: false,
+        start_offset,
+    };
     for (piece, images) in pieces {
         let at_start = remaining == 0;
         let header = piece.lines().next().unwrap_or("");
-        let kind = if header == "USER" || header == "USER STEERING" {
-            "user"
-        } else if header == "ERROR" || header.starts_with("ERROR ") {
-            "error"
-        } else if header == "[request-timer]" {
-            "timer"
-        } else if header == "SKILL" || header.starts_with("SKILL ") {
-            "skill"
-        } else if header == "THINKING" {
-            "thinking"
-        } else if header.starts_with("TOOL") {
-            "tool"
-        } else {
-            "assistant"
-        };
+        let kind = block_kind(header);
         // A completed timer is one atomic display block at the page end.
         if kind == "timer"
             && remaining == 0
-            && count > 0
-            && piece.chars().count() > PAGE_CHUNK_CHARS - count
+            && window.count > 0
+            && piece.chars().count() > PAGE_CHUNK_CHARS - window.count
         {
-            more = true;
+            window.more = true;
             break;
         }
-        let mut body = String::new();
-        for c in piece.chars() {
-            if remaining > 0 {
-                remaining -= 1;
-                continue;
-            }
-            if count == PAGE_CHUNK_CHARS || blocks.len() == 128 {
-                more = true;
-                break;
-            }
-            text.push(c);
-            body.push(c);
-            count += 1;
-        }
-        if !body.is_empty() {
-            if at_start
-                && !header.starts_with("TOOL ")
-                && !header.starts_with("ERROR ")
-                && !header.starts_with("SKILL ")
-            {
-                body = body
-                    .strip_prefix(&format!("{header}\n"))
-                    .unwrap_or(&body)
-                    .to_owned();
-            }
-            if kind == "skill" {
-                // The replay block is the same shape as a live skill entry:
-                // name, newline, verified body. Block separators are not body.
-                body = body.trim_end_matches(&['\n', '\r'][..]).to_owned();
-            }
-            if !body.is_empty() {
-                if images.is_empty() {
-                    blocks.push(json!({"kind":kind,"text":body}));
-                } else {
-                    blocks.push(json!({"kind":kind,"text":body,"images":images}));
-                }
-            }
-        }
-        if more {
+        let body = take_chars(&piece, &mut remaining, &mut window);
+        push_block(&mut window, body, &images, header, kind, at_start);
+        if window.more {
             break;
         }
     }
     if remaining > 0 {
         return Err("history offset is beyond the page".into());
     }
-    Ok(
-        json!({"elapsed_ms":elapsed_ms,"prompt_id":pages[index].prompt_id,"total":pages.len(),"favorite":pages[index].favorite,"archived":pages[index].archived,"detached":detached,"index":index,"previous":index.checked_sub(1),"next":(index<latest).then_some(index+1),"latest":latest,"offset":start_offset,"next_offset":more.then_some(start_offset+count),"text":text,"blocks":blocks}),
+    Ok(window)
+}
+
+fn push_block(
+    window: &mut Window,
+    body: String,
+    images: &[String],
+    header: &str,
+    kind: &str,
+    at_start: bool,
+) {
+    if body.is_empty() {
+        return;
+    }
+    let body = clean_body(body, header, kind, at_start);
+    if body.is_empty() {
+        return;
+    }
+    window.blocks.push(if images.is_empty() {
+        json!({"kind":kind,"text":body})
+    } else {
+        json!({"kind":kind,"text":body,"images":images})
+    });
+}
+
+/// Copy the characters of a piece into the window. The first `remaining`
+/// characters are skipped. Sets `more` when the window is full.
+fn take_chars(piece: &str, remaining: &mut usize, window: &mut Window) -> String {
+    let mut body = String::new();
+    for c in piece.chars() {
+        if *remaining > 0 {
+            *remaining -= 1;
+            continue;
+        }
+        if window.count == PAGE_CHUNK_CHARS || window.blocks.len() == 128 {
+            window.more = true;
+            break;
+        }
+        window.text.push(c);
+        body.push(c);
+        window.count += 1;
+    }
+    body
+}
+
+/// What `record_pieces` needs to know about the page that holds a record.
+struct PieceContext<'a> {
+    page_records: &'a [Value],
+    prompt_id: u64,
+    elapsed_ms: Option<u64>,
+    tokens: spore_protocol::timer::TimerTokens,
+}
+
+type Piece = (String, Vec<String>);
+
+/// Display pieces of one journal record. A record that is not shown gives none.
+fn record_pieces(context: &PieceContext<'_>, position: usize, record: &Value) -> Vec<Piece> {
+    let text_of = |key: &str| record[key].as_str().unwrap_or("");
+    let plain = |text: String| vec![(text, Vec::new())];
+    let kind = record["type"].as_str().unwrap_or("");
+    if kind == "tool_outcome"
+        && context.page_records[..position]
+            .iter()
+            .any(|r| r["type"] == "tool_intent" && r["id"] == record["id"])
+    {
+        return Vec::new();
+    }
+    if let Some(message) = record.get("message") {
+        return message_pieces(message);
+    }
+    match kind {
+        "btw_message" => vec![
+            (format!("USER\n{}\n\n", text_of("prompt")), Vec::new()),
+            (format!("ASSISTANT\n{}\n\n", text_of("reply")), Vec::new()),
+        ],
+        "tool_intent" => tool_pieces(context, position, record),
+        "reasoning" => plain(format!("THINKING\n{}\n\n", text_of("text"))),
+        "tool_reconciliation" => plain(format!(
+            "TOOL RECONCILIATION\nUser-reported {} for tool {}. No replay.\n{}\n\n",
+            record["decision"].as_str().unwrap_or("unknown"),
+            record["tool_id"].as_str().unwrap_or("unknown"),
+            text_of("evidence")
+        )),
+        "steering" => plain(format!("USER STEERING\n{}\n\n", text_of("text"))),
+        "interaction_timing" if record["prompt_id"] == context.prompt_id => context
+            .elapsed_ms
+            .map(|ms| {
+                (
+                    format!(
+                        "[request-timer]\n{}\n\n",
+                        spore_protocol::timer::body(ms, context.tokens)
+                    ),
+                    Vec::new(),
+                )
+            })
+            .into_iter()
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Pieces of a stored message. Skill envelopes split off a user message.
+fn message_pieces(message: &Value) -> Vec<Piece> {
+    let role = if message["is_error"] == true {
+        "ERROR"
+    } else {
+        match message["role"].as_str().unwrap_or("") {
+            "user" => "USER",
+            "tool" => "TOOL RESULT",
+            _ => "ASSISTANT",
+        }
+    };
+    let images = message_images(message);
+    let text = message["text"].as_str().unwrap_or("");
+    if role != "USER" {
+        return vec![(format!("{role}\n{text}\n\n"), images)];
+    }
+    let mut pieces: Vec<Piece> = user_pieces(text)
+        .into_iter()
+        .map(|piece| (piece, Vec::new()))
+        .collect();
+    // Attachments belong to the visible user text. Skill envelopes share the
+    // message but never own the image.
+    if let Some(index) = pieces
+        .iter()
+        .rposition(|(piece, _)| piece.starts_with("USER\n"))
+        .or_else(|| pieces.len().checked_sub(1))
+    {
+        pieces[index].1 = images;
+    }
+    pieces
+}
+
+/// The display block of one tool call with its outcome, when the page has one.
+fn tool_pieces(context: &PieceContext<'_>, position: usize, record: &Value) -> Vec<Piece> {
+    let args = context.page_records[..position]
+        .iter()
+        .rev()
+        .filter_map(|r| r["message"]["tool_calls"].as_array())
+        .flatten()
+        .find(|c| c["id"] == record["id"])
+        .map(|c| &c["arguments"]);
+    let name = record["name"].as_str().unwrap_or("tool");
+    let outcome = context.page_records[position + 1..]
+        .iter()
+        .find(|r| r["type"] == "tool_outcome" && r["id"] == record["id"]);
+    let outcome_text = outcome
+        .and_then(|r| r["message"]["text"].as_str())
+        .unwrap_or("");
+    let status = outcome.map_or("running", |r| {
+        if r["message"]["is_error"] == true {
+            "failed"
+        } else {
+            "completed"
+        }
+    });
+    let preview = if matches!(name, "write" | "edit") {
+        args.and_then(|args| spore_protocol::preview::tool_preview(name, args))
+    } else {
+        None
+    };
+    let text = match preview {
+        Some(preview) => preview_text(name, status, outcome_text, preview),
+        None => {
+            let detail = args.map(tool_detail).unwrap_or_default();
+            let lead = if status == "failed" {
+                "ERROR\n"
+            } else {
+                "TOOL "
+            };
+            format!("{lead}{name}{detail} · {status}\n{outcome_text}\n\n")
+        }
+    };
+    vec![(
+        text,
+        outcome.map_or_else(Vec::new, |r| message_images(&r["message"])),
+    )]
+}
+
+/// The command or path that follows a tool name.
+fn tool_detail(arguments: &Value) -> String {
+    arguments["command"]
+        .as_str()
+        .map(|command| format!(" $ {command}"))
+        .or_else(|| arguments["path"].as_str().map(|path| format!(" {path}")))
+        .unwrap_or_default()
+}
+
+/// A write or edit preview with its final status and line numbers.
+fn preview_text(name: &str, status: &str, outcome_text: &str, mut preview: String) -> String {
+    preview = preview.replacen(" · running", &format!(" · {status}"), 1);
+    if name == "edit"
+        && status == "completed"
+        && let Some(ranges) = spore_protocol::preview::match_ranges(outcome_text)
+    {
+        preview = spore_protocol::preview::number_preview(&preview, &ranges);
+    }
+    if status == "failed" {
+        spore_protocol::preview::append_error_output(&mut preview, outcome_text);
+    }
+    format!(
+        "{} {}\n\n",
+        if status == "failed" { "ERROR" } else { "TOOL" },
+        clip_preview(preview)
     )
 }
+
 /// Keep a reconstructed write/edit preview within one page chunk. The cut stays
 /// on a character boundary and the truncation marker is not part of the limit.
 fn clip_preview(mut preview: String) -> String {
@@ -326,41 +388,48 @@ fn message_images(message: &Value) -> Vec<String> {
 /// Split a stored user message into host-injected skill envelopes and the
 /// remaining user text. The envelope is display-only: tags, hashes, and
 /// frontmatter never reach the rendered block.
+/// Read the body of a skill envelope after its opening line. `Err` carries the
+/// consumed lines of an unterminated envelope.
+fn skill_body<'a>(lines: &mut std::str::Lines<'a>) -> Result<String, Vec<&'a str>> {
+    let mut body = Vec::new();
+    for line in lines.by_ref() {
+        if line.trim() == "</skill>" {
+            return Ok(body.join("\n").trim_matches('\n').to_owned());
+        }
+        body.push(line);
+    }
+    Err(body)
+}
+
+/// The skill name of an opening envelope line, when it is valid.
+fn skill_name(trimmed: &str) -> Option<String> {
+    if !trimmed.starts_with("<skill ") {
+        return None;
+    }
+    // Location is provenance only; the rendered block matches a live skill
+    // entry: name then verified body.
+    attribute(trimmed, "location")?;
+    attribute(trimmed, "name").filter(|name| valid_skill_name(name))
+}
+
 fn user_pieces(text: &str) -> Vec<String> {
     let mut skills = Vec::new();
     let mut remainder = Vec::new();
     let mut lines = text.lines();
     while let Some(line) = lines.next() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("<skill ")
-            && let (Some(name), Some(location)) =
-                (attribute(trimmed, "name"), attribute(trimmed, "location"))
-            && valid_skill_name(&name)
-        {
-            let mut body = Vec::new();
-            let mut closed = false;
-            for body_line in lines.by_ref() {
-                if body_line.trim() == "</skill>" {
-                    closed = true;
-                    break;
-                }
-                body.push(body_line);
-            }
-            if closed {
-                let body = body.join("\n");
-                let body = body.trim_matches('\n');
-                // Location is provenance only; the rendered block matches a
-                // live skill entry: name then verified body.
-                let _ = location;
-                skills.push(format!("SKILL {name}\n{body}\n\n"));
-                continue;
-            }
-            // An unterminated envelope is ordinary user text.
+        let Some(name) = skill_name(line.trim()) else {
             remainder.push(line);
-            remainder.extend(body);
-            break;
+            continue;
+        };
+        match skill_body(&mut lines) {
+            Ok(body) => skills.push(format!("SKILL {name}\n{body}\n\n")),
+            Err(body) => {
+                // An unterminated envelope is ordinary user text.
+                remainder.push(line);
+                remainder.extend(body);
+                break;
+            }
         }
-        remainder.push(line);
     }
     let remainder = remainder.join("\n");
     let remainder = remainder.trim();

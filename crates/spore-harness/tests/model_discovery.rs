@@ -530,6 +530,41 @@ async fn invalidating_one_route_keeps_other_discovered_routes() {
     .unwrap();
     model_discovery::invalidate(root.path(), Kind::OpenCodeGo).unwrap();
     let cache = model_discovery::load(root.path());
-    assert!(!cache.routes.contains_key("opencode-go"));
+    let stale = &cache.routes["opencode-go"];
+    assert_eq!(stale.fetched_at, 0);
+    assert!(stale.models.iter().any(|model| model.id == "go-model"));
     assert_eq!(cache.routes["openai-api"].models[0].id, "openai-model");
+}
+
+#[test]
+fn invalidation_keeps_discovered_limits_for_provider_construction() {
+    let root = state_dir();
+    let current = serde_json::json!({"version":2,"routes":{
+        "opencode-go":{"fetched_at":now(),"models":[{
+            "id":"hy4-flash",
+            "created":null,
+            "context_tokens":1_048_576,
+            "output_tokens":65_536,
+            "reasoning_efforts":["none","high"],
+            "reasoning_field":"reasoning_content"
+        }]}
+    }});
+    std::fs::write(
+        root.path().join("model-discovery.json"),
+        current.to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        model_discovery::limits(Kind::OpenCodeGo, root.path(), "hy4-flash"),
+        Some((1_048_576, 65_536))
+    );
+
+    model_discovery::invalidate(root.path(), Kind::OpenCodeGo).unwrap();
+    let cache = model_discovery::load(root.path());
+    assert!(!cache.routes["opencode-go"].fresh(now()));
+    assert_eq!(
+        model_discovery::limits(Kind::OpenCodeGo, root.path(), "hy4-flash"),
+        Some((1_048_576, 65_536))
+    );
+    assert!(model_discovery::reasoning_plan(&Kind::OpenCodeGo, root.path(), "hy4-flash").is_some());
 }

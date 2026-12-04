@@ -21,176 +21,178 @@ pub fn authorize(
     update.validate()
 }
 
-pub fn inventory(config: &Config) -> Snapshot {
-    let values = serde_json::to_value(config).expect("serializable configuration");
-    let mut entries = Vec::new();
-    for key in settings::CONFIG_KEYS {
-        let editable = [
-            "provider",
-            "pinned_model",
-            "model",
-            "backend",
-            "mode",
-            "permission_mode",
-            "tools",
-            "defer_optional_tools",
-            "modules",
-            "delegation_enabled",
-            "max_agents",
-            "provider_rotation",
-            "auto_continue_on_quota",
-            "fallback",
-            "adhd",
-            "compact_threshold_percent",
-            "compact_after_tokens",
-            "compact_background",
-            "sandbox_network",
-            "sandbox_read_only_home",
-            "read_only_roots",
-            "session_retention_days",
-            "archived_tool_limit_kb",
-            "quota",
-        ]
-        .contains(&key);
-        let mut value = values[key].clone();
-        if key == "pinned_model" {
-            value = Value::String(
-                config
-                    .pinned_model
-                    .as_ref()
-                    .map(|route| route.label())
-                    .unwrap_or_else(|| "auto".into()),
-            );
-        }
-        if key == "fallback" {
-            value = config
-                .fallback
+const EDITABLE_KEYS: [&str; 29] = [
+    "provider",
+    "pinned_model",
+    "model",
+    "backend",
+    "mode",
+    "permission_mode",
+    "tools",
+    "defer_optional_tools",
+    "modules",
+    "delegation_enabled",
+    "max_agents",
+    "provider_rotation",
+    "auto_continue_on_quota",
+    "fallback",
+    "adhd",
+    "compact_threshold_percent",
+    "compact_after_tokens",
+    "compact_keep_recent_tokens",
+    "compact_summary_tokens",
+    "compact_parallel_prepare",
+    "compact_background",
+    "sandbox_network",
+    "sandbox_read_only_home",
+    "read_only_roots",
+    "session_retention_days",
+    "archived_tool_limit_kb",
+    "git.name",
+    "git.email",
+    "quota",
+];
+
+/// The value a settings page shows for a key. Secrets and large lists show a summary.
+fn display_value(config: &Config, values: &Value, key: &str) -> Value {
+    let text = |value: String| Value::String(value);
+    match key {
+        "pinned_model" => text(
+            config
+                .pinned_model
                 .as_ref()
-                .map(|route| {
-                    Value::String(format!(
-                        "{}/{}",
-                        crate::roles::provider_name(route.provider),
-                        route.model
-                    ))
-                })
-                .unwrap_or(Value::Null);
-        }
-        if key == "project_trust" {
-            value = Value::String(format!(
-                "{} reviewed configuration(s)",
-                config.project_trust.len()
-            ));
-        }
-        if key == "post_edit_diagnostics" {
-            value = Value::String(format!(
-                "{} file extension mapping(s)",
-                config.post_edit_diagnostics.len()
-            ));
-        }
-        if key == "background_checks" {
-            value = Value::String(format!(
-                "{} configured check(s)",
-                config.background_checks.len()
-            ));
-        }
-        if key == "modules" {
+                .map(|route| route.label())
+                .unwrap_or_else(|| "auto".into()),
+        ),
+        "fallback" => config
+            .fallback
+            .as_ref()
+            .map(|route| {
+                text(format!(
+                    "{}/{}",
+                    crate::roles::provider_name(route.provider),
+                    route.model
+                ))
+            })
+            .unwrap_or(Value::Null),
+        "project_trust" => text(format!(
+            "{} reviewed configuration(s)",
+            config.project_trust.len()
+        )),
+        "post_edit_diagnostics" => text(format!(
+            "{} file extension mapping(s)",
+            config.post_edit_diagnostics.len()
+        )),
+        "background_checks" => text(format!(
+            "{} configured check(s)",
+            config.background_checks.len()
+        )),
+        "modules" => {
             let modules = crate::modules::Modules::shipped()
                 .map(|modules| modules.names())
                 .unwrap_or_default();
-            value = Value::String(format!(
+            text(format!(
                 "{} available: {}",
                 modules.len(),
                 modules.join(", ")
-            ));
+            ))
         }
-        if key == "provider" {
-            value = Value::String(
-                config
-                    .selected_provider()
-                    .map(crate::roles::provider_name)
-                    .unwrap_or_default()
-                    .into(),
-            );
-        }
-        if key == "model" {
-            value = Value::String(config.model.clone().unwrap_or_default());
-        }
-        if key == "endpoint" {
-            value = Value::String(
-                if config.endpoint.is_some() {
-                    "custom endpoint (redacted)"
-                } else {
-                    "provider default"
-                }
+        "provider" => text(
+            config
+                .selected_provider()
+                .map(crate::roles::provider_name)
+                .unwrap_or_default()
                 .into(),
-            );
-        }
-        if key == "script" {
-            value = Value::String(
-                if config.script.is_some() {
-                    "configured (redacted)"
-                } else {
-                    "not configured"
-                }
-                .into(),
-            );
-        }
-        // Sandbox defaults that only the Bubblewrap backend consumes stay
-        // greyed out instead of blocking a backend switch with edits.
-        let inapplicable = (matches!(key, "sandbox_network" | "sandbox_read_only_home")
-            && config.backend != "bubblewrap")
-            .then(|| {
-                format!(
-                    "Not used by the {} backend; sandbox network and read-only home apply only to Bubblewrap",
-                    config.backend
-                )
-            });
-        entries.push(Setting {
-            key: key.into(),
-            group: settings::group(key).into(),
-            value,
-            saved: None,
-            source: "active configuration".into(),
-            scope: "user default".into(),
-            application: if settings::RESTART_KEYS.contains(&key) {
-                "applied by an automatic restart".into()
-            } else if key == "state_dir" {
-                "new trusted launch".into()
-            } else if settings::STORAGE_KEYS.contains(&key) {
-                "next automatic cleanup or /storage clean".into()
+        ),
+        "model" => text(config.model.clone().unwrap_or_default()),
+        "endpoint" => text(
+            if config.endpoint.is_some() {
+                "custom endpoint (redacted)"
             } else {
-                "immediate after Apply".into()
-            },
-            restriction: inapplicable.or_else(|| {
-                (!editable).then(|| "Set through explicit launch configuration".into())
-            }),
-            choices: if key == "modules" {
-                crate::modules::Modules::shipped()
-                    .map(|modules| modules.names().into_iter().map(Value::String).collect())
-                    .unwrap_or_default()
+                "provider default"
+            }
+            .into(),
+        ),
+        "script" => text(
+            if config.script.is_some() {
+                "configured (redacted)"
             } else {
-                settings::choices(key)
-            },
-            kind: settings::kind(key).into(),
-            description: settings::description(key).into(),
-            default: settings::default_value(key),
-            max_length: settings::max_length(key),
-            order: settings::order(key),
-            confirmation: match key {
-                "delegation_enabled" => Some("Delegation can incur extra provider usage. Child results require review. This setting changes on the restart that Apply performs.".into()),
-                "backend" => Some("Sandbox defaults change on the restart that Apply performs. The none backend has no filesystem or network isolation; Bubblewrap isolates both.".into()),
-                "sandbox_network" => Some("Sandbox network shares the host network inside Bubblewrap isolation. It changes on the restart that Apply performs and is separate from web tool network access.".into()),
-                "sandbox_read_only_home" => Some("Read-only home exposes the host HOME inside the sandbox for inspection but keeps it read-only. The workspace stays writable at /workspace, Spore state stays readable, and the account store plus known credentials are masked. Not available with the none backend.".into()),
-                "read_only_roots" => Some("Read-only paths expose host files to sandboxed tools on the restart that Apply performs. Mount only directories that are safe to read; the paths remain read-only.".into()),
-                "mode" => Some("Tool mode changes immediately after Apply. ACT permits configured write and execution tools; ASK restricts mutations. Existing policy checks remain active.".into()),
-                "permission_mode" => Some("Permission mode changes the command approval posture on the restart that Apply performs. Strict is hard ASK, guarded applies deterministic guard decisions with one-call approvals, permissive keeps current ACT behavior, and yolo disables approvals. The sandbox backend does not change.".into()),
-                "tools" => Some("Enabled tools change on the restart that Apply performs. Write, edit, and bash can change files or execute commands. The active sandbox and policy do not change now.".into()),
-                "defer_optional_tools" => Some("Optional tool schemas stay hidden until discover_tools loads them. This setting changes on the restart that Apply performs; bare tools and discovery remain advertised.".into()),
-                "modules" => Some("Modules add trusted compiled tools on the restart that Apply performs. A module's tools still need policy grants and can execute commands.".into()),
-                _ => None,
-            },
-        });
+                "not configured"
+            }
+            .into(),
+        ),
+        _ => values[key].clone(),
     }
+}
+
+fn application_text(key: &str) -> &'static str {
+    if settings::RESTART_KEYS.contains(&key) {
+        "applied by an automatic restart"
+    } else if key == "state_dir" {
+        "new trusted launch"
+    } else if settings::STORAGE_KEYS.contains(&key) {
+        "next automatic cleanup or /storage clean"
+    } else {
+        "immediate after Apply"
+    }
+}
+
+fn confirmation_text(key: &str) -> Option<String> {
+    match key {
+            "delegation_enabled" => Some("Delegation can incur extra provider usage. Child results require review. This setting changes on the restart that Apply performs.".into()),
+            "backend" => Some("Sandbox defaults change on the restart that Apply performs. The none backend has no filesystem or network isolation; Bubblewrap isolates both.".into()),
+            "sandbox_network" => Some("Sandbox network shares the host network inside Bubblewrap isolation. It changes on the restart that Apply performs and is separate from web tool network access.".into()),
+            "sandbox_read_only_home" => Some("Read-only home exposes the host HOME inside the sandbox for inspection but keeps it read-only. The workspace stays writable at /workspace, Spore state stays readable, and the account store plus known credentials are masked. Not available with the none backend.".into()),
+            "read_only_roots" => Some("Read-only paths expose host files to sandboxed tools on the restart that Apply performs. Mount only directories that are safe to read; the paths remain read-only.".into()),
+            "mode" => Some("Tool mode changes immediately after Apply. ACT permits configured write and execution tools; ASK restricts mutations. Existing policy checks remain active.".into()),
+            "permission_mode" => Some("Permission mode changes the command approval posture on the restart that Apply performs. Strict is hard ASK, guarded applies deterministic guard decisions with one-call approvals, permissive keeps current ACT behavior, and yolo disables approvals. The sandbox backend does not change.".into()),
+            "tools" => Some("Enabled tools change on the restart that Apply performs. Write, edit, and bash can change files or execute commands. The active sandbox and policy do not change now.".into()),
+            "defer_optional_tools" => Some("Optional tool schemas stay hidden until discover_tools loads them. This setting changes on the restart that Apply performs; bare tools and discovery remain advertised.".into()),
+            "modules" => Some("Modules add trusted compiled tools on the restart that Apply performs. A module's tools still need policy grants and can execute commands.".into()),
+            _ => None,
+    }
+}
+
+fn config_entry(config: &Config, values: &Value, key: &str) -> Setting {
+    let editable = EDITABLE_KEYS.contains(&key);
+    let value = display_value(config, values, key);
+    // Sandbox defaults that only the Bubblewrap backend consumes stay
+    // greyed out instead of blocking a backend switch with edits.
+    let inapplicable = (matches!(key, "sandbox_network" | "sandbox_read_only_home")
+        && config.backend != "bubblewrap")
+        .then(|| {
+            format!(
+                "Not used by the {} backend; sandbox network and read-only home apply only to Bubblewrap",
+                config.backend
+            )
+        });
+    Setting {
+        key: key.into(),
+        group: settings::group(key).into(),
+        value,
+        saved: None,
+        source: "active configuration".into(),
+        scope: "user default".into(),
+        application: application_text(key).into(),
+        restriction: inapplicable
+            .or_else(|| (!editable).then(|| "Set through explicit launch configuration".into())),
+        choices: if key == "modules" {
+            crate::modules::Modules::shipped()
+                .map(|modules| modules.names().into_iter().map(Value::String).collect())
+                .unwrap_or_default()
+        } else {
+            settings::choices(key)
+        },
+        kind: settings::kind(key).into(),
+        description: settings::description(key).into(),
+        default: settings::default_value(key),
+        max_length: settings::max_length(key),
+        order: settings::order(key),
+        confirmation: confirmation_text(key),
+    }
+}
+
+fn push_default_models(config: &Config, entries: &mut Vec<Setting>) {
     let defaults =
         serde_json::to_value(config.effective_default_models()).expect("serializable defaults");
     for (index, key) in settings::DEFAULT_MODEL_KEYS.into_iter().enumerate() {
@@ -213,19 +215,49 @@ pub fn inventory(config: &Config) -> Snapshot {
             confirmation: None,
         });
     }
+}
+
+fn proxy_reasoning_choices(config: &Config) -> Vec<Value> {
+    let route = if let Some(route) = &config.pinned_model {
+        Some((route.provider, route.model.clone()))
+    } else if config.api_proxy.provider_model != "current" {
+        crate::roles::RoleRoute::parse(&config.api_proxy.provider_model)
+            .ok()
+            .map(|route| (route.provider, route.model))
+    } else {
+        config
+            .provider
+            .map(|kind| (kind, config.model_id().to_string()))
+    };
+    let mut choices = vec![Value::String("default".into())];
+    if let Some((kind, model)) = route {
+        choices.extend(
+            crate::reasoning::reasoning_levels(kind, &config.state_dir, &model)
+                .into_iter()
+                .map(|level| Value::String(level.as_str().into())),
+        );
+    }
+    choices
+}
+
+fn push_proxy(config: &Config, entries: &mut Vec<Setting>) {
     let proxy = serde_json::to_value(&config.api_proxy).expect("serializable proxy configuration");
     for (index, key) in spore_protocol::api_proxy::KEYS.into_iter().enumerate() {
         let field = key.strip_prefix("api_proxy.").expect("proxy key");
         entries.push(Setting {
             key: key.into(),
-            group: settings::GROUPS[6].into(),
+            group: settings::GROUPS[5].into(),
             value: proxy[field].clone(),
             saved: None,
             source: "active configuration".into(),
             scope: "user default".into(),
             application: "next proxy enable".into(),
             restriction: None,
-            choices: settings::choices(key),
+            choices: if key == "api_proxy.reasoning_level" {
+                proxy_reasoning_choices(config)
+            } else {
+                settings::choices(key)
+            },
             confirmation: None,
             kind: settings::kind(key).into(),
             description: "Configure the local API proxy. Disable the proxy before edits.".into(),
@@ -234,6 +266,162 @@ pub fn inventory(config: &Config) -> Snapshot {
             order: index as u32,
         });
     }
+}
+
+fn skill_source(path: &std::path::Path) -> &'static str {
+    if path.starts_with("builtin") {
+        return "Built-in";
+    }
+    if path.is_absolute() {
+        return "Global";
+    }
+    "Workspace / configured"
+}
+
+fn skill_invocation(
+    enabled: bool,
+    user_visible: bool,
+    model_invocable: bool,
+    description: &str,
+) -> &'static str {
+    if !enabled {
+        return "inactive";
+    }
+    if description.starts_with("Unavailable:") {
+        return "unavailable";
+    }
+    if model_invocable {
+        return "agent";
+    }
+    if user_visible { "manual" } else { "inactive" }
+}
+
+fn push_skills(config: &Config, entries: &mut Vec<Setting>) {
+    let resources = crate::resources::Resources::new(config.clone());
+    match resources.skill_inventory() {
+        Ok(skills) => {
+            for (index, skill) in skills.into_iter().enumerate() {
+                let source = skill_source(&skill.path);
+                let preference = resources.skill_preference(&skill.name);
+                let invocation = skill_invocation(
+                    preference.enabled,
+                    preference.user_visible,
+                    skill.model_invocable,
+                    &skill.description,
+                );
+                entries.push(Setting {
+                key: format!("skills.{}.invocation", skill.name),
+                group: settings::GROUPS[2].into(),
+                value: Value::String(invocation.into()), saved: None, source: source.into(),
+                scope: "user default".into(), application: "current runtime".into(),
+                restriction: Some("Effective invocation is determined by the running configuration, frontmatter, and file verification. It is not a file-access permission.".into()),
+                choices: vec![], kind: "read-only".into(),
+                description: "Current invocation access. Saved preferences apply at the next trusted launch. File-reading tools have separate sandbox and approval rules.".into(),
+                default: Value::Null, max_length: 0,
+                order: index as u32 * 4 + 3, confirmation: None,
+            });
+                for (field, value, label) in [
+                    ("enabled", preference.enabled, "Active"),
+                    ("user_visible", preference.user_visible, "User visible"),
+                    (
+                        "agent_visible",
+                        preference.agent_visible,
+                        "Visible to agent",
+                    ),
+                ] {
+                    entries.push(Setting {
+                key: format!("skills.{}.{field}", skill.name),
+                group: settings::GROUPS[2].into(),
+                value: Value::Bool(value), saved: None, source: source.into(),
+                scope: "user default".into(), application: "next trusted launch".into(),
+                restriction: None, choices: vec![], kind: "boolean".into(),
+                description: format!("{} — {label} [{source}]. Visibility never overrides explicit invocation requirements. {}", skill.name, skill.description),
+                default: Value::Bool(field != "agent_visible"), max_length: 64,
+                order: index as u32 * 4 + match field { "agent_visible" => 1, "user_visible" => 2, _ => 0 }, confirmation: None,
+            });
+                }
+            }
+        }
+        Err(error) => entries.push(Setting {
+            key: "skills.discovery_error".into(),
+            group: settings::GROUPS[2].into(),
+            value: Value::String(error.to_string()),
+            saved: None,
+            source: "discovery".into(),
+            scope: "user default".into(),
+            application: "reload after repair".into(),
+            restriction: Some("Repair the skill files or permissions before discovery.".into()),
+            choices: vec![],
+            kind: "string".into(),
+            description: "Skill discovery failed. No permissions were bypassed.".into(),
+            default: Value::Null,
+            max_length: 4096,
+            order: 0,
+            confirmation: None,
+        }),
+    }
+}
+
+fn push_git(config: &Config, entries: &mut Vec<Setting>) {
+    use crate::git_identity::{self, Source};
+    let resolved = git_identity::resolve(&config.workspace, &config.git);
+    let source = |source: Option<Source>| match source {
+        Some(Source::Local) => "inherited from local",
+        Some(Source::Global) => "inherited from global",
+        None => "inherit (not configured)",
+    };
+    for (index, (key, value, origin, overridden)) in [
+        (
+            "git.name",
+            config.git.name.clone(),
+            resolved.name_inherited.as_ref().map(|v| v.source),
+            config.git.name.is_some(),
+        ),
+        (
+            "git.email",
+            config.git.email.clone(),
+            resolved.email_inherited.as_ref().map(|v| v.source),
+            config.git.email.is_some(),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        entries.push(Setting {
+            key: key.into(),
+            group: settings::GROUPS[0].into(),
+            value: value.map(Value::String).unwrap_or(Value::Null),
+            saved: None,
+            source: if overridden {
+                "agent override".into()
+            } else {
+                source(origin).into()
+            },
+            scope: "user default".into(),
+            application: "next agent shell restart".into(),
+            restriction: None,
+            choices: vec![],
+            kind: "text".into(),
+            description: format!(
+                "{} Resolved value: {}.",
+                settings::description(key),
+                if key == "git.name" {
+                    resolved.name.as_deref()
+                } else {
+                    resolved.email.as_deref()
+                }
+                .filter(|value| !value.is_empty())
+                .unwrap_or("empty or unavailable")
+            ),
+            default: Value::Null,
+            max_length: settings::max_length(key),
+            order: index as u32,
+            confirmation: None,
+        });
+    }
+}
+
+fn push_interface(entries: &mut Vec<Setting>) {
     for key in settings::INTERFACE_KEYS {
         let default = settings::default_value(key);
         entries.push(Setting {
@@ -254,6 +442,20 @@ pub fn inventory(config: &Config) -> Snapshot {
             confirmation: None,
         });
     }
+}
+
+pub fn inventory(config: &Config) -> Snapshot {
+    let values = serde_json::to_value(config).expect("serializable configuration");
+    let mut entries: Vec<Setting> = settings::CONFIG_KEYS
+        .into_iter()
+        .filter(|key| !key.starts_with("git."))
+        .map(|key| config_entry(config, &values, key))
+        .collect();
+    push_git(config, &mut entries);
+    push_default_models(config, &mut entries);
+    push_proxy(config, &mut entries);
+    push_skills(config, &mut entries);
+    push_interface(&mut entries);
     Snapshot {
         revision: 0,
         entries,

@@ -356,8 +356,11 @@ fn menus_claim_paste_and_the_composer_does_not() {
 }
 
 #[test]
-fn a_state_notification_after_selection_updates_the_footer_route() {
+fn a_state_notification_after_unpin_updates_the_footer_without_another_prompt() {
     let mut state = ClientState::default();
+    state.accept_snapshot(json!({"provider":"codex","model":"one","route_role":"pinned"}));
+    let before = spore_tui::footer::rows(&state, 200, std::time::Instant::now());
+    assert!(before[1].contains("codex/one"), "{}", before[1]);
     let notification = spore_protocol::notification(&spore_protocol::Event {
         sequence: 1,
         turn_id: None,
@@ -365,7 +368,7 @@ fn a_state_notification_after_selection_updates_the_footer_route() {
             snapshot: spore_protocol::StateSnapshot::from_json(json!({
                 "provider": "deepseek",
                 "model": "deepseek-v4.1-flash",
-                "route_role": "custom"
+                "route_role": "secondary"
             })),
         },
     });

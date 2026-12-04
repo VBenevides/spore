@@ -230,6 +230,60 @@ fn push_text(lines: &mut Vec<Line<'static>>, text: &str, style: Style, limit: us
 }
 
 /// Delegated-agent detail rendered in the conversation viewport.
+/// Output of a job, then its stderr, one bounded block each.
+fn push_job_body(lines: &mut Vec<Line<'static>>, view: &AgentView, theme: Theme) {
+    if view.summary.output_truncated {
+        lines.push(Line::styled(
+            "(output truncated)",
+            theme.style(Token::Muted),
+        ));
+    }
+    let body = |lines: &mut Vec<Line<'static>>, text: &str, style: Style| {
+        for line in sanitize(text).lines().take(4000) {
+            lines.push(Line::styled(
+                line.chars().take(8000).collect::<String>(),
+                style,
+            ));
+        }
+    };
+    body(lines, &view.summary.output, theme.style(Token::Text));
+    if let Some(error) = &view.summary.error {
+        lines.push(Line::styled("stderr", theme.style(Token::Cyan)));
+        body(lines, error, theme.style(Token::Error));
+    }
+}
+
+fn push_agent_transcript(lines: &mut Vec<Line<'static>>, view: &AgentView, theme: Theme) {
+    if view.transcript.is_empty() {
+        return;
+    }
+    lines.push(Line::styled("Transcript", theme.style(Token::Cyan)));
+    for message in view.transcript.iter().take(256) {
+        let mut label = sanitize(&message.role);
+        if let Some(tool) = &message.tool {
+            label.push_str(&format!(" · {}", sanitize(tool)));
+        }
+        lines.push(Line::styled(
+            label,
+            if message.is_error {
+                theme.style(Token::Error)
+            } else {
+                theme.style(Token::Cyan)
+            },
+        ));
+        push_text(
+            lines,
+            &message.text,
+            if message.is_error {
+                theme.style(Token::Error)
+            } else {
+                theme.style(Token::Text)
+            },
+            4000,
+        );
+    }
+}
+
 pub fn draw_agent_view(frame: &mut Frame, area: Rect, view: &AgentView, theme: Theme) {
     let now = unix_now();
     let elapsed = ops_elapsed(view.summary.started_at, view.summary.finished_at, now);
@@ -249,25 +303,7 @@ pub fn draw_agent_view(frame: &mut Frame, area: Rect, view: &AgentView, theme: T
         4000,
     );
     if view.job {
-        if view.summary.output_truncated {
-            lines.push(Line::styled(
-                "(output truncated)",
-                theme.style(Token::Muted),
-            ));
-        }
-        let body = |lines: &mut Vec<Line<'static>>, text: &str, style: Style| {
-            for line in sanitize(text).lines().take(4000) {
-                lines.push(Line::styled(
-                    line.chars().take(8000).collect::<String>(),
-                    style,
-                ));
-            }
-        };
-        body(&mut lines, &view.summary.output, theme.style(Token::Text));
-        if let Some(error) = &view.summary.error {
-            lines.push(Line::styled("stderr", theme.style(Token::Cyan)));
-            body(&mut lines, error, theme.style(Token::Error));
-        }
+        push_job_body(&mut lines, view, theme);
     } else if let Some(error) = &view.summary.error {
         push_text(&mut lines, error, theme.style(Token::Error), 4000);
     } else {
@@ -284,33 +320,7 @@ pub fn draw_agent_view(frame: &mut Frame, area: Rect, view: &AgentView, theme: T
             8000,
         );
     }
-    if !view.transcript.is_empty() {
-        lines.push(Line::styled("Transcript", theme.style(Token::Cyan)));
-        for message in view.transcript.iter().take(256) {
-            let mut label = sanitize(&message.role);
-            if let Some(tool) = &message.tool {
-                label.push_str(&format!(" · {}", sanitize(tool)));
-            }
-            lines.push(Line::styled(
-                label,
-                if message.is_error {
-                    theme.style(Token::Error)
-                } else {
-                    theme.style(Token::Cyan)
-                },
-            ));
-            push_text(
-                &mut lines,
-                &message.text,
-                if message.is_error {
-                    theme.style(Token::Error)
-                } else {
-                    theme.style(Token::Text)
-                },
-                4000,
-            );
-        }
-    }
+    push_agent_transcript(&mut lines, view, theme);
     let body = crate::theme::content(area);
     let paragraph = Paragraph::new(lines)
         .wrap(Wrap { trim: false })

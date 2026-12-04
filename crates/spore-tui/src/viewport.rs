@@ -6,7 +6,7 @@ use ratatui::{
     layout::Rect,
     style::Style,
     text::{Line, Text},
-    widgets::{Paragraph, Wrap},
+    widgets::{Paragraph, Widget, Wrap},
 };
 
 #[cfg(test)]
@@ -56,7 +56,7 @@ fn scroll_request(page: bool, requested: u16, bottom: u16, state: &ClientState) 
 
 #[allow(clippy::too_many_arguments)]
 fn paint_block_background(
-    frame: &mut Frame<'_>,
+    buffer: &mut ratatui::buffer::Buffer,
     rect: Rect,
     width: usize,
     top: usize,
@@ -69,7 +69,7 @@ fn paint_block_background(
     let end = top.saturating_add(background_rows).min(view_end);
     let height = end.saturating_sub(top.max(scroll));
     if height > 0 {
-        frame.buffer_mut().set_style(
+        buffer.set_style(
             Rect::new(rect.x, rect.y, width as u16, height as u16),
             Style::default().bg(theme.color(crate::sections::block_background(kind))),
         );
@@ -192,8 +192,8 @@ fn requested_scroll(state: &ClientState, page: bool, scroll_back: u16) -> u16 {
 }
 
 fn draw_greeting(
-    frame: &mut Frame<'_>,
-    greeting: Vec<Line<'static>>,
+    buffer: &mut ratatui::buffer::Buffer,
+    greeting: &[Line<'static>],
     transcript: Rect,
     prefix_rows: usize,
     scroll: usize,
@@ -204,12 +204,13 @@ fn draw_greeting(
     let height = prefix_rows
         .saturating_sub(scroll)
         .min(transcript.height as usize) as u16;
-    frame.render_widget(
-        Paragraph::new(Text::from(greeting))
-            .wrap(Wrap { trim: false })
-            .scroll((scroll as u16, 0)),
-        Rect::new(transcript.x, transcript.y, transcript.width, height),
-    );
+    Paragraph::new(Text::from(greeting.to_vec()))
+        .wrap(Wrap { trim: false })
+        .scroll((scroll as u16, 0))
+        .render(
+            Rect::new(transcript.x, transcript.y, transcript.width, height),
+            buffer,
+        );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -291,11 +292,60 @@ pub(crate) fn draw(
         bottom.saturating_sub(requested) as usize
     };
     let transcript = crate::theme::content(area);
+    state.transcript_area.set(Some(transcript));
+    state.transcript_view.set(scroll);
+    state.transcript_native.set(native);
+    state.transcript_native_attachments.set(native_attachments);
+    state.transcript_alternate.set(alternate_view);
+    let hits = paint_content(
+        frame.buffer_mut(),
+        state,
+        transcript,
+        width,
+        blocks.as_slice(),
+        &layouts,
+        &greeting,
+        prefix_rows,
+        scroll,
+        theme,
+        panels,
+        native_attachments,
+        &mut overlays,
+        true,
+    );
+    state.blocks.set_hits(hits);
+    overlays
+}
+
+/// Paint the transcript body into `buffer`. `scroll` selects the first visible
+/// content row. Copying calls this with the full content height and no scroll,
+/// so it reads exactly the rows the frame shows instead of guessing wrapping.
+#[allow(clippy::too_many_arguments)]
+fn paint_content(
+    buffer: &mut ratatui::buffer::Buffer,
+    state: &ClientState,
+    transcript: Rect,
+    width: usize,
+    blocks: &[crate::sections::Block],
+    layouts: &[std::rc::Rc<crate::sections::BlockLayout>],
+    greeting: &[Line<'static>],
+    prefix_rows: usize,
+    scroll: usize,
+    theme: Theme,
+    panels: &[Rect],
+    native_attachments: bool,
+    overlays: &mut crate::ui::Overlays,
+    record: bool,
+) -> Vec<BlockHit> {
+    let workspace = state.snapshot["workspace"]
+        .as_str()
+        .map(std::path::Path::new);
+    let images = state.session_images_dir();
     let view_end = scroll.saturating_add(transcript.height as usize);
-    draw_greeting(frame, greeting, transcript, prefix_rows, scroll);
+    draw_greeting(buffer, greeting, transcript, prefix_rows, scroll);
     let mut top = prefix_rows;
     let mut hits = Vec::new();
-    for (block, layout) in blocks.iter().zip(&layouts) {
+    for (block, layout) in blocks.iter().zip(layouts) {
         let end = top.saturating_add(layout.rows);
         if end <= scroll || top >= view_end {
             top = end;
@@ -324,7 +374,7 @@ pub(crate) fn draw(
             height as u16,
         );
         let background_height = paint_block_background(
-            frame,
+            buffer,
             rect,
             width,
             top,
@@ -334,7 +384,7 @@ pub(crate) fn draw(
             theme,
             block.section.kind,
         );
-        if block.section.collapsible() {
+        if record && block.section.collapsible() {
             push_collapsible_hits(
                 &mut hits,
                 &block.id,
@@ -345,26 +395,28 @@ pub(crate) fn draw(
                 background_height,
             );
         }
-        collect_link_hits(
-            state,
-            &output.links,
-            &layout.starts,
-            top,
-            scroll,
-            view_end,
-            transcript,
-            panels,
-        );
-        if native_attachments {
-            collect_native_attachments(
-                &output.attachments,
+        if record {
+            collect_link_hits(
+                state,
+                &output.links,
                 &layout.starts,
                 top,
                 scroll,
                 view_end,
                 transcript,
-                &mut overlays,
+                panels,
             );
+            if native_attachments {
+                collect_native_attachments(
+                    &output.attachments,
+                    &layout.starts,
+                    top,
+                    scroll,
+                    view_end,
+                    transcript,
+                    overlays,
+                );
+            }
         }
         // Block lines are prewrapped, but retain Paragraph's word-wrap behavior
         // for table/header lines. Only this visible block is visited here.
@@ -381,14 +433,87 @@ pub(crate) fn draw(
                     .collect(),
             })
             .collect();
-        frame.render_widget(
-            Paragraph::new(Text::from(lines))
-                .wrap(Wrap { trim: false })
-                .scroll((skipped.min(u16::MAX as usize) as u16, 0)),
-            rect,
-        );
+        Paragraph::new(Text::from(lines))
+            .wrap(Wrap { trim: false })
+            .scroll((skipped.min(u16::MAX as usize) as u16, 0))
+            .render(rect, buffer);
         top = end;
     }
-    state.blocks.set_hits(hits);
-    overlays
+    hits
+}
+
+/// Every rendered transcript row, not only the visible window. A selection
+/// extended by scrolling can reach rows above the viewport, so copying reads
+/// them from here instead of the on-screen buffer.
+pub fn content_buffer(state: &ClientState) -> Option<ratatui::buffer::Buffer> {
+    let area = state.transcript_area.get()?;
+    if area.width == 0 || area.height == 0 {
+        return None;
+    }
+    let theme = crate::theme::Theme::current(state.preferences.colors);
+    let blocks = state.section_blocks_shared();
+    let width = area.width.clamp(1, crate::theme::MAX_CONTENT_WIDTH) as usize;
+    let workspace = state.snapshot["workspace"]
+        .as_str()
+        .map(std::path::Path::new);
+    let images = state.session_images_dir();
+    let native_attachments = state.transcript_native_attachments.get();
+    let layouts: Vec<_> = blocks
+        .iter()
+        .map(|block| {
+            state.blocks.layout(
+                block,
+                width,
+                state
+                    .blocks
+                    .expanded(&block.id, state.preferences.tool_details),
+                state.preferences.colors,
+                theme.ascii,
+                workspace,
+                images.as_deref(),
+                native_attachments,
+            )
+        })
+        .collect();
+    let raw_rows: usize = layouts.iter().map(|layout| layout.rows).sum();
+    let mut overlays = crate::ui::Overlays::default();
+    let mut greeting = greeting_lines(
+        state,
+        area,
+        width,
+        state.transcript_native.get(),
+        state.transcript_alternate.get(),
+        true,
+        &[],
+        &mut overlays,
+    );
+    if blocks.is_empty() {
+        greeting.push(Line::styled(
+            "What would you like to work on?",
+            theme.style(crate::theme::Token::Muted),
+        ));
+    }
+    let prefix_rows = crate::ui::wrapped_starts(&greeting, width).1;
+    let rows = prefix_rows.saturating_add(raw_rows);
+    // Columns start at zero so the copied text uses the same offsets as the
+    // content cells stored by the mouse handler.
+    let buffer_area = Rect::new(0, 0, area.width, rows.min(u16::MAX as usize) as u16);
+    let mut buffer = ratatui::buffer::Buffer::empty(buffer_area);
+    paint_content(
+        &mut buffer,
+        state,
+        buffer_area,
+        width,
+        blocks.as_slice(),
+        &layouts,
+        &greeting,
+        prefix_rows,
+        0,
+        theme,
+        &[],
+        native_attachments,
+        &mut overlays,
+        false,
+    );
+    Some(buffer)
 }

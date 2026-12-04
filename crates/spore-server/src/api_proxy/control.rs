@@ -1,29 +1,27 @@
-use super::{Key, Limits, Listener, adapters};
+use super::{Key, Limits, Listener, adapters, runtime};
 use serde_json::{Value, json};
 use spore_harness::{config::Config, settings_store::Store};
 use spore_protocol::{api_proxy::Action, settings::Update};
-use std::sync::{Arc, RwLock};
+use std::{path::PathBuf, sync::Arc};
 
 pub struct Control {
-    listener: Option<Listener>,
-    active: Option<spore_protocol::api_proxy::Config>,
-    current: Arc<RwLock<Config>>,
+    owner: Option<runtime::Owner>,
+    state_dir: PathBuf,
 }
 impl Control {
     pub fn new(config: &Config) -> Self {
         Self {
-            listener: None,
-            active: None,
-            current: Arc::new(RwLock::new(config.clone())),
+            owner: None,
+            state_dir: config.state_dir.clone(),
         }
-    }
-    pub fn refresh(&self, config: &Config) {
-        *self.current.write().expect("proxy configuration lock") = config.clone();
     }
     /// Show the running listener values and lock edits while it runs.
     pub fn annotate(&self, snapshot: &mut spore_protocol::settings::Snapshot) {
-        let running = self.enabled().then_some(self.active.as_ref()).flatten();
-        let active = running.and_then(|active| serde_json::to_value(active).ok());
+        let report = runtime::report(&self.state_dir).ok().flatten();
+        let active = report
+            .as_ref()
+            .and_then(|value| value.get("active_configuration"))
+            .filter(|value| value.is_object());
         for entry in &mut snapshot.entries {
             let Some(field) = entry.key.strip_prefix("api_proxy.") else {
                 continue;
@@ -48,11 +46,23 @@ impl Control {
         }
     }
     pub fn enabled(&self) -> bool {
-        self.listener.as_ref().is_some_and(Listener::running)
+        runtime::running(&self.state_dir).unwrap_or(true)
     }
     pub fn status(&self, config: &Config) -> Value {
-        json!({"enabled":self.enabled(),"host":"127.0.0.1","port":self.listener.as_ref().map(Listener::port).unwrap_or(config.api_proxy.port),
-            "configuration":config.api_proxy,"active_configuration":self.active,"key_file":Key::path(&config.state_dir)})
+        match runtime::report(&self.state_dir) {
+            Ok(Some(mut status)) => {
+                status["configuration"] = json!(config.api_proxy);
+                if status["enabled"] == false {
+                    status["port"] = json!(config.api_proxy.port);
+                }
+                status
+            }
+            Ok(None) => json!({"enabled":false,"host":"127.0.0.1","port":config.api_proxy.port,
+                "configuration":config.api_proxy,"active_configuration":null,"logs":[],"key_file":Key::path(&config.state_dir)}),
+            Err(_) => {
+                json!({"enabled":self.enabled(),"error":"Shared API proxy status is unavailable"})
+            }
+        }
     }
     pub async fn execute(
         &mut self,
@@ -61,64 +71,58 @@ impl Control {
         store: &Store,
         revision: u64,
     ) -> Result<Value, String> {
+        let logs = matches!(action, Action::Log);
         match action {
-            Action::Status => {}
+            Action::Status | Action::Log => {}
             Action::Disable => {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    runtime::stop_shared(&self.state_dir),
+                )
+                .await
+                .map_err(|_| "API proxy stop timed out")?
+                .map_err(|_| "API proxy could not stop")?;
                 self.stop().await;
             }
             Action::Enable if self.enabled() => {}
             Action::Enable => {
                 config.api_proxy.validate().map_err(str::to_string)?;
-                let route = config.api_proxy.provider_model.clone();
-                // Check route admission before binding, without sending a provider request.
-                spore_harness::application::api_proxy_provider(config, &route)
-                    .map_err(|_| "Proxy provider route is unavailable")?;
-                self.refresh(config);
-                let current = self.current.clone();
-                let route_for_provider = route.clone();
-                let resolver: adapters::Resolver = Arc::new(move || {
-                    let config = current
-                        .read()
-                        .map_err(|_| "Proxy configuration is unavailable")?
-                        .clone();
-                    spore_harness::application::api_proxy_provider(&config, &route_for_provider)
-                        .map_err(|_| "Proxy provider route is unavailable")
-                });
+                let lease = runtime::Lease::acquire(&self.state_dir).map_err(|e| e.to_string())?;
+                let provider = spore_harness::application::api_proxy_provider(
+                    config,
+                    &config.api_proxy.provider_model,
+                )
+                .map_err(|_| "Proxy provider route is unavailable")?;
+                let model = provider.model().id;
+                let kind = config
+                    .pinned_model
+                    .as_ref()
+                    .map(|route| route.provider)
+                    .or_else(|| {
+                        spore_harness::roles::RoleRoute::parse(&config.api_proxy.provider_model)
+                            .ok()
+                            .map(|route| route.provider)
+                    })
+                    .or(config.provider)
+                    .ok_or("Proxy provider route is unavailable")?;
+                let route = format!("{}/{}", spore_harness::roles::provider_name(kind), model);
+                let mut active = config.api_proxy.clone();
+                active.provider_model = route.clone();
+                let resolver: adapters::Resolver = Arc::new(move || Ok(provider.clone()));
                 let key = Key::load_or_create(&config.state_dir).map_err(
                     |_| "Proxy key file is unavailable; check its owner-only permissions",
                 )?;
-                let family: adapters::FamilyOf = {
-                    let current = self.current.clone();
-                    let route = route.clone();
-                    Arc::new(move || {
-                        let Ok(current) = current.read() else {
-                            return spore_protocol::api_proxy::Family::Openai;
-                        };
-                        if let Some(pinned) = &current.pinned_model {
-                            return spore_protocol::api_proxy::family_of(
-                                spore_harness::roles::provider_name(pinned.provider),
-                            );
-                        }
-                        if route != "current" {
-                            return spore_protocol::api_proxy::route_family(&route);
-                        }
-                        current
-                            .provider
-                            .map(|kind| {
-                                spore_protocol::api_proxy::family_of(
-                                    spore_harness::roles::provider_name(kind),
-                                )
-                            })
-                            .unwrap_or(spore_protocol::api_proxy::Family::Openai)
-                    })
-                };
-                let handler =
-                    adapters::handler_with_family(config.api_proxy.clone(), resolver, family);
-                let listener = Listener::start(
+                let handler = adapters::handler(active.clone(), resolver);
+                let reports = runtime::Reports::new(&self.state_dir, json!({
+                    "enabled":true,"host":"127.0.0.1","port":active.port,
+                    "active_configuration":active,"key_file":Key::path(&config.state_dir),"logs":[]
+                })).map_err(|_| "Proxy report could not be created")?;
+                let listener = Listener::start_logged(
                     config.api_proxy.port,
                     key,
                     handler,
                     Limits::from_config(&config.api_proxy),
+                    Some((reports, route)),
                 )
                 .await
                 .map_err(|e| match e.kind() {
@@ -127,8 +131,11 @@ impl Control {
                     }
                     _ => "API proxy listener could not start".into(),
                 })?;
-                self.listener = Some(listener);
-                self.active = Some(config.api_proxy.clone());
+                self.owner = Some(
+                    runtime::Owner::start(&self.state_dir, lease, listener)
+                        .await
+                        .map_err(|_| "Proxy control socket could not start")?,
+                );
             }
             Action::Set { changes } => {
                 if self.enabled() {
@@ -147,7 +154,11 @@ impl Control {
                 self.reload(config, store)?;
             }
         }
-        Ok(self.status(config))
+        let mut status = self.status(config);
+        if logs {
+            status["view"] = json!("logs");
+        }
+        Ok(status)
     }
     pub fn reload(&self, config: &mut Config, store: &Store) -> Result<(), String> {
         let snapshot = store.snapshot(config).map_err(|e| e.to_string())?;
@@ -161,13 +172,11 @@ impl Control {
         }
         config.api_proxy =
             serde_json::from_value(proxy).map_err(|_| "Invalid saved proxy configuration")?;
-        self.refresh(config);
         Ok(())
     }
     pub async fn stop(&mut self) {
-        if let Some(listener) = self.listener.take() {
-            listener.stop().await;
+        if let Some(owner) = self.owner.take() {
+            owner.stop().await;
         }
-        self.active = None;
     }
 }

@@ -53,6 +53,13 @@ pub(super) fn session_config(config: &Config, records: &[Value]) -> Result<Confi
                 };
                 next.default_model_override = next.provider.is_none();
             }
+            Some("mode") if !next.read_only_host => {
+                next.mode = match record["mode"].as_str() {
+                    Some("act") => spore_policy::Mode::Act,
+                    Some("ask") => spore_policy::Mode::Ask,
+                    _ => return Err(AppError::Config("invalid session mode".into())),
+                };
+            }
             Some("thinking") => {
                 next.reasoning_effort = serde_json::from_value(record["effort"].clone())
                     .map_err(|_| AppError::Config("invalid session thinking level".into()))?;
@@ -80,6 +87,17 @@ fn route_kind(provider: &str) -> Option<Kind> {
         "anthropic-api" => Some(Kind::Anthropic),
         "opencode" => Some(Kind::OpenCode),
         _ => None,
+    }
+}
+
+fn quota_error(error: &spore_models::quota::QuotaError) -> String {
+    use spore_models::quota::QuotaError;
+    match error {
+        QuotaError::Http(429) => "rate limited".into(),
+        QuotaError::Http(status) => format!("HTTP {status}"),
+        QuotaError::Network => "network error".into(),
+        QuotaError::Invalid => "invalid response".into(),
+        QuotaError::Cancelled | QuotaError::Unavailable => "timed out".into(),
     }
 }
 
@@ -279,6 +297,81 @@ fn contains_model(rows: &[ModelRow], provider: &str, id: &str) -> bool {
         .any(|row| row.provider == provider && row.id == id)
 }
 
+/// Live discovery fills identities the bundled catalog does not know. A
+/// configured OpenCode Go account still has a selectable default even when
+/// discovery fails and the route publishes no other entry.
+fn add_discovered_models(config: &Config, models: &mut Vec<ModelRow>) {
+    let mut go_discovered = false;
+    let mut go_fallback = false;
+    for kind in [
+        Kind::OpenAi,
+        Kind::Anthropic,
+        Kind::OpenCode,
+        Kind::OpenCodeGo,
+    ] {
+        let environment = std::env::var(kind.api_key_variable()).ok();
+        if !crate::model_discovery::configured(kind, &config.state_dir, environment.as_deref()) {
+            continue;
+        }
+        let billing = billing_label(kind, &config.state_dir).to_owned();
+        match crate::model_discovery::list_blocking(
+            kind,
+            &config.state_dir,
+            environment,
+            config.endpoint.as_deref(),
+        ) {
+            Ok(report) if !report.models.is_empty() => {
+                go_discovered |= kind == Kind::OpenCodeGo;
+                for model in report.models {
+                    if !contains_model(models, route_name(kind), &model.id) {
+                        models.push(ModelRow::from_discovery(kind, &model, billing.clone()));
+                    }
+                }
+            }
+            _ if kind == Kind::OpenCodeGo => go_fallback = true,
+            _ => {}
+        }
+    }
+    if go_fallback
+        && !go_discovered
+        && !models
+            .iter()
+            .any(|model| model.provider == route_name(Kind::OpenCodeGo))
+    {
+        let mut defaults = config.clone();
+        defaults.provider = Some(Kind::OpenCodeGo);
+        defaults.model = None;
+        let id = defaults.model_id().to_owned();
+        let billing = billing_label(Kind::OpenCodeGo, &config.state_dir).to_owned();
+        models.push(ModelRow::current(Kind::OpenCodeGo, &id, billing));
+    }
+}
+
+/// Whether each route has a stored account or an environment API key.
+fn configured_routes(
+    state_dir: &std::path::Path,
+) -> std::collections::BTreeMap<&'static str, bool> {
+    let credentials = crate::state::credential_store(state_dir);
+    let mut configured = std::collections::BTreeMap::new();
+    for kind in [
+        Kind::Codex,
+        Kind::Claude,
+        Kind::OpenAi,
+        Kind::Anthropic,
+        Kind::OpenCode,
+        Kind::OpenCodeGo,
+    ] {
+        let stored = credentials
+            .accounts(kind.credential_id())
+            .map(|accounts| !accounts.is_empty())
+            .unwrap_or(false);
+        let from_env =
+            std::env::var(kind.api_key_variable()).is_ok_and(|value| !value.trim().is_empty());
+        configured.insert(route_name(kind), stored || from_env);
+    }
+    configured
+}
+
 pub(super) fn route(name: &str) -> Result<Kind, AppError> {
     match name {
         "codex" => Ok(Kind::Codex),
@@ -318,6 +411,38 @@ impl Application {
         Self::list_models_at(&self.config, &self.model.id)
     }
 
+    fn add_saved_models(config: &Config, models: &mut Vec<ModelRow>, saved: Vec<(Kind, String)>) {
+        for (kind, model) in saved {
+            if !contains_model(models, route_name(kind), &model) {
+                let billing = billing_label(kind, &config.state_dir).to_owned();
+                models.push(ModelRow::custom(kind, model, billing));
+            }
+        }
+    }
+
+    fn model_values(config: &Config, current_model: &str, models: &[ModelRow]) -> Vec<Value> {
+        let current_provider = config.selected_provider().map(route_name);
+        let mut values = models
+            .iter()
+            .map(|model| {
+                model.json(current_provider == Some(model.provider) && model.id == current_model)
+            })
+            .collect::<Vec<_>>();
+        let configured = configured_routes(&config.state_dir);
+        for (value, model) in values.iter_mut().zip(models.iter()) {
+            value["configured"] = json!(configured.get(model.provider).copied().unwrap_or(false));
+        }
+        // Keep the current route. With no configured route, keep every row.
+        if configured.values().any(|ready| *ready) {
+            values.retain(|model| model["configured"] == true || model["current"] == true);
+        }
+        if let Some(index) = values.iter().position(|model| model["current"] == true) {
+            let current = values.remove(index);
+            values.insert(0, current);
+        }
+        values
+    }
+
     /// List models from a read-only configuration while a turn owns the application.
     pub fn list_models_at(config: &Config, current_model: &str) -> Result<Vec<Value>, AppError> {
         if config.script.is_some() {
@@ -349,115 +474,24 @@ impl Application {
                 models.push(ModelRow::from_catalog(kind, model, billing.clone()));
             }
         }
-        for (kind, model) in catalog::read_workspace(&config.workspace)? {
-            if !contains_model(&models, route_name(kind), &model) {
-                let billing = billing_label(kind, &config.state_dir).to_owned();
-                models.push(ModelRow::custom(kind, model, billing));
-            }
-        }
-        for (kind, model) in catalog::read_legacy(&config.state_dir)? {
-            if !contains_model(&models, route_name(kind), &model) {
-                let billing = billing_label(kind, &config.state_dir).to_owned();
-                models.push(ModelRow::custom(kind, model, billing));
-            }
-        }
-        // Live discovery fills identities the bundled catalog does not know.
-        // A configured OpenCode Go account still has a selectable default even
-        // when discovery fails and the route publishes no other entry.
-        let mut go_discovered = false;
-        let mut go_fallback = false;
-        for kind in [
-            Kind::OpenAi,
-            Kind::Anthropic,
-            Kind::OpenCode,
-            Kind::OpenCodeGo,
-        ] {
-            let environment = std::env::var(kind.api_key_variable()).ok();
-            if !crate::model_discovery::configured(kind, &config.state_dir, environment.as_deref())
-            {
-                continue;
-            }
-            let billing = billing_label(kind, &config.state_dir).to_owned();
-            match crate::model_discovery::list_blocking(
-                kind,
-                &config.state_dir,
-                environment,
-                config.endpoint.as_deref(),
-            ) {
-                Ok(report) if !report.models.is_empty() => {
-                    for model in report.models {
-                        if kind == Kind::OpenCodeGo {
-                            go_discovered = true;
-                        }
-                        if !contains_model(&models, route_name(kind), &model.id) {
-                            models.push(ModelRow::from_discovery(kind, &model, billing.clone()));
-                        }
-                    }
-                }
-                _ if kind == Kind::OpenCodeGo => go_fallback = true,
-                _ => {}
-            }
-        }
-        if go_fallback
-            && !go_discovered
-            && !models
-                .iter()
-                .any(|model| model.provider == route_name(Kind::OpenCodeGo))
-        {
-            let mut defaults = config.clone();
-            defaults.provider = Some(Kind::OpenCodeGo);
-            defaults.model = None;
-            let id = defaults.model_id().to_owned();
-            let billing = billing_label(Kind::OpenCodeGo, &config.state_dir).to_owned();
-            models.push(ModelRow::current(Kind::OpenCodeGo, &id, billing));
-        }
+        Self::add_saved_models(
+            config,
+            &mut models,
+            catalog::read_workspace(&config.workspace)?,
+        );
+        Self::add_saved_models(
+            config,
+            &mut models,
+            catalog::read_legacy(&config.state_dir)?,
+        );
+        add_discovered_models(config, &mut models);
         if let Some(kind) = config.selected_provider()
             && !contains_model(&models, route_name(kind), current_model)
         {
             let billing = billing_label(kind, &config.state_dir).to_owned();
             models.push(ModelRow::current(kind, current_model, billing));
         }
-        let current_provider = config.selected_provider().map(route_name);
-        let mut values = models
-            .iter()
-            .map(|model| {
-                model.json(current_provider == Some(model.provider) && model.id == current_model)
-            })
-            .collect::<Vec<_>>();
-        // `configured`: at least one stored account or an environment API key.
-        let credentials = crate::state::credential_store(&config.state_dir);
-        let mut configured = std::collections::BTreeMap::new();
-        for kind in [
-            Kind::Codex,
-            Kind::Claude,
-            Kind::OpenAi,
-            Kind::Anthropic,
-            Kind::OpenCode,
-            Kind::OpenCodeGo,
-        ] {
-            let stored = credentials
-                .accounts(kind.credential_id())
-                .map(|accounts| !accounts.is_empty())
-                .unwrap_or(false);
-            let from_env =
-                std::env::var(kind.api_key_variable()).is_ok_and(|value| !value.trim().is_empty());
-            configured.insert(route_name(kind), stored || from_env);
-        }
-        for (value, model) in values.iter_mut().zip(models.iter()) {
-            value["configured"] = json!(configured.get(model.provider).copied().unwrap_or(false));
-        }
-        // The picker lists only routes that can answer: a provider with a stored
-        // account or an environment key. The current route stays, so the footer
-        // and the picker agree. With no configured route at all, every row stays
-        // so the picker never collapses to the current row alone.
-        if configured.values().any(|ready| *ready) {
-            values.retain(|model| model["configured"] == true || model["current"] == true);
-        }
-        if let Some(index) = values.iter().position(|model| model["current"] == true) {
-            let current = values.remove(index);
-            values.insert(0, current);
-        }
-        Ok(values)
+        Ok(Self::model_values(config, current_model, &models))
     }
     /// Sanitized account list. It never exposes credential material.
     pub fn list_accounts(&self, provider: Option<&str>) -> Result<Vec<AccountSummary>, AppError> {
@@ -537,18 +571,22 @@ impl Application {
         Self::account_usage_at(&self.config.state_dir).await
     }
 
-    /// Fetch monitoring data without borrowing the application owned by a turn.
-    pub async fn account_usage_at(
-        state_dir: &std::path::Path,
-    ) -> Result<Vec<UsageAccount>, AppError> {
-        let store = crate::state::credential_store(state_dir);
-        let groups = store.summaries_all()?;
-        let now = spore_models::auth::now();
-        let history = crate::usage_history::UsageHistory::new(state_dir);
-        let local = history.summaries(now);
-        let mut quotas = std::collections::BTreeMap::<(String, String), AccountQuota>::new();
+    /// Fetch the quota of every account within a bounded deadline. A failure
+    /// or a timeout becomes an error text for that account.
+    async fn fetch_quotas<'a>(
+        store: &spore_models::auth::CredentialStore,
+        providers: impl Iterator<Item = &'a String>,
+    ) -> Result<
+        (
+            std::collections::BTreeMap<(String, String), AccountQuota>,
+            std::collections::HashMap<(String, String), String>,
+        ),
+        AppError,
+    > {
+        let mut quotas = std::collections::BTreeMap::new();
+        let mut errors = std::collections::HashMap::new();
         let mut jobs = Vec::new();
-        for provider in groups.keys() {
+        for provider in providers {
             let Some(kind) = route_kind(provider) else {
                 continue;
             };
@@ -561,60 +599,104 @@ impl Application {
                 ));
             }
         }
-        if !jobs.is_empty() {
-            let client = QuotaClient::new();
-            let cancel = CancellationToken::new();
-            let mut set = tokio::task::JoinSet::new();
-            for (provider, kind, account, credential) in jobs {
-                let client = client.clone();
-                let cancel = cancel.clone();
-                let labeled = store.accounts(&provider)?.iter().any(|stored| {
-                    stored.id == account && (stored.label.is_some() || credential.email().is_some())
-                });
-                let store = store.clone();
-                set.spawn(async move {
-                    // An expired token returns no quota, and the account row then
-                    // looks unsupported. Refresh it the way a model call would.
-                    let credential = Self::refreshed_credential(
-                        &store,
-                        kind,
-                        &account,
-                        credential,
-                        cancel.clone(),
-                    )
-                    .await;
-                    if !labeled
-                        && let Some(email) = client
-                            .profile_email(kind, &credential, cancel.clone())
-                            .await
-                    {
-                        let _ = store.label_if_empty(&provider, &account, &email);
+        if jobs.is_empty() {
+            return Ok((quotas, errors));
+        }
+        let client = QuotaClient::new();
+        let cancel = CancellationToken::new();
+        let mut set = tokio::task::JoinSet::new();
+        for (provider, kind, account, credential) in jobs {
+            let client = client.clone();
+            let cancel = cancel.clone();
+            let labeled = store.accounts(&provider)?.iter().any(|stored| {
+                stored.id == account && (stored.label.is_some() || credential.email().is_some())
+            });
+            let store = store.clone();
+            set.spawn(async move {
+                // An expired token returns no quota, and the account row then
+                // looks unsupported. Refresh it the way a model call would.
+                let credential =
+                    Self::refreshed_credential(&store, kind, &account, credential, cancel.clone())
+                        .await;
+                if !labeled
+                    && let Some(email) = client
+                        .profile_email(kind, &credential, cancel.clone())
+                        .await
+                {
+                    let _ = store.label_if_empty(&provider, &account, &email);
+                }
+                let quota = client.fetch(kind, &credential, cancel).await;
+                (provider, account, quota)
+            });
+        }
+        let deadline = tokio::time::sleep(Duration::from_secs(7));
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                joined = set.join_next() => {
+                    let Some(joined) = joined else { break };
+                    let Ok((provider, account, quota)) = joined else { continue };
+                    match quota {
+                        Ok(quota) => {
+                            quotas.insert((provider, account), protocol_quota(quota));
+                        }
+                        Err(error) => {
+                            errors.insert((provider, account), quota_error(&error));
+                        }
                     }
-                    let quota = client.fetch(kind, &credential, cancel).await;
-                    (provider, account, quota)
-                });
-            }
-            let deadline = tokio::time::sleep(Duration::from_secs(7));
-            tokio::pin!(deadline);
-            loop {
-                tokio::select! {
-                    joined = set.join_next() => {
-                        let Some(Ok((provider, account, Ok(quota)))) = joined else {
-                            if joined.is_none() {
-                                break;
-                            }
-                            continue;
-                        };
-                        quotas.insert((provider, account), protocol_quota(quota));
+                }
+                _ = &mut deadline => {
+                    cancel.cancel();
+                    set.abort_all();
+                    while let Some(Ok((provider, account, _))) = set.join_next().await {
+                        errors.insert((provider, account), "timed out".into());
                     }
-                    _ = &mut deadline => {
-                        cancel.cancel();
-                        set.abort_all();
-                        break;
-                    }
+                    break;
                 }
             }
         }
+        Ok((quotas, errors))
+    }
+
+    fn record_account_quota(
+        store: &spore_models::auth::CredentialStore,
+        provider: &str,
+        account: &str,
+        quota: AccountQuota,
+        now: u64,
+    ) {
+        if let Some(remaining) = [quota.five_hour, quota.weekly, quota.monthly]
+            .into_iter()
+            .flatten()
+            .map(|window| window.remaining_percent)
+            .min()
+        {
+            // An exhausted window blocks this route until its reset.
+            let reset_at = [quota.five_hour, quota.weekly, quota.monthly]
+                .into_iter()
+                .flatten()
+                .filter(|window| window.remaining_percent == 0)
+                .map(|window| window.resets_at)
+                .filter(|resets_at| *resets_at > now)
+                .max()
+                .unwrap_or(0);
+            let _ = store.record_remaining(provider, account, remaining, reset_at, now);
+        }
+        if let Some(window) = quota.five_hour {
+            let _ = store.record_five_hour(provider, account, window.remaining_percent, now);
+        }
+    }
+
+    /// Fetch monitoring data without borrowing the application owned by a turn.
+    pub async fn account_usage_at(
+        state_dir: &std::path::Path,
+    ) -> Result<Vec<UsageAccount>, AppError> {
+        let store = crate::state::credential_store(state_dir);
+        let groups = store.summaries_all()?;
+        let now = spore_models::auth::now();
+        let history = crate::usage_history::UsageHistory::new(state_dir);
+        let local = history.summaries(now);
+        let (quotas, errors) = Self::fetch_quotas(&store, groups.keys()).await?;
         let mut accounts = Vec::new();
         for (provider, summaries) in groups {
             let active = store.active(&provider, now)?.map(|account| account.id);
@@ -636,33 +718,7 @@ impl Application {
                 };
                 // Feed fresh provider quota back to account selection so a nearly
                 // exhausted account yields to another account of the same provider.
-                if let Some(remaining) = [quota.five_hour, quota.weekly, quota.monthly]
-                    .into_iter()
-                    .flatten()
-                    .map(|window| window.remaining_percent)
-                    .min()
-                {
-                    // An exhausted window blocks the route until its reset, so
-                    // the route with quota is used without a failing request.
-                    let reset_at = [quota.five_hour, quota.weekly, quota.monthly]
-                        .into_iter()
-                        .flatten()
-                        .filter(|window| window.remaining_percent == 0)
-                        .map(|window| window.resets_at)
-                        .filter(|resets_at| *resets_at > now)
-                        .max()
-                        .unwrap_or(0);
-                    let _ =
-                        store.record_remaining(&provider, &summary.id, remaining, reset_at, now);
-                }
-                if let Some(window) = quota.five_hour {
-                    let _ = store.record_five_hour(
-                        &provider,
-                        &summary.id,
-                        window.remaining_percent,
-                        now,
-                    );
-                }
+                Self::record_account_quota(&store, &provider, &summary.id, quota, now);
                 let status = if stored_status == AccountStatus::Ok
                     && [quota.five_hour, quota.weekly, quota.monthly]
                         .into_iter()
@@ -673,6 +729,7 @@ impl Application {
                 } else {
                     stored_status
                 };
+                let quota_error = errors.get(&(provider.clone(), summary.id.clone())).cloned();
                 accounts.push(UsageAccount {
                     provider: provider.clone(),
                     active: active.as_deref() == Some(summary.id.as_str()),
@@ -687,6 +744,7 @@ impl Application {
                     expires_at: summary.expires_at,
                     last_used_at: (summary.last_used_at > 0).then_some(summary.last_used_at),
                     quota,
+                    quota_error,
                     local: local_usage,
                 });
             }
@@ -809,6 +867,7 @@ impl Application {
                 route.thinking = effort;
             }
         }
+        config.resolve_reasoning();
         // Build and validate before changing any live state.
         let (provider, fallback_used, fallback_routes) = provider(&config)?;
         let context = context_manager(provider.clone(), &config);
@@ -842,17 +901,24 @@ impl Application {
         )
     }
 
-    /// Apply a pinned-model change from settings to this session.
-    /// The journal record keeps the current route and drops the pin, so a
-    /// resume does not restore the route that settings just cleared.
+    /// Apply a settings pin through the same provider switch as model selection.
+    /// Clearing a pin keeps the current route until default routing refreshes it.
     pub fn set_session_pin(
         &mut self,
         pinned: Option<crate::roles::RoleRoute>,
     ) -> Result<(), AppError> {
-        if self.config.pinned_model == pinned {
+        if self.config.pinned_model == pinned
+            && pinned.as_ref().is_none_or(|route| {
+                self.config.provider == Some(route.provider)
+                    && self.config.model_id() == route.model
+            })
+        {
             return Ok(());
         }
-        self.config.pinned_model = pinned;
+        if let Some(route) = pinned {
+            return self.select_model(route_name(route.provider), &route.model);
+        }
+        self.config.pinned_model = None;
         self.session.append(json!({
             "type": "model",
             "provider": self.config.provider,
@@ -861,6 +927,27 @@ impl Application {
             "pinned": self.config.pinned_model.is_some(),
         }))?;
         Ok(())
+    }
+
+    /// After settings clear the pin, serve the next turn from the first
+    /// default route that has credentials and quota.
+    pub fn refresh_route_after_unpin(&mut self) -> Result<(), AppError> {
+        if self.config.script.is_some() || self.config.pinned_model.is_some() {
+            return Ok(());
+        }
+        let defaults = self.config.effective_default_models();
+        let route = defaults
+            .routes()
+            .map(|(_, route)| route)
+            .find(|route| super::route_available(route.provider, &self.config.state_dir))
+            .cloned();
+        let Some(route) = route else {
+            return Ok(());
+        };
+        if self.config.provider == Some(route.provider) && self.config.model_id() == route.model {
+            return Ok(());
+        }
+        self.select_default_route(&route)
     }
 
     fn select_model_with_thinking(
@@ -897,10 +984,10 @@ impl Application {
             });
         }
         config.reasoning_effort = thinking;
+        config.resolve_reasoning();
         let (provider, fallback_used, fallback_routes) = provider(&config)?;
         let context = context_manager(provider.clone(), &config);
-        self.session
-            .append(json!({"type":"model","provider":kind,"model":model,"thinking":thinking,"pinned":config.pinned_model.is_some()}))?;
+        self.session.append(json!({"type":"model","provider":kind,"model":model,"thinking":config.reasoning_effort,"pinned":config.pinned_model.is_some()}))?;
         self.model = provider.model();
         if let Some(pool) = &self.delegation {
             pool.set_provider(provider.clone());
@@ -916,63 +1003,7 @@ impl Application {
     /// Invalid, unreadable, non-private, and symlinked files are skipped so one
     /// bad journal never hides the rest of the current workspace.
     pub fn list_sessions(&self) -> Result<Vec<Value>, AppError> {
-        let workspace = self.config.workspace.display().to_string();
-        let mut sessions = Vec::new();
-        for candidate in session_candidates(&self.config.state_dir) {
-            let Ok(bytes) = read_session_prefix(&candidate.path, SESSION_LIST_PREFIX_BYTES) else {
-                continue;
-            };
-            let Some(header) = session_header(&bytes) else {
-                continue;
-            };
-            if header["entry"]["workspace"] != json!(self.config.workspace) {
-                continue;
-            }
-            let records: Vec<Value> = complete_lines(&bytes)
-                .skip(1)
-                .filter_map(session_record)
-                .collect();
-            let preview = records
-                .iter()
-                .find_map(|record| {
-                    let message = if record["entry"]["type"] == "message" {
-                        &record["entry"]["message"]
-                    } else {
-                        &record["message"]
-                    };
-                    (message["role"] == "user").then(|| {
-                        message["text"]
-                            .as_str()
-                            .unwrap_or("")
-                            .chars()
-                            .take(80)
-                            .collect::<String>()
-                    })
-                })
-                .unwrap_or_default();
-            let messages = records.iter().filter(|record| is_message(record)).count();
-            if messages == 0 {
-                // Nothing to resume: an empty session never appears in the list.
-                continue;
-            }
-            let label = if preview.is_empty() {
-                candidate.id.clone()
-            } else {
-                preview.clone()
-            };
-            sessions.push(json!({
-                "id": candidate.id,
-                "workspace": workspace,
-                "path": candidate.path.display().to_string(),
-                "label": label,
-                "preview": preview,
-                "modified": candidate.modified_seconds(),
-                "messages": messages,
-                "current": candidate.id == self.session_id,
-            }));
-        }
-        sessions.truncate(128);
-        Ok(sessions)
+        list_sessions_at(&self.config, &self.session_id)
     }
     pub async fn begin_login(&mut self, name: &str) -> Result<Value, AppError> {
         let kind = route(name)?;
@@ -1248,5 +1279,90 @@ impl Application {
             "API key saved. Launch environment keys take precedence. Use /model to select the API route (API billing)."
         };
         Ok(json!({"provider":route_name(pending.kind),"message":message,"account":account.id}))
+    }
+}
+
+/// List sessions for one workspace without taking a writer lock or owning the
+/// application. A turn can hold the application while this reads file prefixes.
+pub fn list_sessions_at(config: &Config, session_id: &str) -> Result<Vec<Value>, AppError> {
+    let workspace = config.workspace.display().to_string();
+    let mut sessions = Vec::new();
+    for candidate in session_candidates(&config.state_dir) {
+        let Ok(bytes) = read_session_prefix(&candidate.path, SESSION_LIST_PREFIX_BYTES) else {
+            continue;
+        };
+        let Some(header) = session_header(&bytes) else {
+            continue;
+        };
+        if header["entry"]["workspace"] != json!(config.workspace) {
+            continue;
+        }
+        let records: Vec<Value> = complete_lines(&bytes)
+            .skip(1)
+            .filter_map(session_record)
+            .collect();
+        let preview = records
+            .iter()
+            .find_map(|record| {
+                let message = if record["entry"]["type"] == "message" {
+                    &record["entry"]["message"]
+                } else {
+                    &record["message"]
+                };
+                (message["role"] == "user").then(|| {
+                    message["text"]
+                        .as_str()
+                        .unwrap_or("")
+                        .chars()
+                        .take(80)
+                        .collect::<String>()
+                })
+            })
+            .unwrap_or_default();
+        let messages = records.iter().filter(|record| is_message(record)).count();
+        if messages == 0 {
+            // Nothing to resume: an empty session never appears in the list.
+            continue;
+        }
+        let label = if preview.is_empty() {
+            candidate.id.clone()
+        } else {
+            preview.clone()
+        };
+        sessions.push(json!({
+            "id": candidate.id,
+            "workspace": workspace,
+            "path": candidate.path.display().to_string(),
+            "label": label,
+            "preview": preview,
+            "modified": candidate.modified_seconds(),
+            "messages": messages,
+            "current": candidate.id == session_id,
+        }));
+    }
+    sessions.truncate(128);
+    Ok(sessions)
+}
+
+#[cfg(test)]
+mod quota_error_tests {
+    use super::*;
+
+    #[test]
+    fn a_claude_rate_limit_names_the_reason() {
+        // Captured from the live Claude usage endpoint with the token removed:
+        // HTTP 429, {"error":{"type":"rate_limit_error","message":"Rate limited. Please try again later."}}
+        assert_eq!(
+            quota_error(&spore_models::quota::QuotaError::Http(429)),
+            "rate limited"
+        );
+        assert_eq!(
+            quota_error(&spore_models::quota::QuotaError::Network),
+            "network error"
+        );
+        assert_eq!(
+            quota_error(&spore_models::quota::QuotaError::Cancelled),
+            "timed out"
+        );
     }
 }

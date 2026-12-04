@@ -412,26 +412,36 @@ impl DeviceFlow {
         // A refresh may move the account to another organization. Verify an
         // explicitly changed scope before persisting it; an unchanged or absent
         // scope keeps the previous organization without a network request.
-        if let Some(requested) = requested_org {
-            let previous_org = match previous {
-                Credential::OAuth { org_id, .. } => org_id.as_deref(),
-                _ => None,
-            };
-            if previous_org != Some(requested.as_str()) {
-                let access = match &updated {
-                    Credential::OAuth { access, .. } => access.clone(),
-                    _ => unreachable!("parse_credential always returns OAuth"),
-                };
-                let orgs = self.fetch_orgs(&access, cancel).await?;
-                if !orgs.iter().any(|org| org.id == requested) {
-                    return Err(org_not_available());
-                }
-                if let Credential::OAuth { org_id, .. } = &mut updated {
-                    *org_id = Some(requested);
-                }
+        let previous_org = match previous {
+            Credential::OAuth { org_id, .. } => org_id.as_deref(),
+            _ => None,
+        };
+        match requested_org {
+            Some(requested) if previous_org != Some(requested.as_str()) => {
+                self.verify_org_change(&mut updated, requested, cancel)
+                    .await?;
             }
+            _ => {}
         }
         Ok(updated)
+    }
+
+    /// Check that the new organization is in the live list, then store it.
+    async fn verify_org_change(
+        &self,
+        updated: &mut Credential,
+        requested: String,
+        cancel: CancellationToken,
+    ) -> Result<(), ModelError> {
+        let Credential::OAuth { access, org_id, .. } = updated else {
+            unreachable!("parse_credential always returns OAuth");
+        };
+        let orgs = self.fetch_orgs(access, cancel).await?;
+        if !orgs.iter().any(|org| org.id == requested) {
+            return Err(org_not_available());
+        }
+        *org_id = Some(requested);
+        Ok(())
     }
 
     /// Resolve account and organization identity after a successful device

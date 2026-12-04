@@ -48,7 +48,7 @@ pub struct NativePreview {
     /// Uploaded pixel height.
     pub height: u32,
     /// Tightly packed RGBA8 pixels, `width * height * 4` bytes.
-    pub rgba: Vec<u8>,
+    pub rgba: std::sync::Arc<[u8]>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -124,8 +124,44 @@ pub fn native(
     max_rows: usize,
 ) -> Option<NativePreview> {
     let path = resolve(workspace, session_images, label)?;
-    bounded_metadata(&path)?;
-    let image = read_rgba(&path)?;
+    let metadata = bounded_metadata(&path)?;
+    let modified = metadata.modified().ok().map(|time| {
+        let duration = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+        (duration.as_secs(), duration.subsec_nanos())
+    });
+    let key = Key {
+        path: path.clone(),
+        len: metadata.len(),
+        modified,
+        columns: max_columns.min(u16::MAX as usize) as u16,
+        rows: max_rows.min(u16::MAX as usize) as u16,
+    };
+    if let Ok(cache) = native_cache().lock()
+        && let Some(value) = cache.get(&key)
+    {
+        return value.clone();
+    }
+    let result = decode_native(&path, max_columns, max_rows);
+    if let Ok(mut cache) = native_cache().lock() {
+        let bytes: usize = cache.values().flatten().map(|value| value.rgba.len()).sum();
+        let added = result.as_ref().map_or(0, |value| value.rgba.len());
+        if cache.len() >= MAX_CACHED || bytes.saturating_add(added) > 16 * 1024 * 1024 {
+            cache.clear();
+        }
+        if added <= 16 * 1024 * 1024 {
+            cache.insert(key, result.clone());
+        }
+    }
+    result
+}
+
+fn native_cache() -> &'static Mutex<HashMap<Key, Option<NativePreview>>> {
+    static CACHE: OnceLock<Mutex<HashMap<Key, Option<NativePreview>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn decode_native(path: &Path, max_columns: usize, max_rows: usize) -> Option<NativePreview> {
+    let image = read_rgba(path)?;
     let (source_width, source_height) = image.dimensions();
     let (columns, rows) = cell_size(source_width, source_height, max_columns, max_rows)?;
     let (width, height) = pixel_target(columns, rows, source_width, source_height);
@@ -139,7 +175,7 @@ pub fn native(
         rows,
         width,
         height,
-        rgba,
+        rgba: rgba.into(),
     })
 }
 
@@ -531,6 +567,34 @@ mod tests {
         assert!(
             native(directory.path(), None, "tall.png", 24, 4).is_none(),
             "a very tall image collapses below four columns"
+        );
+    }
+
+    #[test]
+    fn native_cache_shares_pixels_and_invalidates_file_and_geometry_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        save_image(&directory.path().join("cached.png"));
+        let first = native(directory.path(), None, "cached.png", 64, 10).unwrap();
+        let second = native(directory.path(), None, "cached.png", 64, 10).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first.rgba, &second.rgba));
+        let resized = native(directory.path(), None, "cached.png", 12, 4).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&first.rgba, &resized.rgba));
+        image::RgbaImage::new(120, 40)
+            .save(directory.path().join("cached.png"))
+            .unwrap();
+        let replaced = native(directory.path(), None, "cached.png", 64, 10).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&first.rgba, &replaced.rgba));
+        std::fs::remove_file(directory.path().join("cached.png")).unwrap();
+        assert!(native(directory.path(), None, "cached.png", 64, 10).is_none());
+        let cache = native_cache().lock().unwrap();
+        assert!(cache.len() <= MAX_CACHED);
+        assert!(
+            cache
+                .values()
+                .flatten()
+                .map(|value| value.rgba.len())
+                .sum::<usize>()
+                <= 16 * 1024 * 1024
         );
     }
 }

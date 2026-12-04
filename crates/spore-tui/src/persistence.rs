@@ -196,7 +196,7 @@ struct Disk<'a> {
 /// Loading is best effort: a corrupt, oversized, symlinked, or non-private file
 /// produces an empty in-memory state. A write failure closes persistence for the
 /// rest of the process instead of retrying or following another path.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Persistence {
     path: Option<PathBuf>,
     history: Vec<String>,
@@ -276,8 +276,14 @@ impl Persistence {
     /// Store the current workspace draft and atomically rewrite the file.
     /// Empty text removes the draft. A failure closes persistence.
     pub fn save_draft(&mut self, text: &str) -> io::Result<()> {
+        self.set_draft(text);
+        self.write()
+    }
+
+    /// Update only memory; the background owner writes the resulting snapshot.
+    pub(crate) fn set_draft(&mut self, text: &str) {
         let Some(key) = self.current.clone() else {
-            return Ok(());
+            return;
         };
         let text = bounded_text(text, MAX_DRAFT_BYTES);
         if text.is_empty() {
@@ -286,7 +292,6 @@ impl Persistence {
             self.drafts.insert(key, text);
         }
         self.drafts = prune_drafts(std::mem::take(&mut self.drafts), self.current.as_deref());
-        self.write()
     }
 
     /// Clear the saved draft for the current workspace and persist immediately.

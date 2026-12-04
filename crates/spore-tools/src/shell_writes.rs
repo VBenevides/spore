@@ -90,49 +90,26 @@ pub fn detect(command: &str) -> ShellWrites {
     while let Some(token) = lexer.next_token() {
         match token {
             Token::Word(word) => {
-                if in_case {
-                    if word.text == "esac" {
-                        in_case = false;
-                    }
-                    continue;
-                }
-                if word.text == "case" && words.iter().all(|word: &Word| leading_word(&word.text)) {
-                    // Ignoring the entire case body avoids treating a pattern such as
-                    // `rm)` as a command. This can miss writes inside case arms.
-                    in_case = true;
-                    report.opaque = true;
-                    words.clear();
-                    continue;
-                }
-                if words.len() <= 2 && matches!(word.text.as_str(), "[" | "[[" | "test") {
-                    in_test = true;
-                }
-                words.push(word);
+                push_word(word, &mut words, &mut in_case, &mut in_test, &mut report);
             }
             Token::Redirect(append) => {
                 let target = lexer.next_token();
                 if in_test {
-                    if let Some(token) = target {
-                        lexer.unread(token);
-                    }
+                    unread_token(&mut lexer, target);
                     continue;
                 }
                 handle_redirect(&mut report, append, target, &mut lexer);
             }
             Token::Input | Token::HereString => {
                 let target = lexer.next_token();
-                if let Some(token) = target {
-                    lexer.unread(token);
-                }
+                unread_token(&mut lexer, target);
             }
             Token::Heredoc => {
                 // The lexer has already recorded the delimiter and will skip the
                 // body at the next newline. The parser only consumes the delimiter
                 // word so it is not mistaken for a command.
                 let target = lexer.next_token();
-                if let Some(token) = target {
-                    lexer.unread(token);
-                }
+                unread_token(&mut lexer, target);
             }
             Token::ProcessSubstitution | Token::Arithmetic => report.opaque = true,
             Token::Separator | Token::Pipe | Token::AndOr | Token::Open | Token::Close => {
@@ -148,6 +125,38 @@ pub fn detect(command: &str) -> ShellWrites {
     report.opaque |= lexer.opaque;
     report.truncated |= lexer.truncated;
     report.finish()
+}
+
+fn unread_token(lexer: &mut Lexer<'_>, token: Option<Token>) {
+    if let Some(token) = token {
+        lexer.unread(token);
+    }
+}
+
+/// Add one word to the current command. A `case` body is skipped whole, so a
+/// pattern such as `rm)` is never read as a command. This can miss writes
+/// inside case arms.
+fn push_word(
+    word: Word,
+    words: &mut Vec<Word>,
+    in_case: &mut bool,
+    in_test: &mut bool,
+    report: &mut Detection,
+) {
+    if *in_case {
+        *in_case = word.text != "esac";
+        return;
+    }
+    if word.text == "case" && words.iter().all(|word: &Word| leading_word(&word.text)) {
+        *in_case = true;
+        report.opaque = true;
+        words.clear();
+        return;
+    }
+    if words.len() <= 2 && matches!(word.text.as_str(), "[" | "[[" | "test") {
+        *in_test = true;
+    }
+    words.push(word);
 }
 
 fn handle_redirect(
@@ -202,40 +211,9 @@ fn analyze(words: &[Word], report: &mut Detection) {
     let command = basename(&words[command_index].text);
     let args = &words[command_index + 1..];
     match command {
-        "tee" => {
-            let operands = operands(args, &[]);
-            if operands.is_empty() {
-                return;
-            }
-            report.kinds.insert(WriteKind::Tee);
-            if args
-                .iter()
-                .any(|word| word.text == "-a" || word.text == "--append")
-            {
-                report.kinds.insert(WriteKind::Append);
-            }
-            for word in operands {
-                add_path(report, word);
-            }
-        }
-        "sed" => {
-            let (in_place, files) = sed_files(args);
-            if in_place {
-                report.kinds.insert(WriteKind::InPlaceEdit);
-                for word in files {
-                    add_path(report, word);
-                }
-            }
-        }
-        "perl" => {
-            let (in_place, files) = perl_files(args);
-            if in_place {
-                report.kinds.insert(WriteKind::InPlaceEdit);
-                for word in files {
-                    add_path(report, word);
-                }
-            }
-        }
+        "tee" => tee_write(report, args),
+        "sed" => in_place_write(report, sed_files(args)),
+        "perl" => in_place_write(report, perl_files(args)),
         "cp" => file_operation(report, WriteKind::Copy, args, &["-t", "--target-directory"]),
         "mv" => file_operation(report, WriteKind::Move, args, &["-t", "--target-directory"]),
         "rm" => file_operation(report, WriteKind::Remove, args, &[]),
@@ -264,6 +242,33 @@ fn analyze(words: &[Word], report: &mut Detection) {
                 report.kinds.insert(WriteKind::PackageInstall);
             }
         }
+    }
+}
+
+fn tee_write(report: &mut Detection, args: &[Word]) {
+    let operands = operands(args, &[]);
+    if operands.is_empty() {
+        return;
+    }
+    report.kinds.insert(WriteKind::Tee);
+    if args
+        .iter()
+        .any(|word| word.text == "-a" || word.text == "--append")
+    {
+        report.kinds.insert(WriteKind::Append);
+    }
+    for word in operands {
+        add_path(report, word);
+    }
+}
+
+fn in_place_write(report: &mut Detection, (in_place, files): (bool, Vec<&Word>)) {
+    if !in_place {
+        return;
+    }
+    report.kinds.insert(WriteKind::InPlaceEdit);
+    for word in files {
+        add_path(report, word);
     }
 }
 
@@ -342,7 +347,20 @@ fn operands<'a>(args: &'a [Word], value_options: &[&str]) -> Vec<&'a Word> {
     result
 }
 
-fn sed_files(args: &[Word]) -> (bool, Vec<&Word>) {
+/// What one option word means for an in-place editor.
+struct OptionEffect {
+    in_place: bool,
+    script: bool,
+    /// Words the option consumes, itself included.
+    width: usize,
+}
+
+/// Walk the arguments of an in-place editor. `classify` reads one option word.
+/// The first bare word is the script unless an option already supplied it.
+fn editor_files(
+    args: &[Word],
+    classify: impl Fn(&str) -> OptionEffect,
+) -> (bool, Vec<&Word>) {
     let mut in_place = false;
     let mut script_from_option = false;
     let mut bare_script = false;
@@ -357,21 +375,10 @@ fn sed_files(args: &[Word]) -> (bool, Vec<&Word>) {
             continue;
         }
         if !end_options && text.starts_with('-') && text != "-" {
-            if text == "--in-place" || text.starts_with("--in-place=") {
-                in_place = true;
-                index += 1;
-            } else if text == "-e" || text == "--expression" || text == "-f" || text == "--file" {
-                script_from_option = true;
-                index += 2;
-            } else if text.starts_with("--expression=") || text.starts_with("--file=") {
-                script_from_option = true;
-                index += 1;
-            } else if text == "-i" || (text.starts_with("-i") && !text.starts_with("--")) {
-                in_place = true;
-                index += 1;
-            } else {
-                index += 1;
-            }
+            let effect = classify(text);
+            in_place |= effect.in_place;
+            script_from_option |= effect.script;
+            index += effect.width;
             continue;
         }
         if !script_from_option && !bare_script {
@@ -384,49 +391,50 @@ fn sed_files(args: &[Word]) -> (bool, Vec<&Word>) {
     (in_place, files)
 }
 
-fn perl_files(args: &[Word]) -> (bool, Vec<&Word>) {
-    let mut in_place = false;
-    let mut script_from_option = false;
-    let mut bare_script = false;
-    let mut files = Vec::new();
-    let mut index = 0;
-    let mut end_options = false;
-    while index < args.len() {
-        let text = args[index].text.as_str();
-        if !end_options && text == "--" {
-            end_options = true;
-            index += 1;
-            continue;
+fn sed_option(text: &str) -> OptionEffect {
+    let effect = |in_place, script, width| OptionEffect {
+        in_place,
+        script,
+        width,
+    };
+    match text {
+        "--in-place" => effect(true, false, 1),
+        "-e" | "--expression" | "-f" | "--file" => effect(false, true, 2),
+        _ if text.starts_with("--in-place=") => effect(true, false, 1),
+        _ if text.starts_with("--expression=") || text.starts_with("--file=") => {
+            effect(false, true, 1)
         }
-        if !end_options && text.starts_with('-') && text != "-" {
-            if text == "--in-place" || text.starts_with("--in-place=") {
-                in_place = true;
-                index += 1;
-            } else if text.starts_with("--") {
-                index += 1;
-            } else {
-                if text[1..].contains('i') {
-                    in_place = true;
-                }
-                if matches!(text, "-e" | "-E") {
-                    script_from_option = true;
-                    index += 2;
-                } else if matches!(text, "-I" | "-M" | "-m") {
-                    index += 2;
-                } else {
-                    index += 1;
-                }
-            }
-            continue;
-        }
-        if !script_from_option && !bare_script {
-            bare_script = true;
-        } else {
-            files.push(&args[index]);
-        }
-        index += 1;
+        _ if text.starts_with("-i") && !text.starts_with("--") => effect(true, false, 1),
+        _ => effect(false, false, 1),
     }
-    (in_place, files)
+}
+
+fn perl_option(text: &str) -> OptionEffect {
+    let effect = |in_place, script, width| OptionEffect {
+        in_place,
+        script,
+        width,
+    };
+    if text == "--in-place" || text.starts_with("--in-place=") {
+        return effect(true, false, 1);
+    }
+    if text.starts_with("--") {
+        return effect(false, false, 1);
+    }
+    let in_place = text[1..].contains('i');
+    match text {
+        "-e" | "-E" => effect(in_place, true, 2),
+        "-I" | "-M" | "-m" => effect(in_place, false, 2),
+        _ => effect(in_place, false, 1),
+    }
+}
+
+fn sed_files(args: &[Word]) -> (bool, Vec<&Word>) {
+    editor_files(args, sed_option)
+}
+
+fn perl_files(args: &[Word]) -> (bool, Vec<&Word>) {
+    editor_files(args, perl_option)
 }
 
 fn is_package_install(command: &str, args: &[Word]) -> bool {
@@ -536,6 +544,23 @@ fn is_wrapper(text: &str) -> bool {
     )
 }
 
+/// Skip the options and assignments that follow `env`.
+fn skip_env(words: &[Word], mut next: usize) -> usize {
+    while next < words.len() {
+        let text = words[next].text.as_str();
+        if text == "--" {
+            return next + 1;
+        }
+        next += match text {
+            "-u" | "--unset" => 2,
+            _ if text.starts_with('-') && text != "-" => 1,
+            _ if is_assignment(text) => 1,
+            _ => break,
+        };
+    }
+    next
+}
+
 fn skip_wrapper(words: &[Word], index: usize) -> usize {
     let wrapper = words[index].text.as_str();
     let mut next = index + 1;
@@ -574,24 +599,7 @@ fn skip_wrapper(words: &[Word], index: usize) -> usize {
                 ],
             );
         }
-        "env" => {
-            while next < words.len() {
-                let text = words[next].text.as_str();
-                if text == "--" {
-                    next += 1;
-                    break;
-                }
-                if text == "-u" || text == "--unset" {
-                    next += 2;
-                } else if text.starts_with('-') && text != "-" {
-                    next += 1;
-                } else if is_assignment(text) {
-                    next += 1;
-                } else {
-                    break;
-                }
-            }
-        }
+        "env" => next = skip_env(words, next),
         "command" | "builtin" | "exec" | "nohup" | "time" => {
             next = skip_options(words, next, &["-a", "-n"]);
         }
@@ -787,140 +795,157 @@ impl<'a> Lexer<'a> {
             return None;
         }
         loop {
-            if self.index >= self.bytes.len() {
-                return None;
-            }
-            let byte = self.bytes[self.index];
-            match byte {
-                b' ' | b'\t' | b'\r' => self.index += 1,
-                b'\n' => {
-                    self.index += 1;
-                    self.skip_heredoc_bodies();
-                    self.tokens += 1;
-                    return Some(Token::Separator);
-                }
-                b'#' => self.skip_comment(),
-                b';' => {
-                    self.index += 1;
-                    self.tokens += 1;
-                    return Some(Token::Separator);
-                }
-                b'|' => {
-                    if self.bytes.get(self.index + 1) == Some(&b'|') {
-                        self.index += 2;
-                        self.tokens += 1;
-                        return Some(Token::AndOr);
-                    }
-                    self.index += 1;
-                    self.tokens += 1;
-                    return Some(Token::Pipe);
-                }
-                b'&' => {
-                    if self.bytes.get(self.index + 1) == Some(&b'&') {
-                        self.index += 2;
-                        self.tokens += 1;
-                        return Some(Token::AndOr);
-                    }
-                    if self.bytes.get(self.index + 1) == Some(&b'>') {
-                        self.index += 2;
-                        let append = self.bytes.get(self.index) == Some(&b'>');
-                        if append {
-                            self.index += 1;
-                        }
-                        self.tokens += 1;
-                        return Some(Token::Redirect(append));
-                    }
-                    self.index += 1;
-                    self.tokens += 1;
-                    return Some(Token::Separator);
-                }
-                b'>' => {
-                    self.index += 1;
-                    if self.bytes.get(self.index) == Some(&b'(') {
-                        self.index += 1;
-                        self.skip_balanced(b'(', b')');
-                        self.opaque = true;
-                        continue;
-                    }
-                    let append = self.bytes.get(self.index) == Some(&b'>');
-                    if append {
-                        self.index += 1;
-                    } else if self.bytes.get(self.index) == Some(&b'|') {
-                        self.index += 1;
-                    }
-                    self.tokens += 1;
-                    return Some(Token::Redirect(append));
-                }
-                b'<' => {
-                    if self.bytes.get(self.index + 1) == Some(&b'<') {
-                        if self.bytes.get(self.index + 2) == Some(&b'<') {
-                            self.index += 3;
-                            self.tokens += 1;
-                            return Some(Token::HereString);
-                        }
-                        self.index += 2;
-                        let strip_tabs = self.bytes.get(self.index) == Some(&b'-');
-                        if strip_tabs {
-                            self.index += 1;
-                        }
-                        self.pending_heredocs.push(PendingHeredoc {
-                            delimiter: None,
-                            strip_tabs,
-                        });
-                        self.tokens += 1;
-                        return Some(Token::Heredoc);
-                    }
-                    if self.bytes.get(self.index + 1) == Some(&b'>') {
-                        self.index += 2;
-                        self.tokens += 1;
-                        return Some(Token::Redirect(false));
-                    }
-                    if self.bytes.get(self.index + 1) == Some(&b'(') {
-                        self.index += 2;
-                        self.skip_balanced(b'(', b')');
-                        self.opaque = true;
-                        continue;
-                    }
-                    self.index += 1;
-                    self.tokens += 1;
-                    return Some(Token::Input);
-                }
-                b'(' => {
-                    if self.bytes.get(self.index + 1) == Some(&b'(') {
-                        self.index += 2;
-                        self.skip_arithmetic();
-                        self.opaque = true;
-                        continue;
-                    }
-                    self.index += 1;
-                    self.tokens += 1;
-                    return Some(Token::Open);
-                }
-                b')' => {
-                    self.index += 1;
-                    self.tokens += 1;
-                    return Some(Token::Close);
-                }
-                b'`' => {
-                    self.index += 1;
-                    self.skip_backtick();
-                    self.opaque = true;
-                    continue;
-                }
-                _ => {
-                    let word = self.read_word();
-                    self.tokens += 1;
-                    if let Some(word) = word {
-                        if let Some(pending) = self.pending_heredocs.last_mut()
-                            && pending.delimiter.is_none()
-                        {
-                            pending.delimiter = Some(word.text.clone());
-                        }
-                        return Some(Token::Word(word));
-                    }
-                }
+            let byte = *self.bytes.get(self.index)?;
+            if let Some(token) = self.step(byte) {
+                return Some(token);
             }
         }
+    }
+
+    /// Consume input at `byte`. Returns a token, or `None` to keep scanning.
+    fn step(&mut self, byte: u8) -> Option<Token> {
+        match byte {
+            b' ' | b'\t' | b'\r' => self.index += 1,
+            b'#' => self.skip_comment(),
+            b'\n' => {
+                self.index += 1;
+                self.skip_heredoc_bodies();
+                return Some(self.emit(Token::Separator));
+            }
+            b';' => {
+                self.index += 1;
+                return Some(self.emit(Token::Separator));
+            }
+            b'|' => return Some(self.pipe_token()),
+            b'&' => return Some(self.ampersand_token()),
+            b'>' => return self.output_token(),
+            b'<' => return self.input_token(),
+            b'(' => return self.open_token(),
+            b')' => {
+                self.index += 1;
+                return Some(self.emit(Token::Close));
+            }
+            b'`' => {
+                self.index += 1;
+                self.skip_backtick();
+                self.opaque = true;
+            }
+            _ => return self.read_word_token(),
+        }
+        None
+    }
+
+    /// Count one token and return it.
+    fn emit(&mut self, token: Token) -> Token {
+        self.tokens += 1;
+        token
+    }
+
+    fn peek_at(&self, offset: usize) -> Option<u8> {
+        self.bytes.get(self.index + offset).copied()
+    }
+
+    fn pipe_token(&mut self) -> Token {
+        if self.peek_at(1) == Some(b'|') {
+            self.index += 2;
+            return self.emit(Token::AndOr);
+        }
+        self.index += 1;
+        self.emit(Token::Pipe)
+    }
+
+    fn ampersand_token(&mut self) -> Token {
+        match self.peek_at(1) {
+            Some(b'&') => {
+                self.index += 2;
+                self.emit(Token::AndOr)
+            }
+            Some(b'>') => {
+                self.index += 2;
+                let append = self.peek_at(0) == Some(b'>');
+                self.index += usize::from(append);
+                self.emit(Token::Redirect(append))
+            }
+            _ => {
+                self.index += 1;
+                self.emit(Token::Separator)
+            }
+        }
+    }
+
+    /// `>` forms. `None` means an opaque `>(...)` was skipped.
+    fn output_token(&mut self) -> Option<Token> {
+        self.index += 1;
+        if self.peek_at(0) == Some(b'(') {
+            self.index += 1;
+            self.skip_balanced(b'(', b')');
+            self.opaque = true;
+            return None;
+        }
+        let append = self.peek_at(0) == Some(b'>');
+        if append || self.peek_at(0) == Some(b'|') {
+            self.index += 1;
+        }
+        Some(self.emit(Token::Redirect(append)))
+    }
+
+    /// `<` forms. `None` means an opaque `<(...)` was skipped.
+    fn input_token(&mut self) -> Option<Token> {
+        match (self.peek_at(1), self.peek_at(2)) {
+            (Some(b'<'), Some(b'<')) => {
+                self.index += 3;
+                Some(self.emit(Token::HereString))
+            }
+            (Some(b'<'), _) => {
+                self.index += 2;
+                let strip_tabs = self.peek_at(0) == Some(b'-');
+                self.index += usize::from(strip_tabs);
+                self.pending_heredocs.push(PendingHeredoc {
+                    delimiter: None,
+                    strip_tabs,
+                });
+                Some(self.emit(Token::Heredoc))
+            }
+            (Some(b'>'), _) => {
+                self.index += 2;
+                Some(self.emit(Token::Redirect(false)))
+            }
+            (Some(b'('), _) => {
+                self.index += 2;
+                self.skip_balanced(b'(', b')');
+                self.opaque = true;
+                None
+            }
+            _ => {
+                self.index += 1;
+                Some(self.emit(Token::Input))
+            }
+        }
+    }
+
+    /// `(` forms. `None` means an arithmetic block was skipped.
+    fn open_token(&mut self) -> Option<Token> {
+        if self.peek_at(1) == Some(b'(') {
+            self.index += 2;
+            self.skip_arithmetic();
+            self.opaque = true;
+            return None;
+        }
+        self.index += 1;
+        Some(self.emit(Token::Open))
+    }
+
+    /// Read one word. The first word after `<<` names the heredoc delimiter.
+    fn read_word_token(&mut self) -> Option<Token> {
+        let word = self.read_word();
+        self.tokens += 1;
+        let word = word?;
+        if let Some(pending) = self.pending_heredocs.last_mut()
+            && pending.delimiter.is_none()
+        {
+            pending.delimiter = Some(word.text.clone());
+        }
+        Some(Token::Word(word))
     }
 
     fn read_word(&mut self) -> Option<Word> {
@@ -944,20 +969,14 @@ impl<'a> Lexer<'a> {
                 }
                 b'\\' => {
                     self.index += 1;
-                    if let Some(ch) = self.next_char() {
-                        if ch != '\n' {
-                            text.push(ch);
-                        }
-                    }
+                    self.push_escaped(&mut text);
                 }
                 b'`' => {
                     self.index += 1;
                     self.skip_backtick();
                     self.opaque = true;
                 }
-                b'$' => {
-                    self.read_dollar(&mut text);
-                }
+                b'$' => self.read_dollar(&mut text),
                 b'#' if text.is_empty() => {
                     self.skip_comment();
                     break;
@@ -978,6 +997,13 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// Push the character after a backslash. An escaped newline joins lines.
+    fn push_escaped(&mut self, text: &mut String) {
+        if let Some(ch) = self.next_char().filter(|ch| *ch != '\n') {
+            text.push(ch);
+        }
+    }
+
     fn read_single_quoted(&mut self, text: &mut String) {
         while let Some(ch) = self.next_char() {
             if ch == '\'' {
@@ -992,13 +1018,7 @@ impl<'a> Lexer<'a> {
         while let Some(ch) = self.next_char() {
             match ch {
                 '"' => return,
-                '\\' => {
-                    if let Some(escaped) = self.next_char() {
-                        if escaped != '\n' {
-                            text.push(escaped);
-                        }
-                    }
-                }
+                '\\' => self.push_escaped(text),
                 '`' => {
                     self.skip_backtick();
                     self.opaque = true;
@@ -1147,38 +1167,43 @@ impl<'a> Lexer<'a> {
         let pending = std::mem::take(&mut self.pending_heredocs);
         for heredoc in pending {
             let Some(delimiter) = heredoc.delimiter else {
-                self.opaque = true;
-                self.truncated = true;
+                self.give_up();
                 self.index = self.bytes.len();
                 return;
             };
-            loop {
-                if self.index >= self.bytes.len() {
-                    self.opaque = true;
-                    self.truncated = true;
-                    return;
-                }
-                let start = self.index;
-                let end = self.input[start..]
-                    .find('\n')
-                    .map_or(self.bytes.len(), |offset| start + offset);
-                let line = &self.input[start..end];
-                let line = if heredoc.strip_tabs {
-                    line.trim_start_matches('\t')
-                } else {
-                    line
-                };
-                self.index = if end < self.bytes.len() { end + 1 } else { end };
-                if line.trim_end_matches('\r') == delimiter {
-                    break;
-                }
-                if self.index >= self.bytes.len() {
-                    self.opaque = true;
-                    self.truncated = true;
-                    return;
-                }
+            if !self.skip_heredoc_body(&delimiter, heredoc.strip_tabs) {
+                self.give_up();
+                return;
             }
         }
+    }
+
+    /// Mark the scan as incomplete after an unterminated heredoc.
+    fn give_up(&mut self) {
+        self.opaque = true;
+        self.truncated = true;
+    }
+
+    /// Skip lines up to and including the delimiter line. `false` means the
+    /// input ended first.
+    fn skip_heredoc_body(&mut self, delimiter: &str, strip_tabs: bool) -> bool {
+        while self.index < self.bytes.len() {
+            let start = self.index;
+            let end = self.input[start..]
+                .find('\n')
+                .map_or(self.bytes.len(), |offset| start + offset);
+            let line = &self.input[start..end];
+            let line = if strip_tabs {
+                line.trim_start_matches('\t')
+            } else {
+                line
+            };
+            self.index = if end < self.bytes.len() { end + 1 } else { end };
+            if line.trim_end_matches('\r') == delimiter {
+                return true;
+            }
+        }
+        false
     }
 
     fn next_char(&mut self) -> Option<char> {

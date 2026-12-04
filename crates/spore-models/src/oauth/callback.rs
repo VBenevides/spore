@@ -117,9 +117,9 @@ async fn read_request(socket: &mut TcpStream) -> io::Result<String> {
         }
     }
 }
-fn validate(request: &str, state: &str, port: u16) -> Option<Result<Secret, ModelError>> {
-    let mut lines = request.split("\r\n");
-    let mut first = lines.next()?.split_whitespace();
+/// The request target of a well-formed `GET` request line.
+fn request_target(line: &str) -> Option<&str> {
+    let mut first = line.split_whitespace();
     if first.next()? != "GET" {
         return None;
     }
@@ -130,6 +130,11 @@ fn validate(request: &str, state: &str, port: u16) -> Option<Result<Secret, Mode
     {
         return None;
     }
+    Some(target)
+}
+
+/// The value of the single `Host` header. A repeated or missing header fails.
+fn single_host<'a>(lines: impl Iterator<Item = &'a str>) -> Option<&'a str> {
     let mut host = None;
     for line in lines.take_while(|line| !line.is_empty()) {
         let (name, value) = line.split_once(':')?;
@@ -137,7 +142,27 @@ fn validate(request: &str, state: &str, port: u16) -> Option<Result<Secret, Mode
             return None;
         }
     }
-    let host = host?;
+    host
+}
+
+/// Query pairs of the callback URL. A repeated key fails.
+fn unique_query(url: &Url) -> Option<std::collections::BTreeMap<String, String>> {
+    let mut fields = std::collections::BTreeMap::new();
+    for (key, value) in url.query_pairs() {
+        if fields
+            .insert(key.into_owned(), value.into_owned())
+            .is_some()
+        {
+            return None;
+        }
+    }
+    Some(fields)
+}
+
+fn validate(request: &str, state: &str, port: u16) -> Option<Result<Secret, ModelError>> {
+    let mut lines = request.split("\r\n");
+    let target = request_target(lines.next()?)?;
+    let host = single_host(lines)?;
     if ![format!("localhost:{port}"), format!("127.0.0.1:{port}")]
         .iter()
         .any(|allowed| allowed.eq_ignore_ascii_case(host))
@@ -152,15 +177,7 @@ fn validate(request: &str, state: &str, port: u16) -> Option<Result<Secret, Mode
     if url.path() != "/auth/callback" || url.fragment().is_some() {
         return None;
     }
-    let mut fields = std::collections::BTreeMap::new();
-    for (key, value) in url.query_pairs() {
-        if fields
-            .insert(key.into_owned(), value.into_owned())
-            .is_some()
-        {
-            return None;
-        }
-    }
+    let fields = unique_query(&url)?;
     if fields.get("state")?.as_str() != state {
         return None;
     }

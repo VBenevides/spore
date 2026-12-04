@@ -50,6 +50,19 @@ pub(crate) struct Toolchains {
     rustup_default: Option<String>,
 }
 
+/// Paths a toolchain may never come from, bundled for `safe_path`.
+struct Trust<'a> {
+    home: Option<&'a Path>,
+    workspace: &'a Path,
+    references: &'a [PathBuf],
+}
+
+impl Trust<'_> {
+    fn allows(&self, path: &Path) -> bool {
+        safe_path(path, self.home, self.workspace, self.references)
+    }
+}
+
 impl Toolchains {
     pub fn discover(workspace: &Path, references: &[PathBuf]) -> Result<Self, ExecutionError> {
         let environment = [
@@ -81,6 +94,11 @@ impl Toolchains {
                 .map(PathBuf::from)
         };
         let home = get("HOME").map(|path| path.canonicalize().unwrap_or(path));
+        let trust = Trust {
+            home: home.as_deref(),
+            workspace,
+            references,
+        };
         let mut result = Self::default();
         let mut bins = BTreeSet::new();
         let path = environment.get(std::ffi::OsStr::new("PATH"));
@@ -98,97 +116,16 @@ impl Toolchains {
                     .map(|p| p.join(name)),
             );
             for candidate in candidates {
-                if !candidate.is_absolute() {
-                    continue;
-                }
-                let Some(parent) = candidate.parent().and_then(|path| path.canonicalize().ok())
-                else {
-                    continue;
-                };
-                let Some(file_name) = candidate.file_name() else {
-                    continue;
-                };
-                let candidate = parent.join(file_name);
-                let Ok(executable) = candidate.canonicalize() else {
-                    continue;
-                };
-                if !is_executable(&executable)
-                    || !safe_path(&candidate, home.as_deref(), workspace, references)
-                    || !safe_path(&executable, home.as_deref(), workspace, references)
-                {
-                    continue;
-                }
-                // Keep recognized runtime layouts intact: Python needs its stdlib,
-                // Go its source/tool tree, and npm/TypeScript their JS packages.
-                let root = installation_root(&candidate, name)
-                    .or_else(|| installation_root(&executable, name));
-                if let Some(root) = root {
-                    let source = root.canonicalize()?;
-                    if !safe_path(&source, home.as_deref(), workspace, references) {
-                        continue;
-                    }
-                    if !safe_path(&root, home.as_deref(), workspace, references) {
-                        continue;
-                    }
-                    result.add_mount(source.clone(), root.clone());
-                    result.add_mount(source.clone(), source);
-                    if let Some(base) = installation_root(&executable, name) {
-                        let base_source = base.canonicalize()?;
-                        if !safe_path(&base_source, home.as_deref(), workspace, references) {
-                            continue;
-                        }
-                        result.add_mount(base_source.clone(), base);
-                        result.add_mount(base_source.clone(), base_source);
-                    }
-                    result.add_mount(executable.clone(), executable.clone());
-                    let bin = root.join("bin");
-                    if bin.is_dir() {
-                        bins.insert(bin);
-                    }
-                    // Symlinks, rather than relocated copies, preserve Python
-                    // venv identity and Node's package-relative imports.
-                    let entry = if root.join("pyvenv.cfg").is_file() {
-                        candidate.clone()
-                    } else {
-                        executable.clone()
-                    };
-                    result.aliases.insert((*name).into(), entry);
-                    if *name == "go" {
-                        result
-                            .environment
-                            .insert("GOROOT".into(), root.display().to_string());
-                    }
-                } else {
-                    result.add_mount(executable.clone(), executable.clone());
-                    result.aliases.insert((*name).into(), executable);
-                }
-                break;
-            }
-        }
-        // Rustup shims alone are not a Rust installation. Expose installed
-        // toolchains, never the host Cargo home (which can contain credentials).
-        let rustup = get("RUSTUP_HOME").or_else(|| home.as_ref().map(|p| p.join(".rustup")));
-        if let Some(rustup) = rustup {
-            let installed = rustup.join("toolchains");
-            if let Ok(source) = installed.canonicalize()
-                && safe_path(&source, home.as_deref(), workspace, references)
-                && source.is_dir()
-            {
-                result.add_mount(source, Path::new(CACHE).join("rustup/toolchains"));
-                result
-                    .environment
-                    .insert("RUSTUP_HOME".into(), format!("{CACHE}/rustup"));
-                // Copy only the selected channel, not host directory overrides.
-                let selected = environment
-                    .get(std::ffi::OsStr::new("RUSTUP_TOOLCHAIN"))
-                    .and_then(|v| v.to_str())
-                    .map(str::to_owned)
-                    .or_else(|| default_toolchain(&rustup.join("settings.toml")));
-                if let Some(selected) = selected.filter(|s| channel_name(s)) {
-                    result.rustup_default = Some(selected);
+                if result.add_command(name, &candidate, &trust, &mut bins)? {
+                    break;
                 }
             }
         }
+        result.add_rustup(
+            get("RUSTUP_HOME").or_else(|| home.as_ref().map(|p| p.join(".rustup"))),
+            environment,
+            &trust,
+        );
         let path = std::iter::once(PathBuf::from(BIN))
             .chain([
                 PathBuf::from(format!("{CACHE}/cargo/bin")),
@@ -217,6 +154,105 @@ impl Toolchains {
                 .insert(key.into(), format!("{CACHE}/{directory}"));
         }
         Ok(result)
+    }
+
+    /// Try one candidate path for a command. `true` means it was accepted and
+    /// the search for this command ends.
+    fn add_command(
+        &mut self,
+        name: &str,
+        candidate: &Path,
+        trust: &Trust<'_>,
+        bins: &mut BTreeSet<PathBuf>,
+    ) -> Result<bool, ExecutionError> {
+        if !candidate.is_absolute() {
+            return Ok(false);
+        }
+        let Some(parent) = candidate.parent().and_then(|path| path.canonicalize().ok()) else {
+            return Ok(false);
+        };
+        let Some(file_name) = candidate.file_name() else {
+            return Ok(false);
+        };
+        let candidate = parent.join(file_name);
+        let Ok(executable) = candidate.canonicalize() else {
+            return Ok(false);
+        };
+        if !is_executable(&executable) || !trust.allows(&candidate) || !trust.allows(&executable) {
+            return Ok(false);
+        }
+        // Keep recognized runtime layouts intact: Python needs its stdlib,
+        // Go its source/tool tree, and npm/TypeScript their JS packages.
+        let root =
+            installation_root(&candidate, name).or_else(|| installation_root(&executable, name));
+        let Some(root) = root else {
+            self.add_mount(executable.clone(), executable.clone());
+            self.aliases.insert(name.into(), executable);
+            return Ok(true);
+        };
+        let source = root.canonicalize()?;
+        if !trust.allows(&source) || !trust.allows(&root) {
+            return Ok(false);
+        }
+        self.add_mount(source.clone(), root.clone());
+        self.add_mount(source.clone(), source);
+        if let Some(base) = installation_root(&executable, name) {
+            let base_source = base.canonicalize()?;
+            if !trust.allows(&base_source) {
+                return Ok(false);
+            }
+            self.add_mount(base_source.clone(), base);
+            self.add_mount(base_source.clone(), base_source);
+        }
+        self.add_mount(executable.clone(), executable.clone());
+        let bin = root.join("bin");
+        if bin.is_dir() {
+            bins.insert(bin);
+        }
+        // Symlinks, rather than relocated copies, preserve Python venv
+        // identity and Node's package-relative imports.
+        let entry = if root.join("pyvenv.cfg").is_file() {
+            candidate
+        } else {
+            executable
+        };
+        self.aliases.insert(name.into(), entry);
+        if name == "go" {
+            self.environment
+                .insert("GOROOT".into(), root.display().to_string());
+        }
+        Ok(true)
+    }
+
+    /// Rustup shims alone are not a Rust installation. Expose installed
+    /// toolchains, never the host Cargo home (which can contain credentials).
+    fn add_rustup(
+        &mut self,
+        rustup: Option<PathBuf>,
+        environment: &BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+        trust: &Trust<'_>,
+    ) {
+        let Some(rustup) = rustup else {
+            return;
+        };
+        let Ok(source) = rustup.join("toolchains").canonicalize() else {
+            return;
+        };
+        if !trust.allows(&source) || !source.is_dir() {
+            return;
+        }
+        self.add_mount(source, Path::new(CACHE).join("rustup/toolchains"));
+        self.environment
+            .insert("RUSTUP_HOME".into(), format!("{CACHE}/rustup"));
+        // Copy only the selected channel, not host directory overrides.
+        let selected = environment
+            .get(std::ffi::OsStr::new("RUSTUP_TOOLCHAIN"))
+            .and_then(|v| v.to_str())
+            .map(str::to_owned)
+            .or_else(|| default_toolchain(&rustup.join("settings.toml")));
+        if let Some(selected) = selected.filter(|s| channel_name(s)) {
+            self.rustup_default = Some(selected);
+        }
     }
 
     fn add_mount(&mut self, source: PathBuf, target: PathBuf) {

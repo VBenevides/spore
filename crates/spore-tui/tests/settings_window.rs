@@ -41,7 +41,7 @@ fn snapshot() -> Snapshot {
             setting("provider", GROUPS[1], json!("codex")),
             setting("model", GROUPS[1], json!("gpt-5")),
             setting("workspace", GROUPS[0], json!("/work")),
-            setting("interface.colors", GROUPS[5], json!(true)),
+            setting("interface.colors", GROUPS[4], json!(true)),
         ],
     }
 }
@@ -89,11 +89,10 @@ fn full_screen_sheet_renders_tab_bar_section_rail_and_value_pane() {
     assert!(!text.contains("Settings * unsaved"));
     for tab in [
         "General",
-        "Model",
-        "Auth",
-        "Tools & execution",
-        "Interface",
-        "Compaction",
+        "Auth & Models",
+        "Auth & Models",
+        "AI Capabilities",
+        "API Proxy",
     ] {
         assert!(text.contains(tab), "tab bar shows {tab}");
     }
@@ -159,6 +158,194 @@ fn the_general_tab_owns_storage_workspace_and_startup_rows() {
 }
 
 #[test]
+fn git_identity_has_a_general_section_with_name_and_email_rows() {
+    let mut w = Window::default();
+    w.load(Snapshot {
+        revision: 1,
+        entries: vec![
+            setting("git.name", GROUPS[0], json!("Agent User")),
+            setting("git.email", GROUPS[0], json!("agent@example.test")),
+        ],
+    });
+    assert_eq!(w.group, 0, "Git belongs to General");
+    assert_eq!(w.sections(), ["Git"]);
+    w.select_section("Git");
+    assert_eq!(
+        w.entries()
+            .iter()
+            .map(|entry| entry.key.as_str())
+            .collect::<Vec<_>>(),
+        ["git.name", "git.email"]
+    );
+    let text = render(&w, 110, 30);
+    assert!(text.contains("Git"), "{text}");
+    assert!(text.contains("Name"), "{text}");
+    assert!(text.contains("Email"), "{text}");
+    assert!(text.contains("Agent User"), "{text}");
+    assert!(text.contains("agent@example.test"), "{text}");
+    w.load(Snapshot {
+        revision: 2,
+        entries: vec![
+            setting("git.name", GROUPS[0], serde_json::Value::Null),
+            setting("git.email", GROUPS[0], serde_json::Value::Null),
+        ],
+    });
+    w.select_section("Git");
+    let text = render(&w, 110, 30);
+    assert!(
+        text.lines()
+            .any(|line| line.contains("Name") && line.contains("Inherit")),
+        "an unset value shows Inherit: {text}"
+    );
+}
+
+#[test]
+fn clicking_git_identity_opens_modes_and_empty_name_warns_without_blocking() {
+    let mut w = Window::default();
+    w.load(Snapshot {
+        revision: 1,
+        entries: vec![
+            setting("git.name", GROUPS[0], json!(null)),
+            setting("git.email", GROUPS[0], json!(null)),
+        ],
+    });
+    w.select_section("Git");
+    render(&w, 110, 30);
+    let row = w.field_hits.borrow()[0].1;
+    assert!(matches!(w.click(row.x, row.y), Effect::None));
+    let text = render(&w, 110, 30);
+    for label in ["Inherit (Default)", "Empty", "Custom"] {
+        assert!(text.contains(label), "{text}");
+    }
+    assert_eq!(w.menu.as_ref().unwrap().current, Some(0));
+    let empty_row = w
+        .choice_hits
+        .borrow()
+        .iter()
+        .find(|(index, _)| *index == 1)
+        .unwrap()
+        .1;
+    let Effect::Apply(update) = w.click(empty_row.x, empty_row.y) else {
+        panic!("Empty must be allowed");
+    };
+    assert_eq!(update.changes["git.name"], "");
+    assert!(!update.changes.contains_key("git.email"));
+    assert!(render(&w, 110, 30).contains("Warning: Git name is empty"));
+}
+
+#[test]
+fn git_custom_name_and_empty_email_are_independent_and_do_not_warn() {
+    let mut w = Window::default();
+    w.load(Snapshot {
+        revision: 1,
+        entries: vec![
+            setting("git.name", GROUPS[0], json!("Agent User")),
+            setting("git.email", GROUPS[0], json!(null)),
+        ],
+    });
+    w.select_section("Git");
+    w.focus = Focus::Fields;
+    w.key(key(KeyCode::Enter));
+    assert_eq!(w.menu.as_ref().unwrap().current, Some(2));
+    w.key(key(KeyCode::Enter));
+    assert_eq!(w.editing.as_ref().unwrap().1.text(), "Agent User");
+    w.key(key(KeyCode::Esc));
+    assert!(w.drafts.is_empty());
+    w.key(key(KeyCode::Down));
+    w.key(key(KeyCode::Enter));
+    w.key(key(KeyCode::Down));
+    let Effect::Apply(update) = w.key(key(KeyCode::Enter)) else {
+        panic!("empty email must apply");
+    };
+    assert_eq!(update.changes["git.email"], "");
+    assert!(!update.changes.contains_key("git.name"));
+    let text = render(&w, 110, 30);
+    assert!(text.contains("Agent User"), "{text}");
+    assert!(text.contains("Empty"), "{text}");
+    assert!(!text.contains("Warning: Git name is empty"), "{text}");
+}
+
+#[test]
+fn git_custom_opens_text_input_and_inherit_stays_null() {
+    for name in ["git.name", "git.email"] {
+        let mut w = Window::default();
+        w.load(Snapshot {
+            revision: 1,
+            entries: vec![setting(name, GROUPS[0], json!(""))],
+        });
+        w.select_section("Git");
+        w.focus = Focus::Fields;
+        w.key(key(KeyCode::Enter));
+        assert_eq!(w.menu.as_ref().unwrap().current, Some(1));
+        w.key(key(KeyCode::End));
+        w.key(key(KeyCode::Enter));
+        assert_eq!(w.editing.as_ref().unwrap().1.text(), "");
+        let custom = if name == "git.name" {
+            "Agent User"
+        } else {
+            "agent@example.test"
+        };
+        for character in custom.chars() {
+            w.key(key(KeyCode::Char(character)));
+        }
+        let Effect::Apply(update) = w.key(key(KeyCode::Enter)) else {
+            panic!("custom must apply");
+        };
+        assert_eq!(update.changes[name], custom);
+        w.load(Snapshot {
+            revision: 2,
+            entries: vec![setting(name, GROUPS[0], json!(custom))],
+        });
+        w.select_section("Git");
+        w.focus = Focus::Fields;
+        w.key(key(KeyCode::Enter));
+        w.key(key(KeyCode::Home));
+        let Effect::Apply(update) = w.key(key(KeyCode::Enter)) else {
+            panic!("inherit must apply");
+        };
+        assert!(update.changes[name].is_null());
+    }
+}
+
+#[test]
+fn invalid_custom_email_shows_the_error_and_can_be_corrected_without_reopening() {
+    let mut w = Window::default();
+    w.load(Snapshot {
+        revision: 1,
+        entries: vec![setting("git.email", GROUPS[0], json!(null))],
+    });
+    w.select_section("Git");
+    w.focus = Focus::Fields;
+    w.key(key(KeyCode::Enter));
+    w.key(key(KeyCode::End));
+    w.key(key(KeyCode::Enter));
+    for character in "<>".chars() {
+        w.key(key(KeyCode::Char(character)));
+    }
+    for _ in 0..3 {
+        assert!(matches!(w.key(key(KeyCode::Enter)), Effect::None));
+        assert_eq!(w.editing.as_ref().unwrap().1.text(), "<>");
+        assert!(w.drafts.is_empty());
+        for width in [60, 100] {
+            let text = render(&w, width, 30);
+            assert!(text.contains("Invalid email"), "{text}");
+            assert!(text.contains("Empty"), "{text}");
+        }
+    }
+    w.key(key(KeyCode::Backspace));
+    w.key(key(KeyCode::Backspace));
+    assert!(w.message.is_empty());
+    for character in "agent@example.test".chars() {
+        w.key(key(KeyCode::Char(character)));
+    }
+    let Effect::Apply(update) = w.key(key(KeyCode::Enter)) else {
+        panic!("corrected email must save");
+    };
+    assert_eq!(update.changes["git.email"], "agent@example.test");
+    assert!(w.editing.is_none());
+}
+
+#[test]
 fn unsaved_title_marks_drafts() {
     let mut w = Window::default();
     w.load(snapshot());
@@ -212,7 +399,7 @@ fn interface_setting(
 ) -> Setting {
     Setting {
         key: key.into(),
-        group: GROUPS[5].into(),
+        group: GROUPS[3].into(),
         value: value.clone(),
         saved: None,
         source: "default".into(),
@@ -254,9 +441,41 @@ fn interface_window() -> Window {
             ),
         ],
     });
-    window.group = 5;
+    window.group = 0;
+    window.select_section("Interface");
     window.focus = Focus::Fields;
     window
+}
+
+#[test]
+fn interface_keys_stay_in_general_with_a_conflicting_server_group() {
+    let mut window = Window::default();
+    let mut entry = interface_setting("interface.theme", "enum", json!("dark"), vec![]);
+    entry.group = "AI Capabilities".into();
+    window.load(Snapshot {
+        revision: 1,
+        entries: vec![entry],
+    });
+    window.group = 0;
+    window.select_section("Interface");
+    let text = render(&window, 120, 32);
+    assert!(text.contains("Theme"), "{text}");
+    assert!(text.contains("dark"), "{text}");
+    window.group = 2;
+    assert!(!render(&window, 120, 32).contains("Theme"));
+}
+
+#[test]
+fn interface_preview_follows_the_fields_without_a_large_blank_gap() {
+    let window = interface_window();
+    let text = render(&window, 120, 50);
+    let fields = text.find("Status line segments").unwrap();
+    let preview = text.find("Preview").unwrap();
+    let distance = text[fields..preview].chars().count();
+    assert!(
+        distance <= 240,
+        "preview should follow the last field: {text}"
+    );
 }
 
 #[test]
@@ -290,7 +509,8 @@ fn malformed_interface_defaults_are_normalized_and_use_protocol_editors() {
             interface_setting("interface.status_segments", "boolean", json!(true), vec![]),
         ],
     });
-    window.group = 5;
+    window.group = 0;
+    window.select_section("Interface");
     window.focus = Focus::Fields;
     let text = render(&window, 120, 32);
     assert!(text.contains("dark"));

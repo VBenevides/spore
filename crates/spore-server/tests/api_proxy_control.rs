@@ -6,7 +6,7 @@ use spore_server::api_proxy::control::Control;
 
 #[test]
 fn command_arguments_validate_all_settings() {
-    for action in ["enable", "disable", "status"] {
+    for action in ["enable", "disable", "status", "log"] {
         assert!(parse(&[action]).is_ok());
     }
     assert_eq!(parse(&[]).unwrap(), Action::Status);
@@ -38,7 +38,9 @@ fn command_arguments_validate_all_settings() {
 
 #[tokio::test]
 async fn lifecycle_repeated_calls_busy_port_persistence_and_edit_refusal() {
+    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let mut config = Config {
         state_dir: root.path().into(),
         provider: Some(Kind::OpenAi),
@@ -117,7 +119,9 @@ async fn lifecycle_repeated_calls_busy_port_persistence_and_edit_refusal() {
 
 #[tokio::test]
 async fn settings_snapshot_shows_active_values_and_locks_edits_while_enabled() {
+    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let mut config = Config {
         state_dir: root.path().into(),
         provider: Some(Kind::OpenAi),

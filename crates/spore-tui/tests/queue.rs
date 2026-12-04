@@ -76,6 +76,15 @@ fn an_image_queued_with_a_follow_up_reaches_the_next_turn() {
     // A prompt sent while the turn is active waits in the queue with its image.
     let queued = interaction.submit("look at [Image 1]", &mut state).unwrap();
     assert!(queued.is_none(), "a busy turn queues the prompt");
+    assert_eq!(
+        state.notes.back().map(String::as_str),
+        Some("Queued for after the current turn.")
+    );
+    assert!(state.command_note.is_none());
+    assert!(
+        state.entries.is_empty(),
+        "queue feedback is not command output"
+    );
     assert!(
         interaction.pending_attachments().is_empty(),
         "the image leaves the composer with the queued text"

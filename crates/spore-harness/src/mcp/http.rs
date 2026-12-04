@@ -89,41 +89,42 @@ fn limits(action: McpAction) -> Limits {
     }
 }
 
+/// A listing takes no tool, uri, prompt, arguments, or schema.
+fn reject_listing_fields(request: &Request<'_>, message: &str) -> Result<(), ExecutionError> {
+    if request.tool.is_some()
+        || !request.uri.is_empty()
+        || !request.prompt.is_empty()
+        || request.arguments != &json!({})
+        || request.expected_schema.is_some()
+    {
+        return Err(denied(message));
+    }
+    Ok(())
+}
+
+fn validate_call(request: &Request<'_>) -> Result<(), ExecutionError> {
+    let tool = request
+        .tool
+        .ok_or_else(|| denied("MCP call requires a tool"))?;
+    validate_tool(tool).map_err(|error| denied(error.to_string()))?;
+    if !request.uri.is_empty() || !request.prompt.is_empty() {
+        return Err(denied("MCP call does not accept uri or prompt"));
+    }
+    validate_call_arguments(request.arguments).map_err(|error| denied(error.to_string()))?;
+    if request.expected_schema.is_none() {
+        return Err(denied("MCP call requires the current listed schema"));
+    }
+    Ok(())
+}
+
 fn validate_request(request: &Request<'_>) -> Result<(), ExecutionError> {
     match request.action {
         McpAction::Tools => {
-            if request.tool.is_some()
-                || !request.uri.is_empty()
-                || !request.prompt.is_empty()
-                || request.arguments != &json!({})
-                || request.expected_schema.is_some()
-            {
-                return Err(denied("MCP tools listing does not accept call fields"));
-            }
+            reject_listing_fields(request, "MCP tools listing does not accept call fields")
         }
-        McpAction::Call => {
-            let tool = request
-                .tool
-                .ok_or_else(|| denied("MCP call requires a tool"))?;
-            validate_tool(tool).map_err(|error| denied(error.to_string()))?;
-            if !request.uri.is_empty() || !request.prompt.is_empty() {
-                return Err(denied("MCP call does not accept uri or prompt"));
-            }
-            validate_call_arguments(request.arguments)
-                .map_err(|error| denied(error.to_string()))?;
-            if request.expected_schema.is_none() {
-                return Err(denied("MCP call requires the current listed schema"));
-            }
-        }
+        McpAction::Call => validate_call(request),
         McpAction::Resources | McpAction::Prompts => {
-            if request.tool.is_some()
-                || !request.uri.is_empty()
-                || !request.prompt.is_empty()
-                || request.arguments != &json!({})
-                || request.expected_schema.is_some()
-            {
-                return Err(denied("MCP catalog listing does not accept call fields"));
-            }
+            reject_listing_fields(request, "MCP catalog listing does not accept call fields")
         }
         McpAction::ReadResource => {
             if request.tool.is_some()
@@ -133,7 +134,7 @@ fn validate_request(request: &Request<'_>) -> Result<(), ExecutionError> {
             {
                 return Err(denied("MCP resource read does not accept those fields"));
             }
-            validate_resource_uri(request.uri)?;
+            validate_resource_uri(request.uri)
         }
         McpAction::GetPrompt => {
             if request.tool.is_some()
@@ -143,11 +144,9 @@ fn validate_request(request: &Request<'_>) -> Result<(), ExecutionError> {
                 return Err(denied("MCP prompt get does not accept those fields"));
             }
             validate_prompt(request.prompt).map_err(|error| denied(error.to_string()))?;
-            validate_prompt_arguments(request.arguments)
-                .map_err(|error| denied(error.to_string()))?;
+            validate_prompt_arguments(request.arguments).map_err(|error| denied(error.to_string()))
         }
     }
-    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -221,6 +220,37 @@ fn public_address(address: IpAddr) -> bool {
     }
 }
 
+/// Public HTTPS on port 443, with no private, reserved, or local host.
+fn validate_public_https(url: &Url) -> Result<(), ExecutionError> {
+    if url.scheme() != "https"
+        || url.port_or_known_default() != Some(443)
+        || url.host_str().is_none()
+    {
+        return Err(denied(
+            "MCP HTTP requires public HTTPS on port 443 without credentials",
+        ));
+    }
+    let host = url
+        .host_str()
+        .unwrap_or_default()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.');
+    if let Ok(ip) = host.parse::<IpAddr>()
+        && !public_address(ip)
+    {
+        return Err(denied(
+            "MCP HTTP endpoint targets a private or reserved address",
+        ));
+    }
+    if host.eq_ignore_ascii_case("localhost")
+        || host.to_ascii_lowercase().ends_with(".localhost")
+        || !host.contains('.') && host.parse::<IpAddr>().is_err()
+    {
+        return Err(denied("MCP HTTP endpoint uses a local hostname"));
+    }
+    Ok(())
+}
+
 fn validate(input: &str, admission: Admission) -> Result<Url, ExecutionError> {
     if input.is_empty() || input.len() > 2048 || input.chars().any(char::is_control) {
         return Err(denied("invalid bounded MCP HTTP endpoint URL"));
@@ -235,34 +265,7 @@ fn validate(input: &str, admission: Admission) -> Result<Url, ExecutionError> {
         ));
     }
     match admission {
-        Admission::PublicHttps => {
-            if url.scheme() != "https"
-                || url.port_or_known_default() != Some(443)
-                || url.host_str().is_none()
-            {
-                return Err(denied(
-                    "MCP HTTP requires public HTTPS on port 443 without credentials",
-                ));
-            }
-            let host = url
-                .host_str()
-                .unwrap_or_default()
-                .trim_matches(['[', ']'])
-                .trim_end_matches('.');
-            if let Ok(ip) = host.parse::<IpAddr>()
-                && !public_address(ip)
-            {
-                return Err(denied(
-                    "MCP HTTP endpoint targets a private or reserved address",
-                ));
-            }
-            if host.eq_ignore_ascii_case("localhost")
-                || host.to_ascii_lowercase().ends_with(".localhost")
-                || !host.contains('.') && host.parse::<IpAddr>().is_err()
-            {
-                return Err(denied("MCP HTTP endpoint uses a local hostname"));
-            }
-        }
+        Admission::PublicHttps => validate_public_https(&url)?,
         #[cfg(test)]
         Admission::LoopbackHttp => {
             if url.scheme() != "http" || url.host_str() != Some("127.0.0.1") || url.port().is_none()
@@ -479,41 +482,58 @@ impl SseParser {
     fn push(&mut self, bytes: &[u8], events: &mut Vec<Value>) -> Result<(), ExecutionError> {
         for byte in bytes {
             if *byte == b'\n' {
-                if self.line.last() == Some(&b'\r') {
-                    self.line.pop();
-                }
-                if self.line.is_empty() {
-                    self.dispatch(events)?;
-                } else if let Some(field) = self.line.strip_prefix(b"data:") {
-                    let field = field.strip_prefix(b" ").unwrap_or(field);
-                    if self.has_data {
-                        self.data.push(b'\n');
-                    }
-                    if self.data.len() + field.len() > self.frame_limit {
-                        return Err(failed("MCP HTTP stream frame exceeds budget"));
-                    }
-                    self.data.extend_from_slice(field);
-                    self.has_data = true;
-                } else if let Some(field) = self.line.strip_prefix(b"event:") {
-                    let field = field.strip_prefix(b" ").unwrap_or(field);
-                    if field.len() > 256 {
-                        return Err(failed("MCP HTTP stream event exceeds budget"));
-                    }
-                    self.event.clear();
-                    self.event.extend_from_slice(field);
-                } else if !self.line.starts_with(b":")
-                    && !self.line.starts_with(b"id:")
-                    && !self.line.starts_with(b"retry:")
-                {
-                    return Err(failed("unsupported MCP HTTP stream field"));
-                }
-                self.line.clear();
-            } else {
-                self.line.push(*byte);
-                if self.line.len() > self.frame_limit {
-                    return Err(failed("MCP HTTP stream line exceeds budget"));
-                }
+                self.end_line(events)?;
+                continue;
             }
+            self.line.push(*byte);
+            if self.line.len() > self.frame_limit {
+                return Err(failed("MCP HTTP stream line exceeds budget"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Handle one complete line of the event stream.
+    fn end_line(&mut self, events: &mut Vec<Value>) -> Result<(), ExecutionError> {
+        if self.line.last() == Some(&b'\r') {
+            self.line.pop();
+        }
+        if self.line.is_empty() {
+            return self.dispatch(events);
+        }
+        let line = std::mem::take(&mut self.line);
+        let result = self.field(&line);
+        self.line = line;
+        result?;
+        self.line.clear();
+        Ok(())
+    }
+
+    fn field(&mut self, line: &[u8]) -> Result<(), ExecutionError> {
+        let value = |prefix: &[u8]| {
+            line.strip_prefix(prefix)
+                .map(|field| field.strip_prefix(b" ").unwrap_or(field))
+        };
+        if let Some(field) = value(b"data:") {
+            if self.has_data {
+                self.data.push(b'\n');
+            }
+            if self.data.len() + field.len() > self.frame_limit {
+                return Err(failed("MCP HTTP stream frame exceeds budget"));
+            }
+            self.data.extend_from_slice(field);
+            self.has_data = true;
+        } else if let Some(field) = value(b"event:") {
+            if field.len() > 256 {
+                return Err(failed("MCP HTTP stream event exceeds budget"));
+            }
+            self.event.clear();
+            self.event.extend_from_slice(field);
+        } else if !line.starts_with(b":")
+            && !line.starts_with(b"id:")
+            && !line.starts_with(b"retry:")
+        {
+            return Err(failed("unsupported MCP HTTP stream field"));
         }
         Ok(())
     }
@@ -549,6 +569,38 @@ async fn read_stream(
 struct Reply {
     result: Value,
     session: Option<String>,
+}
+
+/// The admitted target of a 307 or 308 redirect. Other redirects would change
+/// the method and are refused.
+fn follow_redirect(
+    response: &reqwest::Response,
+    url: &Url,
+    admission: Admission,
+) -> Result<Url, ExecutionError> {
+    if !matches!(response.status().as_u16(), 307 | 308) {
+        return Err(failed(
+            "MCP HTTP redirect requires an unsupported method change",
+        ));
+    }
+    let location = response
+        .headers()
+        .get(LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| failed("MCP HTTP redirect lacks a valid location"))?;
+    redirect_target(url, location, admission)
+}
+
+async fn read_reply(
+    response: reqwest::Response,
+    request_id: u64,
+    limits: Limits,
+) -> Result<Value, ExecutionError> {
+    match content_type(&response).as_str() {
+        "application/json" => read_json(response, request_id, limits.frame).await,
+        "text/event-stream" => read_stream(response, request_id, limits).await,
+        _ => Err(denied("unsupported MCP HTTP response content type")),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -592,20 +644,10 @@ async fn send(
             .await
             .map_err(|error| failed(format!("MCP HTTP request failed: {}", error.without_url())))?;
         if response.status().is_redirection() {
-            if !matches!(response.status().as_u16(), 307 | 308) {
-                return Err(failed(
-                    "MCP HTTP redirect requires an unsupported method change",
-                ));
-            }
             if redirect == REDIRECT_LIMIT {
                 return Err(failed("MCP HTTP redirect limit exceeded"));
             }
-            let location = response
-                .headers()
-                .get(LOCATION)
-                .and_then(|value| value.to_str().ok())
-                .ok_or_else(|| failed("MCP HTTP redirect lacks a valid location"))?;
-            url = redirect_target(&url, location, admission)?;
+            url = follow_redirect(&response, &url, admission)?;
             // Remember the admitted same-origin target so later requests and
             // best-effort cleanup use the endpoint that actually served the
             // session, without following redirects during DELETE.
@@ -625,11 +667,7 @@ async fn send(
                 session,
             });
         };
-        let result = match content_type(&response).as_str() {
-            "application/json" => read_json(response, request_id, limits.frame).await?,
-            "text/event-stream" => read_stream(response, request_id, limits).await?,
-            _ => return Err(denied("unsupported MCP HTTP response content type")),
-        };
+        let result = read_reply(response, request_id, limits).await?;
         return Ok(Reply { result, session });
     }
     Err(failed("MCP HTTP redirect limit exceeded"))
@@ -809,6 +847,88 @@ async fn query(
     .await
 }
 
+fn check_capability(action: McpAction, initialized: &Value) -> Result<(), ExecutionError> {
+    let capabilities = &initialized["capabilities"];
+    let capability = match action {
+        McpAction::Tools | McpAction::Call => &capabilities["tools"],
+        McpAction::Resources | McpAction::ReadResource => &capabilities["resources"],
+        McpAction::Prompts | McpAction::GetPrompt => &capabilities["prompts"],
+    };
+    if capability.is_object() {
+        Ok(())
+    } else {
+        Err(failed("MCP HTTP server lacks the requested capability"))
+    }
+}
+
+/// A tool result carries only text content and a boolean error flag.
+fn check_call_result(result: &Value) -> Result<(), ExecutionError> {
+    let content = result["content"]
+        .as_array()
+        .ok_or_else(|| failed("invalid MCP result content"))?;
+    if content
+        .iter()
+        .any(|item| item["type"] != "text" || !item["text"].is_string())
+    {
+        return Err(failed("unsupported MCP content type; no automatic replay"));
+    }
+    if result
+        .get("isError")
+        .is_some_and(|value| !value.is_boolean())
+    {
+        return Err(failed("invalid MCP isError flag"));
+    }
+    Ok(())
+}
+
+/// List the catalog, and for a call also run the tool against its schema.
+async fn tools_action(
+    session: &mut Session,
+    request: &Request<'_>,
+    cancel: &CancellationToken,
+) -> Result<Value, ExecutionError> {
+    let catalog = session.request(2, "tools/list", json!({}), cancel).await?;
+    let tools = validate_catalog(&catalog)?;
+    let Some(tool) = request.tool else {
+        return Ok(catalog);
+    };
+    let schema = tools
+        .iter()
+        .find(|entry| entry["name"] == tool)
+        .ok_or_else(|| failed("unknown MCP tool"))?;
+    if request.expected_schema != Some(schema) {
+        return Err(failed("MCP schema changed; list again before calling"));
+    }
+    let params = json!({"name": tool, "arguments": request.arguments});
+    let result = session.request(3, "tools/call", params, cancel).await?;
+    check_call_result(&result)?;
+    Ok(result)
+}
+
+async fn run_action(
+    session: &mut Session,
+    request: &Request<'_>,
+    cancel: &CancellationToken,
+) -> Result<Value, ExecutionError> {
+    match request.action {
+        McpAction::Tools | McpAction::Call => tools_action(session, request, cancel).await,
+        McpAction::Resources => {
+            session
+                .request(2, "resources/list", json!({}), cancel)
+                .await
+        }
+        McpAction::ReadResource => {
+            let params = json!({"uri": request.uri});
+            session.request(2, "resources/read", params, cancel).await
+        }
+        McpAction::Prompts => session.request(2, "prompts/list", json!({}), cancel).await,
+        McpAction::GetPrompt => {
+            let params = json!({"name": request.prompt, "arguments": request.arguments});
+            session.request(2, "prompts/get", params, cancel).await
+        }
+    }
+}
+
 async fn query_request(
     url: &Url,
     admission: Admission,
@@ -844,90 +964,12 @@ async fn query_request(
             if initialized["protocolVersion"] != PROTOCOL_VERSION {
                 return Err(failed("unsupported MCP HTTP version"));
             }
-            let capability = match action {
-                McpAction::Tools | McpAction::Call => &initialized["capabilities"]["tools"],
-                McpAction::Resources | McpAction::ReadResource => {
-                    &initialized["capabilities"]["resources"]
-                }
-                McpAction::Prompts | McpAction::GetPrompt => {
-                    &initialized["capabilities"]["prompts"]
-                }
-            };
-            if !capability.is_object() {
-                return Err(failed("MCP HTTP server lacks the requested capability"));
-            }
+            check_capability(action, &initialized)?;
             session.initialized = true;
             session
                 .notify("notifications/initialized", json!({}), &cancel)
                 .await?;
-            let result = match action {
-                McpAction::Tools | McpAction::Call => {
-                    let catalog = session.request(2, "tools/list", json!({}), &cancel).await?;
-                    let tools = validate_catalog(&catalog)?;
-                    if let Some(tool) = request.tool {
-                        let schema = tools
-                            .iter()
-                            .find(|entry| entry["name"] == tool)
-                            .ok_or_else(|| failed("unknown MCP tool"))?;
-                        if request.expected_schema != Some(schema) {
-                            return Err(failed("MCP schema changed; list again before calling"));
-                        }
-                        let result = session
-                            .request(
-                                3,
-                                "tools/call",
-                                json!({"name": tool, "arguments": request.arguments}),
-                                &cancel,
-                            )
-                            .await?;
-                        let content = result["content"]
-                            .as_array()
-                            .ok_or_else(|| failed("invalid MCP result content"))?;
-                        if content
-                            .iter()
-                            .any(|item| item["type"] != "text" || !item["text"].is_string())
-                        {
-                            return Err(failed(
-                                "unsupported MCP content type; no automatic replay",
-                            ));
-                        }
-                        if result
-                            .get("isError")
-                            .is_some_and(|value| !value.is_boolean())
-                        {
-                            return Err(failed("invalid MCP isError flag"));
-                        }
-                        result
-                    } else {
-                        catalog
-                    }
-                }
-                McpAction::Resources => {
-                    session
-                        .request(2, "resources/list", json!({}), &cancel)
-                        .await?
-                }
-                McpAction::ReadResource => {
-                    session
-                        .request(2, "resources/read", json!({"uri": request.uri}), &cancel)
-                        .await?
-                }
-                McpAction::Prompts => {
-                    session
-                        .request(2, "prompts/list", json!({}), &cancel)
-                        .await?
-                }
-                McpAction::GetPrompt => {
-                    session
-                        .request(
-                            2,
-                            "prompts/get",
-                            json!({"name": request.prompt, "arguments": request.arguments}),
-                            &cancel,
-                        )
-                        .await?
-                }
-            };
+            let result = run_action(&mut session, &request, &cancel).await?;
             let result = normalize(action, result)?;
             let text = serde_json::to_string(&result).map_err(|error| failed(error.to_string()))?;
             if text.len() > visible_limit(action) {

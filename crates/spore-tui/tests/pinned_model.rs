@@ -50,7 +50,7 @@ fn window() -> Window {
 #[test]
 fn pinned_row_precedes_primary_and_renders_auto() {
     let window = window();
-    assert_eq!(window.sections(), ["Default Models"]);
+    assert_eq!(window.sections(), ["Default Models", "Providers", "Usage"]);
     assert_eq!(window.entries()[0].key, "pinned_model");
     assert_eq!(window.entries()[1].key, "default_models.primary");
     let mut ui = Interaction::default();

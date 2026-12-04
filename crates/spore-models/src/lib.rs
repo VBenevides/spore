@@ -46,6 +46,9 @@ pub enum ModelError {
         #[source]
         source: reqwest::Error,
     },
+    /// No response headers or body chunk arrived within the streaming idle limit.
+    #[error("provider stream idle timeout: no response data for 2 minutes")]
+    StreamIdleTimeout,
     #[error("provider recovery stopped after {attempts} attempts: {source}")]
     RetryExhausted {
         attempts: usize,
@@ -71,7 +74,9 @@ impl ModelError {
     /// An exhausted transport budget must not acquire another nested budget.
     pub fn can_retry(&self) -> bool {
         match self {
-            Self::Provider(_) | Self::Transport { .. } | Self::Io(_) => true,
+            Self::Provider(_) | Self::Transport { .. } | Self::Io(_) | Self::StreamIdleTimeout => {
+                true
+            }
             Self::ProviderRejected {
                 status,
                 retry_after,
@@ -552,6 +557,8 @@ pub enum ModelEvent {
         role: Option<String>,
         /// Thinking level the new route runs with, so the footer follows it.
         thinking: Option<ReasoningEffort>,
+        /// Context window of the route that now serves the request.
+        context_tokens: usize,
     },
     /// The provider is about to send the HTTP request. The agent uses this to
     /// separate local request preparation from provider time-to-first-response.

@@ -54,7 +54,7 @@ pub const TOOL_CHOICES: [&str; 21] = [
 
 /// Tools a fresh installation enables. The settings UI shows the same set as
 /// the Default profile, and the harness uses it for `Config::default()`.
-pub const DEFAULT_TOOLS: [&str; 8] = [
+pub const DEFAULT_TOOLS: [&str; 9] = [
     "read",
     "write",
     "edit",
@@ -63,6 +63,7 @@ pub const DEFAULT_TOOLS: [&str; 8] = [
     "discover_tools",
     "web_search",
     "ask_user_question",
+    "resources",
 ];
 
 /// MCP call names follow `mcp__<server>__<tool>` with bounded characters.
@@ -84,19 +85,21 @@ fn mcp_tool(name: &str) -> bool {
     })
 }
 
-pub const GROUPS: [&str; 7] = [
+pub const GROUPS: [&str; 6] = [
     "General",
-    "Model & provider",
-    "Authentication",
-    "Tools & execution",
+    "Auth & Models",
+    "AI Capabilities",
     "Interface",
     "Compaction",
     "API Proxy",
 ];
-pub const RESETTABLE: [&str; 41] = [
+pub const RESETTABLE: [&str; 49] = [
+    "interface.composer_mode",
+    "interface.composer_line_numbers",
     "pinned_model",
     "api_proxy.port",
     "api_proxy.provider_model",
+    "api_proxy.reasoning_level",
     "api_proxy.compatibility",
     "api_proxy.max_body_bytes",
     "default_models.primary",
@@ -129,12 +132,17 @@ pub const RESETTABLE: [&str; 41] = [
     "auto_continue_on_quota",
     "compact_threshold_percent",
     "compact_after_tokens",
+    "compact_keep_recent_tokens",
+    "compact_summary_tokens",
+    "compact_parallel_prepare",
     "compact_background",
     "sandbox_network",
     "sandbox_read_only_home",
     "read_only_roots",
     "session_retention_days",
     "archived_tool_limit_kb",
+    "git.name",
+    "git.email",
 ];
 
 /// Default age at which an idle session journal becomes eligible for deletion.
@@ -160,7 +168,7 @@ pub const DEFAULT_MODEL_KEYS: [&str; 7] = [
     "default_models.septenary",
 ];
 
-pub const CONFIG_KEYS: [&str; 52] = [
+pub const CONFIG_KEYS: [&str; 57] = [
     "pinned_model",
     "workspace",
     "backend",
@@ -184,6 +192,9 @@ pub const CONFIG_KEYS: [&str; 52] = [
     "compact_reserve_tokens",
     "compact_threshold_percent",
     "compact_after_tokens",
+    "compact_keep_recent_tokens",
+    "compact_summary_tokens",
+    "compact_parallel_prepare",
     "compact_background",
     "context_prune",
     "stale_tool_chars",
@@ -202,6 +213,8 @@ pub const CONFIG_KEYS: [&str; 52] = [
     "state_dir",
     "session_retention_days",
     "archived_tool_limit_kb",
+    "git.name",
+    "git.email",
     "tools",
     "delegation_enabled",
     "max_agents",
@@ -218,7 +231,9 @@ pub const CONFIG_KEYS: [&str; 52] = [
 /// takes effect in a fresh process, so the server restarts itself to apply it.
 /// `state_dir` is deliberately absent: the resumed session name does not exist in
 /// the new directory, so a restart would fail instead of applying the change.
-pub const RESTART_KEYS: [&str; 44] = [
+pub const RESTART_KEYS: [&str; 46] = [
+    "git.name",
+    "git.email",
     "pinned_model",
     "default_models",
     "workspace",
@@ -270,12 +285,16 @@ pub fn restart_keys(changes: &BTreeMap<String, Value>) -> Vec<String> {
     changes
         .keys()
         .filter(|key| {
-            RESTART_KEYS.contains(&key.as_str()) || DEFAULT_MODEL_KEYS.contains(&key.as_str())
+            key.starts_with("skills.")
+                || RESTART_KEYS.contains(&key.as_str())
+                || DEFAULT_MODEL_KEYS.contains(&key.as_str())
         })
         .cloned()
         .collect()
 }
-pub const INTERFACE_KEYS: [&str; 6] = [
+pub const INTERFACE_KEYS: [&str; 8] = [
+    "interface.composer_mode",
+    "interface.composer_line_numbers",
     "interface.colors",
     "interface.theme",
     "interface.tool_details",
@@ -360,6 +379,7 @@ impl Update {
                 return Err("this setting has no restorable default");
             }
             let valid = match key.as_str() {
+                k if k.starts_with("skills.") => valid_skill_flag(k, value),
                 k if crate::api_proxy::KEYS.contains(&k) => crate::api_proxy::valid_value(k, value),
                 k if DEFAULT_MODEL_KEYS.contains(&k) => valid_default_model(value),
                 "provider" => value.as_str().is_some_and(crate::providers::is_known),
@@ -368,24 +388,10 @@ impl Update {
                         && v.len() <= max_length("model")
                         && !v.chars().any(char::is_control)
                 }),
-                "pinned_model" => value.as_str().is_some_and(|v| {
-                    v.len() <= 512
-                        && !v.chars().any(char::is_control)
-                        && v.split_once('/').is_some_and(|(provider, model)| {
-                            crate::providers::is_known(provider)
-                                && !model.is_empty()
-                                && model.len() <= 256
-                        })
-                }),
-                "fallback" => value.as_str().is_some_and(|v| {
-                    !v.is_empty()
-                        && v.len() <= max_length("fallback")
-                        && v.split_once('/').is_some_and(|(provider, model)| {
-                            !provider.is_empty()
-                                && !model.is_empty()
-                                && !v.chars().any(char::is_control)
-                        })
-                }),
+                "pinned_model" => valid_pinned_model(value),
+                "git.name" => valid_git_name(value),
+                "git.email" => valid_git_email(value),
+                "fallback" => valid_fallback(value),
                 "reasoning_effort" => value.as_str().is_some_and(|level| {
                     ["none", "minimal", "low", "medium", "high", "xhigh", "max"].contains(&level)
                 }),
@@ -401,18 +407,7 @@ impl Update {
                 "defer_optional_tools" => value.is_boolean(),
                 "sandbox_network" => value.is_boolean(),
                 "sandbox_read_only_home" => value.is_boolean(),
-                "read_only_roots" => value.as_array().is_some_and(|roots| {
-                    roots.len() <= 32
-                        && roots.iter().enumerate().all(|(index, root)| {
-                            root.as_str().is_some_and(|path| {
-                                !path.is_empty()
-                                    && path.len() <= 4096
-                                    && std::path::Path::new(path).is_absolute()
-                                    && !path.chars().any(char::is_control)
-                                    && !roots[..index].contains(root)
-                            })
-                        })
-                }),
+                "read_only_roots" => valid_read_only_roots(value),
                 // Trusted config-file and launch-flag configuration only.
                 "shell_environment" | "shell_home" => false,
                 "max_agents" => value.as_u64().is_some_and(|v| (1..=8).contains(&v)),
@@ -429,64 +424,21 @@ impl Update {
                     value.as_u64().is_some_and(|v| (1..=100).contains(&v))
                 }
                 "compact_after_tokens" => value.as_u64().is_some_and(|v| v <= 1_000_000),
+                "compact_keep_recent_tokens" => value.as_u64().is_some_and(|v| v <= 1_000_000),
+                "compact_summary_tokens" => value.as_u64().is_some_and(|v| v <= 32_768),
                 "compact_background" => value.is_boolean(),
-                "tools" => value.as_array().is_some_and(|v| {
-                    v.len() <= 64
-                        && (!v.iter().any(|tool| tool == "checks")
-                            || ["jobs", "bash"]
-                                .iter()
-                                .all(|name| v.iter().any(|tool| tool == name)))
-                        && (!v.iter().any(|tool| tool == "jobs")
-                            || v.iter().any(|tool| tool == "bash"))
-                        && v.iter().enumerate().all(|(i, t)| {
-                            t.as_str()
-                                .is_some_and(|s| TOOL_CHOICES.contains(&s) || mcp_tool(s))
-                                && !v[..i].contains(t)
-                        })
-                }),
-                "modules" => value.as_array().is_some_and(|modules| {
-                    modules.len() <= 32
-                        && modules.iter().enumerate().all(|(index, module)| {
-                            module.as_str().is_some_and(|name| {
-                                !name.is_empty()
-                                    && name.len() <= 64
-                                    && name.bytes().all(|byte| {
-                                        byte.is_ascii_lowercase()
-                                            || byte.is_ascii_digit()
-                                            || b"_-".contains(&byte)
-                                    })
-                                    && !modules[..index].contains(module)
-                            })
-                        })
-                }),
+                "tools" => valid_tools(value),
+                "modules" => valid_modules(value),
+                "interface.composer_mode" => value
+                    .as_str()
+                    .is_some_and(|mode| matches!(mode, "default" | "vim")),
                 "interface.theme" => value
                     .as_str()
                     .is_some_and(|theme| THEME_CHOICES.contains(&theme)),
                 "interface.status_preset" => value
                     .as_str()
                     .is_some_and(|preset| STATUS_PRESETS.contains(&preset)),
-                "interface.status_segments" => value.as_array().is_some_and(|segments| {
-                    if segments.len() > STATUS_SEGMENTS.len() {
-                        return false;
-                    }
-                    let mut seen = 0u32;
-                    segments.iter().all(|segment| {
-                        segment
-                            .as_str()
-                            .and_then(canonical_status_segment)
-                            .and_then(|name| {
-                                STATUS_SEGMENTS
-                                    .iter()
-                                    .position(|candidate| *candidate == name)
-                            })
-                            .is_some_and(|index| {
-                                let bit = 1u32 << index;
-                                let fresh = seen & bit == 0;
-                                seen |= bit;
-                                fresh
-                            })
-                    })
-                }),
+                "interface.status_segments" => valid_status_segments(value),
                 k if INTERFACE_KEYS.contains(&k) => value.is_boolean(),
                 _ => false,
             };
@@ -496,6 +448,132 @@ impl Update {
         }
         Ok(())
     }
+}
+
+fn valid_skill_flag(key: &str, value: &Value) -> bool {
+    key.strip_prefix("skills.")
+        .and_then(|key| key.rsplit_once('.'))
+        .is_some_and(|(name, field)| {
+            !name.is_empty()
+                && name.len() <= 64
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+                && ["enabled", "agent_visible", "user_visible"].contains(&field)
+        })
+        && value.is_boolean()
+}
+
+fn valid_git_name(value: &Value) -> bool {
+    value.as_str().is_some_and(|name| {
+        let name = name.trim();
+        name.len() <= 256 && !name.chars().any(char::is_control) && !name.contains('\0')
+    })
+}
+
+fn valid_git_email(value: &Value) -> bool {
+    value.as_str().is_some_and(|email| {
+        let email = email.trim();
+        email.is_empty()
+            || email.len() <= 254
+                && !email.chars().any(|c| c.is_whitespace() || c.is_control())
+                && email.split_once('@').is_some_and(|(local, domain)| {
+                    !local.is_empty() && !domain.is_empty() && !domain.contains('@')
+                })
+    })
+}
+
+fn valid_pinned_model(value: &Value) -> bool {
+    value.as_str().is_some_and(|v| {
+        v.len() <= 512
+            && !v.chars().any(char::is_control)
+            && v.split_once('/').is_some_and(|(provider, model)| {
+                crate::providers::is_known(provider) && !model.is_empty() && model.len() <= 256
+            })
+    })
+}
+
+fn valid_fallback(value: &Value) -> bool {
+    value.as_str().is_some_and(|v| {
+        !v.is_empty()
+            && v.len() <= max_length("fallback")
+            && v.split_once('/').is_some_and(|(provider, model)| {
+                !provider.is_empty() && !model.is_empty() && !v.chars().any(char::is_control)
+            })
+    })
+}
+
+fn valid_read_only_roots(value: &Value) -> bool {
+    value.as_array().is_some_and(|roots| {
+        roots.len() <= 32
+            && roots.iter().enumerate().all(|(index, root)| {
+                root.as_str().is_some_and(|path| {
+                    !path.is_empty()
+                        && path.len() <= 4096
+                        && std::path::Path::new(path).is_absolute()
+                        && !path.chars().any(char::is_control)
+                        && !roots[..index].contains(root)
+                })
+            })
+    })
+}
+
+fn valid_tools(value: &Value) -> bool {
+    value.as_array().is_some_and(|v| {
+        let has = |name: &str| v.iter().any(|tool| tool == name);
+        v.len() <= 64
+            && (!has("checks") || (has("jobs") && has("bash")))
+            && (!has("jobs") || has("bash"))
+            && v.iter().enumerate().all(|(i, t)| {
+                t.as_str()
+                    .is_some_and(|s| TOOL_CHOICES.contains(&s) || mcp_tool(s))
+                    && !v[..i].contains(t)
+            })
+    })
+}
+
+fn valid_modules(value: &Value) -> bool {
+    value.as_array().is_some_and(|modules| {
+        modules.len() <= 32
+            && modules.iter().enumerate().all(|(index, module)| {
+                module.as_str().is_some_and(|name| {
+                    !name.is_empty()
+                        && name.len() <= 64
+                        && name.bytes().all(|byte| {
+                            byte.is_ascii_lowercase()
+                                || byte.is_ascii_digit()
+                                || b"_-".contains(&byte)
+                        })
+                        && !modules[..index].contains(module)
+                })
+            })
+    })
+}
+
+fn valid_status_segments(value: &Value) -> bool {
+    let Some(segments) = value.as_array() else {
+        return false;
+    };
+    if segments.len() > STATUS_SEGMENTS.len() {
+        return false;
+    }
+    let mut seen = 0u32;
+    segments.iter().all(|segment| {
+        segment
+            .as_str()
+            .and_then(canonical_status_segment)
+            .and_then(|name| {
+                STATUS_SEGMENTS
+                    .iter()
+                    .position(|candidate| *candidate == name)
+            })
+            .is_some_and(|index| {
+                let bit = 1u32 << index;
+                let fresh = seen & bit == 0;
+                seen |= bit;
+                fresh
+            })
+    })
 }
 
 fn valid_default_model(value: &Value) -> bool {
@@ -572,11 +650,12 @@ pub fn kind(key: &str) -> &'static str {
     match key {
         "api_proxy.port" => "number",
         "api_proxy.provider_model" | "pinned_model" => "model-route",
-        "api_proxy.compatibility" => "enum",
+        "api_proxy.compatibility" | "api_proxy.reasoning_level" => "enum",
         "api_proxy.max_body_bytes" => "number",
         k if DEFAULT_MODEL_KEYS.contains(&k) => "model-route",
         "provider" | "backend" | "mode" | "permission_mode" | "reasoning_effort" => "enum",
         "model" | "fallback" => "text",
+        "git.name" | "git.email" => "text",
         "tools" => "list",
         "modules" => "list",
         "quota" => "quota",
@@ -584,18 +663,21 @@ pub fn kind(key: &str) -> &'static str {
         "max_agents"
         | "compact_reserve_tokens"
         | "compact_threshold_percent"
-        | "compact_after_tokens" => "number",
+        | "compact_after_tokens"
+        | "compact_keep_recent_tokens"
+        | "compact_summary_tokens" => "number",
         "delegation_enabled"
         | "auto_resume"
         | "adhd"
         | "provider_rotation"
         | "auto_continue_on_quota"
         | "compact_background"
+        | "compact_parallel_prepare"
         | "sandbox_network"
         | "sandbox_read_only_home"
         | "defer_optional_tools" => "boolean",
         "session_retention_days" | "archived_tool_limit_kb" => "number",
-        "interface.theme" | "interface.status_preset" => "enum",
+        "interface.theme" | "interface.status_preset" | "interface.composer_mode" => "enum",
         "interface.status_segments" => "list",
         "shell_environment" | "shell_home" => "read-only",
         k if INTERFACE_KEYS.contains(&k) => "boolean",
@@ -646,6 +728,12 @@ pub fn description(key: &str) -> &'static str {
         "archived_tool_limit_kb" => {
             "Tool output text in archived pages is truncated to this many kilobytes. 32 KB is the default; 0 keeps every archived output. Model context is never read from archived pages, so only the page display changes."
         }
+        "git.name" => {
+            "Git author and committer name. Inherit (Default) reads local user.name, then global. Empty disables inheritance and may prevent commits. Custom sets a name."
+        }
+        "git.email" => {
+            "Git author and committer email. Inherit (Default) reads local user.email, then global. Empty exports an empty email. Custom sets an address. Name and Email are independent."
+        }
         "mode" => "ASK restricts mutations. ACT permits the enabled write and execution tools.",
         "permission_mode" => {
             "Deterministic launch posture: strict hard-ASK, guarded guard decisions, permissive current ACT, or yolo unattended ACT without approvals. Unset keeps the resolved mode and approvals."
@@ -667,6 +755,12 @@ pub fn description(key: &str) -> &'static str {
         }
         "compact_after_tokens" => {
             "Compact at this absolute prompt-token threshold, independent of the model window. Zero disables the absolute trigger."
+        }
+        "compact_keep_recent_tokens" => {
+            "Recent agent and tool context kept after a checkpoint. This is a separate budget from the total post-compaction size."
+        }
+        "compact_summary_tokens" => {
+            "Maximum output tokens for one historical summary. Split interactions use at most 8000."
         }
         "compact_background" => {
             "Run manual compaction in a spawned background task while prompts wait. Automatic compaction still runs inline."
@@ -700,6 +794,12 @@ pub fn description(key: &str) -> &'static str {
         "state_dir" => "Private session and credential state. Set only at launch.",
         "interface.colors" => {
             "Master color switch. Off forces plain output regardless of the selected theme."
+        }
+        "interface.composer_mode" => {
+            "Composer keys: default editing or Vim Normal, Insert, and Visual modes."
+        }
+        "interface.composer_line_numbers" => {
+            "Show logical line numbers in the composer. Display only, never sent to the AI or copied with text."
         }
         "interface.theme" => {
             "Palette: dark, light, system, none, ascii, or custom. System uses terminal signals only."
@@ -735,6 +835,7 @@ pub fn title(key: &str) -> String {
         "default_models.septenary" => Some("Septenary"),
         "api_proxy.port" => Some("Port"),
         "api_proxy.provider_model" => Some("Provider model"),
+        "api_proxy.reasoning_level" => Some("Reasoning level"),
         "api_proxy.compatibility" => Some("Provider compatibility"),
         "api_proxy.max_body_bytes" => Some("Body limit"),
         "provider" => Some("Provider"),
@@ -755,6 +856,8 @@ pub fn title(key: &str) -> String {
         "compact_reserve_tokens" => Some("Compaction reserve tokens"),
         "compact_threshold_percent" => Some("Compaction threshold percent"),
         "compact_after_tokens" => Some("Compaction after tokens"),
+        "compact_keep_recent_tokens" => Some("Recent context tokens"),
+        "compact_summary_tokens" => Some("Summary output tokens"),
         "compact_background" => Some("Background compaction"),
         "context_prune" => Some("Context pruning"),
         "profile" => Some("Launch profile"),
@@ -765,11 +868,15 @@ pub fn title(key: &str) -> String {
         "state_dir" => Some("Session directory"),
         "session_retention_days" => Some("Keep sessions for (days)"),
         "archived_tool_limit_kb" => Some("Prune archived tools (KB)"),
+        "git.name" => Some("Name"),
+        "git.email" => Some("Email"),
         "read_only_roots" => Some("Read-only paths"),
         "shell_environment" => Some("Shell environment"),
         "shell_home" => Some("Shell home"),
         "sandbox_scan_limit" => Some("Secret scan limit"),
         "interface.colors" => Some("Colors"),
+        "interface.composer_mode" => Some("Composer mode"),
+        "interface.composer_line_numbers" => Some("Composer line numbers"),
         "interface.theme" => Some("Theme"),
         "interface.tool_details" => Some("Tool details"),
         "interface.footer_details" => Some("Footer details"),
@@ -797,7 +904,7 @@ pub fn max_length(key: &str) -> usize {
         "backend" => 16,
         "mode" => 8,
         "permission_mode" => 16,
-        "interface.theme" | "interface.status_preset" => 16,
+        "interface.theme" | "interface.status_preset" | "interface.composer_mode" => 16,
         "interface.status_segments" => 192,
         "read_only_roots" => 4096,
         "shell_environment" | "shell_home" => 4096,
@@ -806,6 +913,8 @@ pub fn max_length(key: &str) -> usize {
         "compact_reserve_tokens" | "compact_after_tokens" => 7,
         "session_retention_days" => 3,
         "archived_tool_limit_kb" => 4,
+        "git.name" => 256,
+        "git.email" => 254,
         "quota" => 96,
         _ => 128,
     }
@@ -827,15 +936,18 @@ pub fn default_value(key: &str) -> Value {
     match key {
         "pinned_model" => Value::String("auto".into()),
         "interface.colors" | "interface.footer_details" => Value::Bool(true),
-        "interface.tool_details" | "auto_resume" | "adhd" | "compact_background" => {
-            Value::Bool(false)
-        }
+        "interface.composer_line_numbers"
+        | "interface.tool_details"
+        | "auto_resume"
+        | "adhd"
+        | "compact_background" => Value::Bool(false),
         "sandbox_network" => Value::Bool(true),
         "delegation_enabled" => Value::Bool(false),
         "sandbox_read_only_home" => Value::Bool(false),
         "provider_rotation" => Value::Bool(true),
         "auto_continue_on_quota" => Value::Bool(true),
         "defer_optional_tools" => Value::Bool(true),
+        "interface.composer_mode" => Value::String("default".into()),
         "interface.theme" => Value::String("dark".into()),
         "interface.status_preset" => Value::String("compact".into()),
         "interface.status_segments" => Value::Array(
@@ -852,10 +964,13 @@ pub fn default_value(key: &str) -> Value {
         "compact_reserve_tokens" => Value::from(16_384),
         "compact_threshold_percent" => Value::from(80),
         "compact_after_tokens" => Value::from(0),
+        "compact_keep_recent_tokens" => Value::from(20_000),
+        "compact_summary_tokens" => Value::from(16_384),
+        "compact_parallel_prepare" => Value::Bool(true),
         "context_prune" => serde_json::json!({"enabled": true, "max_chars": 4_096}),
         "mode" => Value::String("act".into()),
         "backend" => Value::String("bubblewrap".into()),
-        "provider" | "model" | "permission_mode" => Value::Null,
+        "provider" | "model" | "permission_mode" | "git.name" | "git.email" => Value::Null,
         "tools" => Value::Array(vec![
             Value::String("read".into()),
             Value::String("write".into()),
@@ -899,8 +1014,10 @@ pub struct Snapshot {
 
 pub fn group(key: &str) -> &'static str {
     match key {
-        k if k.starts_with("api_proxy.") => GROUPS[6],
+        k if k.starts_with("skills.") => GROUPS[2],
+        k if k.starts_with("api_proxy.") => GROUPS[5],
         k if STORAGE_KEYS.contains(&k) => GROUPS[0],
+        k if k.starts_with("git.") => GROUPS[0],
         "workspace" | "state_dir" | "auto_resume" | "profile" => GROUPS[0],
         "pinned_model" => GROUPS[1],
         k if DEFAULT_MODEL_KEYS.contains(&k) => GROUPS[1],
@@ -924,20 +1041,23 @@ pub fn group(key: &str) -> &'static str {
         | "modules"
         | "project_trust"
         | "post_edit_diagnostics"
-        | "background_checks" => GROUPS[3],
+        | "background_checks" => GROUPS[2],
         "compact_reserve_tokens"
         | "compact_threshold_percent"
         | "compact_after_tokens"
-        | "compact_background" => GROUPS[5],
+        | "compact_keep_recent_tokens"
+        | "compact_summary_tokens"
+        | "compact_parallel_prepare"
+        | "compact_background" => GROUPS[4],
         "adhd"
         | "interface.colors"
         | "interface.theme"
         | "interface.tool_details"
         | "interface.footer_details"
         | "interface.status_preset"
-        | "interface.status_segments" => GROUPS[4],
-        k if k.starts_with("interface.") => GROUPS[4],
-        _ => GROUPS[3],
+        | "interface.status_segments" => GROUPS[3],
+        k if k.starts_with("interface.") => GROUPS[3],
+        _ => GROUPS[2],
     }
 }
 
@@ -950,6 +1070,12 @@ pub fn choices(key: &str) -> Vec<Value> {
     }
     if key == "max_agents" {
         return (1..=8).map(Value::from).collect();
+    }
+    if key == "api_proxy.reasoning_level" {
+        return crate::api_proxy::REASONING_CHOICES
+            .iter()
+            .map(|level| Value::String((*level).into()))
+            .collect();
     }
     if key == "api_proxy.compatibility" {
         return crate::api_proxy::COMPATIBILITY_CHOICES
@@ -983,6 +1109,9 @@ pub fn choices(key: &str) -> Vec<Value> {
             .iter()
             .map(|choice| Value::String((*choice).into()))
             .collect();
+    }
+    if key == "interface.composer_mode" {
+        return vec![Value::String("default".into()), Value::String("vim".into())];
     }
     if key == "interface.theme" {
         return THEME_CHOICES

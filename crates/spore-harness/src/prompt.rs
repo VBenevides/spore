@@ -868,43 +868,44 @@ fn word_at(text: &str, index: usize, word: &str) -> bool {
     before && (after == text.len() || !is_key_byte(text.as_bytes()[after]))
 }
 
+const KEY_MARKER: &str = "[REDACTED PRIVATE KEY]";
+
+/// Whether a line opens or closes a PEM private key block.
+fn key_block_edges(line: &str) -> (bool, bool) {
+    let lower = line.to_ascii_lowercase();
+    let key = lower.contains("private key-----");
+    (
+        key && lower.contains("-----begin "),
+        key && lower.contains("-----end "),
+    )
+}
+
 fn redact_private_key_blocks(text: &str) -> String {
     let mut output = String::with_capacity(text.len());
     let mut in_block = false;
     let mut marker_written = false;
     for segment in text.split_inclusive('\n') {
-        let (line, newline) = match segment.strip_suffix('\n') {
-            Some(line) => (line, "\n"),
-            None => (segment, ""),
-        };
-        let lower = line.to_ascii_lowercase();
-        let begins = lower.contains("-----begin ") && lower.contains("private key-----");
-        let ends = lower.contains("-----end ") && lower.contains("private key-----");
+        let newline = if segment.ends_with('\n') { "\n" } else { "" };
+        let (begins, ends) = key_block_edges(segment.strip_suffix('\n').unwrap_or(segment));
         if in_block {
-            if ends {
-                in_block = false;
-            }
+            in_block = !ends;
             if !marker_written {
-                output.push_str("[REDACTED PRIVATE KEY]");
+                output.push_str(KEY_MARKER);
                 output.push_str(newline);
                 marker_written = true;
             }
-            continue;
+        } else if begins && ends {
+            output.push_str(KEY_MARKER);
+            output.push_str(newline);
+        } else if begins {
+            in_block = true;
+            marker_written = false;
+        } else {
+            output.push_str(segment);
         }
-        if begins {
-            if ends {
-                output.push_str("[REDACTED PRIVATE KEY]");
-                output.push_str(newline);
-            } else {
-                in_block = true;
-                marker_written = false;
-            }
-            continue;
-        }
-        output.push_str(segment);
     }
     if in_block && !marker_written {
-        output.push_str("[REDACTED PRIVATE KEY]");
+        output.push_str(KEY_MARKER);
     }
     output
 }
@@ -980,6 +981,67 @@ fn secret_key_at(text: &str, index: usize) -> Option<usize> {
     None
 }
 
+/// Byte range of the value after a secret key that ends at `key_end`, or
+/// `None` when no `:` or `=` assignment follows.
+fn assignment_value(bytes: &[u8], key_end: usize) -> Option<(usize, usize)> {
+    let mut cursor = key_end;
+    while cursor < bytes.len()
+        && (bytes[cursor].is_ascii_whitespace() || matches!(bytes[cursor], b'"' | b'\''))
+    {
+        cursor += 1;
+    }
+    if cursor >= bytes.len() || !matches!(bytes[cursor], b':' | b'=') {
+        return None;
+    }
+    cursor += 1;
+    while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+        cursor += 1;
+    }
+    let quote = bytes
+        .get(cursor)
+        .copied()
+        .filter(|byte| matches!(byte, b'"' | b'\''));
+    if quote.is_some() {
+        cursor += 1;
+    }
+    let end = match quote {
+        Some(quote) => quoted_value_end(bytes, cursor, quote),
+        None => bare_value_end(bytes, cursor),
+    };
+    Some((cursor, end))
+}
+
+fn quoted_value_end(bytes: &[u8], start: usize, quote: u8) -> usize {
+    let mut end = start;
+    let mut escaped = false;
+    while end < bytes.len() {
+        let byte = bytes[end];
+        if escaped {
+            escaped = false;
+        } else if byte == b'\\' {
+            escaped = true;
+        } else if byte == quote {
+            break;
+        }
+        end += 1;
+    }
+    end
+}
+
+fn bare_value_end(bytes: &[u8], start: usize) -> usize {
+    let mut end = start;
+    while end < bytes.len()
+        && !bytes[end].is_ascii_whitespace()
+        && !matches!(
+            bytes[end],
+            b',' | b';' | b'}' | b']' | b'#' | b'&' | b'"' | b'\''
+        )
+    {
+        end += 1;
+    }
+    end
+}
+
 fn redact_assignments(line: &str) -> String {
     let bytes = line.as_bytes();
     let mut output = String::with_capacity(line.len());
@@ -990,55 +1052,9 @@ fn redact_assignments(line: &str) -> String {
             index += advance(line, index);
             continue;
         };
-        let mut cursor = index + key_len;
-        while cursor < bytes.len()
-            && (bytes[cursor].is_ascii_whitespace() || matches!(bytes[cursor], b'"' | b'\''))
-        {
-            cursor += 1;
-        }
-        if cursor >= bytes.len() || !matches!(bytes[cursor], b':' | b'=') {
+        let Some((value_start, value_end)) = assignment_value(bytes, index + key_len) else {
             index += advance(line, index);
             continue;
-        }
-        cursor += 1;
-        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-            cursor += 1;
-        }
-        let quote = bytes
-            .get(cursor)
-            .copied()
-            .filter(|byte| matches!(byte, b'"' | b'\''));
-        if quote.is_some() {
-            cursor += 1;
-        }
-        let value_start = cursor;
-        let value_end = if let Some(quote) = quote {
-            let mut end = cursor;
-            let mut escaped = false;
-            while end < bytes.len() {
-                let byte = bytes[end];
-                if escaped {
-                    escaped = false;
-                } else if byte == b'\\' {
-                    escaped = true;
-                } else if byte == quote {
-                    break;
-                }
-                end += 1;
-            }
-            end
-        } else {
-            let mut end = cursor;
-            while end < bytes.len()
-                && !bytes[end].is_ascii_whitespace()
-                && !matches!(
-                    bytes[end],
-                    b',' | b';' | b'}' | b']' | b'#' | b'&' | b'"' | b'\''
-                )
-            {
-                end += 1;
-            }
-            end
         };
         let value = &line[value_start..value_end];
         if !value.is_empty() && !value.starts_with("[REDACTED") {
@@ -1073,43 +1089,47 @@ const TOKEN_PREFIXES: [&str; 16] = [
     "npm_",
 ];
 
+/// End of a known-prefix token that starts at `index`, if one does.
+fn prefixed_token_end(line: &str, index: usize) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let rest = line.get(index..).unwrap_or_default();
+    if index > 0 && is_token_byte(bytes[index - 1]) {
+        return None;
+    }
+    TOKEN_PREFIXES.iter().find_map(|prefix| {
+        if rest.get(..prefix.len())? != *prefix {
+            return None;
+        }
+        let mut end = index + prefix.len();
+        while end < bytes.len() && is_token_byte(bytes[end]) {
+            end += 1;
+        }
+        (end - index >= prefix.len() + 8).then_some(end)
+    })
+}
+
+/// End of a JSON web token that starts at `index`, if one does.
+fn jwt_end(line: &str, index: usize) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let rest = line.get(index..).unwrap_or_default();
+    if !rest.starts_with("eyJ") || (index > 0 && is_token_byte(bytes[index - 1])) {
+        return None;
+    }
+    let mut end = index + 3;
+    while end < bytes.len() && is_token_byte(bytes[end]) {
+        end += 1;
+    }
+    let token = &line[index..end];
+    (token.len() >= 20 && token.matches('.').count() >= 2).then_some(end)
+}
+
 fn redact_known_tokens(line: &str) -> String {
     let bytes = line.as_bytes();
     let mut output = String::with_capacity(line.len());
     let mut copied = 0;
     let mut index = 0;
     while index < bytes.len() {
-        let rest = line.get(index..).unwrap_or_default();
-        let mut redacted_end = None;
-        for prefix in TOKEN_PREFIXES {
-            let Some(candidate) = rest.get(..prefix.len()) else {
-                continue;
-            };
-            if candidate != prefix || (index > 0 && is_token_byte(bytes[index - 1])) {
-                continue;
-            }
-            let mut end = index + prefix.len();
-            while end < bytes.len() && is_token_byte(bytes[end]) {
-                end += 1;
-            }
-            if end.saturating_sub(index) >= prefix.len() + 8 {
-                redacted_end = Some(end);
-                break;
-            }
-        }
-        if redacted_end.is_none()
-            && rest.starts_with("eyJ")
-            && (index == 0 || !is_token_byte(bytes[index - 1]))
-        {
-            let mut end = index + 3;
-            while end < bytes.len() && is_token_byte(bytes[end]) {
-                end += 1;
-            }
-            let token = &line[index..end];
-            if token.len() >= 20 && token.matches('.').count() >= 2 {
-                redacted_end = Some(end);
-            }
-        }
+        let redacted_end = prefixed_token_end(line, index).or_else(|| jwt_end(line, index));
         if let Some(end) = redacted_end {
             output.push_str(&line[copied..index]);
             output.push_str("[REDACTED]");

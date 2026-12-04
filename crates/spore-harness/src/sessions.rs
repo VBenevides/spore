@@ -7,6 +7,7 @@ use std::{
     fs::{File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard, Weak},
 };
 
 #[derive(Serialize, Deserialize)]
@@ -67,13 +68,93 @@ pub fn read_live_records(state_dir: &Path, session: &str) -> io::Result<Vec<Valu
     parse_records(&bytes[..durable_end])
 }
 
+/// Writer state shared by the session owner and any `JournalHandle`. One lock
+/// covers id assignment and the write, so two writers never share a record id.
+/// No code holds the lock across an `await`.
+struct Writer {
+    file: File,
+    next_id: usize,
+    poisoned: bool,
+    /// Records a handle wrote that the owner has not merged yet, in file order.
+    external: Vec<Value>,
+}
+
+impl Writer {
+    fn write(&mut self, entry: &Value) -> io::Result<()> {
+        if self.poisoned {
+            return Err(io::Error::other(
+                "session write previously failed; reopen before continuing",
+            ));
+        }
+        let record = Record {
+            version: 1,
+            id: self.next_id,
+            parent: self.next_id.checked_sub(1).filter(|parent| *parent > 0),
+            entry: entry.clone(),
+        };
+        let mut bytes = serde_json::to_vec(&record).map_err(io::Error::other)?;
+        bytes.push(b'\n');
+        if bytes.len() > 2 * 1024 * 1024 {
+            return Err(io::Error::other("session record exceeds 2 MiB"));
+        }
+        if self
+            .file
+            .metadata()?
+            .len()
+            .saturating_add(bytes.len() as u64)
+            > 64 * 1024 * 1024
+        {
+            return Err(io::Error::other(
+                "session exceeds 64 MiB; start a new session",
+            ));
+        }
+        if let Err(error) = self
+            .file
+            .write_all(&bytes)
+            .and_then(|_| self.file.sync_data())
+        {
+            self.poisoned = true;
+            return Err(error);
+        }
+        self.next_id += 1;
+        Ok(())
+    }
+}
+
+fn lock_writer(shared: &Mutex<Writer>) -> io::Result<MutexGuard<'_, Writer>> {
+    shared
+        .lock()
+        .map_err(|_| io::Error::other("session writer lock failed"))
+}
+
+/// A non-owning writer for the journal. The server uses it while a turn owns
+/// the session. It stops working when the owner closes the journal.
+#[derive(Clone)]
+pub struct JournalHandle {
+    shared: Weak<Mutex<Writer>>,
+}
+
+impl JournalHandle {
+    /// Append one record that holds no image payload. The owner merges it into
+    /// its record list before the owner's next append.
+    pub fn append(&self, entry: Value) -> io::Result<()> {
+        let shared = self
+            .shared
+            .upgrade()
+            .ok_or_else(|| io::Error::other("session journal is closed"))?;
+        let mut writer = lock_writer(&shared)?;
+        writer.write(&entry)?;
+        writer.external.push(entry);
+        Ok(())
+    }
+}
+
 /// The data file itself is locked. Never replace it while a session is open.
 pub struct Session {
-    file: File,
+    shared: Arc<Mutex<Writer>>,
     records: Vec<Value>,
     session: String,
     images: PathBuf,
-    poisoned: bool,
 }
 
 /// `sessions/<id>.jsonl` uses `sessions/<id>/images`; a legacy root
@@ -206,13 +287,50 @@ impl Session {
             file.sync_data()?;
         }
         file.seek(SeekFrom::End(0))?;
-        Ok(Self {
-            file,
+        let mut opened = Self {
+            shared: Arc::new(Mutex::new(Writer {
+                file,
+                next_id: records.len() + 1,
+                poisoned: false,
+                external: Vec::new(),
+            })),
             records,
             session,
             images,
-            poisoned: false,
-        })
+        };
+        if repair {
+            opened.recover_context_checkpoint()?;
+        }
+        Ok(opened)
+    }
+
+    /// Ignore only invalid compaction state, retaining the journal and every
+    /// original message. A new user interaction makes continuation explicit.
+    pub fn recover_context_checkpoint(&mut self) -> io::Result<bool> {
+        self.sync_external();
+        if !crate::pages::needs_checkpoint_reset(&self.records)? {
+            return Ok(false);
+        }
+        self.append(serde_json::json!({
+            "type":"context_checkpoint_reset", "through":self.records.len()
+        }))?;
+        self.append(serde_json::json!({"type":"message", "message":Message::user(
+            "Continue the interrupted work using the original conversation. The context checkpoint was invalid and has been ignored. Do not repeat completed tool calls."
+        )}))?;
+        Ok(true)
+    }
+    /// A handle that can append while another task owns this session.
+    pub fn handle(&self) -> JournalHandle {
+        JournalHandle {
+            shared: Arc::downgrade(&self.shared),
+        }
+    }
+    /// Merge records a handle wrote since the last merge, so `records` matches
+    /// the file again.
+    pub fn sync_external(&mut self) {
+        if let Ok(mut writer) = lock_writer(&self.shared) {
+            self.records.append(&mut writer.external);
+        }
     }
     pub fn history(&self) -> io::Result<Vec<Message>> {
         let mut messages = crate::pages::restore(&self.records)?;
@@ -326,43 +444,13 @@ impl SessionStore for Session {
         &self.records
     }
     fn append(&mut self, entry: Value) -> io::Result<()> {
-        if self.poisoned {
-            return Err(io::Error::other(
-                "session write previously failed; reopen before continuing",
-            ));
-        }
         let mut entry = entry;
         strip_session_images(&mut entry, &self.images, &self.session)?;
-        let record = Record {
-            version: 1,
-            id: self.records.len() + 1,
-            parent: self.records.len().checked_sub(1).map(|i| i + 1),
-            entry: entry.clone(),
-        };
-        let mut bytes = serde_json::to_vec(&record).map_err(io::Error::other)?;
-        bytes.push(b'\n');
-        if bytes.len() > 2 * 1024 * 1024 {
-            return Err(io::Error::other("session record exceeds 2 MiB"));
-        }
-        if self
-            .file
-            .metadata()?
-            .len()
-            .saturating_add(bytes.len() as u64)
-            > 64 * 1024 * 1024
-        {
-            return Err(io::Error::other(
-                "session exceeds 64 MiB; start a new session",
-            ));
-        }
-        if let Err(error) = self
-            .file
-            .write_all(&bytes)
-            .and_then(|_| self.file.sync_data())
-        {
-            self.poisoned = true;
-            return Err(error);
-        }
+        let mut writer = lock_writer(&self.shared)?;
+        // Records a handle wrote come first in the file, so merge them before
+        // this record takes the next id.
+        self.records.append(&mut writer.external);
+        writer.write(&entry)?;
         self.records.push(entry);
         Ok(())
     }
@@ -593,5 +681,54 @@ mod live_reader_tests {
                 ("assistant", "answer two"),
             ]
         );
+    }
+
+    #[test]
+    fn handle_and_owner_appends_keep_one_record_chain() {
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = root.path().join("state");
+        state::ensure_layout(&state_dir).unwrap();
+        let path = state::sessions_dir(&state_dir).join("shared.jsonl");
+        let mut session = Session::create_new(&path).unwrap();
+        session.append(json!({"type":"note","n":0})).unwrap();
+        let handle = session.handle();
+        let writers: Vec<_> = (0..4)
+            .map(|writer| {
+                let handle = handle.clone();
+                std::thread::spawn(move || {
+                    for n in 0..25 {
+                        handle
+                            .append(json!({"type":"note","writer":writer,"n":n}))
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for n in 1..=25 {
+            session
+                .append(json!({"type":"note","owner":true,"n":n}))
+                .unwrap();
+        }
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        session.sync_external();
+        // Ids stay unique and continuous, so the file parses as one chain.
+        let on_disk = read_live_records(&state_dir, "shared").unwrap();
+        assert_eq!(on_disk.len(), 1 + 100 + 25);
+        // The owner's list matches the file in order after the merge.
+        assert_eq!(session.records(), on_disk.as_slice());
+    }
+
+    #[test]
+    fn handle_stops_when_the_session_closes() {
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = root.path().join("state");
+        state::ensure_layout(&state_dir).unwrap();
+        let path = state::sessions_dir(&state_dir).join("closed.jsonl");
+        let session = Session::create_new(&path).unwrap();
+        let handle = session.handle();
+        drop(session);
+        assert!(handle.append(json!({"type":"note"})).is_err());
     }
 }

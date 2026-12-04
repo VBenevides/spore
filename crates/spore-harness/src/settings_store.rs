@@ -19,8 +19,86 @@ pub struct Saved {
 pub struct Store {
     path: PathBuf,
 }
+
+/// Release the lock explicitly before closing its descriptor. A subprocess can
+/// briefly inherit the open file description between fork and exec, so closing
+/// only the parent's file does not necessarily release the lock.
+struct SettingsLock(File);
+
+impl Drop for SettingsLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+/// Apply one general setting change to the serialized configuration fields.
+fn apply_change(
+    fields: &mut serde_json::Map<String, Value>,
+    config: &Config,
+    defaults: &Value,
+    default_models: &Value,
+    key: &str,
+    value: &Value,
+) -> io::Result<()> {
+    if let Some(key) = key.strip_prefix("skills.") {
+        let (name, field) = key
+            .rsplit_once('.')
+            .ok_or_else(|| invalid("invalid skill setting"))?;
+        let preference = fields["skills"]
+            .as_object_mut()
+            .ok_or_else(|| invalid("invalid skill preferences"))?
+            .entry(name)
+            .or_insert_with(|| {
+                serde_json::to_value(
+                    crate::resources::Resources::new(config.clone()).skill_preference(name),
+                )
+                .expect("serializable skill preference")
+            });
+        preference[field] = value.clone();
+    } else if let Some(field) = key.strip_prefix("api_proxy.") {
+        fields["api_proxy"][field] = if value.is_null() {
+            defaults["api_proxy"][field].clone()
+        } else {
+            value.clone()
+        };
+    } else if let Some(field) = key.strip_prefix("git.") {
+        if !matches!(field, "name" | "email") {
+            return Err(invalid("invalid Git identity setting"));
+        }
+        let value = value
+            .as_str()
+            .map(str::trim)
+            .map(|text| Value::String(text.into()))
+            .unwrap_or_else(|| value.clone());
+        let git = fields
+            .entry("git")
+            .or_insert_with(|| defaults["git"].clone());
+        git[field] = value;
+    } else if let Some(slot) = key.strip_prefix("default_models.") {
+        let routes = fields
+            .entry("default_models")
+            .or_insert_with(|| default_models.clone());
+        if routes.is_null() {
+            *routes = default_models.clone();
+        }
+        routes
+            .as_object_mut()
+            .ok_or_else(|| invalid("invalid default models"))?
+            .insert(slot.into(), value.clone());
+    } else if value.is_null() {
+        fields.insert(
+            key.to_owned(),
+            defaults.get(key).cloned().unwrap_or(Value::Null),
+        );
+    } else if key == "provider" && value == "openai" {
+        fields.insert(key.to_owned(), Value::String("open_ai".into()));
+    } else {
+        fields.insert(key.to_owned(), value.clone());
+    }
+    Ok(())
 }
 impl Store {
     pub fn new(path: PathBuf) -> Self {
@@ -47,7 +125,7 @@ impl Store {
             Err(error) => Err(error),
         }
     }
-    fn lock(&self) -> io::Result<File> {
+    fn lock(&self) -> io::Result<SettingsLock> {
         let parent = self.parent()?;
         if !parent.exists() {
             use std::os::unix::fs::DirBuilderExt;
@@ -63,7 +141,7 @@ impl Store {
         let lock = options.open(self.path.with_extension("lock"))?;
         lock.try_lock()
             .map_err(|_| invalid("settings are busy; try again"))?;
-        Ok(lock)
+        Ok(SettingsLock(lock))
     }
     fn read(&self) -> io::Result<Saved> {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -103,76 +181,51 @@ impl Store {
         let _lock = self.lock()?;
         self.read()
     }
+    /// Write the general (non-interface) changes of an update to config.yml.
+    fn save_general(&self, update: &Update, persisted: Option<&Config>) -> io::Result<()> {
+        let mut config = match persisted {
+            Some(config) => config.clone(),
+            None => {
+                let mut config = Config::default();
+                let state_dir = self.parent()?.to_path_buf();
+                if config.state_dir != state_dir {
+                    config.state_dir = state_dir;
+                }
+                config
+            }
+        };
+        let default_models = serde_json::to_value(config.effective_default_models())
+            .map_err(|_| invalid("configuration serialization failed"))?;
+        let defaults = serde_json::to_value(Config::default())
+            .map_err(|_| invalid("configuration serialization failed"))?;
+        let mut values = serde_json::to_value(&config)
+            .map_err(|_| invalid("configuration serialization failed"))?;
+        let fields = values
+            .as_object_mut()
+            .ok_or_else(|| invalid("configuration serialization failed"))?;
+        for (key, value) in &update.changes {
+            if key.starts_with("interface.") {
+                continue;
+            }
+            apply_change(fields, &config, &defaults, &default_models, key, value)?;
+        }
+        config = serde_json::from_value(values)
+            .map_err(|_| invalid("saved configuration is invalid"))?;
+        config.resolve_reasoning();
+        config.validate().map_err(|message| invalid(&message))?;
+        config.save_yaml(&self.config_path()?)
+    }
     pub fn apply(&self, update: &Update) -> io::Result<Saved> {
         let _lock = self.lock()?;
         let mut saved = self.read()?;
         settings::authorize(update, saved.revision, true).map_err(invalid)?;
         let persisted = self.persisted_config()?;
-        let mut general = update
+        if update
             .changes
-            .iter()
-            .filter(|(key, _)| !key.starts_with("interface."));
-        if general.next().is_some() {
-            let mut config = match &persisted {
-                Some(config) => config.clone(),
-                None => {
-                    let mut config = Config::default();
-                    let state_dir = self.parent()?.to_path_buf();
-                    if config.state_dir != state_dir {
-                        config.state_dir = state_dir;
-                    }
-                    config
-                }
-            };
-            let default_models = serde_json::to_value(config.effective_default_models())
-                .map_err(|_| invalid("configuration serialization failed"))?;
-            let defaults = serde_json::to_value(Config::default())
-                .map_err(|_| invalid("configuration serialization failed"))?;
-            let mut values = serde_json::to_value(&config)
-                .map_err(|_| invalid("configuration serialization failed"))?;
-            let fields = values
-                .as_object_mut()
-                .ok_or_else(|| invalid("configuration serialization failed"))?;
-            for (key, value) in &update.changes {
-                if key.starts_with("interface.") {
-                    continue;
-                }
-                if let Some(field) = key.strip_prefix("api_proxy.") {
-                    fields["api_proxy"][field] = if value.is_null() {
-                        defaults["api_proxy"][field].clone()
-                    } else {
-                        value.clone()
-                    };
-                    continue;
-                }
-                if let Some(slot) = key.strip_prefix("default_models.") {
-                    let routes = fields
-                        .entry("default_models")
-                        .or_insert_with(|| default_models.clone());
-                    if routes.is_null() {
-                        *routes = default_models.clone();
-                    }
-                    routes
-                        .as_object_mut()
-                        .ok_or_else(|| invalid("invalid default models"))?
-                        .insert(slot.into(), value.clone());
-                    continue;
-                }
-                if value.is_null() {
-                    fields.insert(
-                        key.clone(),
-                        defaults.get(key).cloned().unwrap_or(Value::Null),
-                    );
-                } else if key == "provider" && value == "openai" {
-                    fields.insert(key.clone(), Value::String("open_ai".into()));
-                } else {
-                    fields.insert(key.clone(), value.clone());
-                }
-            }
-            config = serde_json::from_value(values)
-                .map_err(|_| invalid("saved configuration is invalid"))?;
-            config.validate().map_err(|message| invalid(&message))?;
-            config.save_yaml(&self.config_path()?)?;
+            .keys()
+            .any(|key| !key.starts_with("interface."))
+        {
+            self.save_general(update, persisted.as_ref())?;
         }
         let mut values = saved.values.clone();
         for (key, value) in &update.changes {
@@ -225,6 +278,11 @@ impl Store {
                 }
             } else if let Some(general) = &general {
                 entry.saved = general.get(&entry.key).cloned();
+                if matches!(entry.key.as_str(), "git.name" | "git.email") && entry.saved.is_none() {
+                    // Removing an override means Inherit, even while the old
+                    // process is still using Empty/Custom before its restart.
+                    entry.value = Value::Null;
+                }
             } else {
                 // Legacy settings.json is still the only saved source before the
                 // state config is seeded.
@@ -247,7 +305,7 @@ impl Store {
             let count = stored + usize::from(from_env);
             snapshot.entries.push(spore_protocol::settings::Setting {
                 key: format!("auth.{route}"),
-                group: spore_protocol::settings::GROUPS[2].into(),
+                group: spore_protocol::settings::GROUPS[1].into(),
                 value: Value::String(format!(
                     "{count} account{} configured",
                     if count == 1 { "" } else { "s" }
@@ -266,6 +324,27 @@ impl Store {
                 order: 900,
             });
         }
+        let template_count = crate::goals::GoalTemplates::new(config.state_dir.clone())
+            .list()
+            .map(|goals| goals.len())
+            .unwrap_or(0);
+        snapshot.entries.push(spore_protocol::settings::Setting {
+            key: "goals.manage".into(),
+            group: spore_protocol::settings::GROUPS[2].into(),
+            value: Value::String(format!("{template_count} templates")),
+            saved: None,
+            source: "default".into(),
+            scope: "user default".into(),
+            application: "Goals menu".into(),
+            restriction: None,
+            choices: vec![],
+            confirmation: None,
+            kind: "action".into(),
+            description: "Select, save, edit, or delete goal templates.".into(),
+            default: Value::Null,
+            max_length: 0,
+            order: 950,
+        });
         Ok(snapshot)
     }
 }
@@ -294,6 +373,25 @@ fn saved_general_values(config: &Config) -> BTreeMap<String, Value> {
         let field = key.strip_prefix("api_proxy.").expect("proxy key");
         values.insert(key.into(), raw["api_proxy"][field].clone());
     }
+    for (field, value) in [("name", &config.git.name), ("email", &config.git.email)] {
+        if let Some(value) = value {
+            values.insert(format!("git.{field}"), Value::String(value.clone()));
+        }
+    }
+    for (name, preference) in &config.skills {
+        values.insert(
+            format!("skills.{name}.enabled"),
+            Value::Bool(preference.enabled),
+        );
+        values.insert(
+            format!("skills.{name}.agent_visible"),
+            Value::Bool(preference.agent_visible),
+        );
+        values.insert(
+            format!("skills.{name}.user_visible"),
+            Value::Bool(preference.user_visible),
+        );
+    }
     if let Some(defaults) = &config.default_models {
         let raw = serde_json::to_value(defaults).unwrap_or(Value::Null);
         for key in spore_protocol::settings::DEFAULT_MODEL_KEYS {
@@ -302,6 +400,16 @@ fn saved_general_values(config: &Config) -> BTreeMap<String, Value> {
         }
     }
     values
+}
+
+/// Whether a launch flag sets this key, so the saved value must not apply.
+fn launch_overrides(key: &str, args: &[String]) -> bool {
+    let flag = format!("--{}", key.replace('_', "-"));
+    let named = args
+        .iter()
+        .any(|arg| arg == &flag || (key == "mode" && ["--act", "--ask"].contains(&arg.as_str())));
+    // An explicit provider must never inherit another route's saved model.
+    named || (key == "model" && args.iter().any(|arg| arg == "--provider"))
 }
 
 /// Explicit launch flags and explicit config files override user defaults.
@@ -329,27 +437,19 @@ pub fn apply_defaults(config: &mut Config, args: &[String]) -> io::Result<()> {
     }
     let saved = Store::new(config.state_dir.join("settings.json")).load()?;
     if args.iter().any(|arg| arg == "--config") {
+        config.resolve_reasoning();
         return Ok(());
     }
     // The state config is already the launch source. Only interface values stay
     // in settings.json; they are not launch configuration fields.
     if crate::state::config_path(&config.state_dir).is_file() {
+        config.resolve_reasoning();
         return Ok(());
     }
     let mut values = serde_json::to_value(&*config)
         .map_err(|_| invalid("configuration serialization failed"))?;
     for (key, value) in saved.values {
-        if key.starts_with("interface.") {
-            continue;
-        }
-        let flag = format!("--{}", key.replace('_', "-"));
-        if args.iter().any(|arg| {
-            arg == &flag || (key == "mode" && ["--act", "--ask"].contains(&arg.as_str()))
-        }) {
-            continue;
-        }
-        // An explicit provider must never inherit another route's saved model.
-        if key == "model" && args.iter().any(|arg| arg == "--provider") {
+        if key.starts_with("interface.") || launch_overrides(&key, args) {
             continue;
         }
         values[&key] = if key == "provider" && value == "openai" {
@@ -361,5 +461,60 @@ pub fn apply_defaults(config: &mut Config, args: &[String]) -> io::Result<()> {
     *config =
         serde_json::from_value(values).map_err(|_| invalid("saved configuration is invalid"))?;
     config.default_model_override = explicit_route;
+    config.resolve_reasoning();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_duplicated_descriptor_does_not_keep_a_completed_settings_operation_locked() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path().join("settings.json"));
+        let lock = store.lock().unwrap();
+        // A duplicate shares the open file description, as an inherited
+        // descriptor does before a forked child completes exec.
+        let inherited = lock.0.try_clone().unwrap();
+        assert!(
+            store.load().is_err(),
+            "the active owner still excludes readers"
+        );
+        drop(lock);
+        assert!(
+            store.load().is_ok(),
+            "a completed operation must release its lock"
+        );
+        // Keep the duplicate alive through the next operation.
+        assert!(inherited.metadata().unwrap().is_file());
+    }
+
+    #[test]
+    fn a_live_settings_operation_still_excludes_a_separate_store() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        let first = Store::new(path.clone());
+        let second = Store::new(path);
+        let lock = first.lock().unwrap();
+        assert!(second.load().is_err());
+        assert!(
+            second
+                .apply(&Update {
+                    revision: 0,
+                    changes: BTreeMap::from([("interface.colors".into(), Value::Bool(false))]),
+                })
+                .is_err()
+        );
+        drop(lock);
+        assert!(
+            second
+                .apply(&Update {
+                    revision: 0,
+                    changes: BTreeMap::from([("interface.colors".into(), Value::Bool(false))]),
+                })
+                .is_ok()
+        );
+        assert_eq!(second.load().unwrap().revision, 1);
+    }
 }

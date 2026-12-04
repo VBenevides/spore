@@ -315,3 +315,301 @@ async fn completed_write_tools_are_not_replayed_when_the_next_model_request_fail
     );
     assert_eq!(provider.requests.lock().unwrap().len(), 3);
 }
+
+fn idle() -> Result<Reply, ModelError> {
+    Err(ModelError::StreamIdleTimeout)
+}
+
+#[tokio::test]
+async fn idle_recovery_continues_with_partial_text_and_preserves_it_once() {
+    let (agent, provider) = fixture(vec![idle(), success()], true);
+    let (tx, mut rx) = mpsc::channel(128);
+    let mut history = vec![Message::user("earlier constraint")];
+    let mut store = Memory::default();
+    let answer = agent
+        .run(
+            Turn {
+                system: "constraint",
+                prompt: "work",
+                history: &mut history,
+                store: &mut store,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer, "failed answer 🦀recovered");
+    {
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let initial = &requests[0].messages;
+        let resumed = &requests[1].messages;
+        assert_eq!(
+            serde_json::to_value(&resumed[..initial.len()]).unwrap(),
+            serde_json::to_value(initial).unwrap()
+        );
+        assert_eq!(resumed[initial.len()].role, "assistant");
+        assert_eq!(resumed[initial.len()].text, "failed answer 🦀");
+        assert!(
+            resumed
+                .last()
+                .unwrap()
+                .text
+                .contains("Do not repeat completed actions")
+        );
+    }
+    assert_eq!(history.last().unwrap().text, answer);
+    assert_eq!(
+        store
+            .0
+            .iter()
+            .filter(|r| r["type"] == "message" && r["message"]["role"] == "assistant")
+            .count(),
+        1
+    );
+    let mut notices = 0;
+    while let Some(event) = rx.recv().await {
+        match event {
+            AgentEvent::ResponseDiscarded { .. } => panic!("idle output must remain visible"),
+            AgentEvent::Notice { message } if message.contains("recovery 1/2") => notices += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(notices, 1);
+}
+
+#[tokio::test]
+async fn idle_and_generic_errors_share_one_retry_budget() {
+    let (agent, provider) = fixture(vec![idle(), failure(), idle()], true);
+    let (tx, _rx) = mpsc::channel(128);
+    let mut store = Memory::default();
+    let error = agent
+        .run(
+            Turn {
+                system: "",
+                prompt: "work",
+                history: &mut vec![],
+                store: &mut store,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("stopped after 3 attempts"));
+    assert_eq!(provider.requests.lock().unwrap().len(), 3);
+    let partials: Vec<_> = store
+        .0
+        .iter()
+        .filter(|r| r["type"] == "message" && r["message"]["role"] == "assistant")
+        .collect();
+    assert_eq!(partials.len(), 1);
+    assert_eq!(
+        partials[0]["message"]["text"],
+        "failed answer 🦀failed answer 🦀"
+    );
+}
+
+#[tokio::test]
+async fn idle_recovery_without_output_adds_only_a_continuation() {
+    let (agent, provider) = fixture(vec![idle(), success()], false);
+    let (tx, _rx) = mpsc::channel(128);
+    agent
+        .run(
+            Turn {
+                system: "",
+                prompt: "work",
+                history: &mut vec![],
+                store: &mut Memory::default(),
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests[1].messages.len(), requests[0].messages.len() + 1);
+    assert_eq!(requests[1].messages.last().unwrap().role, "user");
+}
+
+#[tokio::test]
+async fn zero_retry_budget_stops_on_idle_without_continuing() {
+    let (agent, provider) = fixture(vec![idle()], true);
+    let agent = agent.with_retries(0).unwrap();
+    let (tx, _rx) = mpsc::channel(128);
+    let error = agent
+        .run(
+            Turn {
+                system: "",
+                prompt: "work",
+                history: &mut vec![],
+                store: &mut Memory::default(),
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("stopped after 1 attempts"));
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn idle_continuation_keeps_completed_tool_outcomes_without_reexecuting() {
+    let first = Ok(Reply {
+        tool_calls: vec![ToolCall {
+            id: "one".into(),
+            name: "write".into(),
+            arguments: json!({}),
+        }],
+        ..Default::default()
+    });
+    let (agent, provider) = fixture(vec![first, idle(), success()], false);
+    let writes = Arc::new(AtomicUsize::new(0));
+    agent.set_tool("write", Some(Arc::new(WriteTool(writes.clone()))));
+    agent.set_policy(ToolPolicy::new(Mode::Act, ["write"]));
+    let (tx, _rx) = mpsc::channel(128);
+    agent
+        .run(
+            Turn {
+                system: "",
+                prompt: "work",
+                history: &mut vec![],
+                store: &mut Memory::default(),
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(
+        requests[2]
+            .messages
+            .iter()
+            .any(|m| m.tool_call_id.as_deref() == Some("one") && m.text == "written")
+    );
+}
+
+#[tokio::test]
+async fn repeated_idle_recovery_and_ordinary_retries_keep_only_confirmed_prefixes() {
+    for (second, expected, discarded) in [
+        (idle(), "failed answer 🦀failed answer 🦀recovered", 0),
+        (failure(), "failed answer 🦀recovered", 1),
+    ] {
+        let (agent, provider) = fixture(vec![idle(), second, success()], true);
+        let (tx, mut rx) = mpsc::channel(128);
+        let mut history = vec![];
+        let mut store = Memory::default();
+        let answer = agent
+            .run(
+                Turn {
+                    system: "",
+                    prompt: "work",
+                    history: &mut history,
+                    store: &mut store,
+                },
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(answer, expected);
+        assert_eq!(history.last().unwrap().text, expected);
+        assert_eq!(provider.requests.lock().unwrap().len(), 3);
+        let mut discards = 0;
+        while let Some(event) = rx.recv().await {
+            if let AgentEvent::ResponseDiscarded { text_bytes, .. } = event {
+                discards += 1;
+                assert_eq!(text_bytes, "failed answer 🦀".len());
+            }
+        }
+        assert_eq!(discards, discarded);
+    }
+}
+
+#[tokio::test]
+async fn idle_prefix_is_kept_in_native_response_replay_items() {
+    let native = json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":"recovered"}]}]);
+    for data in [
+        native.clone(),
+        json!({"provider":"open_ai","model":"fixture","items":native.clone()}),
+    ] {
+        let reply = Ok(Reply {
+            text: "recovered".into(),
+            provider_data: Some(data),
+            ..Default::default()
+        });
+        let (agent, _) = fixture(vec![idle(), reply], true);
+        let (tx, _rx) = mpsc::channel(128);
+        let mut history = vec![];
+        agent
+            .run(
+                Turn {
+                    system: "",
+                    prompt: "work",
+                    history: &mut history,
+                    store: &mut Memory::default(),
+                },
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let data = history.last().unwrap().provider_data.as_ref().unwrap();
+        let items = data
+            .as_array()
+            .unwrap_or_else(|| data["items"].as_array().unwrap());
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["content"][0]["text"], "failed answer 🦀");
+        assert_eq!(items[1], native[0]);
+    }
+}
+
+#[tokio::test]
+async fn cancelling_idle_recovery_preserves_partial_text_without_another_request() {
+    let (agent, provider) = fixture(vec![idle()], true);
+    let cancel = CancellationToken::new();
+    let task_cancel = cancel.clone();
+    let (tx, mut rx) = mpsc::channel(128);
+    let task = tokio::spawn(async move {
+        let mut store = Memory::default();
+        let result = agent
+            .run(
+                Turn {
+                    system: "",
+                    prompt: "work",
+                    history: &mut vec![],
+                    store: &mut store,
+                },
+                tx,
+                task_cancel,
+            )
+            .await;
+        (result, store)
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(event) = rx.recv().await {
+            if matches!(event, AgentEvent::Notice { message } if message.contains("recovery 1/2")) {
+                cancel.cancel();
+                return;
+            }
+        }
+        panic!("missing idle recovery notice");
+    })
+    .await
+    .unwrap();
+    let (result, store) = task.await.unwrap();
+    assert!(result.is_err());
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    let partials: Vec<_> = store
+        .0
+        .iter()
+        .filter(|r| r["type"] == "message" && r["message"]["role"] == "assistant")
+        .collect();
+    assert_eq!(partials.len(), 1);
+    assert_eq!(partials[0]["message"]["text"], "failed answer 🦀");
+}

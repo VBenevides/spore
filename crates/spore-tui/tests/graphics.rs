@@ -148,7 +148,7 @@ fn fallback_never_sends_graphics_and_modal_panels_keep_the_native_greeting() {
     let mut state = ClientState::default();
     let editor = Editor::default();
     let mut ui = Interaction::default();
-    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(100, 50)).unwrap();
     let mut placement = None;
     terminal
         .draw(|f| placement = spore_tui::ui::draw_with_graphics(f, &state, &editor, 0, &ui, true))
