@@ -92,7 +92,7 @@ fn skill(name: &str, description: &str, model_invocable: bool) -> SkillSpec {
 #[test]
 fn tab_leaves_a_separator_for_all_commands_and_skills() {
     let skills = sample_skills();
-    for code in [KeyCode::Tab, KeyCode::Enter] {
+    for code in [KeyCode::Tab] {
         for spec in commands_in(CommandContext::Chat) {
             for prefix in ["/", "//", "hello //"] {
                 let input = format!("{prefix}{}", spec.name.trim_start_matches('/'));
@@ -425,7 +425,7 @@ fn up_and_down_wrap_around_matches() {
 fn accept_inserts_command_and_adds_space_for_every_command() {
     let (mut completion, mut editor) = opened("/res");
     assert_eq!(completion.matches()[0].label, "resume");
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "/resume ");
     assert!(!completion.is_open());
 
@@ -439,8 +439,21 @@ fn accept_inserts_command_and_adds_space_for_every_command() {
     let (mut completion, mut editor) = opened("//res");
     assert_eq!(completion.trigger(), Trigger::Command);
     assert_eq!(completion.matches()[0].label, "resume");
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "//resume ");
+    assert!(!completion.is_open());
+}
+
+#[test]
+fn enter_sends_and_never_inserts() {
+    let (mut completion, mut editor) = opened("/res");
+    assert!(!completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert_eq!(editor.text(), "/res");
+    assert!(completion.is_open());
+    let shift = KeyEvent::new(KeyCode::Enter, M::SHIFT);
+    assert!(!completion.handle_key(shift, &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
+    assert_eq!(editor.text(), "/resume ");
     assert!(!completion.is_open());
 }
 
@@ -514,7 +527,7 @@ fn selected_subcommands_open_the_next_slot_without_submission() {
     editor.insert('r');
     completion.refresh(&editor, true, &[]);
     assert_eq!(labels(&completion), ["review"]);
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "/goal select review ");
     completion.refresh(&editor, true, &[]);
     assert!(!completion.is_open());
@@ -651,7 +664,7 @@ fn line_start_double_slash_lists_commands_only() {
         Some("model")
     );
     assert!(completion.matches().iter().all(|item| !item.is_skill));
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "//model ");
     assert!(!completion.is_open());
 }
@@ -682,7 +695,7 @@ fn mid_text_slash_lists_skills_only() {
     assert!(completion.matches().iter().all(|item| item.is_skill));
     assert_eq!(completion.matches()[0].label, "skill:bug-analysis");
     assert_eq!(completion.matches()[0].insert, "/skill:bug-analysis");
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "hello /skill:bug-analysis ");
     assert!(!completion.is_open());
 }
@@ -698,7 +711,7 @@ fn mid_text_double_slash_lists_commands() {
         Some("model")
     );
     assert!(completion.matches().iter().all(|item| !item.is_skill));
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "hello //model ");
     assert!(!completion.is_open());
 }
@@ -742,20 +755,20 @@ fn token_at_the_cursor_preserves_surrounding_text() {
 
     let (mut completion, mut editor) = opened_at("hello /bu world", 9, &skills);
     assert_eq!(completion.trigger(), Trigger::Skill);
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "hello /skill:bug-analysis world");
     assert_eq!(editor.before_cursor(), "hello /skill:bug-analysis ");
     assert!(!completion.is_open());
 
     let (mut completion, mut editor) = opened_at("hello //mo rest", 10, &skills);
     assert_eq!(completion.trigger(), Trigger::Command);
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "hello //model rest");
     assert_eq!(editor.before_cursor(), "hello //model ");
 
     let (mut completion, mut editor) = opened_at("/bug world", 4, &skills);
     assert_eq!(completion.trigger(), Trigger::Combined);
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "/skill:bug-analysis world");
 }
 
@@ -886,7 +899,7 @@ fn snapshot_skills_render_slash_skill_completion_rows() {
     );
     assert!(completion.matches().iter().all(|item| !item.is_skill));
     assert_eq!(completion.matches()[0].insert, "//model");
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "hello //model ");
     assert!(!completion.is_open());
 }
@@ -953,7 +966,7 @@ fn popup_rows_use_typed_columns_without_descriptions() {
         rendered_row(&buffer, 0, 80)
     );
     assert!(
-        rendered_row(&buffer, 4, 80).contains("Tab/Enter insert · Esc close"),
+        rendered_row(&buffer, 4, 80).contains("Tab insert · Enter send · Esc close"),
         "{:?}",
         rendered_row(&buffer, 4, 80)
     );
@@ -1128,7 +1141,7 @@ fn at_accepts_files_and_directories_without_a_trailing_space() {
     let workspace = root.path().join("workspace");
 
     let (mut completion, mut editor) = opened_ws("@src/ma", &workspace);
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "@src/main.rs");
     assert_eq!(editor.before_cursor(), "@src/main.rs");
     assert!(!completion.is_open());
@@ -1156,7 +1169,7 @@ fn at_accepts_files_and_directories_without_a_trailing_space() {
     assert!(!completion.is_open());
 
     let (mut completion, mut editor) = opened_ws("@read", &workspace);
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "@README.md");
 }
 
@@ -1167,17 +1180,17 @@ fn at_quotes_paths_with_spaces_and_escapes_quotes() {
 
     let (mut completion, mut editor) = opened_ws("@file", &workspace);
     assert_eq!(completion.matches()[0].label, "space file.txt");
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "@\"space file.txt\"");
 
     let (mut completion, mut editor) = opened_ws("@dir", &workspace);
     assert_eq!(completion.matches()[0].label, "space dir/");
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "@\"space dir/\"");
 
     let (mut completion, mut editor) = opened_ws("@quoted", &workspace);
     assert_eq!(completion.matches()[0].label, "quoted \"name\".txt");
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "@\"quoted \\\"name\\\".txt\"");
 }
 
@@ -1201,12 +1214,12 @@ fn dot_slash_lists_the_workspace_and_inserts_the_prefix() {
     assert_eq!(labels(&completion), ["./lib.rs", "./main.rs"]);
     assert_eq!(completion.matches()[0].label, "./lib.rs");
     assert_eq!(completion.matches()[0].insert, "./src/lib.rs");
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "./src/lib.rs");
 
     let (mut completion, mut editor) = opened_ws("./read", &workspace);
     assert_eq!(completion.matches()[0].label, "README.md");
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "./README.md");
 
     let (completion, _) = opened_ws("./file", &workspace);
@@ -1231,7 +1244,7 @@ fn parent_and_home_tokens_insert_their_own_prefixes() {
     assert_eq!(completion.query(), "sib");
     assert_eq!(completion.matches()[0].label, "sibling/");
     assert_eq!(completion.matches()[0].insert, "../sibling/");
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "../sibling/");
 
     let (completion, _) = opened_ws("../work", &workspace);
@@ -1245,7 +1258,7 @@ fn parent_and_home_tokens_insert_their_own_prefixes() {
     assert_eq!(completion.trigger(), Trigger::Path);
     assert_eq!(completion.matches()[0].label, "notes.md");
     assert_eq!(completion.matches()[0].insert, "~/notes.md");
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "~/notes.md");
 
     let (completion, _) = opened_home("~/nest", &workspace, &home);
@@ -1441,7 +1454,7 @@ fn dot_slash_hidden_directory_lists_contents_directories_first() {
     assert_eq!(completion.query(), ".agent-work");
     assert_eq!(labels(&completion), [".agent-work/"]);
     assert_eq!(completion.matches()[0].insert, "./.agent-work/");
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "./.agent-work/");
 
     // A typed directory suffix lists only that directory's immediate children,
@@ -1474,7 +1487,7 @@ fn at_hidden_directory_lists_and_accepts_contents() {
     assert_eq!(completion.trigger(), Trigger::File);
     assert_eq!(labels(&completion), [".agent-work/"]);
     assert_eq!(completion.matches()[0].insert, "@.agent-work/");
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "@.agent-work/");
 
     // The slash moves the menu one level in; rows show `./name` but insert the
@@ -1488,7 +1501,7 @@ fn at_hidden_directory_lists_and_accepts_contents() {
     assert_eq!(labels(&completion), ["./subdir/"]);
     assert_eq!(completion.matches()[0].insert, "@.agent-work/subdir/");
     completion.move_selection(0);
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "@.agent-work/subdir/");
 }
 
@@ -1549,7 +1562,7 @@ fn hidden_paths_with_spaces_stay_quoted() {
         .position(|item| item.label == "./space notes.txt")
         .unwrap();
     completion.move_selection(spaced as isize);
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "@\".agent-work/space notes.txt\"");
 
     let (completion, _) = opened_ws("./.agent-work/", &workspace);
@@ -1626,14 +1639,14 @@ fn acceptance_preserves_the_suffix_and_cursor() {
 
     let (mut completion, mut editor) = opened_ws_at("hello @src world", 10, &workspace);
     assert_eq!(completion.trigger(), Trigger::File);
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "hello @src/ world");
     assert_eq!(editor.before_cursor(), "hello @src/");
     assert!(!completion.is_open());
 
     let (mut completion, mut editor) = opened_ws_at("x ./read y", 8, &workspace);
     assert_eq!(completion.trigger(), Trigger::Path);
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "x ./README.md y");
     assert_eq!(editor.before_cursor(), "x ./README.md");
     assert!(!completion.is_open());
@@ -1683,6 +1696,6 @@ fn fs_command_completes_workspace_paths_without_replacing_the_command() {
         labels.iter().any(|label| label.contains("references")),
         "{labels:?}"
     );
-    assert!(completion.handle_key(key(KeyCode::Enter), &mut editor));
+    assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "/fs references/");
 }

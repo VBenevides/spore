@@ -38,7 +38,7 @@ Only one goal is open per session. Starting, pausing, resuming, completing, or c
 
 ## TUI completion and results
 
-Type `/goal ` to show subcommands. After `/goal select `, the Options popup lists built-in and custom template names. Prefix text filters those names. Tab or Enter inserts the selected name without submitting the command. `/goal update ` and `/goal delete ` suggest only custom templates. `/goal save ` accepts a new name instead of a fixed choice.
+Type `/goal ` to show subcommands. After `/goal select `, the Options popup lists built-in and custom template names. Prefix text filters those names. Tab inserts the selected name without submitting the command, and Enter sends the typed text. `/goal update ` and `/goal delete ` suggest only custom templates. `/goal save ` accepts a new name instead of a fixed choice.
 
 The existing template picker still opens when you submit bare `/goal select`.
 

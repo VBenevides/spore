@@ -343,9 +343,6 @@ impl Completion {
             KeyCode::Tab if !control && !alt => {
                 self.accept(editor);
             }
-            KeyCode::Enter if !control && !alt && !key.modifiers.contains(KeyModifiers::SHIFT) => {
-                self.accept(editor);
-            }
             KeyCode::Esc if !alt => self.dismiss(editor),
             KeyCode::Char('r') if control => self.invalidate(),
             _ => return false,
@@ -1064,7 +1061,7 @@ fn footer_line(completion: &Completion, theme: Theme) -> Line<'static> {
             cut
         )
     } else {
-        format!("Tab/Enter insert · Esc close{cut}")
+        format!("Tab insert · Enter send · Esc close{cut}")
     };
     let text = if theme.ascii {
         footer.replace('↑', "Up").replace('↓', "Down")
