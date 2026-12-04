@@ -86,7 +86,7 @@ pub(super) fn items(
         (Storage, []) => &["clean"],
         (SendQueue | SendSteer, []) => &["always"],
         (Thinking, []) => &["default"],
-        (ApiProxy, []) => &["configure", "set", "status", "enable", "disable"],
+        (ApiProxy, []) => &["configure", "set", "status", "log", "enable", "disable"],
         _ => &[],
     };
     let mut values = static_values

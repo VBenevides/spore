@@ -1833,7 +1833,6 @@ where
     }
     let outcome: io::Result<()> = async {
         loop{
-            api_proxy.refresh(state.application().map(|app| &app.config).unwrap_or(&state.side_config));
             if !pending_toggles.is_empty() {
                 apply_pending_toggles(&mut state,&mut pending_toggles,&mut snapshot,&out_tx,&mut sequence).await?;
             }

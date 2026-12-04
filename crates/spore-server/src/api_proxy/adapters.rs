@@ -94,6 +94,7 @@ pub fn handler_with_family(
             };
             let call = Call {
                 protocol,
+                failure: super::telemetry::Failure::default(),
                 model: provider.model().id,
                 id: format!(
                     "spore_{created}_{}",
@@ -112,6 +113,7 @@ pub fn handler_with_family(
 
 /// Identity of one proxied request.
 struct Call {
+    failure: super::telemetry::Failure,
     protocol: Protocol,
     model: String,
     id: String,
@@ -200,15 +202,18 @@ fn stream_response(
             )
         })
     });
+    let failure = call.failure.clone();
     tokio::spawn(pump_stream(
         provider, decoded, call, events, incoming, outgoing, cancel,
     ));
-    Response::builder()
+    let mut response = Response::builder()
         .status(StatusCode::OK)
         .header("content-type", "text/event-stream")
         .header("cache-control", "no-store")
         .body(BodyExt::boxed(StreamBody::new(body)))
-        .expect("static streaming response")
+        .expect("static streaming response");
+    response.extensions_mut().insert(failure);
+    response
 }
 
 async fn pump_stream(
@@ -240,16 +245,32 @@ async fn pump_stream(
             event = incoming.recv(), if open => match event {
                 Some(ModelEvent::TextDelta(delta)) => match encoding.text(&delta) {
                     Ok(text) => if outgoing.send(text).await.is_err() { return; },
-                    Err(message) => { let _ = outgoing.send(encoding.error(message)).await; return; }
+                    Err(message) => {
+                         *call.failure.0.lock().expect("proxy failure lock") = Some(message);
+                         let _ = outgoing.send(encoding.error(message)).await; return;
+                     }
                 },
                 Some(_) => {},
                 None => open = false,
             },
             result = &mut future => {
                 let text = match result {
-                    Ok(reply) if bounded(&reply) => match encoding.finish(&reply) { Ok(text) => text, Err(message) => encoding.error(message) },
-                    Ok(_) => encoding.error("Provider output exceeds the size limit"),
-                    Err(cause) => encoding.error(provider_error(&cause).1),
+                    Ok(reply) if bounded(&reply) => match encoding.finish(&reply) {
+                        Ok(text) => text,
+                        Err(message) => {
+                            *call.failure.0.lock().expect("proxy failure lock") = Some(message);
+                            encoding.error(message)
+                        }
+                    },
+                    Ok(_) => {
+                        *call.failure.0.lock().expect("proxy failure lock") = Some("Provider output exceeds the size limit");
+                        encoding.error("Provider output exceeds the size limit")
+                    },
+                    Err(cause) => {
+                        let message = provider_error(&cause).1;
+                        *call.failure.0.lock().expect("proxy failure lock") = Some(message);
+                        encoding.error(message)
+                    },
                 };
                 let _ = outgoing.send(text).await;
                 return;

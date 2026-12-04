@@ -6,6 +6,7 @@ use serde_json::Value;
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
     Status,
+    Log,
     Enable,
     Disable,
     Set {
@@ -17,6 +18,7 @@ pub enum Action {
 pub fn parse(words: &[&str]) -> Result<Action, &'static str> {
     match words {
         [] | ["status"] => Ok(Action::Status),
+        ["log"] => Ok(Action::Log),
         ["enable"] => Ok(Action::Enable),
         ["disable"] => Ok(Action::Disable),
         ["set", rest @ ..] if !rest.is_empty() => {
@@ -50,7 +52,7 @@ pub fn parse(words: &[&str]) -> Result<Action, &'static str> {
             }
             Ok(Action::Set { changes })
         }
-        _ => Err("Usage: /api-proxy {set name=value...,status,enable,disable}"),
+        _ => Err("Usage: /api-proxy {set name=value...,status,log,enable,disable}"),
     }
 }
 

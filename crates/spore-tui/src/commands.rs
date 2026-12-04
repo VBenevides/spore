@@ -216,7 +216,7 @@ pub const COMMAND_SPECS: [CommandSpec; 33] = [
     CommandSpec {
         kind: CommandKind::ApiProxy,
         name: "/api-proxy",
-        usage: "/api-proxy {configure,set name=value...,status,enable,disable}",
+        usage: "/api-proxy {configure,set name=value...,status,log,enable,disable}",
         description: "Configure or control the local API proxy",
         context: CommandContext::Chat,
         aliases: &[],

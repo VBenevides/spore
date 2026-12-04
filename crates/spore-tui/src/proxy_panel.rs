@@ -289,6 +289,9 @@ pub(crate) fn lines(
     width: usize,
     theme: Theme,
 ) -> Vec<Line<'static>> {
+    if let Some(error) = status["error"].as_str() {
+        return vec![Line::styled(inline(error), theme.style(Token::Warning))];
+    }
     let view = StatusView::from_value(status);
     let width = width.max(1);
     let served = view.served();
@@ -402,19 +405,85 @@ pub(crate) fn lines(
     lines
 }
 
-/// Centered status overlay driven by `state.proxy_status` and
-/// `state.proxy_scroll`.
-pub fn draw(frame: &mut Frame, status: &Value, provider: Option<&str>, scroll: u16, theme: Theme) {
-    let area = frame.area();
+pub fn logs_hit(area: Rect, column: u16, row: u16) -> bool {
+    let rect = panel_rect(area);
+    column > rect.x
+        && column < rect.x + 7
+        && row == rect.bottom().saturating_sub(3)
+        && rect.width >= MIN_WIDTH + 2
+        && rect.height >= MIN_HEIGHT + 2
+}
+
+fn panel_rect(area: Rect) -> Rect {
     let width = crate::theme::modal_width(area.width);
     let height = area.height.saturating_sub(2).min(26);
-    let rect = Rect::new(
+    Rect::new(
         area.x + area.width.saturating_sub(width) / 2,
         area.y + area.height.saturating_sub(height) / 2,
         width,
         height,
-    );
-    let inner = crate::components::panel(frame, rect, "API proxy status", theme, Token::Cyan);
+    )
+}
+
+/// Metadata only. Never render request bodies or raw provider errors.
+pub fn log_lines(status: &Value, theme: Theme) -> Vec<Line<'static>> {
+    let mut rows = vec![
+        section("Last 30 calls (newest first)", theme),
+        Line::from(
+            "Time (UTC)   Response ms  Call                         Model                 HTTP  Error",
+        ),
+    ];
+    if let Some(error) = status
+        .get("error")
+        .or_else(|| status.get("log_error"))
+        .and_then(Value::as_str)
+    {
+        rows.push(Line::styled(inline(error), theme.style(Token::Warning)));
+    }
+    let logs = status["logs"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if logs.is_empty() {
+        rows.push(Line::from("No calls recorded."));
+    }
+    for entry in logs.iter().rev().take(30) {
+        let time = entry["time"].as_u64().unwrap_or(0) % 86400;
+        let call = inline_field(entry, "call").unwrap_or_default();
+        let model = inline_field(entry, "model").unwrap_or_default();
+        let error = inline_field(entry, "error").unwrap_or_else(|| "-".into());
+        rows.push(Line::from(format!(
+            "{:02}:{:02}:{:02}    {:>11}  {:<28} {:<21} {:>4}  {}",
+            time / 3600,
+            time / 60 % 60,
+            time % 60,
+            entry["duration_ms"]
+                .as_u64()
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "pending".into()),
+            call,
+            model,
+            entry["status"]
+                .as_u64()
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "-".into()),
+            error
+        )));
+    }
+    rows
+}
+
+/// Centered status overlay driven by `state.proxy_status` and
+/// `state.proxy_scroll`.
+pub fn draw(frame: &mut Frame, status: &Value, provider: Option<&str>, scroll: u16, theme: Theme) {
+    let rect = panel_rect(frame.area());
+    let logs = status["view"] == "logs";
+    let title = if logs {
+        "API proxy logs"
+    } else {
+        "API proxy status"
+    };
+    let inner = crate::components::panel(frame, rect, title, theme, Token::Cyan);
     if inner.width < MIN_WIDTH || inner.height < MIN_HEIGHT {
         frame.render_widget(
             Paragraph::new("Resize terminal. Esc closes.")
@@ -426,21 +495,21 @@ pub fn draw(frame: &mut Frame, status: &Value, provider: Option<&str>, scroll: u
     }
     let areas = Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).split(inner);
     frame.render_widget(
-        Paragraph::new(lines(status, provider, usize::from(areas[0].width), theme))
-            .wrap(Wrap { trim: false })
-            .scroll((scroll, 0))
-            .style(theme.surface()),
+        Paragraph::new(if logs {
+            log_lines(status, theme)
+        } else {
+            lines(status, provider, usize::from(areas[0].width), theme)
+        })
+        .wrap(Wrap { trim: false })
+        .scroll((scroll, 0))
+        .style(theme.surface()),
         areas[0],
     );
     let width = usize::from(areas[1].width);
     frame.render_widget(
         Paragraph::new(vec![
             Line::styled(
-                crate::components::ellipsize(
-                    "/api-proxy configure · /api-proxy enable · /api-proxy disable · Esc close",
-                    width,
-                    theme.ascii,
-                ),
+                crate::components::ellipsize("L Logs · S Status · Esc close", width, theme.ascii),
                 theme.style(Token::Muted),
             ),
             Line::styled(

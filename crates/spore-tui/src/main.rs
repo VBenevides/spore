@@ -1427,6 +1427,14 @@ async fn run_interactive(
                         }
                         match key.code {
                             KeyCode::Esc => state.proxy_status = None,
+                            KeyCode::Char('l' | 'L' | 's' | 'S') if !control && !alt => {
+                                let command = if matches!(key.code, KeyCode::Char('l' | 'L')) { "/api-proxy log" } else { "/api-proxy status" };
+                                match interaction.submit(command, &mut state) {
+                                    Ok(Some(action)) => dispatch(action, &mut state, &mut interaction, connection).await?,
+                                    Ok(None) => {},
+                                    Err(error) => state.note(error),
+                                }
+                            }
                             KeyCode::Up => state.proxy_scroll = state.proxy_scroll.saturating_sub(1),
                             KeyCode::Down => state.proxy_scroll = state.proxy_scroll.saturating_add(1),
                             KeyCode::PageUp => state.proxy_scroll = state.proxy_scroll.saturating_sub(10),
@@ -1856,6 +1864,19 @@ async fn run_interactive(
                         continue;
                     }
                     if state.proxy_status.is_some() {
+                        let size = terminal.size()?;
+                        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+                            && spore_tui::proxy_panel::logs_hit(ratatui::layout::Rect::new(0, 0, size.width, size.height), mouse.column, mouse.row)
+                        {
+                            state.clear_selection();
+                            match interaction.submit("/api-proxy log", &mut state) {
+                                Ok(Some(action)) => dispatch(action, &mut state, &mut interaction, connection).await?,
+                                Ok(None) => {},
+                                Err(error) => state.note(error),
+                            }
+                            redraw.changed();
+                            continue;
+                        }
                         match mouse.kind {
                             MouseEventKind::Down(MouseButton::Left) => {
                                 selection_start = Some((mouse.column, mouse.row));

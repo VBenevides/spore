@@ -2,6 +2,10 @@
 pub mod adapters;
 pub mod control;
 mod decode;
+mod runtime;
+mod telemetry;
+#[cfg(test)]
+mod tests;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited, combinators::BoxBody};
 use hyper::{Method, Request, Response, StatusCode, body::Incoming, service::service_fn};
@@ -171,10 +175,16 @@ pub fn json_response(status: StatusCode, value: Value) -> HttpResponse {
         .expect("static response")
 }
 pub fn error(status: StatusCode, message: &'static str) -> HttpResponse {
-    json_response(
+    let mut response = json_response(
         status,
         json!({"type":"error", "error":{"type":"api_error", "message":message}}),
-    )
+    );
+    response
+        .extensions_mut()
+        .insert(telemetry::Failure(Arc::new(std::sync::Mutex::new(Some(
+            message,
+        )))));
+    response
 }
 
 async fn request(
@@ -253,6 +263,15 @@ pub struct Listener {
 }
 impl Listener {
     pub async fn start(port: u16, key: Key, handler: Handler, limits: Limits) -> io::Result<Self> {
+        Self::start_logged(port, key, handler, limits, None).await
+    }
+    pub(super) async fn start_logged(
+        port: u16,
+        key: Key,
+        handler: Handler,
+        limits: Limits,
+        logging: Option<(runtime::Reports, String)>,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
         let port = listener.local_addr()?.port();
         let key = Arc::new(key);
@@ -268,8 +287,13 @@ impl Listener {
                     accepted = listener.accept() => {
                         let Ok((stream, _)) = accepted else { break; };
                         if connections.len() >= limits.connections {
-                            let service = service_fn(|_: Request<Incoming>| async {
-                                Ok::<_, Infallible>(error(StatusCode::SERVICE_UNAVAILABLE, "Proxy concurrency limit reached"))
+                            let logging = logging.clone();
+                            let service = service_fn(move |req: Request<Incoming>| {
+                                let record = telemetry::record(&req, &logging);
+                                async move {
+                                    let response = error(StatusCode::SERVICE_UNAVAILABLE, "Proxy concurrency limit reached");
+                                    Ok::<_, Infallible>(match record { Some(record) => telemetry::wrap(response, record), None => response })
+                                }
                             });
                             let mut builder = hyper::server::conn::http1::Builder::new();
                             builder.keep_alive(false).max_buf_size(16 * 1024);
@@ -278,13 +302,15 @@ impl Listener {
                         }
                         let key = key.clone();
                         let handler = handler.clone();
+                        let logging = logging.clone();
                         connections.spawn(async move {
                             let service = service_fn(move |req| {
                                 let key = key.clone(); let handler = handler.clone();
+                                let record = telemetry::record(&req, &logging);
                                 async move {
                                     let response = tokio::time::timeout(limits.request_timeout, request(req, key, handler, limits)).await
                                         .unwrap_or_else(|_| error(StatusCode::GATEWAY_TIMEOUT, "Proxy request timed out"));
-                                    Ok::<_, Infallible>(response)
+                                    Ok::<_, Infallible>(match record { Some(record) => telemetry::wrap(response, record), None => response })
                                 }
                             });
                             let mut builder = hyper::server::conn::http1::Builder::new();

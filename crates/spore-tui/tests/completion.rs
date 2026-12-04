@@ -487,7 +487,7 @@ fn spaces_open_all_finite_command_argument_lists() {
         ("/send-steer ", vec!["always"]),
         (
             "/api-proxy ",
-            vec!["configure", "set", "status", "enable", "disable"],
+            vec!["configure", "set", "status", "log", "enable", "disable"],
         ),
         (
             "/goal select ",
