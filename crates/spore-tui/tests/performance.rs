@@ -152,3 +152,57 @@ fn transcript_frame_matrix() {
         }
     }
 }
+
+/// Key-to-frame latency for composer typing. Run with:
+/// `cargo test -p spore-tui --release --locked --offline --test performance -- --ignored --nocapture typing`
+/// The approved target is p95 at or below 32 ms in a controlled local release
+/// run. This measures a TestBackend frame, not terminal output or SSH latency.
+#[test]
+#[ignore = "manual release-mode composer latency benchmark"]
+fn composer_typing_latency() {
+    if cfg!(debug_assertions) {
+        eprintln!("WARNING: debug build; use --release for meaningful timings");
+    }
+    println!(
+        "Composer typing: 120x40 TestBackend, warmup={WARMUP}, samples={SAMPLES}; edit plus one draw per sample"
+    );
+    for (kind, text) in [
+        ("words", "word ".repeat(12_000)),
+        ("unbroken", "x".repeat(60_000)),
+    ] {
+        let mut editor = Editor::default();
+        // Type the fixture instead of pasting it: a long paste becomes a short
+        // marker, which would measure an empty composer.
+        for character in text.chars() {
+            editor.insert(character);
+        }
+        assert_eq!(editor.text().chars().count(), text.chars().count());
+        let state = ClientState::default();
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let mut samples = Vec::with_capacity(SAMPLES);
+        let mut next = 'a';
+        for iteration in 0..WARMUP + SAMPLES {
+            editor.backspace();
+            editor.insert(next);
+            next = if next == 'a' { 'b' } else { 'a' };
+            let started = Instant::now();
+            terminal
+                .draw(|frame| spore_tui::ui::draw(frame, &state, &editor, 0))
+                .unwrap();
+            let elapsed = started.elapsed();
+            black_box(terminal.backend().buffer());
+            if iteration >= WARMUP {
+                samples.push(elapsed);
+            }
+        }
+        samples.sort_unstable();
+        let p50 = samples[samples.len() / 2].as_secs_f64() * 1000.0;
+        let p95 = samples[(samples.len() * 95).div_ceil(100) - 1].as_secs_f64() * 1000.0;
+        let max = samples.last().unwrap().as_secs_f64() * 1000.0;
+        println!(
+            "composer_typing kind={kind:8} chars={:5} samples={SAMPLES} p50_ms={p50:.3} p95_ms={p95:.3} max_ms={max:.3} target_p95_ms=32.000",
+            editor.text().chars().count()
+        );
+        assert!(p95 <= 32.0, "p95 {p95:.3} ms exceeds the 32 ms target");
+    }
+}

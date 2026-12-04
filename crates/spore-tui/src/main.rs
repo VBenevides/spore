@@ -868,6 +868,25 @@ async fn interactive(
     startup: &mut Startup,
 ) -> io::Result<()> {
     let _restore = Restore;
+    let mut timing = spore_tui::frame_timing::Recorder::from_environment();
+    let result = run_interactive(connection, messages, workspace, startup, &mut timing).await;
+    // Enabled only by SPORE_UI_TIMING=1. Durations and fixed stage names only.
+    if let Some(report) = timing.summary() {
+        for line in report.lines() {
+            eprintln!("{line}");
+        }
+    }
+    result
+}
+
+async fn run_interactive(
+    connection: &mut Connection,
+    messages: &mut mpsc::Receiver<ServerMessage>,
+    workspace: &std::path::Path,
+    startup: &mut Startup,
+    timing: &mut spore_tui::frame_timing::Recorder,
+) -> io::Result<()> {
+    let _restore = Restore;
     let mut persistence = DraftWriter::new(Persistence::load())?;
     let mut terminal = setup_terminal(workspace)?;
     let mut keys = spore_tui::terminal_events::TerminalEvents::new(EventStream::new());
@@ -891,6 +910,7 @@ async fn interactive(
     let mut draft_debounce = DraftDebounce::default();
     let (paste_tx, mut paste_rx) = mpsc::channel::<ClipboardResult>(4);
     let mut pending_paste: Option<PendingPaste> = None;
+    let mut key_pressed: Option<std::time::Instant> = None;
     let mut completion = Completion::default();
     let mut interaction = Interaction::default();
     let mut quit = QuitGuard::default();
@@ -938,6 +958,7 @@ async fn interactive(
             && interaction.settings.is_none()
             && matches!(interaction.mode, Mode::Chat);
         if redraw.ready(now, active) {
+            let draw_started = std::time::Instant::now();
             FramePainter {
                 terminal: &mut terminal,
                 graphics: &mut graphics,
@@ -954,9 +975,15 @@ async fn interactive(
                 transcript_anchor,
                 pointer,
             )?;
+            timing.draw(draw_started.elapsed());
+            if let Some(pressed) = key_pressed {
+                timing.input(pressed.elapsed());
+                key_pressed = None;
+            }
         }
         // Coalesce draft writes so disk syncs do not run on every keystroke.
         // Save after drawing, and never persist secret or modal input.
+        let persist_started = std::time::Instant::now();
         save_draft_when_due(
             &mut persistence,
             &editor,
@@ -965,6 +992,7 @@ async fn interactive(
             &mut draft_save_at,
             &mut draft_debounce,
         );
+        timing.persist(persist_started.elapsed());
         if persistence.take_error() {
             state.note("Composer draft could not be saved");
             redraw.changed();
@@ -1066,6 +1094,10 @@ async fn interactive(
                 let event = key?;
                 if matches!(event, InputEvent::Mouse(_)) && !mouse_captured { continue; }
                 if !matches!(event, InputEvent::Mouse(_)) { redraw.changed(); }
+                // Only a non-mouse event starts the key-to-frame measurement.
+                if timing.enabled() && matches!(event, InputEvent::Key(_)) {
+                    key_pressed = Some(std::time::Instant::now());
+                }
                 if matches!(event, InputEvent::Resize(..)) {
                     graphics.invalidate(&mut io::stdout())?;
                     attachment_graphics.invalidate(&mut io::stdout())?;

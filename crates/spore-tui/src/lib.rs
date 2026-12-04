@@ -15,6 +15,7 @@ pub mod connection;
 pub mod draft_writer;
 pub mod execs;
 pub mod footer;
+pub mod frame_timing;
 pub mod graphics;
 pub mod greeting;
 pub mod header;
