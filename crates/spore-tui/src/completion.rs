@@ -132,6 +132,17 @@ impl CompletionItem {
     }
 }
 
+/// Input revision and token identity of one filesystem snapshot.
+#[derive(PartialEq, Eq)]
+struct FsSnapshot {
+    revision: u64,
+    query: String,
+    trigger: Trigger,
+    scope: Option<PathScope>,
+    workspace: Option<PathBuf>,
+    home: Option<PathBuf>,
+}
+
 #[derive(Default)]
 pub struct Completion {
     open: bool,
@@ -144,6 +155,10 @@ pub struct Completion {
     dismissed_text: Option<String>,
     goal_templates: Vec<serde_json::Value>,
     reasoning_efforts: Option<Vec<serde_json::Value>>,
+    /// True when the directory snapshot stopped at [`MAX_SCAN_ENTRIES`].
+    partial: bool,
+    /// Identity of the snapshot behind the current filesystem matches.
+    snapshot: Option<FsSnapshot>,
 }
 
 impl Completion {
@@ -165,6 +180,16 @@ impl Completion {
 
     pub fn selected(&self) -> usize {
         self.selected
+    }
+
+    /// Whether the current directory snapshot reached the entry cap.
+    pub fn is_partial(&self) -> bool {
+        self.partial
+    }
+
+    /// Discard the snapshot so the next refresh reads the directory again.
+    pub fn invalidate(&mut self) {
+        self.snapshot = None;
     }
 
     /// Header, visible rows, and the scroll/hint footer (or empty state).
@@ -252,19 +277,35 @@ impl Completion {
         self.query = token.query.clone();
         self.trigger = token.trigger;
         self.scope = token.scope;
-        if token.trigger == Trigger::Argument {
+        if matches!(token.trigger, Trigger::File | Trigger::Path) {
+            // A filesystem snapshot is reused until the input, scope, or
+            // workspace changes. Ctrl+R asks for a fresh read explicitly.
+            let identity = FsSnapshot {
+                revision: editor.revision(),
+                query: token.query.clone(),
+                trigger: token.trigger,
+                scope: token.scope,
+                workspace: workspace.map(Path::to_path_buf),
+                home: home.map(Path::to_path_buf),
+            };
+            if self.snapshot.as_ref() == Some(&identity) {
+                return;
+            }
+            let Some((items, partial)) = file_items(&token, workspace, home) else {
+                self.matches.clear();
+                self.snapshot = None;
+                self.open = false;
+                return;
+            };
+            self.snapshot = Some(identity);
+            self.partial = partial;
+            self.matches = items;
+        } else if token.trigger == Trigger::Argument {
             self.matches = arguments::items(
                 &self.query,
                 &self.goal_templates,
                 self.reasoning_efforts.as_deref(),
             );
-        } else if matches!(token.trigger, Trigger::File | Trigger::Path) {
-            let Some(items) = file_items(&token, workspace, home) else {
-                self.matches.clear();
-                self.open = false;
-                return;
-            };
-            self.matches = items;
         } else {
             self.matches = rank(&self.query, self.trigger, skills);
         }
@@ -306,6 +347,7 @@ impl Completion {
                 self.accept(editor);
             }
             KeyCode::Esc if !alt => self.dismiss(editor),
+            KeyCode::Char('r') if control => self.invalidate(),
             _ => return false,
         }
         true
@@ -527,7 +569,7 @@ fn file_items(
     token: &InputToken,
     workspace: Option<&Path>,
     home: Option<&Path>,
-) -> Option<Vec<CompletionItem>> {
+) -> Option<(Vec<CompletionItem>, bool)> {
     let scope = token.scope?;
     let workspace = canonical_directory(workspace?)?;
     let base = match scope {
@@ -583,33 +625,42 @@ struct PathCandidate {
 /// List only the immediate children of the directory named by the part of
 /// `query` through its last `/`. Entries are sorted directories first, then
 /// files, both case-insensitively, and capped at 256 rows.
-fn scan_files(base: &Path, query: &str, prefix: &str) -> Vec<CompletionItem> {
+fn scan_files(base: &Path, query: &str, prefix: &str) -> (Vec<CompletionItem>, bool) {
     let (directory_query, leaf_query) = split_directory(query);
     let Some(directory) = directory_in_base(base, directory_query) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let lower_leaf = leaf_query.to_lowercase();
     // Inside a named directory the row shows a one-level `./name`; at the base
     // it shows the bare name.
     let display_prefix = if directory_query.is_empty() { "" } else { "./" };
     let Ok(entries) = fs::read_dir(&directory) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
-    let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
+    // Bound collection and sorting per snapshot. One extra entry detects that
+    // the listing was cut instead of silently reporting a complete list.
+    let mut entries: Vec<_> = entries
+        .filter_map(Result::ok)
+        .take(MAX_SCAN_ENTRIES + 1)
+        .collect();
+    let partial = entries.len() > MAX_SCAN_ENTRIES;
+    entries.truncate(MAX_SCAN_ENTRIES);
     entries.sort_by_key(|entry| entry.file_name().to_string_lossy().to_lowercase());
     let mut candidates: Vec<PathCandidate> = entries
         .into_iter()
-        .take(MAX_SCAN_ENTRIES)
         .filter_map(|entry| {
             candidate_for_entry(&entry, directory_query, display_prefix, &lower_leaf)
         })
         .collect();
     candidates.sort_by(compare_candidates);
     candidates.truncate(MAX_FILE_MATCHES);
-    candidates
-        .into_iter()
-        .map(|candidate| completion_item(candidate, prefix))
-        .collect()
+    (
+        candidates
+            .into_iter()
+            .map(|candidate| completion_item(candidate, prefix))
+            .collect(),
+        partial,
+    )
 }
 
 /// Keep one directory entry when it is a regular file or directory, its path
@@ -999,15 +1050,21 @@ fn match_lines(completion: &Completion, width: usize, theme: Theme) -> Vec<Line<
 
 fn footer_line(completion: &Completion, theme: Theme) -> Line<'static> {
     let (start, end) = completion.visible_window();
+    let cut = if completion.is_partial() {
+        " · partial list · Ctrl+R refresh"
+    } else {
+        ""
+    };
     let footer = if end - start < completion.matches.len() {
         format!(
-            "{}-{}/{} · ↑↓ scroll",
+            "{}-{}/{} · ↑↓ scroll{}",
             start + 1,
             end,
-            completion.matches.len()
+            completion.matches.len(),
+            cut
         )
     } else {
-        "Tab/Enter insert · Esc close".into()
+        format!("Tab/Enter insert · Esc close{cut}")
     };
     let text = if theme.ascii {
         footer.replace('↑', "Up").replace('↓', "Down")

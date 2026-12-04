@@ -29,6 +29,51 @@ fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, M::NONE)
 }
 
+#[test]
+fn unchanged_input_reuses_the_directory_snapshot_until_an_explicit_refresh() {
+    let root = TempDir::new().unwrap();
+    fs::write(root.path().join("alpha.txt"), "x").unwrap();
+    let editor = editor("@alpha");
+    let mut completion = Completion::default();
+    completion.refresh_with_workspace(&editor, true, &[], Some(root.path()));
+    assert_eq!(completion.matches().len(), 1);
+    fs::write(root.path().join("alpha-two.txt"), "x").unwrap();
+    completion.refresh_with_workspace(&editor, true, &[], Some(root.path()));
+    assert_eq!(completion.matches().len(), 1, "no read without an input change");
+    let mut refreshed = editor;
+    assert!(completion.handle_key(KeyEvent::new(KeyCode::Char('r'), M::CONTROL), &mut refreshed));
+    completion.refresh_with_workspace(&refreshed, true, &[], Some(root.path()));
+    assert_eq!(completion.matches().len(), 2, "Ctrl+R reads again");
+    assert!(!completion.is_partial());
+}
+
+#[test]
+fn a_directory_over_the_entry_cap_reports_a_partial_list() {
+    let root = TempDir::new().unwrap();
+    for index in 0..4098 {
+        fs::write(root.path().join(format!("file-{index:05}.txt")), "").unwrap();
+    }
+    let editor = editor("@file");
+    let mut completion = Completion::default();
+    completion.refresh_with_workspace(&editor, true, &[], Some(root.path()));
+    assert!(completion.is_partial(), "the cut must be visible");
+    assert!(!completion.matches().is_empty());
+    let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+    let area = Rect::new(0, 0, 60, completion.popup_height());
+    terminal
+        .draw(|frame| spore_tui::completion::draw(frame, &completion, area, false))
+        .unwrap();
+    let text = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(text.contains("partial list"), "{text}");
+    assert!(text.contains("Ctrl+R refresh"), "{text}");
+}
+
 fn skill(name: &str, description: &str, model_invocable: bool) -> SkillSpec {
     SkillSpec {
         name: name.into(),
