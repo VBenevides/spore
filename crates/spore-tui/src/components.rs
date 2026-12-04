@@ -181,27 +181,31 @@ fn wrap_logical_line(line: &str, width: usize, rows: &mut Vec<String>) {
     let mut current = String::new();
     let mut used = 0usize;
     for chunk in line.split_inclusive(' ') {
-        let mut rest = chunk;
-        loop {
-            if rest.is_empty() {
-                break;
-            }
-            let available = width.saturating_sub(used);
-            if display_width(rest) <= available {
-                current.push_str(rest);
-                used = used.saturating_add(display_width(rest));
-                break;
-            }
-            if used > 0 {
-                rows.push(std::mem::take(&mut current));
-                used = 0;
-                continue;
-            }
-            let (piece, tail) = split_at_width(rest, width);
-            current.push_str(piece);
+        // Measure a token once. Never rescan the whole remaining suffix per row.
+        let chunk_width = display_width(chunk);
+        if chunk_width <= width.saturating_sub(used) {
+            current.push_str(chunk);
+            used += chunk_width;
+            continue;
+        }
+        if used > 0 {
             rows.push(std::mem::take(&mut current));
             used = 0;
-            rest = tail;
+        }
+        if chunk_width <= width {
+            current.push_str(chunk);
+            used = chunk_width;
+            continue;
+        }
+        let token = Line::raw(chunk);
+        for grapheme in token.styled_graphemes(ratatui::style::Style::default()) {
+            let cells = display_width(grapheme.symbol);
+            if used.saturating_add(cells) > width && !current.is_empty() {
+                rows.push(std::mem::take(&mut current));
+                used = 0;
+            }
+            current.push_str(grapheme.symbol);
+            used = used.saturating_add(cells);
         }
     }
     rows.push(current);
@@ -209,18 +213,6 @@ fn wrap_logical_line(line: &str, width: usize, rows: &mut Vec<String>) {
 
 fn display_width(text: &str) -> usize {
     unicode_width::UnicodeWidthStr::width(text)
-}
-
-fn split_at_width(text: &str, width: usize) -> (&str, &str) {
-    let mut used = 0usize;
-    for (index, character) in text.char_indices() {
-        let character_width = unicode_width::UnicodeWidthChar::width(character).unwrap_or(0);
-        if used.saturating_add(character_width) > width {
-            return (&text[..index], &text[index..]);
-        }
-        used = used.saturating_add(character_width);
-    }
-    (text, "")
 }
 
 /// Screen position of the caret at the end of `text` for a composer `width`

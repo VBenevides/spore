@@ -389,25 +389,28 @@ fn draw_composer(
             ),
         );
     }
-    let input = sanitize(&editor.text());
+    let input = editor.display_input();
     let gutter_width =
         composer_gutter_width(&input, area.width, state.preferences.composer_line_numbers);
     let gutter = Rect::new(area.x, area.y, gutter_width, area.height);
     state.composer_gutter.set(gutter_width);
     area.x += gutter_width;
     area.width = area.width.saturating_sub(gutter_width);
-    let overflow = crate::components::wrap_lines(&input, usize::from(area.width.max(1))).len()
+    let overflow = editor
+        .wrapped_input(usize::from(area.width.max(1)))
+        .rows
+        .len()
         > usize::from(area.height);
     let track = overflow && area.width > 1 && area.height > 0;
     if track {
         area.width -= 1;
     }
-    let prefix = sanitize(&editor.before_cursor());
     let inner_width = area.width.max(1) as usize;
-    let rows = crate::components::wrap_lines(&input, inner_width);
+    let layout = editor.wrapped_input(inner_width);
+    let rows = &layout.rows;
     let max_scroll = rows.len().saturating_sub(usize::from(area.height));
     state.composer_max_scroll.set(max_scroll);
-    let (cursor_row, cursor_column) = crate::components::caret_position(&prefix, inner_width);
+    let (cursor_row, cursor_column) = editor.wrapped_caret(inner_width);
     let follow = cursor_row.saturating_sub(area.height.saturating_sub(1) as usize);
     let scroll = state
         .composer_manual_scroll
@@ -433,8 +436,7 @@ fn draw_composer(
         }
     }
     if gutter_width > 0 {
-        let mut row = 0usize;
-        for (index, line) in input.split('\n').enumerate() {
+        for (index, &row) in layout.logical_starts.iter().enumerate() {
             if row >= usize::from(scroll) && row < usize::from(scroll) + usize::from(area.height) {
                 let number = format!(
                     "{:>width$} ",
@@ -451,12 +453,17 @@ fn draw_composer(
                     ),
                 );
             }
-            row += crate::components::wrap_lines(line, inner_width).len();
         }
     }
     state.composer_area.set(Some(area));
     state.composer_scroll.set(usize::from(scroll));
-    frame.render_widget(Paragraph::new(rows.join("\n")).scroll((scroll, 0)), area);
+    let visible: Vec<Line<'_>> = rows
+        .iter()
+        .skip(usize::from(scroll))
+        .take(usize::from(area.height))
+        .map(|row| Line::raw(row.as_str()))
+        .collect();
+    frame.render_widget(Paragraph::new(visible), area);
     // Selection and caret use the same wrapper and scroll offset.
     let selection = if state.preferences.vim && state.vim_mode.get() == crate::vim::Mode::Visual {
         editor.anchor.map(|anchor| {
@@ -914,13 +921,11 @@ fn layout_plan(
         || state.show_tasks
         || state.show_agents
         || state.proxy_status.is_some();
-    let input = sanitize(&editor.text());
+    let input = editor.display_input();
     let inner = area.width.saturating_sub(2);
     let gutter = composer_gutter_width(&input, inner, state.preferences.composer_line_numbers);
     let width = usize::from(inner.saturating_sub(gutter).max(1));
-    let input_rows = crate::components::caret_position(&input, width)
-        .0
-        .saturating_add(1);
+    let input_rows = editor.wrapped_input(width).end.0.saturating_add(1);
     let composer_height = if let Some(question) = &state.question {
         let rows = 3u16
             .saturating_add(question.question.options.len() as u16)

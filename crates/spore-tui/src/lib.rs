@@ -10,6 +10,7 @@ mod command_output;
 pub mod commands;
 pub mod completion;
 pub mod components;
+mod composer_layout;
 pub mod connection;
 pub mod draft_writer;
 pub mod execs;
@@ -273,6 +274,8 @@ struct Snapshot {
 pub struct Editor {
     buffer: Vec<char>,
     cursor: usize,
+    revision: u64,
+    composer_cache: std::cell::RefCell<crate::composer_layout::Cache>,
     /// Fixed end of a shift-extended selection. The caret is the moving end.
     anchor: Option<usize>,
     history: Vec<String>,
@@ -308,6 +311,13 @@ pub fn normalize_newlines(text: &str) -> String {
 }
 
 impl Editor {
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    fn changed(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        *self.composer_cache.get_mut() = crate::composer_layout::Cache::default();
+    }
     pub fn text(&self) -> String {
         self.buffer.iter().collect()
     }
@@ -362,6 +372,7 @@ impl Editor {
             return;
         }
         let marker = paste_marker(&text);
+        self.changed();
         self.pastes.push((marker.clone(), text));
         for character in marker.chars() {
             self.insert(character);
@@ -380,6 +391,7 @@ impl Editor {
         }
     }
     fn restore(&mut self, snapshot: Snapshot) {
+        self.changed();
         self.buffer = snapshot.buffer;
         self.cursor = snapshot.cursor.min(self.buffer.len());
         self.selected = None;
@@ -389,6 +401,7 @@ impl Editor {
     /// Record the state before a mutation. Plain inserts are coalesced into one
     /// undo step until another kind of edit interrupts them.
     fn record(&mut self, coalesce: bool) {
+        self.changed();
         if coalesce && self.inserting {
             return;
         }
@@ -788,6 +801,7 @@ impl Editor {
         Some((next_start + column).min(next_end))
     }
     pub fn clear(&mut self) {
+        self.changed();
         self.buffer.clear();
         self.pastes.clear();
         self.cursor = 0;
@@ -796,6 +810,7 @@ impl Editor {
         self.reset_edit_history();
     }
     fn set(&mut self, text: String) {
+        self.changed();
         self.pastes.clear();
         self.buffer = text.chars().collect();
         self.cursor = self.buffer.len();
