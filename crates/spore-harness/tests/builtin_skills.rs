@@ -433,6 +433,11 @@ async fn installed_format_commit_explains_its_source_and_loads_its_own_reference
         "{prompt}"
     );
     assert!(!prompt.contains(config.state_dir.to_str().unwrap()));
+    assert!(prompt.contains("LOCAL WRITING RULES"), "{prompt}");
+    assert_eq!(
+        loaded[0].references["references/STE_WRITING.md"],
+        "LOCAL WRITING RULES"
+    );
     let resources = Resources::new(config.clone());
     let environment = FakeEnvironment::default();
     let request = json!({"action":"reference", "name":"format-commit/references/STE_WRITING.md"});
@@ -469,6 +474,10 @@ async fn installed_format_commit_explains_its_source_and_loads_its_own_reference
         .await
         .unwrap();
     let loaded: serde_json::Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(
+        loaded["references"]["references/STE_WRITING.md"],
+        "UPDATED LOCAL RULES"
+    );
     assert!(
         loaded["reference_help"]
             .as_str()
@@ -587,6 +596,94 @@ async fn installed_references_keep_text_limits_and_inactive_skills_closed() {
             .await
             .is_err()
     );
+}
+
+#[test]
+fn required_native_references_arrive_without_resource_tools() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = config(root.path());
+    config.tools.clear();
+    for name in [
+        "architecture-review",
+        "bug-analysis",
+        "code-analysis",
+        "format-commit",
+        "ste-writing",
+        "todo-planner",
+        "todo-solver",
+        "update-changelog",
+        "update-docs",
+    ] {
+        let (prompt, loaded) =
+            spore_harness::resources::expand_mentions(&config, &format!("/skill:{name}"));
+        assert_eq!(loaded.len(), 1, "{name}");
+        assert_eq!(loaded[0].references.len(), 1, "{name}");
+        let (path, text) = loaded[0].references.iter().next().unwrap();
+        assert!(prompt.contains(path), "{name}");
+        let encoded = serde_json::to_string(text).unwrap();
+        assert!(prompt.contains(&encoded), "{name}");
+        assert!(
+            prompt.contains("Read it here without tool discovery"),
+            "{name}"
+        );
+        assert!(!text.is_empty());
+        assert!(loaded[0].untrusted_reference_text);
+    }
+}
+
+#[test]
+fn workspace_native_references_use_the_selected_source() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    let directory = config.workspace.join("skills/format-commit");
+    std::fs::create_dir_all(directory.join("references")).unwrap();
+    std::fs::write(
+        directory.join("SKILL.md"),
+        include_str!("../../../skills/format-commit/SKILL.md"),
+    )
+    .unwrap();
+    let reference = directory.join("references/STE_WRITING.md");
+    std::fs::write(&reference, "WORKSPACE RULES").unwrap();
+    let resources = Resources::new(config);
+    assert_eq!(
+        resources.invoke_manual("format-commit").unwrap().references["references/STE_WRITING.md"],
+        "WORKSPACE RULES"
+    );
+    std::fs::remove_file(reference).unwrap();
+    assert!(resources.invoke_manual("format-commit").is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn required_global_references_fail_closed_without_bundle_fallback() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    local_skill(
+        &config,
+        "format-commit",
+        include_str!("../../../skills/format-commit/SKILL.md"),
+    );
+    let resources = Resources::new(config.clone());
+    assert!(resources.invoke_manual("format-commit").is_err());
+    let reference = local_reference(
+        &config,
+        "format-commit",
+        "references/STE_WRITING.md",
+        "LOCAL RULES",
+    );
+    for bytes in [vec![b'x'; 16_001], vec![0], vec![0xff]] {
+        std::fs::write(&reference, bytes).unwrap();
+        assert!(resources.invoke_manual("format-commit").is_err());
+    }
+    std::fs::write(&reference, "LOCAL RULES").unwrap();
+    std::fs::set_permissions(&reference, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(resources.invoke_manual("format-commit").is_err());
+    std::fs::remove_file(&reference).unwrap();
+    let outside = root.path().join("outside.md");
+    std::fs::write(&outside, "OUTSIDE RULES").unwrap();
+    symlink(outside, reference).unwrap();
+    assert!(resources.invoke_manual("format-commit").is_err());
 }
 
 #[test]

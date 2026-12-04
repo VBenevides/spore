@@ -207,7 +207,8 @@ fn profiles_remain_available_without_a_modal() {
             "jobs",
             "discover_tools",
             "ask_user_question",
-            "web_search"
+            "web_search",
+            "resources"
         ])
     );
     assert!(window.checks.is_none());

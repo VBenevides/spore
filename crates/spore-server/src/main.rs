@@ -123,7 +123,7 @@ fn thinking_level(value: &str) -> Result<spore_models::ReasoningEffort, String> 
 }
 
 /// The settings-UI Default profile.
-const DEFAULT_TOOLS: [&str; 8] = spore_protocol::settings::DEFAULT_TOOLS;
+const DEFAULT_TOOLS: [&str; 9] = spore_protocol::settings::DEFAULT_TOOLS;
 
 fn tools_profile(value: &str) -> Result<Vec<String>, String> {
     let tools: &[&str] = match value {

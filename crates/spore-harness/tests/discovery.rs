@@ -193,6 +193,159 @@ fn conflicting_disabled_unknown_and_large_catalog_selections_fail() {
     assert!(discovery::configure(tools, &["optional".into()]).is_err());
 }
 
+fn resource_discovery_config(root: &std::path::Path, enabled: bool) -> Config {
+    use spore_models::{Reply, ToolCall, scripted::Step};
+    let workspace = root.join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let mut calls = vec![("discover_tools", json!({"query":"resources"}))];
+    if enabled {
+        calls.extend([
+            ("discover_tools", json!({"load":"resources"})),
+            ("resources", json!({"action":"list"})),
+            (
+                "resources",
+                json!({"action":"reference", "name":"format-commit/references/STE_WRITING.md"}),
+            ),
+        ]);
+    }
+    let mut steps: Vec<_> = calls
+        .into_iter()
+        .enumerate()
+        .map(|(index, (name, arguments))| Step {
+            reply: Reply {
+                tool_calls: vec![ToolCall {
+                    id: format!("resource-{index}"),
+                    name: name.into(),
+                    arguments,
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .collect();
+    steps.push(Step {
+        reply: Reply {
+            text: "resource discovery complete".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let script = root.join("script.json");
+    std::fs::write(&script, serde_json::to_vec(&steps).unwrap()).unwrap();
+    let mut config = Config {
+        workspace,
+        state_dir: root.join("state"),
+        script: Some(script),
+        backend: "none".into(),
+        mode: Mode::Ask,
+        delegation_enabled: false,
+        ..Default::default()
+    };
+    if !enabled {
+        config.tools.retain(|name| name != "resources");
+    }
+    config
+}
+
+#[tokio::test]
+async fn fresh_defaults_discover_load_and_read_skill_resources_through_the_agent() {
+    let root = tempfile::tempdir().unwrap();
+    let config = resource_discovery_config(root.path(), true);
+    assert!(config.tools.iter().any(|name| name == "resources"));
+    assert!(
+        config
+            .effective_deferred_tools()
+            .iter()
+            .any(|name| name == "resources")
+    );
+    let mut app = Application::open(config, std::env::current_exe().unwrap(), None)
+        .await
+        .unwrap();
+    assert!(
+        app.registered_tools()
+            .iter()
+            .any(|name| name == "resources")
+    );
+    let (events, _receiver) = tokio::sync::mpsc::channel(128);
+    assert_eq!(
+        app.prompt(
+            "Find the format-commit skill and its writing rules",
+            events,
+            CancellationToken::new()
+        )
+        .await
+        .unwrap(),
+        "resource discovery complete"
+    );
+    let outcomes: Vec<Value> = app
+        .display_records()
+        .iter()
+        .filter(|record| record["type"] == "tool_outcome")
+        .map(|record| {
+            assert_eq!(record["message"]["is_error"], false, "{record}");
+            serde_json::from_str(record["message"]["text"].as_str().unwrap()).unwrap()
+        })
+        .collect();
+    assert_eq!(outcomes.len(), 4);
+    assert!(
+        outcomes[0]["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["name"] == "resources" && item["loaded"] == false)
+    );
+    assert_eq!(outcomes[1]["name"], "resources");
+    assert!(outcomes[2]["resources"].is_array());
+    assert_eq!(
+        outcomes[3]["text"],
+        include_str!("../../../skills/format-commit/references/STE_WRITING.md")
+    );
+    assert!(
+        app.registered_tools()
+            .iter()
+            .any(|name| name == "resources")
+    );
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn explicit_resource_opt_out_stays_out_of_discovery_and_policy() {
+    let root = tempfile::tempdir().unwrap();
+    let config = resource_discovery_config(root.path(), false);
+    let cancel = CancellationToken::new();
+    assert!(
+        ToolPolicy::new(config.mode, config.effective_tools())
+            .authorize("resources", true, &cancel)
+            .is_err()
+    );
+    let mut app = Application::open(config, std::env::current_exe().unwrap(), None)
+        .await
+        .unwrap();
+    let (events, _receiver) = tokio::sync::mpsc::channel(128);
+    app.prompt("Find available resources", events, cancel)
+        .await
+        .unwrap();
+    let outcome = app
+        .display_records()
+        .iter()
+        .find(|record| record["type"] == "tool_outcome")
+        .unwrap();
+    let value: Value = serde_json::from_str(outcome["message"]["text"].as_str().unwrap()).unwrap();
+    assert!(
+        !value["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["name"] == "resources")
+    );
+    assert!(
+        !app.registered_tools()
+            .iter()
+            .any(|name| name == "resources")
+    );
+    app.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn default_config_hides_optional_schemas_and_advertises_discovery() {
     let config = Config {

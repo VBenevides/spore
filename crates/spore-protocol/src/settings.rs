@@ -54,7 +54,7 @@ pub const TOOL_CHOICES: [&str; 21] = [
 
 /// Tools a fresh installation enables. The settings UI shows the same set as
 /// the Default profile, and the harness uses it for `Config::default()`.
-pub const DEFAULT_TOOLS: [&str; 8] = [
+pub const DEFAULT_TOOLS: [&str; 9] = [
     "read",
     "write",
     "edit",
@@ -63,6 +63,7 @@ pub const DEFAULT_TOOLS: [&str; 8] = [
     "discover_tools",
     "web_search",
     "ask_user_question",
+    "resources",
 ];
 
 /// MCP call names follow `mcp__<server>__<tool>` with bounded characters.

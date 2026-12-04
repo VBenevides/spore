@@ -211,7 +211,7 @@ fn optional_tool_schemas_are_deferred_by_default_unless_opted_out() {
     assert!(default.defer_optional_tools);
     assert_eq!(
         default.effective_deferred_tools(),
-        ["web_search", "ask_user_question"]
+        ["web_search", "ask_user_question", "resources"]
     );
     assert!(
         default

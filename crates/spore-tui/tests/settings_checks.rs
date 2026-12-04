@@ -244,6 +244,7 @@ fn tool_profiles_match_exact_order_insensitive_sets() {
     let default = tools(&[
         "ask_user_question",
         "web_search",
+        "resources",
         "read",
         "discover_tools",
         "bash",
@@ -300,7 +301,7 @@ fn p_cycles_profiles_and_enter_applies_exact_preset_arrays() {
     window.key(key(KeyCode::Char('p')));
     let menu = window.checks.as_ref().unwrap();
     assert_eq!(menu.profile(), Some(ToolProfile::Default));
-    assert_eq!(menu.checked_count(), 8);
+    assert_eq!(menu.checked_count(), 9);
     assert_eq!(menu.note, "Default profile applied.");
     let Effect::Apply(update) = window.key(key(KeyCode::Enter)) else {
         panic!("expected apply");
@@ -315,7 +316,8 @@ fn p_cycles_profiles_and_enter_applies_exact_preset_arrays() {
             "jobs",
             "discover_tools",
             "ask_user_question",
-            "web_search"
+            "web_search",
+            "resources"
         ]),
         "Default applies exactly the preset in choices order"
     );
@@ -379,7 +381,7 @@ fn manual_toggle_after_a_preset_derives_custom() {
     );
     window.key(key(KeyCode::Char(' ')));
     let menu = window.checks.as_ref().unwrap();
-    assert_eq!(menu.checked_count(), 7);
+    assert_eq!(menu.checked_count(), 8);
     assert_eq!(menu.profile(), Some(ToolProfile::Custom));
     let Effect::Apply(update) = window.key(key(KeyCode::Enter)) else {
         panic!("expected apply");
@@ -393,7 +395,8 @@ fn manual_toggle_after_a_preset_derives_custom() {
             "jobs",
             "discover_tools",
             "ask_user_question",
-            "web_search"
+            "web_search",
+            "resources"
         ])
     );
 }

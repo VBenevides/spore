@@ -16,7 +16,7 @@ All notable changes to Spore are documented here.
 
 - Kept automatic notices and composer feedback above the composer instead of adding blue command-output blocks. Clipboard, pasted-image, queue, and side-answer feedback use the transient notice strip.
 - Kept hidden login input out of command headers and kept background template-list responses separate from explicit command output.
-- Explained that `global-skills` is a source label rather than a filesystem path. Installed global skills can load their own reference files through the `resources` tool with traversal, symlink, permission, size, and inactive-skill checks.
+- Explained that `global-skills` is a source label rather than a filesystem path. New Default tool profiles enable the read-only `resources` tool, and installed global skills load their own reference files with traversal, symlink, permission, size, and inactive-skill checks.
 
 - Resolved unavailable saved reasoning levels to the model's highest supported level instead of failing startup. Stored default routes, launch defaults, restored sessions, model switches, fallback routes, and settings saves now clear the preference when the model has no reasoning plan.
 - Reset footer context measurements when users create or switch sessions. Restored sessions show their own context usage.

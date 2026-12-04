@@ -28,6 +28,20 @@ pub const REFERENCES: &[(&str, &str)] = references![
     "update-docs/references/README.md",
     "update-docs/references/STE_WRITING.md",
 ];
+/// References delivered with a native skill before its workflow starts.
+/// Other bundled references remain available through the resources tool.
+pub const REQUIRED_REFERENCES: &[(&str, &str)] = &[
+    ("architecture-review", "references/STE_WRITING.md"),
+    ("bug-analysis", "references/STE_WRITING.md"),
+    ("code-analysis", "references/STE_WRITING.md"),
+    ("format-commit", "references/STE_WRITING.md"),
+    ("ste-writing", "references/OUTPUT_RULES.md"),
+    ("todo-planner", "references/STE_WRITING.md"),
+    ("todo-solver", "references/STE_WRITING.md"),
+    ("update-changelog", "references/STE_WRITING.md"),
+    ("update-docs", "references/STE_WRITING.md"),
+];
+
 pub const SKILLS: &[(&str, &str)] = &[
     (
         "architecture-review",

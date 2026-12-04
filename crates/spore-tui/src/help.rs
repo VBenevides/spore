@@ -151,8 +151,8 @@ SERVER OPTIONS
         never changes this value. See docs/permissions.md.
 
     --tools-profile default|minimal
-        Force the settings-UI Default tool set (read, write, edit, bash,
-        discover_tools, web_search, ask_user_question) or the Minimal set
+        Force the settings-UI Default tool set (read, write, edit, bash, jobs,
+        discover_tools, web_search, ask_user_question, resources) or the Minimal set
         (read, write, edit, bash, jobs). The explicit selection beats
         --profile.
 
