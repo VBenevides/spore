@@ -32,12 +32,17 @@ Preserve existing item evidence and archive contents verbatim. Keep required fie
    - `Bug Fixes` for defects and edge cases.
 4. Order items in each section by importance: Critical, High, Medium, Low.
 5. Use a short and clear title and description.
-6. Do not invent evidence.
-7. Collect every open point or question that blocks or changes the plan.
+6. Record the expected behavior as observable results.
+7. Record every edge case that must stay correct. Cover boundaries, empty and
+   single input, limits, duplicates, failures, cancellation, permissions, and
+   concurrency when they apply. Add as many cases as the item needs. Write
+   `None` only when no case applies, and state the reason.
+8. Do not invent evidence.
+9. Collect every open point or question that blocks or changes the plan.
    Do not guess answers. Do not invent evidence for them.
-8. Create or update the selected TODO path.
-   End it with an `Open Points and Questions` section (see below).
-9. Show the same open points in the response and ask the user to answer them.
+10. Create or update the selected TODO path.
+    End it with an `Open Points and Questions` section (see below).
+11. Show the same open points in the response and ask the user to answer them.
 
 ## Open points and questions
 
@@ -104,10 +109,22 @@ Use one unchecked checkbox for each planned item:
 - [ ] <short title>
   - Importance Level: High
   - Description: <what needs to change and why>
-  - Test Description: <how to verify the change>
+  - Expected Behavior: <observable result that the user or caller must see>
+  - Edge Cases:
+    - <boundary, failure, or limit that must stay correct>
+    - <another case>
+  - Test Description: <how each case is verified, by a test or by inspection>
   - Test Result: Not run
   - Commit Hash: Not committed
 ```
+
+Write one `Expected Behavior` line per item. Write one `Edge Cases` bullet for
+each case. Add as many cases as the item needs. Name the concrete input and
+the concrete result. Avoid vague text such as `handle errors`.
+
+Map the tests to the cases. Each `Edge Cases` bullet must have a matching test
+in `Test Description`. Use `None` when the item has no boundary, failure, or
+limit case, and state the reason on the same line.
 
 Use supplied test results and commit hashes when they exist.
 If work has not started, use `Not run` and `Not committed`.
@@ -126,7 +143,10 @@ The calling skill must not create another format.
 
 ## Final check
 
-Confirm that each item has all five fields.
+Confirm that each item has all seven fields.
+Confirm that each item states its expected behavior.
+Confirm that each item lists its edge cases, or states `None` with a reason,
+and that every case has a matching test description.
 Confirm that each item is in one section.
 Confirm that the last section of `TODO.md` lists all open points with impact and recommendation,
 and that the response shows them and asks the user to answer.

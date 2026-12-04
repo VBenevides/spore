@@ -25,7 +25,9 @@ Preserve recorded evidence, existing item requirements, raw tool output, code, c
 Complete this checkpoint after each actionable item.
 Do not wait until the end of `TODO.md`.
 
-1. Implement the item and add or update its tests.
+1. Implement the item and add its tests. For a code item, add one test for each
+   recorded expected behavior and each edge case. For a document or metadata
+   item, verify each recorded case by inspection.
 2. Run the required verification.
 3. Load `/skill:format-commit` for the message format, then commit the
    implementation and tests under this workflow's commit authorization.
@@ -123,9 +125,17 @@ Implement the smallest complete change that satisfies the item.
 - Avoid unnecessary dependencies.
 - Keep public interfaces intentional.
 - Keep required validation, error handling, and security controls.
-- Add or update tests for behavior changes when practical.
+- Add one test for each recorded case on a code item.
 - Do not weaken tests to make them pass.
 
+Read the recorded `Expected Behavior` and `Edge Cases` before you write code.
+The item is correct only when every recorded case has a passing test. For a
+document or metadata item, the recorded case needs an inspected result instead.
+Do not delete, skip, or relax a recorded case to make the suite pass. When a
+case is wrong, record the conflict as a blocker and ask. A test that exercises
+the whole feature but no recorded case does not satisfy this rule.
+
+Use one test per case, or one table-driven test with one row per case.
 Use unit tests for isolated logic.
 Use integration tests for module interactions.
 Use regression tests for bugs.
@@ -155,6 +165,8 @@ When a check fails:
 
 Do not hide failures by deleting assertions, skipping tests, or reducing coverage.
 Only the item requirements can permit such a behavior change.
+A failing recorded case is a defect. Fix it or record a blocker. Do not remove
+the case.
 
 ### Review and commit
 
@@ -190,15 +202,17 @@ git rev-parse HEAD
 ### Update TODO.md
 
 Update the item immediately after the implementation commit.
-Keep its `Importance Level`, `Description`, and `Test Description`.
+Keep its `Importance Level`, `Description`, `Expected Behavior`, `Edge Cases`,
+and `Test Description`.
 Add:
 
 - the completion state.
 - the commands that ran.
 - the observed `Test Result`.
+- the test name or row that covers each recorded case.
 - the full implementation `Commit Hash`.
 
-Use `[x]` only when the item is complete.
+Use `[x]` only when the item is complete and every recorded case passed.
 Do not claim a passed test unless you ran it.
 If `TODO.md` is tracked and is not ignored, commit the TODO update separately:
 
@@ -268,7 +282,10 @@ Before declaring the TODO complete:
    If no search tool is available, read and parse that selected file for
    unchecked items.
 2. Classify each remaining item as executable, aggregate, deferred, or blocked.
-3. Confirm that every completed actionable item has truthful test evidence and implementation commit hash.
+3. Confirm that every completed actionable item has truthful test evidence and
+   an implementation commit hash. Confirm that each recorded expected behavior
+   and each edge case has a passing test. A missing case leaves the item
+   unchecked.
 4. Run the broadest reasonable repository checks.
 5. Run:
 

@@ -56,6 +56,10 @@ fix(usage): ignore repeated cumulative token snapshots
 - [x] <original TODO text>
   - Importance Level: High
   - Description: <what changed>
+  - Expected Behavior: <observable result>
+  - Edge Cases:
+    - <case>
+    - <case>
   - Test Description:
     - `<command 1>`
     - `<command 2>`
@@ -69,6 +73,8 @@ A one-command verification may be kept on one line:
 - [x] <original TODO text>
   - Importance Level: High
   - Description: <what changed>
+  - Expected Behavior: <observable result>
+  - Edge Cases: None — <reason>
   - Test Description: `npm test -- accountRepository.test.ts`
   - Test Result: PASS — 18 tests passed.
   - Commit Hash: `<full SHA>`
