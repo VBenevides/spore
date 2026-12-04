@@ -110,12 +110,12 @@ const BUILTINS: [(&str, &str, &str); 4] = [
     (
         "quality",
         "Pass the quality gate",
-        "Use the ouro-quality skill when it is available. Run the Ouro quality gate with the deep stage and continue authorized remediation until the result is PASS. A PASS result is not sufficient by itself: require bugs = 0, vulnerabilities = 0, and security issues = 0. Code smells do not block completion. If any threshold is above the limit, continue remediation and rerun the same deep stage. Do not suppress warnings, weaken gates, change thresholds, or exclude code. If the skill or the ouro executable is unavailable, run the project's linters, formatters, and SAST tools, make the repository conform, and state that the SonarQube thresholds could not be verified. Do not claim unverified results.",
+        "Check whether /skill:ouro-quality is available and was loaded. Use it when available. Report any skill-loading failure. Run the Ouro quality gate with the deep stage and continue authorized remediation until the result is PASS. A PASS result is not sufficient by itself: require bugs = 0, vulnerabilities = 0, and security issues = 0. Code smells do not block completion. If any threshold is above the limit, continue remediation and rerun the same deep stage. Do not suppress warnings, weaken gates, change thresholds, or exclude code. If the skill or the ouro executable is unavailable, run the project's linters, formatters, and SAST tools, make the repository conform, and state that the SonarQube thresholds could not be verified. Do not claim unverified results.",
     ),
     (
         "review",
         "Review the code",
-        "Use the code-analysis skill to find correctness, security, performance, and maintainability problems. Identify hot paths and optimization opportunities, then implement safe, evidence-backed optimizations. Product code changes for these optimizations are explicitly authorized. Preserve behavior and security controls. Run the affected tests and measure performance before and after each optimization when feasible. Report measurement limits and do not claim unverified gains. Write the findings and implemented improvements to a report with severity, evidence, and verification results. Code smells do not block completion.",
+        "Check whether /skill:code-analysis is available and was loaded. If unavailable, report the limitation and use available local checks without claiming the skill ran. When available, use it to find correctness, security, performance, and maintainability problems. Identify hot paths and optimization opportunities, then implement safe, evidence-backed optimizations. Product code changes for these optimizations are explicitly authorized. Preserve behavior and security controls. Run the affected tests and measure performance before and after each optimization when feasible. Report measurement limits and do not claim unverified gains. Write the findings and implemented improvements to a report with severity, evidence, and verification results. Code smells do not block completion.",
     ),
     (
         "document",
@@ -783,7 +783,9 @@ mod tests {
         let templates = GoalTemplates::new(root.path().to_path_buf());
         let review = templates.get("review").unwrap().unwrap();
         assert!(review.builtin);
-        assert!(review.objective.contains("code-analysis"));
+        assert!(review.objective.contains("/skill:code-analysis"));
+        assert!(review.objective.contains("is available and was loaded"));
+        assert!(review.objective.contains("without claiming the skill ran"));
         assert!(
             review
                 .objective
@@ -822,6 +824,13 @@ mod tests {
             .get("quality")
             .unwrap()
             .unwrap();
+        assert!(quality.objective.contains("/skill:ouro-quality"));
+        assert!(quality.objective.contains("is available and was loaded"));
+        assert!(
+            quality
+                .objective
+                .contains("Report any skill-loading failure")
+        );
         assert!(quality.objective.contains("bugs = 0"));
         assert!(quality.objective.contains("vulnerabilities = 0"));
         assert!(quality.objective.contains("security issues = 0"));
