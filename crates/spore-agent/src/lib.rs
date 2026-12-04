@@ -2,7 +2,10 @@
 
 mod engine;
 pub mod steering;
-pub use engine::{Agent, AgentError, AgentEvent, ContextCheckpoint, Turn, checkpoint_transition};
+pub use engine::{
+    Agent, AgentError, AgentEvent, ContextCheckpoint, Turn, checkpoint_transition,
+    complete_context_groups,
+};
 
 use async_trait::async_trait;
 use serde_json::Value;

@@ -45,9 +45,15 @@ async fn one_durable_summary_stays_stable_through_followups_and_resume() {
         .await
         .unwrap();
     let summary = request.messages[0].text.clone();
+    let checkpoint =
+        spore_agent::checkpoint_transition(session.records(), &original, &request.messages)
+            .unwrap()
+            .unwrap();
     session
         .append(
-            json!({"type":"context_checkpoint", "through":1, "active_from":3, "summary":summary}),
+            json!({"type":"context_checkpoint", "through":checkpoint.through,
+        "active_from":checkpoint.active_from,"summary":checkpoint.summary,
+        "preserved_users":checkpoint.preserved_users}),
         )
         .unwrap();
     assert_eq!(session.history().unwrap(), request.messages);

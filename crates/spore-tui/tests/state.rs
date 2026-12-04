@@ -747,6 +747,59 @@ fn an_automatic_route_switch_names_the_move_and_the_new_model() {
 }
 
 #[test]
+fn route_switch_recomputes_the_trigger_and_never_reuses_a_stale_hint() {
+    for (policy, expected) in [
+        (
+            json!({"percent":80,"absolute":512000,"reserve":16384}),
+            json!(400000),
+        ),
+        (
+            json!({"percent":100,"absolute":512000,"reserve":16384}),
+            json!(483616),
+        ),
+        (
+            json!({"percent":80,"absolute":128000,"reserve":16384}),
+            json!(128000),
+        ),
+        (serde_json::Value::Null, serde_json::Value::Null),
+    ] {
+        let mut state = ClientState::default();
+        state.snapshot =
+            json!({"context_limit":1000000,"compact_limit":512000,"compact_policy":policy});
+        state
+            .apply(Event {
+                sequence: 1,
+                turn_id: Some("turn".into()),
+                kind: EventKind::Route {
+                    provider: Some("fixture".into()),
+                    model: "smaller".into(),
+                    role: Some("tertiary".into()),
+                    thinking: None,
+                    context_tokens: Some(500000),
+                },
+            })
+            .unwrap();
+        assert_eq!(state.snapshot["context_limit"], json!(500000));
+        assert_eq!(state.snapshot["compact_limit"], expected);
+        state
+            .apply(Event {
+                sequence: 2,
+                turn_id: Some("turn".into()),
+                kind: EventKind::Route {
+                    provider: None,
+                    model: "unknown".into(),
+                    role: None,
+                    thinking: None,
+                    context_tokens: None,
+                },
+            })
+            .unwrap();
+        assert!(state.snapshot["context_limit"].is_null());
+        assert!(state.snapshot["compact_limit"].is_null());
+    }
+}
+
+#[test]
 fn detached_pages_are_saved_and_restored_with_the_main_session() {
     let root = tempfile::tempdir().unwrap();
     let state_dir = root.path().to_str().unwrap();

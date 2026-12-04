@@ -286,7 +286,8 @@ async fn summary_text_excludes_provider_replay_without_changing_normal_requests(
                 .any(|message| message.text.contains("opaque-ciphertext"))
         );
         assert_eq!(calls[0].messages[1].provider_data, Some(replay.clone()));
-        assert_eq!(recovered.messages[1..], original.messages[2..]);
+        assert_eq!(recovered.messages[1], original.messages[0]);
+        assert_eq!(recovered.messages[2..], original.messages[2..]);
         assert_eq!(original.messages[1].provider_data, Some(replay));
     }
 }
@@ -699,11 +700,12 @@ async fn context_limit_forces_one_compaction_and_retries_exactly_once() {
             .chain([Message::user("current task")])
             .collect::<Vec<_>>()
     );
-    assert_eq!(retry.messages.len(), 3);
+    assert_eq!(retry.messages.len(), 4);
+    assert_eq!(retry.messages[1], old_history()[0]);
     assert_eq!(retry.messages[0].role, "assistant");
     assert!(retry.messages[0].text.contains("Historical constraint"));
-    assert_eq!(retry.messages[1].text, "current task");
-    assert_eq!(retry.messages[2].text, "Continue the interrupted work");
+    assert_eq!(retry.messages[2].text, "current task");
+    assert_eq!(retry.messages[3].text, "Continue the interrupted work");
     assert_eq!(retry.max_output_tokens, 4_000);
 
     // The checkpoint covers exactly the older interaction and is durable before
@@ -804,11 +806,12 @@ async fn context_limit_forces_one_compaction_and_retries_exactly_once() {
 
     // Durable history now contains the summary, the complete current
     // interaction, the recovery continuation, and the retried answer.
-    assert_eq!(history.len(), 4);
+    assert_eq!(history.len(), 5);
     assert!(history[0].text.contains("Historical constraint"));
-    assert_eq!(history[1].text, "current task");
-    assert_eq!(history[2].text, "Continue the interrupted work");
-    assert_eq!(history[3].text, "recovered answer");
+    assert_eq!(history[1], old_history()[0]);
+    assert_eq!(history[2].text, "current task");
+    assert_eq!(history[3].text, "Continue the interrupted work");
+    assert_eq!(history[4].text, "recovered answer");
 }
 
 #[tokio::test]
@@ -837,7 +840,8 @@ async fn a_second_context_limit_is_terminal_without_a_third_call() {
     assert_eq!(completion.remaining(), 1);
     assert_eq!(summaries.requests().len(), 1);
     let retry = &completion.requests()[1];
-    assert_eq!(retry.messages.len(), 3);
+    assert_eq!(retry.messages.len(), 4);
+    assert_eq!(retry.messages[1], old_history()[0]);
     assert_eq!(
         retry.messages.last().unwrap().text,
         "Continue the interrupted work"
@@ -1376,7 +1380,8 @@ async fn an_interaction_that_starts_over_the_limit_is_compacted_before_it_starts
     let sent = &completion.requests()[0];
     assert_eq!(sent.messages[0].role, "assistant");
     assert!(sent.messages[0].text.contains("never delete user files"));
-    assert_eq!(sent.messages[1].text, prompt);
+    assert_eq!(sent.messages[1].text, "Never delete user files.");
+    assert_eq!(sent.messages[2].text, prompt);
     assert!(
         !sent
             .messages
@@ -1393,9 +1398,10 @@ async fn an_interaction_that_starts_over_the_limit_is_compacted_before_it_starts
         1,
         "the finished interaction fits, so the boundary pass adds nothing"
     );
-    assert_eq!(history.len(), 3);
-    assert_eq!(history[1].text, prompt);
-    assert_eq!(history[2].text, "started under the limit");
+    assert_eq!(history.len(), 4);
+    assert_eq!(history[1], old_history()[0]);
+    assert_eq!(history[2].text, prompt);
+    assert_eq!(history[3].text, "started under the limit");
     assert!(events.iter().any(|event| matches!(
         event,
         AgentEvent::Finished { status, .. } if status == "completed"
@@ -1463,12 +1469,13 @@ async fn a_finished_interaction_compacts_before_the_turn_reports_completion() {
         .expect("the checkpoint exists");
     assert!(checkpoint > assistant);
 
-    // History is the summary plus the complete finished interaction.
-    assert_eq!(history.len(), 3);
+    // History preserves the original constraint beside the summary and tail.
+    assert_eq!(history.len(), 4);
     assert_eq!(history[0].role, "assistant");
     assert!(history[0].text.contains("never delete user files"));
-    assert_eq!(history[1].text, prompt);
-    assert_eq!(history[2].text, produced);
+    assert_eq!(history[1].text, "Never delete user files.");
+    assert_eq!(history[2].text, prompt);
+    assert_eq!(history[3].text, produced);
     assert_eq!(
         store
             .records()

@@ -1907,6 +1907,11 @@ impl Application {
         if let Some(limit) = context_limit {
             snapshot["context_limit"] = json!(limit);
         }
+        snapshot["compact_policy"] = json!({
+            "percent": self.config.compact_threshold_percent,
+            "absolute": self.config.compact_after_tokens,
+            "reserve": self.config.compact_reserve_tokens,
+        });
         if compact_limit > 0 && compact_limit != usize::MAX {
             snapshot["compact_limit"] = json!(compact_limit);
         }
@@ -2041,6 +2046,7 @@ impl Application {
             "through":checkpoint.through,
             "active_from":checkpoint.active_from,
             "summary":checkpoint.summary,
+            "preserved_users":checkpoint.preserved_users,
             "context_tokens":prepared.estimated_tokens(),
         }))?;
         self.history = self.session.history()?;
@@ -3361,9 +3367,9 @@ mod context_wiring_tests {
         );
         let (prepared, usage) = manager.prepare(request, CancellationToken::new()).await;
         let prepared = prepared.unwrap();
-        assert_eq!(prepared.messages.len(), 2);
+        assert_eq!(prepared.messages.len(), 3);
         assert!(prepared.messages[0].text.contains("summary text"));
-        assert_eq!(prepared.messages[1].text, "current task");
+        assert_eq!(prepared.messages[2].text, "current task");
         assert_eq!(usage.len(), 1);
         assert_eq!(summary.requests().len(), 1);
     }

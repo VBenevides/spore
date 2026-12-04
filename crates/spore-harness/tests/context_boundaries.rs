@@ -51,7 +51,7 @@ fn summaries() -> Arc<ScriptedProvider> {
 }
 
 #[tokio::test]
-async fn all_compaction_paths_keep_a_long_current_interaction_complete() {
+async fn all_compaction_paths_split_long_interactions_at_complete_groups() {
     for mode in ["manual", "automatic", "forced", "speculative"] {
         for has_older in [false, true] {
             let provider = summaries();
@@ -113,11 +113,7 @@ async fn all_compaction_paths_keep_a_long_current_interaction_complete() {
                         .await
                         .0
                         .unwrap();
-                    assert_eq!(
-                        prepared,
-                        has_older.then_some(split),
-                        "{mode}, older={has_older}"
-                    );
+                    assert!(prepared.is_some(), "{mode}, older={has_older}");
                     manager.compact_next();
                     manager
                         .prepare(request, CancellationToken::new())
@@ -135,26 +131,37 @@ async fn all_compaction_paths_keep_a_long_current_interaction_complete() {
                 }
             };
             assert!(
-                result.messages.ends_with(&retained),
+                result.messages.len() < original.messages.len(),
                 "{mode}, older={has_older}"
             );
+            assert_eq!(result.messages.last(), retained.last());
+            assert_eq!(
+                result
+                    .messages
+                    .iter()
+                    .filter(|m| m.role == "user")
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                original
+                    .messages
+                    .iter()
+                    .filter(|m| m.role == "user")
+                    .cloned()
+                    .collect::<Vec<_>>()
+            );
+            assert!(spore_agent::complete_context_groups(&result.messages));
             let checkpoint = checkpoint_transition(&records, &original.messages, &result.messages)
-                .unwrap_or_else(|error| panic!("{mode}, older={has_older}: {error}"));
-            if has_older {
-                let checkpoint = checkpoint.unwrap();
-                assert_eq!(checkpoint.through, 1);
-                assert_eq!(checkpoint.active_from, split as u64 + 1);
-                assert_eq!(result.messages.len(), retained.len() + 1);
-                assert_eq!(provider.requests().len(), 1);
-                assert_eq!(
-                    provider.requests()[0].messages[..split],
-                    original.messages[..split]
-                );
-            } else {
-                assert!(checkpoint.is_none());
-                assert_eq!(result.messages, original.messages);
-                assert!(provider.requests().is_empty());
-            }
+                .unwrap_or_else(|error| panic!("{mode}, older={has_older}: {error}"))
+                .unwrap();
+            assert!(checkpoint.active_from > split as u64 + 1);
+            assert_eq!(provider.requests().len(), 1);
+            let mut saved = records;
+            saved.push(
+                json!({"type":"context_checkpoint","through":checkpoint.through,
+                "active_from":checkpoint.active_from,"summary":checkpoint.summary,
+                "preserved_users":checkpoint.preserved_users}),
+            );
+            assert_eq!(pages::restore(&saved).unwrap(), result.messages);
         }
     }
 }
@@ -183,7 +190,7 @@ impl Tool for FixtureTool {
 }
 
 #[tokio::test]
-async fn long_tool_turn_completes_and_reopens_without_partial_checkpoints() {
+async fn long_tool_turn_compacts_repeatedly_and_reopens_without_reexecuting_tools() {
     for has_older in [false, true] {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("session.jsonl");
@@ -216,7 +223,17 @@ async fn long_tool_turn_completes_and_reopens_without_partial_checkpoints() {
                 }])
                 .collect(),
         ));
-        let summaries = summaries();
+        let summaries = Arc::new(ScriptedProvider::new(
+            (0..8)
+                .map(|_| Step {
+                    reply: Reply {
+                        text: "Confirmed work summarized; continue remaining work.".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .collect(),
+        ));
         let manager = Arc::new(
             ContextManager::new(summaries.clone())
                 .with_context_prune(&ContextPruneConfig {
@@ -252,26 +269,36 @@ async fn long_tool_turn_completes_and_reopens_without_partial_checkpoints() {
             "All work complete."
         );
         assert_eq!(provider.requests().len(), 4);
-        assert_eq!(summaries.requests().len(), usize::from(has_older));
+        assert!(summaries.requests().len() >= 2);
         assert_eq!(
             store
                 .records()
                 .iter()
                 .filter(|record| record["type"] == "context_checkpoint")
                 .count(),
-            usize::from(has_older)
+            summaries.requests().len()
         );
         let current_start = history
             .iter()
             .position(|message| message.role == "user" && message.text == "current task")
             .unwrap();
-        assert_eq!(history.len() - current_start, 8);
-        for index in 0..3 {
-            assert_eq!(
-                history[current_start + 2 + 2 * index],
-                Message::tool(format!("current-{index}"), "result ".repeat(256), false)
-            );
-        }
+        assert!(history.len() - current_start < 8);
+        assert_eq!(
+            history
+                .iter()
+                .filter(|m| m.role == "user" && m.text == "current task")
+                .count(),
+            1
+        );
+        assert!(spore_agent::complete_context_groups(&history));
+        assert_eq!(
+            store
+                .records()
+                .iter()
+                .filter(|r| r["type"] == "tool_outcome")
+                .count(),
+            3
+        );
         assert_eq!(pages::restore(store.records()).unwrap(), history);
         let mut finished = false;
         while let Ok(event) = rx.try_recv() {

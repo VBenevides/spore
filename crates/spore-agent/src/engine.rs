@@ -126,6 +126,7 @@ pub enum AgentEvent {
         through: u64,
         active_from: u64,
         summary: String,
+        preserved_users: Option<Vec<Message>>,
     },
     Delta {
         text: String,
@@ -196,18 +197,50 @@ pub enum AgentEvent {
     },
 }
 
-/// A validated context transition: the first retained prompt's journal position
-/// plus the boundary where the active history begins.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A validated transition: the last fully archived prompt (or zero), the first
+/// retained journal message, and literal user instructions beside the summary.
+#[derive(Clone, Debug, PartialEq)]
 pub struct ContextCheckpoint {
     pub through: u64,
     pub active_from: u64,
     pub summary: String,
+    /// Literal user messages before a record-level cut. None denotes a legacy
+    /// checkpoint at a user-prompt boundary.
+    pub preserved_users: Option<Vec<Message>>,
 }
 
-/// Compute the checkpoint for `next` without persisting anything. A summary is
-/// accepted only when it replaces a prefix of complete user interactions, and
-/// the retained suffix must match `history` exactly.
+/// Check complete tool-call/result groups, rejecting orphan or duplicate IDs.
+pub fn complete_context_groups(messages: &[Message]) -> bool {
+    let mut pending = std::collections::HashSet::new();
+    for message in messages {
+        if message.role != "tool" && !pending.is_empty() {
+            return false;
+        }
+        for call in &message.tool_calls {
+            if !pending.insert(call.id.as_str()) {
+                return false;
+            }
+        }
+        if message.role == "tool" {
+            if !message.tool_calls.is_empty() {
+                return false;
+            }
+            let Some(id) = message.tool_call_id.as_deref() else {
+                return false;
+            };
+            if !pending.remove(id) {
+                return false;
+            }
+        } else if message.tool_call_id.is_some() {
+            return false;
+        }
+    }
+    pending.is_empty()
+}
+
+/// Compute a checkpoint without persisting anything. Record-level transitions
+/// preserve removed user instructions and an exact suffix at a complete tool
+/// group boundary. Legacy transitions at whole-interaction boundaries remain readable.
 pub fn checkpoint_transition(
     records: &[Value],
     history: &[Message],
@@ -226,11 +259,78 @@ pub fn checkpoint_transition(
         || summary.tool_call_id.is_some()
         || summary.provider_data.is_some()
         || summary.text.is_empty()
-        || retained.first().is_none_or(|m| m.role != "user")
-        || !history.ends_with(retained)
     {
         return Err(AgentError::Stopped(
             "context transition must retain complete active interactions".into(),
+        ));
+    }
+    // A record-level cut preserves every removed user message verbatim and an
+    // exact suffix. Validate both sides before accepting a new checkpoint.
+    for split in 1..history.len() {
+        let users = history[..split]
+            .iter()
+            .filter(|m| m.role == "user")
+            .cloned()
+            .collect::<Vec<_>>();
+        let suffix = &history[split..];
+        if retained.len() != users.len() + suffix.len()
+            || retained[..users.len()] != users
+            || retained[users.len()..] != *suffix
+        {
+            continue;
+        }
+        if !complete_context_groups(&history[..split]) || !complete_context_groups(suffix) {
+            return Err(AgentError::Stopped(
+                "context transition splits a tool group".into(),
+            ));
+        }
+        let positions = records
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| {
+                matches!(
+                    record["type"].as_str(),
+                    Some("message" | "tool_outcome" | "tool_reconciliation")
+                )
+            })
+            .map(|(i, _)| i + 1)
+            .collect::<Vec<_>>();
+        let Some(offset) = positions.len().checked_sub(suffix.len()) else {
+            return Err(AgentError::Stopped(
+                "context transition lacks journal messages".into(),
+            ));
+        };
+        let active_from = positions[offset] as u64;
+        if records
+            .iter()
+            .rev()
+            .find(|r| r["type"] == "context_checkpoint")
+            .and_then(|r| r["active_from"].as_u64())
+            .is_some_and(|previous| active_from <= previous)
+        {
+            return Err(AgentError::Stopped(
+                "context transition must advance the retained boundary".into(),
+            ));
+        }
+        let through = records[..active_from as usize - 1]
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r["type"] == "message" && r["message"]["role"] == "user")
+            .map(|(i, _)| i as u64 + 1)
+            .rev()
+            .nth(usize::from(suffix[0].role != "user"))
+            .unwrap_or(0);
+        return Ok(Some(ContextCheckpoint {
+            through,
+            active_from,
+            summary: summary.text.clone(),
+            preserved_users: Some(users),
+        }));
+    }
+    if retained.first().is_none_or(|m| m.role != "user") || !history.ends_with(retained) {
+        return Err(AgentError::Stopped(
+            "context transition must preserve user instructions and an exact complete suffix"
+                .into(),
         ));
     }
     let prompts = records
@@ -249,6 +349,7 @@ pub fn checkpoint_transition(
         through: prompts[first - 1],
         active_from: prompts[first],
         summary: summary.text.clone(),
+        preserved_users: None,
     }))
 }
 
@@ -1208,6 +1309,7 @@ impl Agent {
             "through":checkpoint.through,
             "active_from":checkpoint.active_from,
             "summary":checkpoint.summary,
+            "preserved_users":checkpoint.preserved_users,
             "context_tokens":context_tokens,
         }))?;
         *turn.history = request.messages.clone();
@@ -1217,6 +1319,7 @@ impl Agent {
                 through: checkpoint.through,
                 active_from: checkpoint.active_from,
                 summary: checkpoint.summary,
+                preserved_users: checkpoint.preserved_users,
             },
         )
         .await?;
@@ -2375,6 +2478,7 @@ mod tests {
                 through: 2,
                 active_from: 4,
                 summary: "summary".into(),
+                preserved_users: None,
             }
         );
     }
@@ -2408,7 +2512,7 @@ mod tests {
         let error = checkpoint(&next, &history).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "agent stopped: context transition must retain complete active interactions"
+            "agent stopped: context transition must preserve user instructions and an exact complete suffix"
         );
     }
 

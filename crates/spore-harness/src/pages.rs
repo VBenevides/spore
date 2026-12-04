@@ -199,6 +199,8 @@ struct CheckpointRecord {
     through: u64,
     active_from: u64,
     summary: String,
+    #[serde(default)]
+    preserved_users: Option<Vec<Message>>,
     #[serde(default, rename = "context_tokens")]
     _context_tokens: Option<u64>,
 }
@@ -206,6 +208,8 @@ struct Checkpoint {
     through: u64,
     active_from: usize,
     summary: String,
+    preserved_users: Vec<Message>,
+    position: usize,
 }
 fn checkpoint(records: &[Value]) -> io::Result<Option<Checkpoint>> {
     let mut latest: Option<Checkpoint> = None;
@@ -218,21 +222,120 @@ fn checkpoint(records: &[Value]) -> io::Result<Option<Checkpoint>> {
             continue;
         }
         let invalid = || io::Error::other("invalid context checkpoint; original journal retained");
-        let entry = CheckpointRecord::deserialize(record).map_err(io::Error::other)?;
+        let mut entry = CheckpointRecord::deserialize(record).map_err(io::Error::other)?;
         let through = entry.through;
         let active_from = entry.active_from;
         let summary = entry.summary;
+        let record_cut = entry.preserved_users.is_some();
         if entry.kind != "context_checkpoint"
-            || !prompts.windows(2).any(|p| p == [through, active_from])
             || summary.trim().is_empty()
-            || latest.as_ref().is_some_and(|c| through <= c.through)
+            || (!record_cut && !prompts.windows(2).any(|p| p == [through, active_from]))
+            || latest
+                .as_ref()
+                .is_some_and(|c| active_from <= c.active_from as u64)
         {
             return Err(invalid());
+        }
+        if let Some(users) = &mut entry.preserved_users {
+            let start = usize::try_from(active_from)
+                .map_err(|_| invalid())?
+                .checked_sub(1)
+                .ok_or_else(invalid)?;
+            if start >= position
+                || through >= active_from
+                || prompts
+                    .iter()
+                    .copied()
+                    .filter(|id| *id < active_from)
+                    .rev()
+                    .nth(usize::from(records[start]["message"]["role"] != "user"))
+                    .unwrap_or(0)
+                    != through
+                || records[start]["type"] != "message"
+                || !matches!(
+                    records[start]["message"]["role"].as_str(),
+                    Some("assistant" | "user")
+                )
+            {
+                return Err(invalid());
+            }
+            let previous_start = latest.as_ref().map_or(0, |c| c.active_from - 1);
+            let mut expected = latest
+                .as_ref()
+                .map_or_else(Vec::new, |c| c.preserved_users.clone());
+            let mut prefix = Vec::<Message>::new();
+            let mut suffix = Vec::<Message>::new();
+            for (index, record) in records[..position].iter().enumerate() {
+                if index >= previous_start
+                    && index < start
+                    && record["type"] == "message"
+                    && record["message"]["role"] == "user"
+                {
+                    expected
+                        .push(Message::deserialize(&record["message"]).map_err(io::Error::other)?);
+                }
+                if index >= previous_start
+                    && record["type"] == "steering"
+                    && record["prompt_id"]
+                        .as_u64()
+                        .is_some_and(|id| id < active_from)
+                    && !latest.as_ref().is_some_and(|c| {
+                        index < c.position
+                            && record["prompt_id"]
+                                .as_u64()
+                                .is_some_and(|id| id < c.active_from as u64)
+                    })
+                {
+                    let last = expected.last_mut().ok_or_else(invalid)?;
+                    spore_agent::steering::append(
+                        last,
+                        record["text"].as_str().ok_or_else(invalid)?,
+                    );
+                }
+                let message = if matches!(record["type"].as_str(), Some("message" | "tool_outcome"))
+                {
+                    Some(Message::deserialize(&record["message"]).map_err(io::Error::other)?)
+                } else if record["type"] == "tool_reconciliation" {
+                    Some(crate::recovery::message(record)?)
+                } else {
+                    None
+                };
+                if let Some(message) = message {
+                    if index >= start {
+                        suffix.push(message);
+                    } else {
+                        prefix.push(message);
+                    }
+                }
+            }
+            // History rehydrates session images, while journal messages keep only
+            // their source references. Compare those images in journal form and
+            // restore from the canonical reference, never checkpoint payloads.
+            for (user, original) in users.iter_mut().zip(&expected) {
+                for (image, saved) in user.images.iter_mut().zip(&original.images) {
+                    if saved.data.is_empty()
+                        && saved.source.as_deref().is_some_and(|source| {
+                            source.starts_with(crate::attachments::SESSION_IMAGE_PREFIX)
+                        })
+                        && image.source == saved.source
+                    {
+                        image.data.clear();
+                    }
+                }
+            }
+            if *users != expected
+                || !spore_agent::complete_context_groups(&suffix)
+                || !spore_agent::complete_context_groups(&prefix)
+            {
+                return Err(invalid());
+            }
         }
         latest = Some(Checkpoint {
             through,
             active_from: usize::try_from(active_from).map_err(|_| invalid())?,
             summary,
+            preserved_users: entry.preserved_users.unwrap_or_default(),
+            position,
         });
     }
     Ok(latest)
@@ -259,13 +362,23 @@ pub fn restore(records: &[Value]) -> io::Result<Vec<Message>> {
         let mut summary = Message::user(&c.summary);
         summary.role = "assistant".into();
         messages.push(summary);
+        messages.extend(c.preserved_users.iter().cloned());
     }
     let start = checkpoint.as_ref().map_or(0, |c| c.active_from - 1);
-    for record in &records[start..] {
+    for (index, record) in records.iter().enumerate().skip(start) {
         if record["type"] == "tool_reconciliation" {
             messages.push(crate::recovery::message(record)?);
         }
         if record["type"] == "steering" {
+            if checkpoint.as_ref().is_some_and(|c| {
+                index < c.position
+                    && !c.preserved_users.is_empty()
+                    && record["prompt_id"]
+                        .as_u64()
+                        .is_some_and(|id| id < c.active_from as u64)
+            }) {
+                continue;
+            }
             let message = messages
                 .iter_mut()
                 .rfind(|message| message.role == "user")

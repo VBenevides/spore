@@ -1645,8 +1645,15 @@ fn track_agent_event(
             through,
             active_from,
             summary,
+            preserved_users,
         } => {
-            history_cache.push(json!({"type":"context_checkpoint","through":through,"active_from":active_from,"summary":summary}));
+            // During a running turn this display cache may contain only the
+            // confirmed prompt, not the newly completed tool records. Do not
+            // install a checkpoint pointing past its cached journal. The owner
+            // refreshes the full cache from the session when the turn returns.
+            if *active_from <= history_cache.len() as u64 {
+                history_cache.push(json!({"type":"context_checkpoint","through":through,"active_from":active_from,"summary":summary,"preserved_users":preserved_users}));
+            }
             snapshot["archived_through"] = json!(through);
         }
         AgentEvent::ContextSize { tokens } => {
@@ -2976,6 +2983,49 @@ mod read_only_guard_tests {
 #[cfg(test)]
 mod deferred_selection_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_record_level_checkpoint_waits_for_complete_display_records() {
+        let root = tempfile::tempdir().unwrap();
+        let app = Application::open(
+            Config {
+                workspace: root.path().into(),
+                state_dir: root.path().join("state"),
+                backend: "none".into(),
+                delegation_enabled: false,
+                ..Default::default()
+            },
+            std::env::current_exe().unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        let mut state = LoopState::new(app);
+        let original = spore_models::Message::user("original instructions");
+        let records = vec![
+            json!({"type":"message","message":original}),
+            json!({"type":"message","message":spore_models::Message::assistant_text("confirmed progress")}),
+        ];
+        let mut cache = HistoryCache::new(&records);
+        let mut snapshot = json!({});
+        let mut event = AgentEvent::ContextCommitted {
+            through: 0,
+            active_from: 20,
+            summary: "summary".into(),
+            preserved_users: Some(vec![original.clone()]),
+        };
+        track_agent_event(&mut event, &state, &mut snapshot, &mut cache);
+        assert_eq!(cache.records(), records);
+        assert_eq!(snapshot["archived_through"], 0);
+        if let AgentEvent::ContextCommitted { active_from, .. } = &mut event {
+            *active_from = 2;
+        }
+        track_agent_event(&mut event, &state, &mut snapshot, &mut cache);
+        let restored = spore_harness::pages::restore(cache.records()).unwrap();
+        assert_eq!(restored[1], original);
+        assert_eq!(cache.pages()[0].archived, Some(false));
+        state.application_mut().unwrap().shutdown().await.unwrap();
+    }
 
     #[tokio::test]
     async fn saved_pin_is_applied_and_journaled_before_the_deferred_restart() {

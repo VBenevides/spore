@@ -1454,8 +1454,26 @@ impl ClientState {
         if thinking.is_some() {
             self.snapshot["reasoning_effort"] = json!(thinking);
         }
-        if let Some(tokens) = context_tokens.filter(|tokens| *tokens > 0) {
-            self.snapshot["context_limit"] = json!(tokens);
+        // A route event changes the window immediately, before another snapshot.
+        // Never leave the previous route's compaction hint next to the new one.
+        self.snapshot["compact_limit"] = Value::Null;
+        self.snapshot["context_limit"] = json!(context_tokens.filter(|tokens| *tokens > 0));
+        if let Some(window) = context_tokens.filter(|tokens| *tokens > 0) {
+            let policy = &self.snapshot["compact_policy"];
+            if let (Some(percent), Some(absolute), Some(reserve)) = (
+                policy["percent"].as_u64(),
+                policy["absolute"].as_u64(),
+                policy["reserve"].as_u64(),
+            ) {
+                let percent = if percent > 0 {
+                    window.saturating_mul(percent) / 100
+                } else {
+                    u64::MAX
+                };
+                let absolute = if absolute > 0 { absolute } else { u64::MAX };
+                let available = window.saturating_sub(reserve.min(window - 1));
+                self.snapshot["compact_limit"] = json!(percent.min(absolute).min(available));
+            }
         }
     }
 
