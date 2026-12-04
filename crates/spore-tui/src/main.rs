@@ -2385,14 +2385,15 @@ fn selection_row_text(
     if matches!(trimmed, "▎" | "|" | "█") {
         return String::new();
     }
-    trimmed
-        .trim_start_matches("▎ ")
-        .trim_start_matches("| ")
-        .trim_start_matches("█ ")
+    // Remove the block rail, then keep the remaining cell offsets. Code blocks
+    // are drawn with leading spaces, so trimming the start would break them.
+    let content = ["▎ ", "| ", "█ "]
+        .iter()
+        .find_map(|rail| trimmed.strip_prefix(rail))
+        .unwrap_or(trimmed)
         .trim_start_matches('│')
-        .trim_end_matches('│')
-        .trim()
-        .to_owned()
+        .trim_end_matches('│');
+    content.to_owned()
 }
 
 fn selection_text(buffer: &ratatui::buffer::Buffer, start: (u16, u16), end: (u16, u16)) -> String {
@@ -2664,6 +2665,19 @@ mod selection_tests {
         assert_eq!(
             selection_text(&buffer, (0, 0), (19, 2)),
             "hello world\nsecond\nwrapped"
+        );
+    }
+
+    #[test]
+    fn copied_code_keeps_its_indentation() {
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 24, 4));
+        buffer.set_string(0, 0, "def f():", Style::default());
+        buffer.set_string(0, 1, "    return 1", Style::default());
+        buffer.set_string(0, 2, "█     x = 2", Style::default());
+        buffer.set_string(0, 3, "  ▎ nested", Style::default());
+        assert_eq!(
+            selection_text(&buffer, (0, 0), (23, 3)),
+            "def f():\n    return 1\n    x = 2\n  ▎ nested"
         );
     }
 
