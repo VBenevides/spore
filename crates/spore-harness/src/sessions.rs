@@ -287,7 +287,7 @@ impl Session {
             file.sync_data()?;
         }
         file.seek(SeekFrom::End(0))?;
-        Ok(Self {
+        let mut opened = Self {
             shared: Arc::new(Mutex::new(Writer {
                 file,
                 next_id: records.len() + 1,
@@ -297,7 +297,27 @@ impl Session {
             records,
             session,
             images,
-        })
+        };
+        if repair {
+            opened.recover_context_checkpoint()?;
+        }
+        Ok(opened)
+    }
+
+    /// Ignore only invalid compaction state, retaining the journal and every
+    /// original message. A new user interaction makes continuation explicit.
+    pub fn recover_context_checkpoint(&mut self) -> io::Result<bool> {
+        self.sync_external();
+        if !crate::pages::needs_checkpoint_reset(&self.records)? {
+            return Ok(false);
+        }
+        self.append(serde_json::json!({
+            "type":"context_checkpoint_reset", "through":self.records.len()
+        }))?;
+        self.append(serde_json::json!({"type":"message", "message":Message::user(
+            "Continue the interrupted work using the original conversation. The context checkpoint was invalid and has been ignored. Do not repeat completed tool calls."
+        )}))?;
+        Ok(true)
     }
     /// A handle that can append while another task owns this session.
     pub fn handle(&self) -> JournalHandle {

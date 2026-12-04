@@ -213,12 +213,23 @@ struct Checkpoint {
 }
 fn checkpoint(records: &[Value]) -> io::Result<Option<Checkpoint>> {
     let mut latest: Option<Checkpoint> = None;
+    let mut reset = None;
+    for (position, record) in records.iter().enumerate() {
+        if record["type"] == "context_checkpoint_reset" {
+            if record.as_object().is_none_or(|fields| fields.len() != 2)
+                || record["through"].as_u64() != Some(position as u64)
+            {
+                return Err(io::Error::other("invalid context checkpoint reset"));
+            }
+            reset = Some(position);
+        }
+    }
     let mut prompts = Vec::new();
     for (position, record) in records.iter().enumerate() {
         if record["type"] == "message" && record["message"]["role"] == "user" {
             prompts.push((position + 1) as u64);
         }
-        if record["type"] != "context_checkpoint" {
+        if record["type"] != "context_checkpoint" || reset.is_some_and(|reset| position < reset) {
             continue;
         }
         let invalid = || io::Error::other("invalid context checkpoint; original journal retained");
@@ -345,14 +356,38 @@ pub fn validate_metadata(records: &[Value]) -> io::Result<()> {
     validated_checkpoint(records).map(|_| ())
 }
 
-fn validated_checkpoint(records: &[Value]) -> io::Result<Option<Checkpoint>> {
+fn validate_non_checkpoint(records: &[Value]) -> io::Result<()> {
     crate::branching::validate(records)?;
     crate::recovery::inspect(records)?;
     spore_agent::steering::validate_records(records)?;
     btw(records)?;
     favorites(records)?;
     timings(records)?;
+    Ok(())
+}
+
+fn validated_checkpoint(records: &[Value]) -> io::Result<Option<Checkpoint>> {
+    validate_non_checkpoint(records)?;
     checkpoint(records)
+}
+
+/// Check whether only the compacted checkpoint is unusable. Validate the full
+/// original history before permitting a durable reset. Other corruption fails.
+pub(crate) fn needs_checkpoint_reset(records: &[Value]) -> io::Result<bool> {
+    if checkpoint(records).is_ok() {
+        return Ok(false);
+    }
+    validate_non_checkpoint(records)?;
+    // A malformed recovery marker is not an invalid checkpoint fallback.
+    let mut full = records.to_vec();
+    full.push(serde_json::json!({"type":"context_checkpoint_reset","through":records.len()}));
+    let messages = restore(&full)?;
+    if !spore_agent::complete_context_groups(&messages) {
+        return Err(io::Error::other(
+            "original context contains incomplete tool groups",
+        ));
+    }
+    Ok(true)
 }
 /// Reconstruct effective model context without rewriting any saved page.
 pub fn restore(records: &[Value]) -> io::Result<Vec<Message>> {

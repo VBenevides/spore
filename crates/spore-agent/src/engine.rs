@@ -304,6 +304,7 @@ pub fn checkpoint_transition(
         if records
             .iter()
             .rev()
+            .take_while(|r| r["type"] != "context_checkpoint_reset")
             .find(|r| r["type"] == "context_checkpoint")
             .and_then(|r| r["active_from"].as_u64())
             .is_some_and(|previous| active_from <= previous)

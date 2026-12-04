@@ -114,6 +114,7 @@ mod pruning_tests;
 pub struct ContextManager {
     provider: Arc<dyn Provider>,
     manual: AtomicBool,
+    full_context_once: AtomicBool,
     prune: Option<Policy>,
     /// The `stale_tool_chars` override is an explicit per-request ceiling, so it
     /// keeps pruning on every request. Otherwise pruning waits for pressure.
@@ -406,6 +407,7 @@ impl ContextManager {
         Self {
             provider,
             manual: AtomicBool::new(false),
+            full_context_once: AtomicBool::new(false),
             prune: Some(Policy::default()),
             prune_always: false,
             applied: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -422,6 +424,15 @@ impl ContextManager {
             measured_context_tokens: AtomicUsize::new(0),
         }
     }
+    /// Let the first request after checkpoint recovery use the original context.
+    /// Provider limits, output limits, and tool validation still apply.
+    pub fn use_full_context_once(&self) {
+        self.discard_speculation();
+        *self.carried_summary.lock().expect("summary lock") = None;
+        self.measured_context_tokens.store(0, Ordering::Relaxed);
+        self.full_context_once.store(true, Ordering::Release);
+    }
+
     /// Drop any prepared summary, for example when the operator changes the route.
     pub fn discard_speculation(&self) {
         *self.speculation.lock().expect("speculation lock") = None;
@@ -1084,6 +1095,9 @@ impl ContextManager {
         usage: &mut Vec<Usage>,
         events: Option<&mpsc::Sender<AgentEvent>>,
     ) -> Result<Request, ModelError> {
+        if self.full_context_once.swap(false, Ordering::AcqRel) {
+            return Ok(request);
+        }
         let model = self.provider.model();
         let manual = self.manual.swap(false, Ordering::AcqRel);
         let reserve = self.compact_reserve_tokens.load(Ordering::Relaxed);

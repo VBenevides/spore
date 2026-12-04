@@ -343,6 +343,9 @@ fn usage_totals(records: &[Value]) -> (u64, u64, u64, u64) {
 /// estimate applies until the next regular provider request reports usage.
 pub(crate) fn last_context_size(records: &[Value]) -> Option<(u64, bool)> {
     for record in records.iter().rev() {
+        if record["type"] == "context_checkpoint_reset" {
+            return None;
+        }
         if record["type"] == "context_checkpoint" {
             return record["context_tokens"]
                 .as_u64()
@@ -2270,10 +2273,13 @@ impl Application {
             return Err(AppError::Config(NO_MODEL_SELECTED.into()));
         }
         self.prepare_route(&events).await;
-        let (mut history, mut system) = match self.session.history().and_then(|history| {
-            crate::prompt::system_with_snapshot(&self.config, &self.project_snapshot)
-                .map(|system| (history, system))
-        }) {
+        let prepared = self.session.recover_context_checkpoint().and_then(|_| {
+            self.session.history().and_then(|history| {
+                crate::prompt::system_with_snapshot(&self.config, &self.project_snapshot)
+                    .map(|system| (history, system))
+            })
+        });
+        let (mut history, mut system) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
                 // Even admission failures must release the client's active turn.
@@ -2291,6 +2297,21 @@ impl Application {
                     message: omitted_images_notice(omitted),
                 })
                 .await;
+        }
+        if self
+            .session
+            .records()
+            .iter()
+            .rev()
+            .take_while(|record| {
+                record["type"] != "usage" && record["type"] != "context_checkpoint"
+            })
+            .any(|record| record["type"] == "context_checkpoint_reset")
+        {
+            self.context.use_full_context_once();
+            send_event(&events, AgentEvent::Notice {
+                message: "Invalid context checkpoint ignored. Continuing in a new interaction with the original conversation; completed tools will not be replayed.".into(),
+            }).await?;
         }
         let (prompt, skills) =
             crate::resources::expand_mentions_with_history(&self.config, text, &history);

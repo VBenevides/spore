@@ -39,6 +39,27 @@ The checkpoint stores `preserved_users` alongside `through`, `active_from` and `
 
 Compaction waits until the current model/tool step has completed, before the next normal model request. It does not stop a running tool. Failed or cancelled summaries never replace durable context. Before committing, the rebuilt request must fit the active model window, including literal instructions, system and tool schemas, summary, tail, and the requested output reservation. An oversized preserved user prompt therefore produces an error instead of silent truncation. A single oversized group that cannot be split does not trigger an endless summary loop. When nothing can be archived, the model view shortens that interaction's own tool output: the newest four results stay verbatim, older ones are reduced to `context_prune.max_chars`, and the newest results are reduced as well only if they are still too large on their own. The allowance tightens at most three times and stops as soon as the context fits. This is view-only: journal records, restored history, and archive state are unchanged, and the marker still says that full output remains in saved session history.
 
+## Invalid checkpoint fallback
+
+Opening a writable session or starting a prompt detects an invalid checkpoint.
+If the original messages and tool groups validate, Spore appends a
+`context_checkpoint_reset` record and a new user interaction for continuation.
+It ignores all earlier checkpoints and restores the original conversation,
+including recorded tool outcomes and steering. The journal prefix stays intact.
+A later valid checkpoint can compact the restored context again.
+
+The first request after recovery skips automatic compaction and uses the restored
+context. Spore emits a notice when that prompt starts. The fallback does not
+execute saved tool calls or grant new permissions. Output, image, and provider
+limits still apply. A provider context-limit rejection follows the existing
+bounded recovery path below, so full history does not guarantee that it fits.
+
+Reopening the session does not add another reset or continuation for the same
+failure. Read-only complete-journal inspection remains strict. Invalid messages,
+metadata, reset records, or incomplete tool groups still fail validation.
+Older binaries do not support this reset behavior. Use an updated binary to
+resume a recovered session.
+
 ## Forced recovery
 
 Provider context-limit rejections are classified as `ModelError::ContextLimit`, including when the error wraps an exhausted retry. The agent emits a fixed notice and then calls the context pass recovery once, regardless of the normal trigger. Recovery uses the same complete-group boundary selection, including cuts inside a long current interaction. If no prefix can be removed safely, recovery returns no request and the turn ends with a typed recovery error.
