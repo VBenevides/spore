@@ -938,6 +938,11 @@ async fn interactive(
             state.note("Composer draft could not be saved");
             redraw.changed();
         }
+        // Drain requests the writer queue could not accept yet. This never waits.
+        if let Err(error) = connection.flush_pending() {
+            state.note(error.to_string());
+            redraw.changed();
+        }
         let deadline = [
             draft_save_at,
             persistence.deadline(),
@@ -948,6 +953,9 @@ async fn interactive(
             interaction.pending_window_deadline(),
             interaction.job_refresh_deadline(),
             startup.deadline(),
+            connection
+                .has_pending_requests()
+                .then(|| std::time::Instant::now() + std::time::Duration::from_millis(5)),
         ]
         .into_iter()
         .flatten()

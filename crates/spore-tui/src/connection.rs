@@ -24,6 +24,10 @@ pub enum ServerMessage {
 }
 pub struct Connection {
     tx: Option<mpsc::Sender<Value>>,
+    /// Ordered requests not yet accepted by the writer queue. Sending appends
+    /// here first and only then drains, so a full queue never reorders commands
+    /// and never blocks the caller that draws the UI.
+    pending: VecDeque<Value>,
     child: Child,
     reader: JoinHandle<()>,
     diagnostics: JoinHandle<()>,
@@ -36,6 +40,8 @@ pub struct Connection {
 }
 const TAIL_LINES: usize = 8;
 const TAIL_LINE_CHARS: usize = 400;
+/// Requests that may wait for the writer queue before the client reports a stall.
+const MAX_PENDING: usize = 64;
 fn remember(tail: &mut VecDeque<String>, text: &str) {
     for line in text.lines() {
         let line = line.trim();
@@ -239,6 +245,7 @@ impl Connection {
         Ok((
             Self {
                 tx: Some(tx),
+                pending: VecDeque::new(),
                 child,
                 reader,
                 diagnostics,
@@ -259,15 +266,44 @@ impl Connection {
             command,
         })
         .map_err(io::Error::other)?;
-        let tx = self
-            .tx
-            .as_ref()
-            .ok_or_else(|| io::Error::other("connection is closed"))?;
-        tokio::time::timeout(Duration::from_secs(3), tx.send(value))
-            .await
-            .map_err(|_| io::Error::other("client request queue stalled"))?
-            .map_err(|_| io::Error::other("server input disconnected"))?;
+        self.enqueue(value)?;
         Ok(id)
+    }
+    /// Append in order, then drain what the writer accepts now. A full queue
+    /// returns an error instead of waiting, so drawing and key handling continue.
+    fn enqueue(&mut self, value: Value) -> io::Result<()> {
+        if self.tx.is_none() {
+            return Err(io::Error::other("connection is closed"));
+        }
+        if self.pending.len() >= MAX_PENDING {
+            return Err(io::Error::other("client request queue is full"));
+        }
+        self.pending.push_back(value);
+        self.flush_pending()
+    }
+    /// Move queued requests to the writer while it has room. Ordering is stable
+    /// because new requests join the back of this queue first.
+    pub fn flush_pending(&mut self) -> io::Result<()> {
+        let Some(tx) = self.tx.as_ref() else {
+            self.pending.clear();
+            return Err(io::Error::other("connection is closed"));
+        };
+        while let Some(front) = self.pending.front() {
+            match tx.try_send(front.clone()) {
+                Ok(()) => {
+                    self.pending.pop_front();
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => return Ok(()),
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    self.pending.clear();
+                    return Err(io::Error::other("server input disconnected"));
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn has_pending_requests(&self) -> bool {
+        !self.pending.is_empty()
     }
     pub async fn close(mut self) -> io::Result<()> {
         let _ = self.send(Command::Shutdown).await;
@@ -299,6 +335,65 @@ impl Connection {
                 Err(io::Error::other("server shutdown deadline exceeded"))
             }
         }
+    }
+}
+#[cfg(test)]
+mod pending_tests {
+    use super::*;
+    fn connection(tx: mpsc::Sender<Value>) -> Connection {
+        Connection {
+            tx: Some(tx),
+            pending: VecDeque::new(),
+            child: Process::new("true").spawn().unwrap(),
+            reader: tokio::spawn(async {}),
+            diagnostics: tokio::spawn(async {}),
+            writer: tokio::spawn(async { Ok(()) }),
+            next_id: 0,
+            startup: Arc::default(),
+            tail: Arc::default(),
+        }
+    }
+    #[tokio::test]
+    async fn full_queue_keeps_order_and_never_blocks() {
+        let (tx, mut rx) = mpsc::channel::<Value>(1);
+        let mut connection = connection(tx);
+        for n in 0..3 {
+            connection.enqueue(serde_json::json!(n)).unwrap();
+        }
+        assert!(connection.has_pending_requests());
+        assert_eq!(rx.try_recv().unwrap(), serde_json::json!(0));
+        connection.flush_pending().unwrap();
+        assert_eq!(rx.try_recv().unwrap(), serde_json::json!(1));
+        connection.flush_pending().unwrap();
+        assert_eq!(rx.try_recv().unwrap(), serde_json::json!(2));
+        assert!(!connection.has_pending_requests());
+    }
+    #[tokio::test]
+    async fn a_bounded_queue_reports_a_stall_instead_of_waiting() {
+        let (tx, _rx) = mpsc::channel::<Value>(1);
+        let mut connection = connection(tx);
+        connection.pending = (0..MAX_PENDING).map(|n| serde_json::json!(n)).collect();
+        assert_eq!(
+            connection
+                .enqueue(serde_json::json!("overflow"))
+                .unwrap_err()
+                .to_string(),
+            "client request queue is full"
+        );
+    }
+    #[tokio::test]
+    async fn a_closed_writer_is_reported_without_dropping_the_error() {
+        let (tx, rx) = mpsc::channel::<Value>(1);
+        drop(rx);
+        let mut connection = connection(tx);
+        assert_eq!(
+            connection
+                .enqueue(serde_json::json!(0))
+                .unwrap_err()
+                .to_string(),
+            "server input disconnected"
+        );
+        assert!(!connection.has_pending_requests());
     }
 }
 #[cfg(test)]
