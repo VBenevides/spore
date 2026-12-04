@@ -206,3 +206,73 @@ fn composer_typing_latency() {
         assert!(p95 <= 32.0, "p95 {p95:.3} ms exceeds the 32 ms target");
     }
 }
+
+/// One growing block and a long selected page. Run with:
+/// `cargo test -p spore-tui --release --locked --offline --test performance -- --ignored --nocapture single_block`
+/// No optimization follows from the report unless these numbers justify it.
+#[test]
+#[ignore = "manual release-mode transcript growth benchmark"]
+fn transcript_single_block_latency() {
+    if cfg!(debug_assertions) {
+        eprintln!("WARNING: debug build; use --release for meaningful timings");
+    }
+    let mut state = ClientState::default();
+    state.snapshot = json!({"workspace": "/benchmark", "session": "synthetic"});
+    state.entries.push(Entry {
+        role: "assistant".into(),
+        text: "start\n".into(),
+        turn: None,
+        tool_id: None,
+        images: Vec::new(),
+    });
+    let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    let editor = Editor::default();
+    let mut sequence = 1;
+    event(&mut state, sequence, EventKind::TurnStarted);
+    let mut samples = Vec::with_capacity(SAMPLES);
+    for iteration in 0..WARMUP + 2_000 {
+        sequence += 1;
+        // One block grows for the whole run; nothing else changes.
+        event(
+            &mut state,
+            sequence,
+            EventKind::TextDelta {
+                text: format!("growing line {iteration} with `code` and Unicode 界\n"),
+            },
+        );
+        if iteration < WARMUP {
+            continue;
+        }
+        let started = Instant::now();
+        terminal
+            .draw(|frame| spore_tui::ui::draw(frame, &state, &editor, 0))
+            .unwrap();
+        let elapsed = started.elapsed();
+        black_box(terminal.backend().buffer());
+        if iteration % 500 == 0 {
+            let cache = state.blocks.cache_usage();
+            println!(
+                "single_block iteration={iteration:4} line_rows={} render_entries={} render_bytes={} layout_entries={} layout_bytes={} frame_ms={:.3}",
+                state
+                    .entries
+                    .iter()
+                    .map(|entry| entry.text.lines().count())
+                    .sum::<usize>(),
+                cache.render_entries,
+                cache.render_bytes,
+                cache.layout_entries,
+                cache.layout_bytes,
+                elapsed.as_secs_f64() * 1000.0
+            );
+        }
+        samples.push(elapsed);
+    }
+    samples.sort_unstable();
+    let p50 = samples[samples.len() / 2].as_secs_f64() * 1000.0;
+    let p95 = samples[(samples.len() * 95).div_ceil(100) - 1].as_secs_f64() * 1000.0;
+    let max = samples.last().unwrap().as_secs_f64() * 1000.0;
+    println!(
+        "single_block summary samples={} p50_ms={p50:.3} p95_ms={p95:.3} max_ms={max:.3}",
+        samples.len()
+    );
+}
