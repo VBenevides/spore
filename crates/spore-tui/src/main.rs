@@ -735,6 +735,31 @@ fn save_draft_when_due(
     }
 }
 
+fn session_id(state: &ClientState) -> String {
+    state.snapshot["session"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// One clipboard read started by a paste key and applied when it returns.
+struct PendingPaste {
+    revision: u64,
+    session: String,
+    menu: bool,
+}
+
+enum ClipboardResult {
+    Text(Result<Option<String>, String>),
+    Image(Result<spore_tui::clipboard::ClipboardImage, String>),
+}
+
+/// A clipboard result may only enter the editor, menu, or session that asked
+/// for it. Typing or a session switch between request and delivery discards it.
+fn paste_still_applies(request: &PendingPaste, editor: &Editor, state: &ClientState) -> bool {
+    request.revision == editor.revision() && request.session == session_id(state)
+}
+
 struct FramePainter<'a> {
     terminal: &'a mut ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
     graphics: &'a mut spore_tui::graphics::Graphics,
@@ -860,6 +885,8 @@ async fn interactive(
     let mut last_saved_draft = editor.expanded_text();
     let mut draft_save_at = None;
     let mut draft_debounce = DraftDebounce::default();
+    let (paste_tx, mut paste_rx) = mpsc::channel::<ClipboardResult>(4);
+    let mut pending_paste: Option<PendingPaste> = None;
     let mut completion = Completion::default();
     let mut interaction = Interaction::default();
     let mut quit = QuitGuard::default();
@@ -962,6 +989,56 @@ async fn interactive(
         .min();
         tokio::select! {
             _=async {match deadline {Some(time)=>tokio::time::sleep_until(tokio::time::Instant::from_std(time)).await,None=>std::future::pending().await}}=>{}
+            paste=paste_rx.recv()=>{
+                let Some(result)=paste else{continue};
+                let Some(request)=pending_paste.take() else{continue};
+                if !paste_still_applies(&request, &editor, &state) {
+                    state.note("Clipboard result discarded because the input or session changed. Paste again.");
+                    redraw.changed();
+                    continue;
+                }
+                match result {
+                    ClipboardResult::Text(Ok(Some(text))) if !text.is_empty() => {
+                        let filled = (request.menu && interaction.paste_into_menu(&text))
+                            || paste_clipboard_text(&mut state, &mut interaction, &mut editor, &text);
+                        if !filled && request.menu {
+                            state.note("The clipboard text does not fit this field. Paste again.");
+                        }
+                        redraw.changed();
+                    }
+                    ClipboardResult::Text(Ok(_)) => state.note("Nothing in the clipboard."),
+                    ClipboardResult::Text(Err(error)) => state.note(error),
+                    ClipboardResult::Image(Err(error)) => state.note(error),
+                    ClipboardResult::Image(Ok(spore_tui::clipboard::ClipboardImage::Image(bytes))) => {
+                        if let Some(workspace)=state.snapshot["workspace"].as_str() {
+                            let (session_images, session) = session_image_target(&state);
+                            let target = session_images.as_deref().map(|directory| (directory, session.as_str()));
+                            let before = interaction.pending_attachments().len();
+                            match interaction.attach_image_bytes(&bytes, std::path::Path::new(workspace), target) {
+                                Ok(Some(label)) => {
+                                    let count = interaction.pending_attachments().len();
+                                    if count > before {
+                                        editor.insert_attachment_marker(count);
+                                    }
+                                    state.note(format!("Image attached: {label}"));
+                                    redraw.changed();
+                                }
+                                Ok(None) => {}
+                                Err(error) => state.note(error),
+                            }
+                        }
+                    }
+                    ClipboardResult::Image(Ok(spore_tui::clipboard::ClipboardImage::TooLarge)) => state.note(
+                        "Clipboard image is too large to read (over 32 MiB). Copy a smaller image.",
+                    ),
+                    ClipboardResult::Image(Ok(spore_tui::clipboard::ClipboardImage::Unsupported(mime))) => state.note(format!(
+                        "Clipboard image ({mime}) could not be read; use PNG, JPEG, or WebP."
+                    )),
+                    ClipboardResult::Image(Ok(spore_tui::clipboard::ClipboardImage::None)) => {
+                        state.note("Nothing in the clipboard.")
+                    }
+                }
+            }
             incoming=messages.recv()=>match incoming{
                 Some(ServerMessage::Frame(value))=>{
                     redraw.changed();
@@ -1371,60 +1448,43 @@ async fn interactive(
                         continue;
                     }
                     if paste_shortcut(*key) && (interaction.menu_accepts_paste() || interaction.accepts_composer_paste()) {
-                        // A menu with its own field takes text only. An image has no
-                        // place in a search box or a model field.
-                        if interaction.menu_accepts_paste() && !interaction.accepts_composer_paste() {
-                            match spore_tui::clipboard::read_text().await {
-                                Ok(Some(text)) if !text.is_empty() => {
-                                    let filled = interaction.paste_into_menu(&text)
-                                        || paste_clipboard_text(&mut state, &mut interaction, &mut editor, &text);
-                                    if filled {
-                                        redraw.changed();
-                                    }
-                                }
-                                Ok(_) => state.note("Nothing in the clipboard."),
-                                Err(error) => state.note(error.to_string()),
-                            }
+                        // The clipboard helpers use bounded timeouts of seconds.
+                        // Read them off the input path and apply the result later,
+                        // never inside the key that asked for it.
+                        if pending_paste.is_some() {
+                            state.note("Clipboard read is already running.");
                             continue;
                         }
-                        match spore_tui::clipboard::read_image().await {
-                            Ok(spore_tui::clipboard::ClipboardImage::Image(bytes)) => {
-                                if let Some(workspace)=state.snapshot["workspace"].as_str() {
-                                    let (session_images, session) = session_image_target(&state);
-                                    let target = session_images.as_deref().map(|directory| (directory, session.as_str()));
-                                    let before = interaction.pending_attachments().len();
-                                    match interaction.attach_image_bytes(&bytes, std::path::Path::new(workspace), target) {
-                                        Ok(Some(label)) => {
-                                            let count = interaction.pending_attachments().len();
-                                            if count > before {
-                                                editor.insert_attachment_marker(count);
-                                            }
-                                            state.note(format!("Image attached: {label}"));
-                                            redraw.changed();
-                                        }
-                                        Ok(None) => {}
-                                        Err(error) => state.note(error),
+                        let menu = interaction.menu_accepts_paste()
+                            && !interaction.accepts_composer_paste();
+                        pending_paste = Some(PendingPaste {
+                            revision: editor.revision(),
+                            session: session_id(&state),
+                            menu,
+                        });
+                        let sender = paste_tx.clone();
+                        tokio::spawn(async move {
+                            let result = if menu {
+                                ClipboardResult::Text(
+                                    spore_tui::clipboard::read_text()
+                                        .await
+                                        .map_err(|error| error.to_string()),
+                                )
+                            } else {
+                                match spore_tui::clipboard::read_image().await {
+                                    Ok(spore_tui::clipboard::ClipboardImage::None) => {
+                                        ClipboardResult::Text(
+                                            spore_tui::clipboard::read_text()
+                                                .await
+                                                .map_err(|error| error.to_string()),
+                                        )
                                     }
+                                    Ok(image) => ClipboardResult::Image(Ok(image)),
+                                    Err(error) => ClipboardResult::Image(Err(error.to_string())),
                                 }
-                            }
-                            Ok(spore_tui::clipboard::ClipboardImage::TooLarge) => state.note(
-                                "Clipboard image is too large to read (over 32 MiB). Copy a smaller image.",
-                            ),
-                            Ok(spore_tui::clipboard::ClipboardImage::Unsupported(mime)) => state.note(format!(
-                                "Clipboard image ({mime}) could not be read; use PNG, JPEG, or WebP."
-                            )),
-                            // No bitmap on the clipboard: fall back to text so Ctrl+V
-                            // pastes text without reaching for Ctrl+Shift+V.
-                            Ok(spore_tui::clipboard::ClipboardImage::None) => match spore_tui::clipboard::read_text().await {
-                                Ok(Some(text)) if !text.is_empty() => {
-                                    paste_clipboard_text(&mut state, &mut interaction, &mut editor, &text);
-                                    redraw.changed();
-                                }
-                                Ok(_) => state.note("Nothing in the clipboard."),
-                                Err(error) => state.note(error.to_string()),
-                            },
-                            Err(error) => state.note(error.to_string()),
-                        }
+                            };
+                            let _ = sender.send(result).await;
+                        });
                         continue;
                     }
                     if control && !alt && !shift {
@@ -2294,6 +2354,47 @@ mod tests {
         assert!(state.command_note.is_none());
         assert!(state.entries.is_empty());
         assert!(state.sections().is_empty());
+    }
+
+    #[test]
+    fn clipboard_results_are_discarded_after_typing_or_a_session_switch() {
+        let mut state = ClientState::default();
+        state.snapshot = serde_json::json!({"session": "alpha"});
+        let mut editor = Editor::default();
+        let request = PendingPaste {
+            revision: editor.revision(),
+            session: "alpha".into(),
+            menu: false,
+        };
+        assert!(paste_still_applies(&request, &editor, &state));
+        editor.insert('x');
+        assert!(
+            !paste_still_applies(&request, &editor, &state),
+            "typing wins"
+        );
+        let request = PendingPaste {
+            revision: editor.revision(),
+            session: "alpha".into(),
+            menu: true,
+        };
+        assert!(paste_still_applies(&request, &editor, &state));
+        state.snapshot = serde_json::json!({"session": "beta"});
+        assert!(
+            !paste_still_applies(&request, &editor, &state),
+            "session change wins"
+        );
+        assert!(
+            paste_still_applies(
+                &PendingPaste {
+                    revision: editor.revision(),
+                    session: String::new(),
+                    menu: false,
+                },
+                &editor,
+                &ClientState::default()
+            ),
+            "a client without a session keeps an ordinary paste"
+        );
     }
 
     #[test]
