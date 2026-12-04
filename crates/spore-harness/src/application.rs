@@ -477,6 +477,12 @@ pub fn api_proxy_provider(config: &Config, route: &str) -> Result<Arc<dyn Provid
             "select a model before enabling API requests".into(),
         ));
     }
+    if config.api_proxy.reasoning_level != "default" {
+        config.reasoning_effort = Some(
+            serde_json::from_value(serde_json::json!(config.api_proxy.reasoning_level))
+                .map_err(|_| AppError::Config("Invalid proxy reasoning level".into()))?,
+        );
+    }
     config.default_models = None;
     route_provider(&config, kind, config.model_id(), config.endpoint.clone())
 }

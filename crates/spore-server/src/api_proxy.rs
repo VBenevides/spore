@@ -174,7 +174,7 @@ pub fn json_response(status: StatusCode, value: Value) -> HttpResponse {
         )
         .expect("static response")
 }
-pub fn error(status: StatusCode, message: &'static str) -> HttpResponse {
+pub fn error(status: StatusCode, message: &str) -> HttpResponse {
     let mut response = json_response(
         status,
         json!({"type":"error", "error":{"type":"api_error", "message":message}}),
@@ -182,7 +182,7 @@ pub fn error(status: StatusCode, message: &'static str) -> HttpResponse {
     response
         .extensions_mut()
         .insert(telemetry::Failure(Arc::new(std::sync::Mutex::new(Some(
-            message,
+            message.to_string(),
         )))));
     response
 }

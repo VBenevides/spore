@@ -122,7 +122,16 @@ pub(super) fn items(
             }
         }
         (ApiProxy, ["set", ..]) => {
-            if leaf.starts_with("compatibility=") {
+            if leaf.starts_with("reasoning_level=") || leaf.starts_with("reasoning-level=") {
+                let key = leaf
+                    .split_once('=')
+                    .map(|(key, _)| key)
+                    .unwrap_or("reasoning_level");
+                values.extend(
+                    spore_protocol::api_proxy::REASONING_CHOICES
+                        .map(|value| format!("{key}={value}")),
+                );
+            } else if leaf.starts_with("compatibility=") {
                 values.extend(
                     spore_protocol::api_proxy::COMPATIBILITY_CHOICES
                         .map(|value| format!("compatibility={value}")),

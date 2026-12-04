@@ -929,6 +929,10 @@ async fn run_interactive(
     // After `Terminal::draw` the terminal's current buffer is the back buffer,
     // so copying from it on mouse-up would yield empty or stale text.
     let mut selection_buffer: Option<ratatui::buffer::Buffer> = None;
+    // The proxy panel refreshes itself while it stays open. A slower interval
+    // keeps a local read cheap and never queues a second request.
+    const PROXY_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+    let mut proxy_poll_at: Option<std::time::Instant> = None;
     startup.requested();
     connection
         .send(Command::Initialize { version: VERSION })
@@ -1002,6 +1006,13 @@ async fn run_interactive(
             state.note(error.to_string());
             redraw.changed();
         }
+        if state.proxy_status.is_some() {
+            if proxy_poll_at.is_none() {
+                proxy_poll_at = Some(now + PROXY_POLL);
+            }
+        } else {
+            proxy_poll_at = None;
+        }
         let deadline = [
             draft_save_at,
             persistence.deadline(),
@@ -1011,6 +1022,7 @@ async fn run_interactive(
             state.notice_deadline(),
             interaction.pending_window_deadline(),
             interaction.job_refresh_deadline(),
+            proxy_poll_at,
             startup.deadline(),
             connection
                 .has_pending_requests()
@@ -1020,7 +1032,32 @@ async fn run_interactive(
         .flatten()
         .min();
         tokio::select! {
-            _=async {match deadline {Some(time)=>tokio::time::sleep_until(tokio::time::Instant::from_std(time)).await,None=>std::future::pending().await}}=>{}
+            _=async {match deadline {Some(time)=>tokio::time::sleep_until(tokio::time::Instant::from_std(time)).await,None=>std::future::pending().await}}=>{
+                if proxy_poll_at.is_some_and(|at| at <= std::time::Instant::now())
+                    && state.proxy_status.is_some()
+                    && interaction.settings.is_none()
+                    && !interaction.has_pending()
+                {
+                    proxy_poll_at = Some(std::time::Instant::now() + PROXY_POLL);
+                    let logs = state
+                        .proxy_status
+                        .as_ref()
+                        .is_some_and(|status| status["view"] == "logs");
+                    let command = if logs { "/api-proxy log" } else { "/api-proxy status" };
+                    state.proxy_polling = true;
+                    match interaction.submit(command, &mut state) {
+                        Ok(Some(action)) => {
+                            dispatch(action, &mut state, &mut interaction, connection).await?
+                        }
+                        Ok(None) => state.proxy_polling = false,
+                        Err(error) => {
+                            state.proxy_polling = false;
+                            state.note(error);
+                        }
+                    }
+                    redraw.changed();
+                }
+            }
             paste=paste_rx.recv()=>{
                 let Some(result)=paste else{continue};
                 let Some(request)=pending_paste.take() else{continue};

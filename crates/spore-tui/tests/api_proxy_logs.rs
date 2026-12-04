@@ -37,7 +37,7 @@ fn log_command_opens_shared_log_view_and_status_keeps_logs_shortcut() {
         .collect();
     for expected in [
         "API proxy logs",
-        "Response ms",
+        "Response",
         "POST /v1/responses",
         "openai/example",
         "502",
@@ -47,5 +47,10 @@ fn log_command_opens_shared_log_view_and_status_keeps_logs_shortcut() {
         assert!(text.contains(expected), "{expected}: {text}");
     }
     assert!(proxy_panel::logs_hit(Rect::new(0, 0, 140, 40), 15, 30));
+    // The table must not wrap a row into the next column.
+    let narrow = proxy_panel::log_lines(&logs, 40, Theme::current(false));
+    for line in narrow {
+        assert!(line.width() <= 40, "{line:?}");
+    }
     assert!(!proxy_panel::logs_hit(Rect::new(0, 0, 140, 40), 0, 0));
 }

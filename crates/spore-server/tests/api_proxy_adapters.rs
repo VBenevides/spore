@@ -194,8 +194,14 @@ async fn tool_results_round_trip_without_execution() {
 async fn unsupported_fields_and_disabled_routes_fail_before_provider_calls() {
     let (handler, requests) = setup(false);
     for (path, mut value) in fixtures() {
-        value["temperature"] = json!(0.5);
-        assert_eq!(adapters::call(&handler, path, value).await.status(), 400);
+        value["logprobs"] = json!(true);
+        let response = adapters::call(&handler, path, value).await;
+        assert_eq!(response.status(), 400);
+        assert!(
+            body(response)
+                .await
+                .contains("Unsupported request field: logprobs")
+        );
     }
     let value = json!({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"private"}}]}]});
     assert_eq!(
@@ -217,6 +223,55 @@ async fn unsupported_fields_and_disabled_routes_fail_before_provider_calls() {
             .status(),
         404
     );
+}
+
+#[tokio::test]
+async fn client_preferences_are_accepted_and_never_forwarded() {
+    let (handler, requests) = setup(false);
+    for (path, mut value) in fixtures() {
+        value["temperature"] = json!(0.2);
+        value["top_p"] = json!(0.9);
+        let response = adapters::call(&handler, path, value).await;
+        assert_ne!(response.status(), 400, "{path}");
+    }
+    assert_eq!(requests.lock().unwrap().len(), fixtures().len());
+}
+
+#[tokio::test]
+async fn response_format_becomes_an_instruction_and_non_json_fails_closed() {
+    let (handler, requests) = setup(false);
+    let value = json!({
+        "messages": [{"role": "user", "content": "question"}],
+        "response_format": {"type": "json_schema", "json_schema": {
+            "name": "status", "strict": true,
+            "schema": {"type": "object", "properties": {"message": {"type": "string"}}, "required": ["message"]}
+        }}
+    });
+    let response = adapters::call(&handler, "/v1/chat/completions", value).await;
+    assert_eq!(response.status(), 502);
+    assert!(body(response).await.contains("did not return JSON"));
+    let captured = requests.lock().unwrap();
+    assert!(captured[0].system.contains("\"message\""));
+    assert!(captured[0].system.contains("Return one JSON value"));
+}
+
+#[tokio::test]
+async fn malformed_response_format_is_rejected_by_name() {
+    let (handler, requests) = setup(false);
+    for format in [
+        json!({"type": "xml"}),
+        json!({"type": "json_schema"}),
+        json!({"type": "json_schema", "json_schema": {"name": "x", "schema": 1}}),
+    ] {
+        let value = json!({
+            "messages": [{"role": "user", "content": "question"}],
+            "response_format": format
+        });
+        let response = adapters::call(&handler, "/v1/chat/completions", value).await;
+        assert_eq!(response.status(), 400);
+        assert!(body(response).await.contains("response_format"));
+    }
+    assert!(requests.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

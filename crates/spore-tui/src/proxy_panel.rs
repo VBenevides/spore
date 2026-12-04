@@ -326,6 +326,20 @@ pub(crate) fn lines(
             Span::styled(address.clone(), theme.style(Token::Text)),
         ]),
         field("Route", route, Token::Text, theme),
+        field(
+            "Reasoning",
+            inline_field(
+                &status[if view.enabled {
+                    "active_configuration"
+                } else {
+                    "configuration"
+                }],
+                "reasoning_level",
+            )
+            .unwrap_or_else(|| "default".into()),
+            Token::Text,
+            theme,
+        ),
         compatibility_line(served, theme),
         field(
             "Body limit",
@@ -343,7 +357,6 @@ pub(crate) fn lines(
             },
             theme,
         ),
-        Line::default(),
         match view.active.as_ref() {
             Some(active) => field("Active configuration", compact(active), Token::Text, theme),
             None => field(
@@ -426,19 +439,38 @@ fn panel_rect(area: Rect) -> Rect {
 }
 
 /// Metadata only. Never render request bodies or raw provider errors.
-pub fn log_lines(status: &Value, theme: Theme) -> Vec<Line<'static>> {
+///
+/// Every row fits the given width. A long error continues on indented lines.
+pub fn log_lines(status: &Value, width: usize, theme: Theme) -> Vec<Line<'static>> {
+    let width = width.max(MIN_WIDTH as usize);
+    let show_model = width >= 72;
+    let model_width = width.saturating_sub(55).clamp(10, 30);
+    let call_width = if show_model {
+        26
+    } else {
+        width.saturating_sub(27).max(10)
+    };
+    let header = if show_model {
+        format!(
+            "{:<8}  {:>9}  {:<call_width$}  {:<model_width$}  {:>4}",
+            "UTC time", "Response", "Call", "Model", "HTTP"
+        )
+    } else {
+        format!(
+            "{:<8}  {:>9}  {:<call_width$}  {:>4}",
+            "UTC time", "Response", "Call", "HTTP"
+        )
+    };
     let mut rows = vec![
         section("Last 30 calls (newest first)", theme),
-        Line::from(
-            "Time (UTC)   Response ms  Call                         Model                 HTTP  Error",
-        ),
+        Line::from(header),
     ];
     if let Some(error) = status
         .get("error")
         .or_else(|| status.get("log_error"))
         .and_then(Value::as_str)
     {
-        rows.push(Line::styled(inline(error), theme.style(Token::Warning)));
+        rows.extend(wrapped(&inline(error), width, 4, theme));
     }
     let logs = status["logs"]
         .as_array()
@@ -449,28 +481,80 @@ pub fn log_lines(status: &Value, theme: Theme) -> Vec<Line<'static>> {
     }
     for entry in logs.iter().rev().take(30) {
         let time = entry["time"].as_u64().unwrap_or(0) % 86400;
-        let call = inline_field(entry, "call").unwrap_or_default();
-        let model = inline_field(entry, "model").unwrap_or_default();
-        let error = inline_field(entry, "error").unwrap_or_else(|| "-".into());
-        rows.push(Line::from(format!(
-            "{:02}:{:02}:{:02}    {:>11}  {:<28} {:<21} {:>4}  {}",
-            time / 3600,
-            time / 60 % 60,
-            time % 60,
-            entry["duration_ms"]
-                .as_u64()
-                .map(|value| value.to_string())
-                .unwrap_or_else(|| "pending".into()),
-            call,
-            model,
-            entry["status"]
-                .as_u64()
-                .map(|value| value.to_string())
-                .unwrap_or_else(|| "-".into()),
-            error
-        )));
+        let call = crate::components::ellipsize(
+            &inline_field(entry, "call").unwrap_or_default(),
+            call_width,
+            theme.ascii,
+        );
+        let duration = entry["duration_ms"]
+            .as_u64()
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "-".into());
+        let code = entry["status"]
+            .as_u64()
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "-".into());
+        let row = if show_model {
+            format!(
+                "{:02}:{:02}:{:02}  {:>9}  {:<call_width$}  {:<model_width$}  {:>4}",
+                time / 3600,
+                time / 60 % 60,
+                time % 60,
+                duration,
+                call,
+                crate::components::ellipsize(
+                    &inline_field(entry, "model").unwrap_or_default(),
+                    model_width,
+                    theme.ascii,
+                ),
+                code
+            )
+        } else {
+            format!(
+                "{:02}:{:02}:{:02}  {:>9}  {:<call_width$}  {:>4}",
+                time / 3600,
+                time / 60 % 60,
+                time % 60,
+                duration,
+                call,
+                code
+            )
+        };
+        rows.push(Line::from(row));
+        if let Some(error) = entry["error"].as_str().map(inline) {
+            rows.extend(wrapped(&error, width, 4, theme));
+        }
     }
     rows
+}
+
+/// Split long text into indented lines that fit the width.
+fn wrapped(text: &str, width: usize, indent: usize, theme: Theme) -> Vec<Line<'static>> {
+    let available = width.saturating_sub(indent).max(1);
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        let extra = usize::from(!current.is_empty());
+        if !current.is_empty() && current.chars().count() + extra + word.chars().count() > available
+        {
+            lines.push(Line::styled(
+                format!("{}{}", " ".repeat(indent), current),
+                theme.style(Token::Warning),
+            ));
+            current = String::new();
+        }
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(word);
+    }
+    if !current.is_empty() {
+        lines.push(Line::styled(
+            format!("{}{}", " ".repeat(indent), current),
+            theme.style(Token::Warning),
+        ));
+    }
+    lines
 }
 
 /// Centered status overlay driven by `state.proxy_status` and
@@ -496,7 +580,7 @@ pub fn draw(frame: &mut Frame, status: &Value, provider: Option<&str>, scroll: u
     let areas = Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).split(inner);
     frame.render_widget(
         Paragraph::new(if logs {
-            log_lines(status, theme)
+            log_lines(status, usize::from(areas[0].width), theme)
         } else {
             lines(status, provider, usize::from(areas[0].width), theme)
         })

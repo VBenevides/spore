@@ -217,6 +217,29 @@ fn push_default_models(config: &Config, entries: &mut Vec<Setting>) {
     }
 }
 
+fn proxy_reasoning_choices(config: &Config) -> Vec<Value> {
+    let route = if let Some(route) = &config.pinned_model {
+        Some((route.provider, route.model.clone()))
+    } else if config.api_proxy.provider_model != "current" {
+        crate::roles::RoleRoute::parse(&config.api_proxy.provider_model)
+            .ok()
+            .map(|route| (route.provider, route.model))
+    } else {
+        config
+            .provider
+            .map(|kind| (kind, config.model_id().to_string()))
+    };
+    let mut choices = vec![Value::String("default".into())];
+    if let Some((kind, model)) = route {
+        choices.extend(
+            crate::reasoning::reasoning_levels(kind, &config.state_dir, &model)
+                .into_iter()
+                .map(|level| Value::String(level.as_str().into())),
+        );
+    }
+    choices
+}
+
 fn push_proxy(config: &Config, entries: &mut Vec<Setting>) {
     let proxy = serde_json::to_value(&config.api_proxy).expect("serializable proxy configuration");
     for (index, key) in spore_protocol::api_proxy::KEYS.into_iter().enumerate() {
@@ -230,7 +253,11 @@ fn push_proxy(config: &Config, entries: &mut Vec<Setting>) {
             scope: "user default".into(),
             application: "next proxy enable".into(),
             restriction: None,
-            choices: settings::choices(key),
+            choices: if key == "api_proxy.reasoning_level" {
+                proxy_reasoning_choices(config)
+            } else {
+                settings::choices(key)
+            },
             confirmation: None,
             kind: settings::kind(key).into(),
             description: "Configure the local API proxy. Disable the proxy before edits.".into(),

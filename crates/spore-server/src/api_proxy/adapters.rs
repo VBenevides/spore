@@ -84,10 +84,14 @@ pub fn handler_with_family(
                 "/v1/messages" if anthropic => Protocol::Messages,
                 _ => return error(StatusCode::NOT_FOUND, "API endpoint is disabled or unknown"),
             };
-            let decoded = match decode::decode(protocol, &value) {
+            let mut decoded = match decode::decode(protocol, &value) {
                 Ok(value) => value,
-                Err(message) => return error(StatusCode::BAD_REQUEST, message),
+                Err(message) => return error(StatusCode::BAD_REQUEST, &message),
             };
+            let structured = decoded.response_format.take();
+            if let Some(format) = &structured {
+                decoded.request.system = structured_system(&decoded.request.system, format);
+            }
             let provider = match resolver() {
                 Ok(provider) => provider,
                 Err(message) => return error(StatusCode::SERVICE_UNAVAILABLE, message),
@@ -105,7 +109,7 @@ pub fn handler_with_family(
             if decoded.stream {
                 stream_response(provider, decoded, call)
             } else {
-                complete_once(provider, decoded.request, call).await
+                complete_once(provider, decoded.request, call, structured.is_some()).await
             }
         })
     })
@@ -140,8 +144,18 @@ fn count_tokens(value: &Value) -> HttpResponse {
                 "note": "Estimated from content size. The provider reports exact usage on a real request."
             }),
         ),
-        Err(message) => error(StatusCode::BAD_REQUEST, message),
+        Err(message) => error(StatusCode::BAD_REQUEST, &message),
     }
+}
+
+/// Turn a client schema request into one bounded instruction. The route has
+/// no schema field, so this asks the model for JSON instead of enforcing it.
+fn structured_system(system: &str, format: &Value) -> String {
+    format!(
+        "{}\n\nReturn one JSON value and no other text. Do not use code fences.\nThe value must match this JSON schema:\n{}",
+        system.trim_end(),
+        format
+    )
 }
 
 /// Run one request to the end and return the whole reply.
@@ -149,6 +163,7 @@ async fn complete_once(
     provider: Arc<dyn Provider>,
     request: spore_models::Request,
     call: Call,
+    structured: bool,
 ) -> HttpResponse {
     let cancel = CancellationToken::new();
     let _guard = cancel.clone().drop_guard();
@@ -163,6 +178,10 @@ async fn complete_once(
         }
     };
     match result {
+        Ok(reply) if structured && serde_json::from_str::<Value>(&reply.text).is_err() => error(
+            StatusCode::BAD_GATEWAY,
+            "Structured output was requested but the provider did not return JSON",
+        ),
         Ok(reply) if bounded(&reply) => json_response(
             StatusCode::OK,
             render::reply(
@@ -246,7 +265,7 @@ async fn pump_stream(
                 Some(ModelEvent::TextDelta(delta)) => match encoding.text(&delta) {
                     Ok(text) => if outgoing.send(text).await.is_err() { return; },
                     Err(message) => {
-                         *call.failure.0.lock().expect("proxy failure lock") = Some(message);
+                         *call.failure.0.lock().expect("proxy failure lock") = Some(message.to_string());
                          let _ = outgoing.send(encoding.error(message)).await; return;
                      }
                 },
@@ -258,17 +277,18 @@ async fn pump_stream(
                     Ok(reply) if bounded(&reply) => match encoding.finish(&reply) {
                         Ok(text) => text,
                         Err(message) => {
-                            *call.failure.0.lock().expect("proxy failure lock") = Some(message);
+                            *call.failure.0.lock().expect("proxy failure lock") = Some(message.to_string());
                             encoding.error(message)
                         }
                     },
                     Ok(_) => {
-                        *call.failure.0.lock().expect("proxy failure lock") = Some("Provider output exceeds the size limit");
+                        *call.failure.0.lock().expect("proxy failure lock") =
+                            Some("Provider output exceeds the size limit".to_string());
                         encoding.error("Provider output exceeds the size limit")
                     },
                     Err(cause) => {
                         let message = provider_error(&cause).1;
-                        *call.failure.0.lock().expect("proxy failure lock") = Some(message);
+                        *call.failure.0.lock().expect("proxy failure lock") = Some(message.to_string());
                         encoding.error(message)
                     },
                 };

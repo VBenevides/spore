@@ -93,12 +93,13 @@ pub const GROUPS: [&str; 6] = [
     "Compaction",
     "API Proxy",
 ];
-pub const RESETTABLE: [&str; 48] = [
+pub const RESETTABLE: [&str; 49] = [
     "interface.composer_mode",
     "interface.composer_line_numbers",
     "pinned_model",
     "api_proxy.port",
     "api_proxy.provider_model",
+    "api_proxy.reasoning_level",
     "api_proxy.compatibility",
     "api_proxy.max_body_bytes",
     "default_models.primary",
@@ -649,7 +650,7 @@ pub fn kind(key: &str) -> &'static str {
     match key {
         "api_proxy.port" => "number",
         "api_proxy.provider_model" | "pinned_model" => "model-route",
-        "api_proxy.compatibility" => "enum",
+        "api_proxy.compatibility" | "api_proxy.reasoning_level" => "enum",
         "api_proxy.max_body_bytes" => "number",
         k if DEFAULT_MODEL_KEYS.contains(&k) => "model-route",
         "provider" | "backend" | "mode" | "permission_mode" | "reasoning_effort" => "enum",
@@ -834,6 +835,7 @@ pub fn title(key: &str) -> String {
         "default_models.septenary" => Some("Septenary"),
         "api_proxy.port" => Some("Port"),
         "api_proxy.provider_model" => Some("Provider model"),
+        "api_proxy.reasoning_level" => Some("Reasoning level"),
         "api_proxy.compatibility" => Some("Provider compatibility"),
         "api_proxy.max_body_bytes" => Some("Body limit"),
         "provider" => Some("Provider"),
@@ -1068,6 +1070,12 @@ pub fn choices(key: &str) -> Vec<Value> {
     }
     if key == "max_agents" {
         return (1..=8).map(Value::from).collect();
+    }
+    if key == "api_proxy.reasoning_level" {
+        return crate::api_proxy::REASONING_CHOICES
+            .iter()
+            .map(|level| Value::String((*level).into()))
+            .collect();
     }
     if key == "api_proxy.compatibility" {
         return crate::api_proxy::COMPATIBILITY_CHOICES

@@ -22,22 +22,37 @@ pub struct Decoded {
     pub request: Request,
     pub stream: bool,
     pub include_usage: bool,
+    /// Client-requested response shape. The provider route takes no schema
+    /// field, so the proxy applies it as an instruction.
+    pub response_format: Option<Value>,
 }
-type Result<T> = std::result::Result<T, &'static str>;
+type Result<T> = std::result::Result<T, String>;
 fn fields(value: &Value, allowed: &[&str]) -> Result<()> {
     let object = value.as_object().ok_or("Expected a JSON object")?;
-    if object.keys().any(|key| !allowed.contains(&key.as_str())) {
-        return Err("Unsupported request field");
+    if let Some(key) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
+        let field: String = key
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            .take(64)
+            .collect();
+        return Err(if field.is_empty() {
+            "Unsupported request field".into()
+        } else {
+            format!("Unsupported request field: {field}")
+        });
     }
     Ok(())
 }
 fn text(value: &Value) -> Result<String> {
-    value.as_str().map(str::to_string).ok_or("Expected text")
+    value
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| "Expected text".to_string())
 }
 fn required(value: &Value, key: &str) -> Result<String> {
     let value = text(&value[key])?;
     if value.is_empty() {
-        return Err("Required text is empty");
+        return Err("Required text is empty".into());
     }
     Ok(value)
 }
@@ -56,13 +71,13 @@ fn content(value: &Value) -> Result<String> {
             part["type"].as_str(),
             Some("text" | "input_text" | "output_text")
         ) {
-            return Err("Only text content is supported");
+            return Err("Only text content is supported".into());
         }
         if part
             .get("annotations")
             .is_some_and(|v| v.as_array().is_none_or(|v| !v.is_empty()))
         {
-            return Err("Annotations are not supported");
+            return Err("Annotations are not supported".into());
         }
         output.push_str(&text(&part["text"])?);
     }
@@ -83,7 +98,7 @@ fn call(value: &Value, anthropic: bool) -> Result<ToolCall> {
     if anthropic {
         fields(value, &["type", "id", "name", "input"])?;
         if !value["input"].is_object() {
-            return Err("Tool input must be an object");
+            return Err("Tool input must be an object".into());
         }
         Ok(ToolCall {
             id: required(value, "id")?,
@@ -93,13 +108,13 @@ fn call(value: &Value, anthropic: bool) -> Result<ToolCall> {
     } else {
         fields(value, &["type", "id", "function"])?;
         if value["type"] != "function" {
-            return Err("Only function tools are supported");
+            return Err("Only function tools are supported".into());
         }
         fields(&value["function"], &["name", "arguments"])?;
         let arguments: Value = serde_json::from_str(&text(&value["function"]["arguments"])?)
-            .map_err(|_| "Tool arguments must be JSON")?;
+            .map_err(|_| "Tool arguments must be JSON".to_string())?;
         if !arguments.is_object() {
-            return Err("Tool arguments must be an object");
+            return Err("Tool arguments must be an object".into());
         }
         Ok(ToolCall {
             id: required(value, "id")?,
@@ -113,7 +128,7 @@ fn chat_message(value: &Value, system: &mut String, messages: &mut Vec<Message>)
     let role = required(value, "role")?;
     if matches!(role.as_str(), "system" | "developer") {
         if value.get("tool_calls").is_some() || value.get("tool_call_id").is_some() {
-            return Err("System messages cannot contain tool fields");
+            return Err("System messages cannot contain tool fields".into());
         }
         if !system.is_empty() {
             system.push('\n');
@@ -122,12 +137,12 @@ fn chat_message(value: &Value, system: &mut String, messages: &mut Vec<Message>)
         return Ok(());
     }
     if !matches!(role.as_str(), "user" | "assistant" | "tool") {
-        return Err("Unsupported message role");
+        return Err("Unsupported message role".into());
     }
     let mut output = message(&role, content(&value["content"])?);
     if let Some(calls) = value.get("tool_calls") {
         if role != "assistant" {
-            return Err("Only assistant messages can call tools");
+            return Err("Only assistant messages can call tools".into());
         }
         output.tool_calls = calls
             .as_array()
@@ -139,7 +154,7 @@ fn chat_message(value: &Value, system: &mut String, messages: &mut Vec<Message>)
     if role == "tool" {
         output.tool_call_id = Some(required(value, "tool_call_id")?);
     } else if value.get("tool_call_id").is_some() {
-        return Err("Only tool messages can contain tool_call_id");
+        return Err("Only tool messages can contain tool_call_id".into());
     }
     messages.push(output);
     Ok(())
@@ -148,7 +163,7 @@ fn anthropic_message(value: &Value, messages: &mut Vec<Message>) -> Result<()> {
     fields(value, &["role", "content"])?;
     let role = required(value, "role")?;
     if !matches!(role.as_str(), "user" | "assistant") {
-        return Err("Unsupported message role");
+        return Err("Unsupported message role".into());
     }
     if value["content"].is_string() {
         messages.push(message(&role, text(&value["content"])?));
@@ -179,7 +194,7 @@ fn anthropic_message(value: &Value, messages: &mut Vec<Message>) -> Result<()> {
                 };
                 messages.push(result);
             }
-            _ => return Err("Unsupported message block"),
+            _ => return Err("Unsupported message block".into()),
         }
     }
     if !output.text.is_empty() || !output.tool_calls.is_empty() {
@@ -204,9 +219,9 @@ fn response_item(value: &Value, system: &mut String, messages: &mut Vec<Message>
                 &["type", "id", "status", "call_id", "name", "arguments"],
             )?;
             let arguments: Value = serde_json::from_str(&text(&value["arguments"])?)
-                .map_err(|_| "Tool arguments must be JSON")?;
+                .map_err(|_| "Tool arguments must be JSON".to_string())?;
             if !arguments.is_object() {
-                return Err("Tool arguments must be an object");
+                return Err("Tool arguments must be an object".into());
             }
             let mut output = message("assistant", String::new());
             output.tool_calls.push(ToolCall {
@@ -224,7 +239,7 @@ fn response_item(value: &Value, system: &mut String, messages: &mut Vec<Message>
             messages.push(output);
             Ok(())
         }
-        _ => Err("Unsupported response input item"),
+        _ => Err("Unsupported response input item".into()),
     }
 }
 
@@ -244,6 +259,8 @@ pub fn count_tokens(value: &Value) -> Result<usize> {
         .estimated_tokens())
 }
 
+/// Optional client preferences that do not change the supported text and
+/// client-tool subset. The proxy accepts them and does not forward them.
 fn allowed_keys(protocol: Protocol) -> &'static [&'static str] {
     match protocol {
         Protocol::Chat => &[
@@ -255,6 +272,21 @@ fn allowed_keys(protocol: Protocol) -> &'static [&'static str] {
             "max_completion_tokens",
             "tools",
             "tool_choice",
+            "response_format",
+            "temperature",
+            "top_p",
+            "presence_penalty",
+            "frequency_penalty",
+            "seed",
+            "stop",
+            "user",
+            "parallel_tool_calls",
+            "service_tier",
+            "reasoning_effort",
+            "prompt_cache_key",
+            "prompt_cache_retention",
+            "prompt_cache_options",
+            "metadata",
         ],
         Protocol::Responses => &[
             "model",
@@ -265,6 +297,12 @@ fn allowed_keys(protocol: Protocol) -> &'static [&'static str] {
             "tools",
             "tool_choice",
             "store",
+            "temperature",
+            "top_p",
+            "parallel_tool_calls",
+            "service_tier",
+            "metadata",
+            "prompt_cache_key",
         ],
         Protocol::Messages => &[
             "model",
@@ -274,6 +312,12 @@ fn allowed_keys(protocol: Protocol) -> &'static [&'static str] {
             "max_tokens",
             "tools",
             "tool_choice",
+            "temperature",
+            "top_p",
+            "top_k",
+            "stop_sequences",
+            "metadata",
+            "service_tier",
         ],
     }
 }
@@ -291,7 +335,7 @@ fn check_tool_choice(protocol: Protocol, value: &Value) -> Result<()> {
     if auto {
         Ok(())
     } else {
-        Err("Only automatic tool choice is supported")
+        Err("Only automatic tool choice is supported".into())
     }
 }
 
@@ -305,7 +349,7 @@ fn stream_usage(value: &Value, stream: bool) -> Result<bool> {
         .as_bool()
         .ok_or("include_usage must be boolean")?;
     if !stream {
-        return Err("stream_options requires streaming");
+        return Err("stream_options requires streaming".into());
     }
     Ok(include_usage)
 }
@@ -316,10 +360,10 @@ fn output_limit(protocol: Protocol, value: &Value) -> Result<usize> {
         .filter_map(|key| value.get(key))
         .collect();
     if limits.len() > 1 {
-        return Err("Use one output token limit");
+        return Err("Use one output token limit".into());
     }
     if protocol == Protocol::Messages && limits.is_empty() {
-        return Err("max_tokens is required");
+        return Err("max_tokens is required".into());
     }
     match limits.first() {
         None => Ok(4096),
@@ -359,7 +403,7 @@ fn decode_messages(protocol: Protocol, value: &Value, system: &mut String) -> Re
         }
     }
     if messages.is_empty() {
-        return Err("At least one message is required");
+        return Err("At least one message is required".into());
     }
     Ok(messages)
 }
@@ -374,7 +418,7 @@ fn tool_definition(protocol: Protocol, tool: &Value) -> Result<&Value> {
         Protocol::Chat => {
             fields(tool, &["type", "function"])?;
             if tool["type"] != "function" {
-                return Err("Only function tools are supported");
+                return Err("Only function tools are supported".into());
             }
             &tool["function"]
         }
@@ -389,10 +433,10 @@ fn tool_definition(protocol: Protocol, tool: &Value) -> Result<&Value> {
         },
     )?;
     if protocol == Protocol::Responses && definition["type"] != "function" {
-        return Err("Only function tools are supported");
+        return Err("Only function tools are supported".into());
     }
     if definition.get("strict").is_some_and(|v| v != false) {
-        return Err("Strict tools are not supported");
+        return Err("Strict tools are not supported".into());
     }
     Ok(definition)
 }
@@ -410,11 +454,11 @@ fn decode_tools(protocol: Protocol, value: &Value) -> Result<Vec<ToolDefinition>
             "parameters"
         }];
         if !parameters.is_object() {
-            return Err("Tool parameters must be an object");
+            return Err("Tool parameters must be an object".into());
         }
         let name = required(definition, "name")?;
         if tools.iter().any(|t: &ToolDefinition| t.name == name) {
-            return Err("Tool names must be unique");
+            return Err("Tool names must be unique".into());
         }
         tools.push(ToolDefinition {
             name,
@@ -432,16 +476,17 @@ pub fn decode(protocol: Protocol, value: &Value) -> Result<Decoded> {
     fields(value, allowed_keys(protocol))?;
     // Client model names are labels only; the resolver owns the provider route.
     if value.get("model").is_some_and(|model| !model.is_string()) {
-        return Err("model must be text");
+        return Err("model must be text".into());
     }
     let stream = match value.get("stream") {
         None => false,
         Some(v) => v.as_bool().ok_or("stream must be boolean")?,
     };
     if value.get("store").is_some_and(|v| v != false) {
-        return Err("Stored responses are not supported");
+        return Err("Stored responses are not supported".into());
     }
     check_tool_choice(protocol, value)?;
+    let response_format = response_format(value)?;
     let include_usage = stream_usage(value, stream)?;
     let max_output_tokens = output_limit(protocol, value)?;
     let mut system = match protocol {
@@ -463,5 +508,37 @@ pub fn decode(protocol: Protocol, value: &Value) -> Result<Decoded> {
         },
         stream,
         include_usage,
+        response_format,
     })
+}
+
+/// Accept the Chat `response_format` shapes and keep the bounded schema.
+fn response_format(value: &Value) -> Result<Option<Value>> {
+    let Some(format) = value.get("response_format") else {
+        return Ok(None);
+    };
+    let object = format
+        .as_object()
+        .ok_or("response_format must be an object")?;
+    match object.get("type").and_then(Value::as_str) {
+        Some("json_object") => Ok(Some(serde_json::json!({"type": "json_object"}))),
+        Some("json_schema") => {
+            let schema = object
+                .get("json_schema")
+                .and_then(Value::as_object)
+                .ok_or("response_format requires json_schema")?;
+            if !schema.get("schema").is_some_and(Value::is_object) {
+                return Err("response_format requires a schema object".into());
+            }
+            let bounded = serde_json::json!({
+                "name": schema.get("name").cloned().unwrap_or(Value::Null),
+                "schema": schema["schema"],
+            });
+            if bounded.to_string().len() > 16_384 {
+                return Err("response_format schema exceeds the size limit".into());
+            }
+            Ok(Some(bounded))
+        }
+        _ => Err("Unsupported response_format".into()),
+    }
 }

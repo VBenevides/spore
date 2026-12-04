@@ -2734,6 +2734,12 @@ impl Interaction {
         !matches!(self.mode, Mode::Chat) && self.pending_window_deadline().is_none()
     }
 
+    /// Whether one command response is still outstanding. Background pollers
+    /// check this before they queue more work.
+    pub fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
     pub fn track(&mut self, id: String, pending: Pending) {
         if matches!(pending, Pending::GoalCompletions) {
             self.goal_completion_pending = Some(id);
@@ -5344,15 +5350,22 @@ impl Interaction {
             | Pending::AgentDetail => {}
             Pending::Storage => report_storage(state, value),
             Pending::ApiProxy => {
-                state.proxy_status = Some(value.clone());
-                state.proxy_scroll = 0;
-                let enabled = value["enabled"].as_bool().unwrap_or(false);
-                let port = value["port"].as_u64().unwrap_or(0);
-                state.command_note(if enabled {
-                    format!("API proxy running on 127.0.0.1:{port}. Esc closes status.")
+                if state.proxy_polling {
+                    state.proxy_polling = false;
+                    if state.proxy_status.is_some() {
+                        state.proxy_status = Some(value.clone());
+                    }
                 } else {
-                    "API proxy stopped. Esc closes status.".into()
-                });
+                    state.proxy_status = Some(value.clone());
+                    state.proxy_scroll = 0;
+                    let enabled = value["enabled"].as_bool().unwrap_or(false);
+                    let port = value["port"].as_u64().unwrap_or(0);
+                    state.command_note(if enabled {
+                        format!("API proxy running on 127.0.0.1:{port}. Esc closes status.")
+                    } else {
+                        "API proxy stopped. Esc closes status.".into()
+                    });
+                }
             }
             Pending::Goal { set, resume } => {
                 self.receive_goal(state, value, set);

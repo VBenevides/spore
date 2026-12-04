@@ -18,10 +18,18 @@ owns its lifetime. Closing that instance stops it. Closing an observer does not.
 | Listener | `running` or `stopped`, with `http://127.0.0.1:<port>` |
 | Route | The fixed `provider/model` resolved before the listener starts |
 | Compatibility | `auto`, `openai`, `anthropic`, or `both` |
+| Reasoning | `default`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` |
 | Body limit | Maximum request body size, for example `16 MiB` |
 | Key file | Path to the proxy key created on first enable |
 | Active configuration | Values the running listener uses, or `none (listener stopped)` |
 | Saved configuration | Values the next enable will use |
+
+Set the proxy level before enable with `/api-proxy set reasoning-level=high`,
+or select **Reasoning level** in `/api-proxy configure`. The level stays fixed
+until disable and enable. Unsupported levels fail before the listener starts.
+`default` preserves existing behavior: a current route inherits session reasoning
+at enable, while an explicit route uses the provider default. Request-level
+`reasoning_effort` does not override this setting.
 
 When the active and saved configurations differ, the panel warns that the saved
 changes apply only after `/api-proxy disable` followed by `/api-proxy enable`.
@@ -44,13 +52,42 @@ the same view from any instance. Press `S` to return to status. `Esc` closes.
 The second footer row shows copy shortcuts and Up/Down scrolling.
 
 The log table shows receipt time (UTC), response duration in milliseconds,
-method and endpoint, fixed provider/model, HTTP status, and a sanitized error.
-Rows appear newest first by receipt order. Active calls show `pending`.
-Streaming duration includes the response body. An SSE failure can have HTTP
-status `200` with an error entry. Interrupted responses are marked separately.
-Unknown paths are redacted. Logs exclude prompts, response text, headers, and
-credentials. The bounded report lives under `<state>/auth/api-proxy/` and resets
-on enable. Status and logs are snapshots. Press `L` or `S` again to refresh.
+method and endpoint, fixed provider/model, and HTTP status. A sanitized error
+continues on an indented line below its call. Each row fits the panel width.
+Rows appear newest first by receipt order. Active calls show `-` until they
+complete. Streaming duration includes the response body. An SSE failure can
+have HTTP status `200` with an error entry. Interrupted responses are marked
+separately. Unknown paths are redacted. Logs exclude prompts, response text,
+headers, and credentials. The bounded report lives under
+`<state>/auth/api-proxy/` and resets on enable. An open panel refreshes every
+two seconds and keeps the scroll position. A pending refresh never queues a
+second request, and a reply that arrives after `Esc` does not reopen the panel.
+Press `L` or `S` to switch views immediately.
+
+## Request fields
+
+The proxy accepts the text and client-tool subset. A rejected field returns
+`400` and names it, for example `Unsupported request field: logprobs`.
+
+Sampling and provider preference fields are accepted and not forwarded:
+`temperature`, `top_p`, `seed`, `stop`, `user`, `parallel_tool_calls`,
+`service_tier`, `reasoning_effort`, prompt-cache keys, and metadata. The fixed
+route and Spore's provider settings decide those values. Fields that change the
+response shape stay rejected, including `logprobs`, image content, and
+non-function tools.
+
+### Structured output
+
+`response_format` accepts `{"type":"json_object"}` and
+`{"type":"json_schema","json_schema":{"name":...,"schema":...}}` on
+`POST /v1/chat/completions`. The schema is bounded to 16 KiB.
+
+The route has no schema field, so the proxy does not forward it. The proxy adds
+one instruction to the system prompt and requires a JSON reply. A non-streaming
+reply that does not parse as JSON returns `502` with a named error. A streamed
+reply is not validated because the status is already sent. The schema is
+requested, not enforced by the provider. Invalid shapes return `400` and name
+`response_format`.
 
 The panel supports mouse drag selection in the terminal. `Ctrl+C` or `Ctrl+Y`
 copies the selected text, and `c` copies the two test commands shown in the

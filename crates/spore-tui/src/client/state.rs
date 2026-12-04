@@ -255,6 +255,9 @@ pub struct ClientState {
     pub proxy_status: Option<serde_json::Value>,
     /// First visible row of the proxy status overlay.
     pub proxy_scroll: u16,
+    /// A background panel refresh, not a user command. It keeps the scroll
+    /// position and does not reopen a closed panel.
+    pub proxy_polling: bool,
     pub queued: VecDeque<QueuedPrompt>,
     pub question: Option<crate::question::Form>,
     /// Screen rectangle painted by the question form in the last frame.

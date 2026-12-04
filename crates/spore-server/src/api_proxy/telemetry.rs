@@ -9,7 +9,7 @@ use std::{
 };
 
 #[derive(Clone, Default)]
-pub(super) struct Failure(pub Arc<Mutex<Option<&'static str>>>);
+pub(super) struct Failure(pub Arc<Mutex<Option<String>>>);
 
 pub(super) struct Record {
     pub reports: Reports,
@@ -21,12 +21,12 @@ pub(super) struct Record {
 }
 impl Drop for Record {
     fn drop(&mut self) {
-        let error = *self.failure.0.lock().expect("proxy failure lock");
+        let error = self.failure.0.lock().expect("proxy failure lock").clone();
         self.reports.finish(
             self.id,
             self.status,
             self.started,
-            error.or(if self.complete {
+            error.as_deref().or(if self.complete {
                 None
             } else {
                 Some("Response interrupted before completion")
@@ -68,7 +68,8 @@ pub(super) fn wrap(response: HttpResponse, mut record: Record) -> HttpResponse {
     if let Some(failure) = response.extensions().get::<Failure>() {
         record.failure = failure.clone();
     } else if !response.status().is_success() {
-        *record.failure.0.lock().expect("proxy failure lock") = Some("HTTP request rejected");
+        *record.failure.0.lock().expect("proxy failure lock") =
+            Some("HTTP request rejected".to_string());
     }
     let (parts, body) = response.into_parts();
     let stream = stream::unfold((body, record), |(mut body, mut record)| async move {
