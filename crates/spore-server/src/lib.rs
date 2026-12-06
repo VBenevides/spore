@@ -894,6 +894,8 @@ fn display_arguments(arguments: &Value) -> Value {
         "session": clipped(&arguments["session"], 128),
         "timeout_ms": arguments["timeout_ms"].as_u64(),
         "wait_ms": arguments["wait_ms"].as_u64(),
+        "offset": arguments["offset"].as_u64(),
+        "limit": arguments["limit"].as_u64(),
         "content": clipped(&arguments["content"], 32768),
         "old_text": clipped(&arguments["old_text"], 32768),
         "new_text": clipped(&arguments["new_text"], 32768)
@@ -3309,6 +3311,62 @@ mod usage_mapping_tests {
         assert_eq!(arguments["command"], "secret command");
         assert_eq!(arguments["path"], "src/main.rs");
         assert!(arguments.get("token").is_none());
+    }
+
+    #[tokio::test]
+    async fn tool_started_forwards_requested_read_ranges_without_defaults() {
+        for (requested, expected_offset, expected_limit) in [
+            (json!({"offset":715,"limit":31}), json!(715), json!(31)),
+            (json!({"offset":1,"limit":2000}), json!(1), json!(2000)),
+            (json!({"offset":0,"limit":0}), json!(0), json!(0)),
+            (
+                json!({"offset":u64::MAX,"limit":u64::MAX}),
+                json!(u64::MAX),
+                json!(u64::MAX),
+            ),
+            (json!({"offset":20}), json!(20), Value::Null),
+            (json!({"limit":50}), Value::Null, json!(50)),
+            (json!({}), Value::Null, Value::Null),
+            (
+                json!({"offset":null,"limit":null}),
+                Value::Null,
+                Value::Null,
+            ),
+            (json!({"offset":-1,"limit":1.5}), Value::Null, Value::Null),
+            (
+                json!({"offset":"715","limit":true}),
+                Value::Null,
+                Value::Null,
+            ),
+            (json!({"offset":[],"limit":{}}), Value::Null, Value::Null),
+        ] {
+            let (tx, mut rx) = mpsc::channel(1);
+            let mut sequence = 0;
+            let mut arguments = requested;
+            arguments["path"] = json!("src/main.rs");
+            arguments["token"] = json!("must-not-forward");
+            let original = arguments.clone();
+            forward(
+                &tx,
+                AgentEvent::ToolStarted {
+                    id: "read-1".into(),
+                    name: "read".into(),
+                    arguments: arguments.clone(),
+                },
+                "turn-1",
+                &mut sequence,
+            )
+            .await
+            .unwrap();
+            let value = rx.recv().await.unwrap().value;
+            assert_eq!(value["params"]["event"], "tool_started");
+            let forwarded = &value["params"]["data"]["arguments"];
+            assert_eq!(forwarded["offset"], expected_offset, "{original}");
+            assert_eq!(forwarded["limit"], expected_limit, "{original}");
+            assert_eq!(forwarded["path"], "src/main.rs");
+            assert!(forwarded.get("token").is_none());
+            assert_eq!(arguments, original);
+        }
     }
 
     #[tokio::test]
