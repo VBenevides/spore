@@ -8,7 +8,7 @@ Initialize before other commands:
 {"jsonrpc":"2.0","id":"1","method":"initialize","params":{"version":1}}
 ```
 
-Commands: `initialize`, `prompt`, `btw`, `request`, `cancel`, `compact`, `state`, `new_session`, `resume`, `list_sessions`, `list_models`, `add_model`, `select_model`, `login`, `login_complete`, `login_cancel`, `get_settings`, `apply_settings`, `read_interaction`, `set_favorite`, `read_favorite`, `jobs`, `answer_question`, `read_tasks`, `update_tasks`, `steer`, `approve`, and `shutdown`. Method names and parameter shapes are defined in `spore-protocol`.
+Commands: `initialize`, `prompt`, `btw`, `request`, `cancel`, `compact`, `state`, `new_session`, `resume`, `list_sessions`, `delete_session`, `list_session_trash`, `restore_session`, `list_models`, `add_model`, `select_model`, `login`, `login_complete`, `login_cancel`, `get_settings`, `apply_settings`, `read_interaction`, `set_favorite`, `read_favorite`, `jobs`, `answer_question`, `read_tasks`, `update_tasks`, `steer`, `approve`, and `shutdown`. Method names and parameter shapes are defined in `spore-protocol`.
 
 ## System prompt customization
 
@@ -16,7 +16,7 @@ System-prompt customization is a local server CLI operation (`spore-server promp
 
 ## Interactive selection and authentication
 
-`list_sessions` returns `sessions` with `id`, `preview`, `modified`, and `current` fields. Results contain at most 128 recent sessions from the current workspace.
+`list_sessions` returns `sessions` with `id`, `preview`, `modified`, and `current` fields. Results contain at most 128 recent sessions from the current workspace, excluding trash. `delete_session` takes the current `session` identity, soft-deletes it, switches to a fresh session, and returns its snapshot; stale identities and active turns, compactions, or logins are refused. `list_session_trash` returns the same project-scoped session rows with `deleted_at` (Unix seconds), newest deletion first. `restore_session` takes `session` and returns `restored` without switching. Restoration is allowed for seven days after deletion. Startup and storage cleanup permanently remove expired trash independently of idle-retention settings, skipping locked journals. Read-only hosts refuse deletion and restoration.
 
 `list_models` returns `models` with `provider`, `id`, `label`, and `current` fields. It includes the bundled chat catalogs for the four supported provider routes, the current selection, and up to 128 saved pairs. The current selection appears first. API and subscription catalogs are distinct. `add_model` takes `provider` and `model`. It durably saves a pair without selecting it, then returns `models` and an `added` pair. Repeated additions do not create duplicates.
 

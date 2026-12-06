@@ -32,6 +32,7 @@ fn limited_slot(kind: CommandKind, words: &[&str]) -> bool {
                     | Delegate
                     | Adhd
                     | Storage
+                    | Session
                     | Thinking
                     | SendQueue
                     | SendSteer,
@@ -84,6 +85,7 @@ pub(super) fn items(
         (ApprovalPolicy, []) => &["status", "off", "lax", "strict", "profile"],
         (Delegate | Adhd, []) => &["on", "off", "status"],
         (Storage, []) => &["clean"],
+        (Session, []) => &["delete", "trash"],
         (SendQueue | SendSteer, []) => &["always"],
         (Thinking, []) => &["default"],
         (ApiProxy, []) => &["configure", "set", "status", "log", "enable", "disable"],

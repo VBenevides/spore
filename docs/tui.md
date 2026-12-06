@@ -109,6 +109,7 @@ Core slash commands:
 |---|---|
 | `/new` | Start an empty session in the current workspace. The new journal is written under the state directory's `sessions/` (`~/.spore/sessions/` by default). |
 | `/resume` | Select a recent session from the current workspace. Rows show the workspace/path, preview, message count, and current marker. `/resume SESSION` selects an identifier directly. |
+| `/session [delete\|trash]` | Show session details. `delete` moves the current session to trash and starts a fresh session; it disappears from `/resume` and auto-resume. `trash` opens this project's deleted-session picker: select a row to restore it to `/resume` without switching sessions. The restore window is seven days from deletion; expired trash is permanently removed at startup or by `/storage clean`. |
 | `/model` | Select the primary model and provider route. Press `a` to add a saved provider/model pair. `/model PROVIDER MODEL` selects an identifier directly. Ctrl+F stores the highlighted row as the secondary route and Ctrl+Shift+F clears it. |
 | `/login` | Choose **Subscription** or **API Keys**, then select a provider. `/login PROVIDER` skips both menus and keeps the provider's default authentication route. |
 | `/settings` | Open one settings window over the selected chat page. |

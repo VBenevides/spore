@@ -61,6 +61,7 @@ impl Report {
 /// output text. `keep_session` is the session this process owns.
 pub fn clean(state_dir: &Path, policy: &Policy, keep_session: Option<&str>) -> Report {
     let mut report = Report::default();
+    crate::trash::purge(state_dir, keep_session, SystemTime::now(), &mut report);
     if policy.session_hours > 0 {
         let retention = Duration::from_secs(policy.session_hours.saturating_mul(3_600));
         let Some(age) = SystemTime::now().checked_sub(retention) else {
@@ -185,7 +186,7 @@ fn is_session_scratch(name: &str) -> bool {
 
 /// Remove one state-owned path, returning the bytes it held. A symlink is
 /// removed as a link so cleanup never follows it outside the state directory.
-fn remove_owned(path: &Path) -> io::Result<u64> {
+pub(crate) fn remove_owned(path: &Path) -> io::Result<u64> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),

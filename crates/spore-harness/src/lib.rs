@@ -40,6 +40,7 @@ pub mod state;
 pub mod storage;
 pub mod subagents;
 pub mod tasks;
+pub mod trash;
 pub mod usage_history;
 pub mod web;
 pub mod workers;

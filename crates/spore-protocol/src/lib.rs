@@ -114,6 +114,16 @@ pub enum Command {
         session: String,
     },
     ListSessions,
+    /// Soft-delete the current session and start a fresh one.
+    DeleteSession {
+        session: String,
+    },
+    /// List this project's sessions still inside the seven-day restore window.
+    ListSessionTrash,
+    /// Restore to the resume list without switching the active session.
+    RestoreSession {
+        session: String,
+    },
     Jobs {
         session: String,
     },
@@ -275,6 +285,9 @@ pub const ALL_COMMAND_METHODS: &[&str] = &[
     "rewind_session",
     "session_tree",
     "list_sessions",
+    "delete_session",
+    "list_session_trash",
+    "restore_session",
     "jobs",
     "list_jobs",
     "job_output",
@@ -602,6 +615,13 @@ fn validate_listing_command(command: &Command) -> Result<(), ProtocolError> {
             if !valid_display_session(session) || *page == 0 =>
         {
             return Err(ProtocolError::Invalid("invalid rewind request".into()));
+        }
+        Command::DeleteSession { session } | Command::RestoreSession { session }
+            if !valid_display_session(session) =>
+        {
+            return Err(ProtocolError::Invalid(
+                "invalid trash session identity".into(),
+            ));
         }
         Command::SessionTree { session } if !valid_display_session(session) => {
             return Err(ProtocolError::Invalid(

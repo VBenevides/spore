@@ -589,6 +589,12 @@ impl IdleJournal {
         written
     }
 
+    /// Refresh idle retention while still holding the journal lock.
+    pub fn touch(&self) -> io::Result<()> {
+        self.file
+            .set_times(std::fs::FileTimes::new().set_modified(std::time::SystemTime::now()))
+    }
+
     /// Remove the journal while the lock is still held, so a writer cannot
     /// reopen the identity between the check and the removal.
     pub fn delete(self) -> io::Result<()> {

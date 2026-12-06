@@ -173,12 +173,40 @@ async fn session_listing_skips_bad_files_sorts_newest_and_reports_metadata() {
     assert_eq!(newer["label"], "newest prompt");
     assert_eq!(newer["preview"], "newest prompt");
     assert_eq!(newer["messages"], 2);
+    assert_eq!(newer["pages"], 2);
     assert_eq!(newer["current"], false);
     assert!(
         sessions
             .windows(2)
             .all(|pair| pair[0]["modified"].as_u64() >= pair[1]["modified"].as_u64())
     );
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn session_listing_counts_pages_past_preview_and_groups_detached_threads() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = open(root.path(), "work").await;
+    let workspace = root.path().join("work").canonicalize().unwrap();
+    let path = root.path().join("state/pages.jsonl");
+    let mut session = Session::create_new(&path).unwrap();
+    session
+        .append(json!({"type":"session","workspace":workspace,"page_context_version":1}))
+        .unwrap();
+    for record in [
+        json!({"type":"message","message":{"role":"user","text":"first"}}),
+        json!({"type":"message","message":{"role":"assistant","text":"x".repeat(70_000)}}),
+        json!({"type":"btw_message","prompt":"side","reply":"one"}),
+        json!({"type":"btw_message","prompt":"follow-up","reply":"two"}),
+        json!({"type":"message","message":{"role":"user","text":"second"}}),
+        json!({"type":"btw_message","prompt":"another side","reply":"three"}),
+    ] {
+        session.append(record).unwrap();
+    }
+    drop(session);
+    let sessions = app.list_sessions().unwrap();
+    let listed = sessions.iter().find(|s| s["id"] == "pages").unwrap();
+    assert_eq!(listed["pages"], 4);
     app.shutdown().await.unwrap();
 }
 

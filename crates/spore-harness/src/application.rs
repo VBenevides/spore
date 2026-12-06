@@ -140,6 +140,13 @@ fn is_message(record: &Value) -> bool {
 /// failing the whole listing; the walk stays bounded. A valid canonical journal
 /// shadows a same-identity legacy file.
 pub(crate) fn session_candidates(state_dir: &Path) -> Vec<SessionCandidate> {
+    all_session_candidates(state_dir)
+        .into_iter()
+        .filter(|candidate| !crate::trash::contains(state_dir, &candidate.id))
+        .collect()
+}
+
+pub(crate) fn all_session_candidates(state_dir: &Path) -> Vec<SessionCandidate> {
     let mut candidates = Vec::new();
     let mut seen = HashSet::new();
     for directory in crate::state::session_directories(state_dir) {
@@ -187,7 +194,7 @@ pub(crate) fn session_candidates(state_dir: &Path) -> Vec<SessionCandidate> {
     candidates
 }
 
-fn read_session_prefix(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+fn open_session_readonly(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -207,8 +214,14 @@ fn read_session_prefix(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
             return Err(io::Error::other("session permissions must be owner-only"));
         }
     }
+    Ok(file)
+}
+
+fn read_session_prefix(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    file.take(limit).read_to_end(&mut bytes)?;
+    open_session_readonly(path)?
+        .take(limit)
+        .read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 
@@ -938,6 +951,11 @@ impl Application {
             Some(id) => {
                 if !valid_id(id) {
                     return Err(AppError::Config("invalid session identifier".into()));
+                }
+                if crate::trash::contains(&config.state_dir, id) {
+                    return Err(AppError::Config(
+                        "session is in trash; restore it with /session trash".into(),
+                    ));
                 }
                 let path = crate::state::session_path(&config.state_dir, id);
                 if !path.is_file() {
@@ -2672,11 +2690,32 @@ impl Application {
         Ok(())
     }
 
+    /// Soft-delete only the owned session, then move to a fresh session.
+    pub async fn delete_session(&mut self) -> Result<(), AppError> {
+        if self.read_only_host {
+            return Err(AppError::Config(
+                "read-only host inspection does not allow session deletion".into(),
+            ));
+        }
+        let deleted = self.session_id.clone();
+        crate::trash::mark(&self.config.state_dir, &deleted)?;
+        if let Err(error) = self.switch_session(None).await {
+            crate::trash::unmark(&self.config.state_dir, &deleted)?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub async fn switch_session(&mut self, id: Option<&str>) -> Result<(), AppError> {
         let (selected, mut session) = match id {
             Some(id) => {
                 if !valid_id(id) {
                     return Err(AppError::Config("invalid session identifier".into()));
+                }
+                if crate::trash::contains(&self.config.state_dir, id) {
+                    return Err(AppError::Config(
+                        "session is in trash; restore it with /session trash".into(),
+                    ));
                 }
                 if id == self.session_id {
                     return Ok(());

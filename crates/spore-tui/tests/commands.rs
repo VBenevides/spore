@@ -693,6 +693,7 @@ fn resume_picker_shows_workspace_preview_messages_and_current() {
             "label":"Fix tests",
             "preview":"Fix tests",
             "messages":7,
+            "pages":3,
             "current":true
         }]}}),
         &mut state,
@@ -703,6 +704,7 @@ fn resume_picker_shows_workspace_preview_messages_and_current() {
     let label = &picker.items[0].label;
     assert!(label.contains("/work/app"), "{label}");
     assert!(label.contains("Fix tests"), "{label}");
+    assert!(label.contains("3 pages"), "{label}");
     assert!(label.contains("7 msgs"), "{label}");
     assert!(label.contains("current"), "{label}");
 }

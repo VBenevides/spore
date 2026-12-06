@@ -320,8 +320,8 @@ pub const COMMAND_SPECS: [CommandSpec; 33] = [
     CommandSpec {
         kind: CommandKind::Session,
         name: "/session",
-        usage: "/session",
-        description: "Show the current session, workspace, and usage",
+        usage: "/session [delete|trash]",
+        description: "Show session info, delete this session, or restore from project trash",
         context: CommandContext::Chat,
         aliases: &["/status"],
     },
@@ -1807,6 +1807,9 @@ pub enum Pending {
     },
     NewSession,
     Resume,
+    DeleteSession,
+    RestoreSession,
+    SessionTrash,
     Model,
     Thinking,
     Sessions,
@@ -3405,7 +3408,14 @@ impl Interaction {
         // `/btw` and `/request` are explicit commands: only the first token is
         // recognized, and everything after it stays literal argument text,
         // including other slash tokens and newlines.
-        if starts_with_detached_command(text) {
+        if starts_with_detached_command(text)
+            || (trimmed
+                .split_whitespace()
+                .next()
+                .and_then(command_spec)
+                .is_some_and(|spec| spec.kind == CommandKind::Session)
+                && trimmed.split_whitespace().count() > 1)
+        {
             return self.submit_core(text, state);
         }
         // A leading solo command cannot take a detached command as an argument.
@@ -3465,7 +3475,9 @@ impl Interaction {
             let Some(spec) = directive.split_whitespace().next().and_then(command_spec) else {
                 continue;
             };
-            if requires_solo_prompt(spec.kind) {
+            if requires_solo_prompt(spec.kind)
+                || (spec.kind == CommandKind::Session && directive.split_whitespace().count() > 1)
+            {
                 return Err(format!(
                     "{} must be sent alone; the prompt was retained.",
                     spec.name
@@ -3579,7 +3591,9 @@ impl Interaction {
                 | CommandKind::Hotkeys
                 | CommandKind::Session
                 | CommandKind::Attach => {
-                    let _ = self.submit_core(&directive, state)?;
+                    if let Some(result) = self.submit_core(&directive, state)? {
+                        action = Some(result);
+                    }
                 }
                 CommandKind::SendQueue | CommandKind::SendSteer => {
                     self.send_mode_directive(spec, &directive, &prompt, state)?;
@@ -4139,7 +4153,6 @@ impl Interaction {
                 | CommandKind::Profiling
                 | CommandKind::Help
                 | CommandKind::Hotkeys
-                | CommandKind::Session
                 | CommandKind::Usage
                 | CommandKind::Compact
         ) && words.len() != 1
@@ -4235,11 +4248,21 @@ impl Interaction {
                 ),
                 _ => return Err(format!("Usage: {}", spec.usage)),
             },
-            CommandKind::Session => {
-                let summary = session_summary(state);
-                state.command_note(summary);
-                return Ok(None);
-            }
+            CommandKind::Session => match words.as_slice() {
+                [_] => {
+                    let summary = session_summary(state);
+                    state.command_note(summary);
+                    return Ok(None);
+                }
+                [_, "delete"] => (
+                    Command::DeleteSession {
+                        session: session_id(state).ok_or("Session is not ready.")?,
+                    },
+                    Pending::DeleteSession,
+                ),
+                [_, "trash"] => (Command::ListSessionTrash, Pending::SessionTrash),
+                _ => return Err(format!("Usage: {}", spec.usage)),
+            },
             CommandKind::Usage => {
                 self.settings = Some(crate::settings::Window::default());
                 self.settings_tab = Some(crate::settings::TAB_AUTH);
@@ -5446,13 +5469,19 @@ impl Interaction {
                     branch["page"].as_u64().unwrap_or(0),
                 ));
             }
-            Pending::NewSession | Pending::Resume => {
+            Pending::RestoreSession => {
+                state.command_note(format!(
+                    "Restored session {} to /resume.",
+                    value["restored"].as_str().unwrap_or("")
+                ));
+            }
+            Pending::NewSession | Pending::Resume | Pending::DeleteSession => {
                 self.history_requested = false;
                 state.notes.clear();
-                let label = if matches!(pending, Pending::NewSession) {
-                    "New session"
-                } else {
-                    "Resumed session"
+                let label = match pending {
+                    Pending::NewSession => "New session",
+                    Pending::DeleteSession => "Session moved to trash for 7 days. New session",
+                    _ => "Resumed session",
                 };
                 state.command_note(format!(
                     "{label}: {}",
@@ -5486,7 +5515,9 @@ impl Interaction {
                 );
             }
             Pending::Challenge => self.receive_challenge(message, state, value),
-            Pending::Sessions | Pending::Models => self.receive_menu(state, value, pending),
+            Pending::Sessions | Pending::SessionTrash | Pending::Models => {
+                self.receive_menu(state, value, pending)
+            }
         }
         if show_result
             && let Some(window) = &mut self.settings
@@ -5553,7 +5584,8 @@ impl Interaction {
     }
     /// Build the session or model picker from a menu reply.
     fn receive_menu(&mut self, state: &mut ClientState, value: &Value, pending: Pending) {
-        let sessions = matches!(pending, Pending::Sessions);
+        let trash = matches!(pending, Pending::SessionTrash);
+        let sessions = matches!(pending, Pending::Sessions | Pending::SessionTrash);
         let Some(values) = value[if sessions { "sessions" } else { "models" }].as_array() else {
             state.note("Invalid menu response.");
             return;
@@ -5601,7 +5633,9 @@ impl Interaction {
         }
         self.return_picker = None;
         self.mode = Mode::Picker(Picker {
-            title: if sessions {
+            title: if trash {
+                "Session trash · select to restore · kept for 7 days"
+            } else if sessions {
                 "Resume session"
             } else {
                 "Select model · API routes use API billing"
@@ -5762,6 +5796,7 @@ fn menu_choice(item: &Value, sessions: bool, state: &ClientState) -> Option<Choi
             .or_else(|| safe_text(id, 80))
             .unwrap_or_default();
         let messages = item["messages"].as_u64().unwrap_or(0);
+        let pages = item["pages"].as_u64().unwrap_or(0);
         let current = if item["current"] == true {
             " · current"
         } else {
@@ -5769,10 +5804,14 @@ fn menu_choice(item: &Value, sessions: bool, state: &ClientState) -> Option<Choi
         };
         (
             format!(
-                "{location} · {} · {description} · {messages} msgs{current}",
+                "{location} · {} · {description} · {pages} pages · {messages} msgs{current}",
                 safe_text(id, 80).unwrap_or_default()
             ),
-            Command::Resume { session: id.into() },
+            if item["deleted_at"].as_u64().is_some() {
+                Command::RestoreSession { session: id.into() }
+            } else {
+                Command::Resume { session: id.into() }
+            },
             None,
         )
     } else {
@@ -5801,7 +5840,9 @@ fn menu_choice(item: &Value, sessions: bool, state: &ClientState) -> Option<Choi
         model,
         action: ChoiceAction::Send(
             command,
-            if sessions {
+            if sessions && item["deleted_at"].as_u64().is_some() {
+                Pending::RestoreSession
+            } else if sessions {
                 Pending::Resume
             } else {
                 Pending::Model

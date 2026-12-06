@@ -1282,12 +1282,76 @@ impl Application {
     }
 }
 
+fn session_page_count(path: &std::path::Path) -> std::io::Result<usize> {
+    use std::io::BufRead;
+
+    let file = super::open_session_readonly(path)?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut line = Vec::new();
+    let mut pages = 0;
+    let mut detached = false;
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        // Ignore an incomplete final record, as the preview reader does.
+        if !line.ends_with(b"\n") {
+            break;
+        }
+        let Some(record) = session_record(&line) else {
+            continue;
+        };
+        let entry = record.get("entry").unwrap_or(&record);
+        if let Some(next_detached) = crate::pages::is_page_start(entry) {
+            if !detached || !next_detached {
+                pages += 1;
+            }
+            detached = next_detached;
+        }
+    }
+    Ok(pages)
+}
+
 /// List sessions for one workspace without taking a writer lock or owning the
-/// application. A turn can hold the application while this reads file prefixes.
+/// application. Preview reads are bounded; page counts scan complete records.
 pub fn list_sessions_at(config: &Config, session_id: &str) -> Result<Vec<Value>, AppError> {
+    list_session_menu(config, session_id, false)
+}
+
+/// Trash is project-scoped just like resume; expired identities are never restorable.
+pub fn list_trash_at(config: &Config) -> Result<Vec<Value>, AppError> {
+    list_session_menu(config, "", true)
+}
+
+fn list_session_menu(
+    config: &Config,
+    session_id: &str,
+    trash: bool,
+) -> Result<Vec<Value>, AppError> {
     let workspace = config.workspace.display().to_string();
     let mut sessions = Vec::new();
-    for candidate in session_candidates(&config.state_dir) {
+    let candidates = if trash {
+        super::all_session_candidates(&config.state_dir)
+    } else {
+        session_candidates(&config.state_dir)
+    };
+    for candidate in candidates {
+        let deleted_at = if trash {
+            if !crate::trash::restorable(
+                &config.state_dir,
+                &candidate.id,
+                std::time::SystemTime::now(),
+            ) {
+                continue;
+            }
+            crate::trash::deleted_at(&config.state_dir, &candidate.id)
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|t| t.as_secs())
+        } else {
+            None
+        };
         let Ok(bytes) = read_session_prefix(&candidate.path, SESSION_LIST_PREFIX_BYTES) else {
             continue;
         };
@@ -1320,7 +1384,7 @@ pub fn list_sessions_at(config: &Config, session_id: &str) -> Result<Vec<Value>,
             })
             .unwrap_or_default();
         let messages = records.iter().filter(|record| is_message(record)).count();
-        if messages == 0 {
+        if messages == 0 && !trash {
             // Nothing to resume: an empty session never appears in the list.
             continue;
         }
@@ -1328,6 +1392,9 @@ pub fn list_sessions_at(config: &Config, session_id: &str) -> Result<Vec<Value>,
             candidate.id.clone()
         } else {
             preview.clone()
+        };
+        let Ok(pages) = session_page_count(&candidate.path) else {
+            continue;
         };
         sessions.push(json!({
             "id": candidate.id,
@@ -1337,8 +1404,13 @@ pub fn list_sessions_at(config: &Config, session_id: &str) -> Result<Vec<Value>,
             "preview": preview,
             "modified": candidate.modified_seconds(),
             "messages": messages,
+            "pages": pages,
             "current": candidate.id == session_id,
+            "deleted_at": deleted_at,
         }));
+    }
+    if trash {
+        sessions.sort_by_key(|item| std::cmp::Reverse(item["deleted_at"].as_u64().unwrap_or(0)));
     }
     sessions.truncate(128);
     Ok(sessions)

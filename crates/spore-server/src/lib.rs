@@ -2457,6 +2457,28 @@ where
                             };
                             match app.switch_session(id).await{Ok(())=>{snapshot=app.snapshot();send(&out_tx,result(&request.id,snapshot.clone())).await?;},Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?}
                         }
+                        Command::DeleteSession{session}=>{
+                            if host_is_read_only(state.application(),&snapshot){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"read-only host inspection does not allow session deletion")).await?;continue;}
+                            if state.running().is_some()||state.compacting.is_some()||state.authenticating.is_some()||state.login_id.is_some(){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"finish the active turn, compaction, or login before deleting a session")).await?;continue;}
+                            if snapshot["session"]!=session {send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"stale delete session identity")).await?;continue;}
+                            let Ok(app)=state.idle_mut() else {send(&out_tx,spore_protocol::error(Some(&request.id),-32000,LoopState::UNAVAILABLE)).await?;continue;};
+                            match app.delete_session().await {
+                                Ok(())=>{
+                                    snapshot=app.snapshot();
+                                    history_cache.replace(app.display_records());
+                                    send(&out_tx,result(&request.id,snapshot.clone())).await?;
+                                }
+                                Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?,
+                            }
+                        }
+                        Command::RestoreSession{session}=>{
+                            if host_is_read_only(state.application(),&snapshot){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"read-only host inspection does not allow session restoration")).await?;continue;}
+                            let config=state.application().map(|app|&app.config).unwrap_or(&state.side_config);
+                            match spore_harness::trash::restore(config,&session) {
+                                Ok(())=>send(&out_tx,result(&request.id,json!({"restored":session}))).await?,
+                                Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?,
+                            }
+                        }
                         Command::BranchSession{session,page,name}=>{
                             if state.running().is_some()||state.authenticating.is_some()||state.login_id.is_some() {
                                 send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"cancel or finish the active turn or login before branching")).await?;continue;
@@ -2781,10 +2803,15 @@ where
                             }
                             send(&out_tx,match outcome{Ok(accounts)=>result(&request.id,json!({"accounts":accounts,"moved":{"provider":provider,"account_id":account_id,"delta":delta}})),Err(error)=>spore_protocol::error(Some(&request.id),-32000,&error.to_string())}).await?;
                         }
-                        Command::ListSessions=>{
+                        Command::ListSessions|Command::ListSessionTrash=>{
                             let config=state.application().map(|app|&app.config).unwrap_or(&state.side_config);
                             let session=snapshot["session"].as_str().unwrap_or_default();
-                            match spore_harness::application::interaction::list_sessions_at(config,session) {
+                            let listing=if matches!(request.command,Command::ListSessionTrash) {
+                                spore_harness::application::interaction::list_trash_at(config)
+                            } else {
+                                spore_harness::application::interaction::list_sessions_at(config,session)
+                            };
+                            match listing {
                                 Ok(sessions)=>send(&out_tx,result(&request.id,json!({"sessions":sessions}))).await?,
                                 Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?,
                             }
@@ -3774,8 +3801,9 @@ mod command_contract_tests {
             | "job_output" | "list_agents" | "agent_detail" | "usage" | "list_accounts"
             | "goal_status" | "goal_set" | "goal_clear" | "goal_pause" | "goal_list"
             | "goal_save" | "goal_select" | "goal_update" | "goal_delete" | "btw" | "exec"
-            | "list_sessions" | "list_models" | "get_settings" | "set_favorite"
-            | "clean_storage" | "login" | "login_complete" | "api_proxy" => DuringTurn::Runs,
+            | "list_sessions" | "list_session_trash" | "restore_session" | "list_models"
+            | "get_settings" | "set_favorite" | "clean_storage" | "login" | "login_complete"
+            | "api_proxy" => DuringTurn::Runs,
             // Saved now, applied when the turn or the next interaction ends.
             "apply_settings"
             | "select_model"
@@ -3786,9 +3814,9 @@ mod command_contract_tests {
             | "set_delegation"
             | "set_fallback" => DuringTurn::Deferred,
             // These commands own the application or need a decision to run.
-            "prompt" | "new_session" | "resume" | "branch_session" | "rewind_session"
-            | "compact" | "request" | "goal_resume" | "move_account" | "logout_account"
-            | "add_model" | "set_thinking" | "shutdown" => DuringTurn::Refused,
+            "prompt" | "new_session" | "resume" | "delete_session" | "branch_session"
+            | "rewind_session" | "compact" | "request" | "goal_resume" | "move_account"
+            | "logout_account" | "add_model" | "set_thinking" | "shutdown" => DuringTurn::Refused,
             other => panic!("unclassified command method {other}"),
         }
     }
