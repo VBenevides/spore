@@ -247,7 +247,7 @@ async fn section_size_uses_a_token_budget_rather_than_a_byte_budget() {
         system: String::new(),
         messages: vec![
             Message::user("preserve me"),
-            Message::assistant_text(&"history ".repeat(24_000)),
+            Message::assistant_text("history ".repeat(24_000)),
             Message::user("current task"),
         ],
         tools: vec![],
@@ -278,7 +278,7 @@ async fn section_recovery_has_a_hard_request_budget() {
         system: String::new(),
         messages: vec![
             Message::user("preserve me"),
-            Message::assistant_text(&"large transcript ".repeat(70_000)),
+            Message::assistant_text("large transcript ".repeat(70_000)),
             Message::user("current task"),
         ],
         tools: vec![],
