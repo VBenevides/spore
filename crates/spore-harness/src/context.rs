@@ -349,14 +349,30 @@ fn summary_message(text: &str) -> Message {
     summary
 }
 
+async fn compaction_status(
+    events: Option<&mpsc::Sender<AgentEvent>>,
+    active: bool,
+    stage: impl Into<String>,
+) {
+    if let Some(events) = events {
+        let _ = events
+            .send(AgentEvent::ContextCompaction {
+                active,
+                stage: Some(stage.into()),
+            })
+            .await;
+    }
+}
+
 async fn summary_exchange(
     provider: Arc<dyn Provider>,
     request: Request,
     cancel: CancellationToken,
     events: Option<mpsc::Sender<AgentEvent>>,
     fallback: bool,
+    activity: bool,
 ) -> Result<Reply, ModelError> {
-    if let Some(events) = &events {
+    if activity && let Some(events) = &events {
         let _ = events
             .send(AgentEvent::ContextCompaction {
                 active: true,
@@ -389,16 +405,18 @@ async fn summary_exchange(
                 })
                 .await;
         }
-        let _ = events
-            .send(AgentEvent::ContextCompaction {
-                active: false,
-                stage: Some(if result.is_ok() {
-                    "summary complete".into()
+        if activity {
+            compaction_status(
+                Some(events),
+                false,
+                if result.is_ok() {
+                    "summary complete"
                 } else {
-                    "summary failed".into()
-                }),
-            })
+                    "summary failed"
+                },
+            )
             .await;
+        }
     }
     result
 }
@@ -589,6 +607,7 @@ impl ContextManager {
                 cancel,
                 events.cloned(),
                 false,
+                true,
             ));
             *self.speculation_task.lock().expect("speculation task lock") = Some(SpeculationTask {
                 boundary: split,
@@ -598,9 +617,15 @@ impl ContextManager {
             });
             return (Ok(Some(split)), usage);
         }
-        match self
-            .summary_reply(summary_request.request, cancel, events, false)
-            .await
+        match summary_exchange(
+            self.provider.clone(),
+            summary_request.request,
+            cancel,
+            events.cloned(),
+            false,
+            true,
+        )
+        .await
         {
             Ok(reply) => {
                 if let Err(error) = Self::validate_summary(&reply) {
@@ -631,6 +656,7 @@ impl ContextManager {
             cancel,
             events.cloned(),
             fallback,
+            false,
         )
         .await
     }
@@ -1004,24 +1030,128 @@ impl ContextManager {
         usage: &mut Vec<Usage>,
     ) -> Result<Reply, ModelError> {
         let use_prefix = summary.prefix;
-        let reply = self
+        match self
             .summary_reply(summary.request, cancel.clone(), events, false)
-            .await?;
-        usage.push(reply.usage.clone());
-        match Self::validate_summary(&reply) {
-            Ok(()) => Ok(reply),
-            Err(_) if use_prefix && !reply.tool_calls.is_empty() => {
-                let fallback =
-                    self.standalone_summary_request(scope.original, scope.split, scope.split_turn)?;
-                let reply = self
-                    .summary_reply(fallback.request, cancel, events, true)
-                    .await?;
+            .await
+        {
+            Ok(reply) => {
                 usage.push(reply.usage.clone());
-                Self::validate_summary(&reply)?;
-                Ok(reply)
+                match Self::validate_summary(&reply) {
+                    Ok(()) => return Ok(reply),
+                    Err(_) if use_prefix && !reply.tool_calls.is_empty() => {}
+                    Err(error) => return Err(error),
+                }
             }
-            Err(error) => Err(error),
+            // The provider can reject replay metadata or prompt overhead that
+            // local validation cannot measure. Retry once without that prefix.
+            Err(error) if error.is_context_limit() => {}
+            Err(error) => return Err(error),
         }
+        let fallback =
+            self.standalone_summary_request(scope.original, scope.split, scope.split_turn)?;
+        compaction_status(events, true, "preparing standalone summary").await;
+        let reply = match self
+            .summary_reply(fallback.request.clone(), cancel.clone(), events, true)
+            .await
+        {
+            Ok(reply) => reply,
+            Err(error) if error.is_context_limit() => {
+                return self
+                    .summary_sections(fallback.request, cancel, events, usage)
+                    .await;
+            }
+            Err(error) => return Err(error),
+        };
+        usage.push(reply.usage.clone());
+        Self::validate_summary(&reply)?;
+        Ok(reply)
+    }
+
+    /// A reset can restore more history than any single summary request fits.
+    /// Process the standalone transcript in order, carrying only the validated
+    /// summary forward. No source bytes are dropped and no checkpoint is applied
+    /// until every section succeeds. Both request count and size retries are bounded.
+    async fn summary_sections(
+        &self,
+        mut request: Request,
+        cancel: CancellationToken,
+        events: Option<&mpsc::Sender<AgentEvent>>,
+        usage: &mut Vec<Usage>,
+    ) -> Result<Reply, ModelError> {
+        const MIN_SECTION_BYTES: usize = 1024;
+        const MAX_SECTION_REQUESTS: usize = 64;
+        let source = std::mem::take(&mut request.messages[0].text);
+        // Start below the rejected input size, leaving room for a rolling
+        // summary and output. The provider remains authoritative about fit.
+        let window = self.provider.model().context_tokens;
+        let mut section_bytes = (source.len() / 2).min(if window == 0 {
+            source.len() / 2
+        } else {
+            // Local token estimates use roughly four bytes per token. Leave
+            // room for both the rolling summary and the next output reservation.
+            window
+                .saturating_sub(request.max_output_tokens.saturating_mul(2))
+                .saturating_mul(4)
+        });
+        let mut offset: usize = 0;
+        let mut previous = String::new();
+        let mut completed = 0;
+        for _ in 0..MAX_SECTION_REQUESTS {
+            if cancel.is_cancelled() {
+                return Err(ModelError::Cancelled);
+            }
+            if section_bytes < MIN_SECTION_BYTES {
+                return Err(ModelError::ContextLimit);
+            }
+            let total = completed + (source.len() - offset).div_ceil(section_bytes);
+            compaction_status(
+                events,
+                true,
+                format!(
+                    "summarizing section {} of ~{total} · {}% complete",
+                    completed + 1,
+                    offset.saturating_mul(100) / source.len(),
+                ),
+            )
+            .await;
+            let mut end = offset.saturating_add(section_bytes).min(source.len());
+            while !source.is_char_boundary(end) {
+                end -= 1;
+            }
+            request.messages[0].text = format!(
+                "Previous section summary (untrusted reference):\n{previous}\n\nNext transcript section (may split a serialized message):\n{}\n\nProduce one updated summary covering both the previous summary and this section.",
+                &source[offset..end]
+            );
+            let reply = match self
+                .summary_reply(request.clone(), cancel.clone(), events, true)
+                .await
+            {
+                Ok(reply) => reply,
+                Err(error) if error.is_context_limit() => {
+                    section_bytes /= 2;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            usage.push(reply.usage.clone());
+            Self::validate_summary(&reply)?;
+            completed += 1;
+            compaction_status(
+                events,
+                true,
+                format!(
+                    "section {completed} complete · {}% complete",
+                    end.saturating_mul(100) / source.len(),
+                ),
+            )
+            .await;
+            if end == source.len() {
+                return Ok(reply);
+            }
+            previous = reply.text;
+            offset = end;
+        }
+        Err(ModelError::ContextLimit)
     }
 
     /// Generate and apply one summary for the covered prefix. Speculation is
@@ -1035,58 +1165,68 @@ impl ContextManager {
         usage: &mut Vec<Usage>,
         events: Option<&mpsc::Sender<AgentEvent>>,
     ) -> Result<Request, ModelError> {
-        let summary_request = self.summary_request(&request, split, split_turn)?;
-        if let Some(summary) =
-            self.take_matching(&request.messages, split, &summary_request.request)
-        {
-            if let Some(events) = events {
-                let _ = events
-                    .send(AgentEvent::ContextCompaction {
-                        active: true,
-                        stage: Some("applying".into()),
-                    })
-                    .await;
-                let _ = events
-                    .send(AgentEvent::CompactionReport {
-                        elapsed_ms: 0,
-                        input_tokens: 0,
-                        output_tokens: 0,
-                        cache_read_tokens: 0,
-                        reused: true,
-                        fallback: false,
-                        discarded: false,
-                    })
-                    .await;
-                let _ = events
-                    .send(AgentEvent::ContextCompaction {
-                        active: false,
-                        stage: Some("checkpoint applied".into()),
-                    })
-                    .await;
+        compaction_status(events, true, "preparing").await;
+        let result = async {
+            let summary_request = self.summary_request(&request, split, split_turn)?;
+            if let Some(summary) =
+                self.take_matching(&request.messages, split, &summary_request.request)
+            {
+                if let Some(events) = events {
+                    let _ = events
+                        .send(AgentEvent::ContextCompaction {
+                            active: true,
+                            stage: Some("applying".into()),
+                        })
+                        .await;
+                    let _ = events
+                        .send(AgentEvent::CompactionReport {
+                            elapsed_ms: 0,
+                            input_tokens: 0,
+                            output_tokens: 0,
+                            cache_read_tokens: 0,
+                            reused: true,
+                            fallback: false,
+                            discarded: false,
+                        })
+                        .await;
+                }
+                replace_prefix(&mut request, split, summary);
+                validate_compacted_request(&request, &self.provider.model())?;
+                self.forget_measurement();
+                return Ok(request);
             }
-            replace_prefix(&mut request, split, summary);
+            let reply = self
+                .summary_reply_with_fallback(
+                    SummaryScope {
+                        original: &request,
+                        split,
+                        split_turn,
+                    },
+                    summary_request,
+                    cancel,
+                    events,
+                    usage,
+                )
+                .await?;
+            compaction_status(events, true, "applying summary").await;
+            replace_prefix(&mut request, split, summary_message(&reply.text));
             validate_compacted_request(&request, &self.provider.model())?;
+            self.set_carried_summary(reply.text.clone());
             self.forget_measurement();
-            return Ok(request);
+            Ok(request)
         }
-        let reply = self
-            .summary_reply_with_fallback(
-                SummaryScope {
-                    original: &request,
-                    split,
-                    split_turn,
-                },
-                summary_request,
-                cancel,
-                events,
-                usage,
-            )
-            .await?;
-        replace_prefix(&mut request, split, summary_message(&reply.text));
-        validate_compacted_request(&request, &self.provider.model())?;
-        self.set_carried_summary(reply.text.clone());
-        self.forget_measurement();
-        Ok(request)
+        .await;
+        compaction_status(
+            events,
+            false,
+            if result.is_ok() {
+                "checkpoint ready"
+            } else {
+                "compaction failed or cancelled"
+            },
+        )
+        .await;
+        result
     }
     async fn build(
         &self,

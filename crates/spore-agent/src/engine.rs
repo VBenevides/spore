@@ -1361,6 +1361,9 @@ impl Agent {
         }
         let Some(recovered) = recovered.map_err(|error| match error {
             ModelError::Cancelled => AgentError::Stopped("cancelled".into()),
+            error if error.is_context_limit() => AgentError::ContextRecovery {
+                reason: "summary input still exceeds the model context limit after bounded recovery",
+            },
             _ => AgentError::ContextRecovery {
                 reason: "forced summary could not be produced",
             },

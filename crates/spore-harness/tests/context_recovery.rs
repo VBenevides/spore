@@ -80,6 +80,233 @@ impl Provider for TypedProvider {
     }
 }
 
+/// Rejects oversized requests instead of assuming a scripted fallback fits.
+#[derive(Default)]
+struct SectionProvider {
+    requests: Mutex<Vec<Request>>,
+    invalid_section: bool,
+    max_input_bytes: Option<usize>,
+}
+
+#[async_trait]
+impl Provider for SectionProvider {
+    fn model(&self) -> ModelInfo {
+        ModelInfo::default()
+    }
+
+    async fn stream(
+        &self,
+        request: Request,
+        _events: mpsc::Sender<ModelEvent>,
+        cancel: CancellationToken,
+    ) -> Result<Reply, ModelError> {
+        if cancel.is_cancelled() {
+            return Err(ModelError::Cancelled);
+        }
+        self.requests.lock().unwrap().push(request.clone());
+        if request.messages.iter().map(|m| m.text.len()).sum::<usize>()
+            > self.max_input_bytes.unwrap_or(8_000)
+        {
+            return Err(ModelError::ContextLimit);
+        }
+        Ok(Reply {
+            text: if self.invalid_section && request.messages[0].text.contains("rolling summary") {
+                ""
+            } else {
+                "rolling summary"
+            }
+            .into(),
+            usage: Usage {
+                input_tokens: 100,
+                output_tokens: 10,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    }
+}
+
+#[tokio::test]
+async fn oversized_restored_history_is_summarized_in_sections_without_losing_source_bytes() {
+    let summaries = Arc::new(SectionProvider::default());
+    let manager = Arc::new(ContextManager::new(summaries.clone()));
+    let completion = Arc::new(TypedProvider::new(vec![
+        Outcome::ContextLimit,
+        answer("resumed", 1, 1),
+    ]));
+    let agent = agent(completion.clone(), manager);
+    let mut history = old_history();
+    history[2].text = "ação🦀".repeat(5_000);
+    let expected = serde_json::to_string(&history).unwrap();
+    let mut store = Memory::seeded(&history);
+    let (result, events) = run(&agent, &mut history, &mut store, "current task").await;
+    assert_eq!(result.unwrap(), "resumed");
+    let stages: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::ContextCompaction { active, stage } => {
+                Some((*active, stage.as_deref().unwrap_or("")))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stages.first(), Some(&(true, "preparing")));
+    assert_eq!(
+        stages.iter().filter(|(active, _)| !active).count(),
+        1,
+        "one recovery must not end/restart activity between provider requests"
+    );
+    assert!(!stages.last().unwrap().0);
+    assert!(
+        stages
+            .iter()
+            .any(|(_, stage)| stage.contains("summarizing section 2"))
+    );
+    assert!(
+        stages
+            .iter()
+            .any(|(_, stage)| stage.contains("100% complete"))
+    );
+    assert_eq!(completion.requests().len(), 2);
+    let calls = summaries.requests.lock().unwrap();
+    assert!(calls.len() > 3);
+    let sections: Vec<_> = calls
+        .iter()
+        .filter(|r| {
+            r.messages.len() == 1
+                && r.messages[0].text.starts_with("Previous section summary")
+                && r.messages[0].text.len() <= 8_000
+        })
+        .collect();
+    let mut source = String::new();
+    for (index, request) in sections.iter().enumerate() {
+        let text = &request.messages[0].text;
+        if index > 0 {
+            assert!(text.contains("rolling summary"));
+        }
+        source.push_str(
+            text.split_once("serialized message):\n")
+                .unwrap()
+                .1
+                .rsplit_once("\n\nProduce one updated summary")
+                .unwrap()
+                .0,
+        );
+        assert!(request.tools.is_empty());
+    }
+    assert_eq!(source, expected);
+    assert_eq!(
+        store
+            .records()
+            .iter()
+            .filter(|r| r["type"] == "context_checkpoint")
+            .count(),
+        1
+    );
+    assert!(history.iter().any(|m| m.text == "Never delete user files."));
+}
+
+#[tokio::test]
+async fn invalid_section_never_commits_a_partial_checkpoint() {
+    let summaries = Arc::new(SectionProvider {
+        invalid_section: true,
+        ..Default::default()
+    });
+    let manager = Arc::new(ContextManager::new(summaries));
+    let completion = Arc::new(TypedProvider::new(vec![Outcome::ContextLimit]));
+    let agent = agent(completion, manager);
+    let mut history = old_history();
+    history[2].text = "large transcript ".repeat(3_000);
+    let original = history.clone();
+    let mut store = Memory::seeded(&history);
+    let (result, _) = run(&agent, &mut history, &mut store, "current task").await;
+    assert!(result.is_err());
+    assert_eq!(history[..original.len()], original);
+    assert!(
+        !store
+            .records()
+            .iter()
+            .any(|r| r["type"] == "context_checkpoint")
+    );
+    assert!(
+        store
+            .records()
+            .iter()
+            .any(|r| r["type"] == "usage" && r["source"] == "compaction")
+    );
+}
+
+#[tokio::test]
+async fn section_size_uses_a_token_budget_rather_than_a_byte_budget() {
+    let summaries = Arc::new(SectionProvider {
+        max_input_bytes: Some(100_000),
+        ..Default::default()
+    });
+    let manager = ContextManager::new(summaries.clone());
+    let request = Request {
+        system: String::new(),
+        messages: vec![
+            Message::user("preserve me"),
+            Message::assistant_text(&"history ".repeat(24_000)),
+            Message::user("current task"),
+        ],
+        tools: vec![],
+        max_output_tokens: 100,
+    };
+    let (result, usage) = manager.recover(request, CancellationToken::new()).await;
+    assert!(result.unwrap().is_some());
+    assert!(
+        usage.len() <= 3,
+        "do not needlessly serialize dozens of small requests"
+    );
+    let requests = summaries.requests.lock().unwrap();
+    let section = requests
+        .iter()
+        .find(|r| r.messages[0].text.starts_with("Previous section summary"))
+        .unwrap();
+    assert!(
+        section.messages[0].text.len() > 32_000,
+        "32k tokens must not be mistaken for 32k bytes"
+    );
+}
+
+#[tokio::test]
+async fn section_recovery_has_a_hard_request_budget() {
+    let summaries = Arc::new(SectionProvider::default());
+    let manager = ContextManager::new(summaries.clone());
+    let request = Request {
+        system: String::new(),
+        messages: vec![
+            Message::user("preserve me"),
+            Message::assistant_text(&"large transcript ".repeat(70_000)),
+            Message::user("current task"),
+        ],
+        tools: vec![],
+        max_output_tokens: 100,
+    };
+    let (result, usage) = manager.recover(request, CancellationToken::new()).await;
+    assert!(result.unwrap_err().is_context_limit());
+    assert!(!usage.is_empty());
+    assert_eq!(summaries.requests.lock().unwrap().len(), 66);
+}
+
+#[tokio::test]
+async fn exhausted_summary_context_recovery_reports_the_context_cause() {
+    let summaries = Arc::new(TypedProvider::new(vec![Outcome::ContextLimit; 2]));
+    let manager = Arc::new(ContextManager::new(summaries));
+    let completion = Arc::new(TypedProvider::new(vec![Outcome::ContextLimit]));
+    let agent = agent(completion, manager);
+    let mut history = old_history();
+    let mut store = Memory::seeded(&history);
+    let (result, _) = run(&agent, &mut history, &mut store, "current task").await;
+    assert!(matches!(
+        result,
+        Err(AgentError::ContextRecovery {
+            reason: "summary input still exceeds the model context limit after bounded recovery"
+        })
+    ));
+}
+
 fn history_with_stale_tools() -> Request {
     let mut messages = vec![Message::user("Keep every user constraint.")];
     for index in 0..12 {
@@ -338,8 +565,43 @@ async fn speculative_summary_is_not_reused_after_effective_pruning_changes() {
 }
 
 #[tokio::test]
-async fn summary_context_rejection_does_not_add_retry_requests() {
-    let provider = Arc::new(TypedProvider::new(vec![Outcome::ContextLimit]));
+async fn summary_context_rejection_uses_one_standalone_fallback() {
+    for rejection in [Outcome::ContextLimit, Outcome::RetryExhaustedLimit] {
+        let provider = Arc::new(TypedProvider::new(vec![
+            rejection,
+            answer("recovered summary", 10, 2),
+        ]));
+        let manager = ContextManager::new(provider.clone());
+        let mut original = history_with_stale_tools();
+        original.messages[1].provider_data = Some(json!({"opaque": "ciphertext"}));
+        let (result, usage) = manager
+            .recover(original.clone(), CancellationToken::new())
+            .await;
+        assert!(
+            result.unwrap().unwrap().messages[0]
+                .text
+                .contains("recovered summary")
+        );
+        assert_eq!(usage.len(), 1);
+        let calls = provider.requests();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].system, original.system);
+        assert!(calls[0].messages[1].provider_data.is_some());
+        assert!(calls[1].tools.is_empty());
+        assert_eq!(calls[1].messages.len(), 1);
+        assert!(!calls[1].messages[0].text.contains("ciphertext"));
+        assert!(
+            calls[1].messages[0]
+                .text
+                .contains("Keep every user constraint.")
+        );
+        assert!(original.messages[1].provider_data.is_some());
+    }
+}
+
+#[tokio::test]
+async fn persistent_summary_context_rejection_is_bounded() {
+    let provider = Arc::new(TypedProvider::new(vec![Outcome::ContextLimit; 66]));
     let manager = ContextManager::new(provider.clone()).with_stale_tool_chars(Some(64));
     let original = history_with_stale_tools();
     let expected = manager.model_view(original.clone()).unwrap();
@@ -349,7 +611,7 @@ async fn summary_context_rejection_does_not_add_retry_requests() {
     assert!(result.unwrap_err().is_context_limit());
     assert!(usage.is_empty());
     let calls = provider.requests();
-    assert_eq!(calls.len(), 1);
+    assert!(calls.len() > 2 && calls.len() <= 66);
     assert_eq!(
         calls[0].messages[..expected.messages.len() - 1],
         expected.messages[..expected.messages.len() - 1]
@@ -359,7 +621,10 @@ async fn summary_context_rejection_does_not_add_retry_requests() {
 
 #[tokio::test]
 async fn a_single_oversized_history_message_fails_without_truncating_it() {
-    let provider = Arc::new(TypedProvider::new(vec![Outcome::ContextLimit]));
+    let provider = Arc::new(TypedProvider::new(vec![
+        Outcome::ContextLimit,
+        Outcome::ContextLimit,
+    ]));
     let manager = ContextManager::new(provider.clone());
     let (result, usage) = manager
         .recover(
@@ -377,7 +642,13 @@ async fn a_single_oversized_history_message_fails_without_truncating_it() {
         .await;
     assert!(result.unwrap_err().is_context_limit());
     assert!(usage.is_empty());
-    assert_eq!(provider.requests().len(), 1);
+    let calls = provider.requests();
+    assert_eq!(calls.len(), 2);
+    assert!(
+        calls[1].messages[0]
+            .text
+            .contains("indivisible constraints")
+    );
 }
 
 #[tokio::test]
@@ -474,9 +745,13 @@ async fn summary_activity_brackets_success_and_failure_without_transcript_notice
     for mode in ["prepare", "recover", "speculate"] {
         for outcome in [answer("summary", 10, 2), Outcome::ContextLimit] {
             let succeeded = matches!(&outcome, Outcome::Reply(_));
-            let provider = Arc::new(TypedProvider::new(vec![outcome]));
+            let mut outcomes = vec![outcome];
+            if !succeeded && mode != "speculate" {
+                outcomes.extend(vec![Outcome::ContextLimit; 65]);
+            }
+            let provider = Arc::new(TypedProvider::new(outcomes));
             let manager = ContextManager::new(provider).with_compact_reserve_tokens(0);
-            let (tx, mut rx) = mpsc::channel(8);
+            let (tx, mut rx) = mpsc::channel(256);
             let request = history_with_stale_tools();
             let cancel = CancellationToken::new();
             match mode {
