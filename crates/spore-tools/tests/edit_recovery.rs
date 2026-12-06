@@ -744,21 +744,76 @@ async fn complete_sed_ranges_authorize_edits_inside_the_range() {
 }
 
 #[tokio::test]
-async fn truncated_shell_file_reads_are_denied_with_exact_read_calls() {
-    let fixture = Fixture::new(&"x".repeat(60_000)).await;
-    let error = fixture
+async fn truncated_shell_reads_keep_output_but_require_a_valid_read_before_editing() {
+    let content: String = (1..=2200)
+        .map(|line| format!("row-{line:04}-{}\n", "x".repeat(80)))
+        .collect();
+    let fixture = Fixture::new(&content).await;
+    let output = fixture
         .call("bash", json!({"command":"cat file"}))
+        .await
+        .expect("a successful truncated shell read stays successful");
+    for expected in [
+        "status: ok",
+        "exit_code: 0",
+        "truncated: true",
+        "shell read output was truncated",
+        "no edit receipts were recorded",
+        "Full output:",
+    ] {
+        assert!(output.contains(expected), "missing {expected}: {output}");
+    }
+    assert!(!output.contains("note: recorded edit receipt"));
+    assert!(
+        !output.contains("row-2100-"),
+        "the edit target must be in omitted output"
+    );
+    let arguments: serde_json::Value = serde_json::from_str(
+        output
+            .lines()
+            .find(|line| line.starts_with("  {"))
+            .expect("read recovery arguments")
+            .trim(),
+    )
+    .expect("valid read arguments");
+    assert_eq!(arguments, json!({"path":"file","offset":1,"limit":2000}));
+    let raw_path = output
+        .split("Full output: ")
+        .nth(1)
+        .unwrap()
+        .split(" (private")
+        .next()
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(std::path::Path::new(raw_path).join("stdout")).unwrap(),
+        content
+    );
+
+    // The omitted target is also beyond the automatic internal read. Neither
+    // the shell preview nor a truncated automatic read may authorize this edit.
+    let error = fixture
+        .call(
+            "edit",
+            json!({"path":"file","old_text":"row-2100-","new_text":"UPDATED-"}),
+        )
         .await
         .unwrap_err()
         .to_string();
-    assert!(
-        error.contains("shell file reads do not create edit receipts"),
-        "{error}"
-    );
-    assert!(
-        error.contains("read \"file\" offset=1 limit=2000"),
-        "{error}"
-    );
+    assert!(error.contains("automatic read was truncated"), "{error}");
+    assert_eq!(fixture.contents(), content);
+    fixture
+        .call("read", json!({"path":"file","offset":2100,"limit":1}))
+        .await
+        .unwrap();
+    fixture
+        .call(
+            "edit",
+            json!({"path":"file","old_text":"row-2100-","new_text":"UPDATED-"}),
+        )
+        .await
+        .expect("an explicit read of the target range authorizes the edit");
+    assert_eq!(fixture.contents(), content.replace("row-2100-", "UPDATED-"));
+    std::fs::remove_dir_all(raw_path).unwrap();
     fixture.close().await;
 }
 

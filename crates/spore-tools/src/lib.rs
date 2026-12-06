@@ -373,15 +373,13 @@ async fn readable_shell_paths(
     true
 }
 
-fn shell_read_denial(reads: &[ShellRead]) -> String {
+fn shell_read_notice(reads: &[ShellRead]) -> String {
     let mut message = String::from(
-        "shell file reads do not create edit receipts and are disabled for readable files. Use the `read` tool instead:\n",
+        "shell read output was truncated, so no edit receipts were recorded. Complete simple shell reads can record receipts, but this output cannot authorize edits. Call the `read` tool with each JSON argument object below; preserve offset and limit to read the requested ranges rather than the start of the file:\n",
     );
     for read in reads {
-        message.push_str(&format!(
-            "  read {:?} offset={} limit={}\n",
-            read.path, read.offset, read.limit
-        ));
+        let arguments = json!({"path": read.path, "offset": read.offset, "limit": read.limit});
+        message.push_str(&format!("  {arguments}\n"));
     }
     message
 }
@@ -1105,8 +1103,8 @@ impl Tool for Builtin {
         }
         // Shell reads of files the `read` tool can access either become edit
         // receipts when the output is complete, or are redirected to `read`
-        // when it is truncated. Probe before running so the denial path has no
-        // side effects.
+        // when it is truncated. Probing does not replace execution: a successful
+        // command stays successful even when its output cannot issue receipts.
         let shell_reads = probe_shell_reads(&operation, environment, &cancel).await;
         let operation = classify_inspection(operation);
         let mut output = match environment.execute(operation, cancel.clone()).await {
@@ -1215,9 +1213,11 @@ impl Builtin {
             && let Some(reads) = shell_reads
         {
             if truncated {
-                return Err(ExecutionError::Denied(shell_read_denial(reads)));
+                receipt_notes.push(format!("note: {}", shell_read_notice(reads)));
+            } else {
+                receipt_notes =
+                    record_shell_read_receipts(environment, &self.1, reads, cancel).await;
             }
-            receipt_notes = record_shell_read_receipts(environment, &self.1, reads, cancel).await;
         }
         let status = shell_command.map(|command| shell_status(command, output.exit_code));
         let text = render_output(
