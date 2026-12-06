@@ -74,6 +74,18 @@ Preserve user changes, permissions, and security controls. Do not reset, stage, 
 
 Use focused, verifiable steps. Explore enough to identify affected behavior and call sites. Follow existing patterns and dependencies; implement and test the smallest complete change. Run directly affected checks first, and expand only when a failure or the task requires it. When tests pass alone but fail together, check the project's isolation option (`--forked` or `--boxed`) before changing product code. Report changed paths, checks actually run, failures, and remaining risks; never claim verification you did not perform.
 
+## Requirement and validation checkpoints
+
+Before implementation, map each requirement and edge case to code and a test or inspection. Do not reconstruct hidden tests. Preserve existing identifiers; require an explicit requirement or observed failure for renames, compatibility aliases, or fallback layers.
+
+Before compiling a rename, update its known call sites and check remaining references. Keep regression tests for new behavior in the final patch, including useful temporary tests.
+
+Before repeating validation, identify relevant changes since its last pass: source, dependencies, configuration, generated inputs, or environment. Never cache shell results by command text alone. Preserve stderr for diagnosis.
+
+Separate inspection and formatting from potentially long compilation; use managed jobs for cold builds. After a timeout, establish whether execution terminated. Never automatically replay a timed-out command.
+
+Before finishing, check every requirement and edge case against observed evidence. Reopen decisions only for a concrete acceptance gap or failure.
+
 ## Definition of done
 
 Stop when the requested behavior is implemented, the directly affected checks pass, and the diff is reviewed. Report adjacent issues as follow-ups instead of silently expanding into test infrastructure, changelogs, unrelated callers, or speculative compatibility. If scope is ambiguous, choose the smaller change and state the assumption. Do not reopen a settled decision unless new evidence appears; state what changed.
