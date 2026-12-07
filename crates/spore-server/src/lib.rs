@@ -792,6 +792,9 @@ enum JobFollow {
     Block(String),
     /// A chain limit stopped delivery. The events stay paused.
     Limit(usize),
+    /// A restriction blocked dispatch. The events stay pending, so lifting the
+    /// restriction delivers them once.
+    Hold(String),
 }
 
 /// Status word used in a follow-up message and in the disabled-mode block.
@@ -858,6 +861,17 @@ async fn job_follow(app: &Application, chain: usize) -> io::Result<Option<JobFol
     // A read-only host cannot run anything, so off-mode presentation applies.
     let automatic = app.config.automatic_job_response && !app.config.read_only_host;
     if automatic {
+        // ASK mode stops for approval on every write. An automatic turn would
+        // park behind the first approval, so the completion waits for the user.
+        // The events stay pending, so switching to ACT delivers them once.
+        if app.config.mode == spore_policy::Mode::Ask
+            && jobs.pending_continuations(&session).await? > 0
+        {
+            return Ok(Some(JobFollow::Hold(
+                "Automatic job response waits in ASK mode. Switch to ACT or send a message to continue."
+                    .into(),
+            )));
+        }
         if chain >= spore_harness::jobs::MAX_CHAIN_TURNS {
             let pending = jobs
                 .claim_continuations(&session, spore_harness::jobs::MAX_PENDING_EVENTS)
@@ -1611,6 +1625,7 @@ fn job_follow_notice(follow: JobFollow) -> Option<String> {
             "Automatic follow-up paused after {} turns; {count} job completion(s) wait for you. Send a message to continue.",
             spore_harness::jobs::MAX_CHAIN_TURNS
         )),
+        JobFollow::Hold(reason) => Some(reason),
         JobFollow::Turn { .. } => None,
     }
 }
@@ -1655,6 +1670,10 @@ async fn dispatch_job_follow(
             if let Some(message) = job_follow_notice(JobFollow::Limit(count)) {
                 notify(output.0, output.1, EventKind::Notice { message }).await?;
             }
+            state.set_application(app);
+        }
+        JobFollow::Hold(reason) => {
+            notify(output.0, output.1, EventKind::Notice { message: reason }).await?;
             state.set_application(app);
         }
     }
@@ -4161,6 +4180,28 @@ mod job_follow_up {
                 "{running} {login} {compacting} {authenticating} {side}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn jc07_e3_ask_mode_holds_the_completion_until_the_user_acts() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _scratch) = app(root.path(), true).await;
+        app.config.mode = spore_policy::Mode::Ask;
+        finished_job(&app, "build", "needs approval").await;
+        let follow = job_follow(&app, 0).await.unwrap().expect("hold");
+        let JobFollow::Hold(reason) = follow else {
+            panic!("ASK mode must not dispatch a turn")
+        };
+        assert!(reason.contains("ASK mode"), "{reason}");
+        let jobs = app.job_handle().unwrap();
+        let session = app.session_id().to_owned();
+        // The event stays pending, so ACT mode delivers it once.
+        assert_eq!(jobs.pending_continuations(&session).await.unwrap(), 1);
+        app.config.mode = spore_policy::Mode::Act;
+        assert!(matches!(
+            job_follow(&app, 0).await.unwrap(),
+            Some(JobFollow::Turn { .. })
+        ));
     }
 
     #[tokio::test]
