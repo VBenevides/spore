@@ -314,9 +314,11 @@ impl Session {
         self.append(serde_json::json!({
             "type":"context_checkpoint_reset", "through":self.records.len()
         }))?;
-        self.append(serde_json::json!({"type":"message", "message":Message::user(
+        // A continuation is durable context, never a page: the next real prompt
+        // still owns its page and its terminal timing.
+        self.append(spore_agent::continuation::record(
             "Continue the interrupted work using the original conversation. The context checkpoint was invalid and has been ignored. Do not repeat completed tool calls."
-        )}))?;
+        ))?;
         Ok(true)
     }
     /// A handle that can append while another task owns this session.

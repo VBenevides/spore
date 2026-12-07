@@ -1,5 +1,6 @@
 //! Headless agent orchestration.
 
+pub mod continuation;
 mod engine;
 pub mod steering;
 pub use engine::{

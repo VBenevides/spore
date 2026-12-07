@@ -39,6 +39,14 @@ fn invalid_checkpoint_restores_originals_and_starts_one_durable_interaction() {
         assert_eq!(history[1].text, "Original answer");
         assert_eq!(history[2].role, "user");
         assert!(history[2].text.contains("Continue the interrupted work"));
+        // The recovery line is durable context, never a page.
+        assert!(
+            session
+                .records()
+                .iter()
+                .any(|record| record["type"] == "continuation")
+        );
+        assert_eq!(pages::index(session.records()).len(), 1);
         assert!(
             !history
                 .iter()

@@ -1008,12 +1008,37 @@ async fn context_limit_forces_one_compaction_and_retries_exactly_once() {
         .records()
         .iter()
         .position(|record| {
-            record["type"] == "message"
-                && record["message"]["role"] == "user"
-                && record["message"]["text"] == "Continue the interrupted work"
+            record["type"] == "continuation" && record["text"] == "Continue the interrupted work"
         })
         .expect("the recovery continuation is persisted");
     assert!(continuation_index > checkpoint_index);
+
+    // The continuation is durable context, not a prompt: it opens no page, the
+    // turn's terminal timing stays attached to the page that started it, and
+    // every display read validates.
+    let prompt_id = store
+        .records()
+        .iter()
+        .position(|record| {
+            record["type"] == "message"
+                && record["message"]["role"] == "user"
+                && record["message"]["text"] == "current task"
+        })
+        .map(|index| index as u64 + 1)
+        .expect("the prompt is saved once");
+    assert_eq!(
+        spore_harness::pages::index(store.records())
+            .last()
+            .unwrap()
+            .prompt_id,
+        prompt_id
+    );
+    assert!(
+        spore_harness::pages::elapsed_ms(store.records(), prompt_id)
+            .unwrap()
+            .is_some()
+    );
+    assert!(spore_harness::pages::validate_metadata(store.records()).is_ok());
 
     // Summary usage is recorded as auxiliary compaction usage and emitted.
     let usage = store
@@ -1326,17 +1351,26 @@ async fn a_long_summary_is_accepted() {
 }
 
 #[tokio::test]
-async fn a_length_truncated_summary_is_terminal() {
+async fn a_summary_that_stays_truncated_is_terminal() {
+    // The reasoning attempt and its reasoning-free retry are both cut off, so
+    // the summary is still terminal.
     let truncated = || {
-        ScriptedProvider::new(vec![Step {
-            reply: Reply {
-                text: "partial".into(),
-                stop_reason: "length".into(),
-                truncated: true,
+        let reply = || Reply {
+            text: "partial".into(),
+            stop_reason: "length".into(),
+            truncated: true,
+            ..Default::default()
+        };
+        ScriptedProvider::new(vec![
+            Step {
+                reply: reply(),
                 ..Default::default()
             },
-            ..Default::default()
-        }])
+            Step {
+                reply: reply(),
+                ..Default::default()
+            },
+        ])
     };
     let completion = Arc::new(TypedProvider::new(vec![
         Outcome::ContextLimit,
@@ -1361,7 +1395,11 @@ async fn a_length_truncated_summary_is_terminal() {
     );
     assert_eq!(completion.requests().len(), 1);
     assert_eq!(completion.remaining(), 1);
-    assert_eq!(summaries.requests().len(), 1);
+    assert_eq!(
+        summaries.requests().len(),
+        2,
+        "one reasoning attempt and one retry"
+    );
     assert!(events.iter().any(|event| matches!(
         event,
         AgentEvent::Finished { text, status, .. }
@@ -1389,12 +1427,14 @@ async fn a_length_truncated_summary_is_terminal() {
 }
 
 #[tokio::test]
-async fn an_invalid_summary_is_terminal_and_is_not_retried() {
+async fn an_empty_summary_is_retried_but_completion_is_not() {
     let completion = Arc::new(TypedProvider::new(vec![
         Outcome::ContextLimit,
         answer("must not be requested", 0, 0),
     ]));
-    let summaries = Arc::new(ScriptedProvider::new(vec![Step {
+    // Both the reasoning attempt and its reasoning-free retry stay empty, so
+    // the summary is still terminal. The completion is never retried.
+    let empty = Step {
         reply: Reply {
             text: "   ".into(),
             usage: Usage {
@@ -1405,7 +1445,8 @@ async fn an_invalid_summary_is_terminal_and_is_not_retried() {
             ..Default::default()
         },
         ..Default::default()
-    }]));
+    };
+    let summaries = Arc::new(ScriptedProvider::new(vec![empty.clone(), empty]));
     let manager = Arc::new(ContextManager::new(summaries.clone()));
     let agent = agent(completion.clone(), manager);
     let mut history = old_history();
@@ -1424,15 +1465,19 @@ async fn an_invalid_summary_is_terminal_and_is_not_retried() {
     );
     assert_eq!(completion.requests().len(), 1);
     assert_eq!(completion.remaining(), 1);
-    assert_eq!(summaries.requests().len(), 1);
-    // The rejected summary was billed, so its usage remains visible.
+    assert_eq!(
+        summaries.requests().len(),
+        2,
+        "one reasoning attempt and one retry"
+    );
+    // Every rejected summary was billed, so both usages remain visible.
     assert_eq!(
         store
             .records()
             .iter()
             .filter(|record| record["type"] == "usage" && record["source"] == "compaction")
             .count(),
-        1
+        2
     );
     assert!(
         !store

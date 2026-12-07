@@ -230,6 +230,7 @@ fn record_pieces(context: &PieceContext<'_>, position: usize, record: &Value) ->
             text_of("evidence")
         )),
         "steering" => plain(format!("USER STEERING\n{}\n\n", text_of("text"))),
+        "continuation" => plain(format!("CONTINUATION\n{}\n\n", text_of("text"))),
         "interaction_timing" if record["prompt_id"] == context.prompt_id => context
             .elapsed_ms
             .map(|ms| {
@@ -946,5 +947,25 @@ fn reasoning_records_render_as_thinking_blocks_in_history() {
             {"kind":"thinking","text":"consider the repository\n\n"},
             {"kind":"assistant","text":"answer\n\n"},
         ])
+    );
+}
+
+#[test]
+fn a_continuation_renders_inside_its_page_and_never_starts_one() {
+    let records = vec![
+        json!({"type":"message","message":{"role":"user","text":"fix the bug"}}),
+        json!({"type":"continuation","text":"Continue the interrupted work"}),
+        json!({"type":"message","message":{"role":"assistant","text":"fixed"}}),
+        json!({"type":"interaction_timing","prompt_id":1,"elapsed_ms":7_000u64,"status":"completed"}),
+    ];
+    let page = read(&records, None, 0, 0, false).unwrap();
+    assert_eq!(page["total"], 1);
+    assert_eq!(page["prompt_id"], 1);
+    assert_eq!(page["elapsed_ms"], 7_000u64);
+    assert!(
+        page["text"]
+            .as_str()
+            .unwrap()
+            .contains("CONTINUATION\nContinue the interrupted work\n\n")
     );
 }

@@ -294,6 +294,22 @@ fn legacy_pages_have_no_invented_duration() {
         TimerTokens::default()
     );
 }
+/// The exact shape an older writer left behind: a recovery line saved as a
+/// user message, then the interrupted turn's terminal timing after it. Every
+/// page read must still work, and the timing must stay with its own page.
+#[test]
+fn a_timing_written_after_a_legacy_recovery_page_still_reads() {
+    let records = vec![
+        json!({"type":"session","page_context_version":1}),
+        json!({"type":"message","message":{"role":"user","text":"fix the bug"}}),
+        json!({"type":"message","message":{"role":"user","text":"Continue the interrupted work"}}),
+        json!({"type":"interaction_timing","prompt_id":2,"elapsed_ms":509_743u64,"status":"completed"}),
+    ];
+    assert!(pages::validate_metadata(&records).is_ok());
+    assert_eq!(pages::index(&records).len(), 2);
+    assert_eq!(pages::elapsed_ms(&records, 2).unwrap(), Some(509_743));
+    assert_eq!(pages::elapsed_ms(&records, 3).unwrap(), None);
+}
 #[test]
 fn interaction_tokens_report_output_and_context_growth_per_page() {
     let mut records = vec![

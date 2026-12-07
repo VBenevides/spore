@@ -281,6 +281,37 @@ fn discovered_deepseek_plan_controls_thinking_and_rejects_unsupported_levels() {
 }
 
 #[test]
+fn summary_requests_disable_reasoning_whatever_the_selected_level() {
+    use crate::ReasoningEffort::{High, Max};
+    let plan = ReasoningPlan::from_discovery(
+        "deepseek-v4.1-flash",
+        &["low".into(), "high".into(), "max".into()],
+    )
+    .unwrap();
+    let body = provider(Kind::OpenCodeGo, "deepseek-v4.1-flash")
+        .with_reasoning_plan(Some(plan))
+        .with_reasoning(Some(Max))
+        .unwrap()
+        .without_reasoning()
+        .payload(&fixture_request(16_384))
+        .unwrap();
+    assert_eq!(body["thinking"], json!({"type":"disabled"}));
+    assert!(body.get("reasoning_effort").is_none());
+
+    let plan =
+        ReasoningPlan::from_discovery("fixture-chat", &["low".into(), "high".into()]).unwrap();
+    let body = provider(Kind::OpenCode, "fixture-chat")
+        .with_reasoning_plan(Some(plan))
+        .with_reasoning(Some(High))
+        .unwrap()
+        .without_reasoning()
+        .payload(&fixture_request(16_384))
+        .unwrap();
+    assert_eq!(body["reasoning_effort"], json!("none"));
+    assert!(body.get("thinking").is_none());
+}
+
+#[test]
 fn discovered_chat_plan_emits_top_level_reasoning_effort() {
     use crate::ReasoningEffort::High;
     let plan =

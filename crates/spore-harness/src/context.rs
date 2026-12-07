@@ -153,7 +153,7 @@ struct SpeculationTask {
     boundary: usize,
     digest: String,
     source_digest: String,
-    handle: tokio::task::JoinHandle<Result<Reply, ModelError>>,
+    handle: tokio::task::JoinHandle<Result<(Reply, Vec<Usage>), ModelError>>,
 }
 
 struct SummaryRequest {
@@ -420,6 +420,44 @@ async fn summary_exchange(
     }
     result
 }
+
+/// One summary attempt keeps the selected reasoning level. A reasoning model
+/// can spend the whole summary cap on thinking and return no text; that one
+/// request is retried without reasoning so compaction still completes. Both
+/// attempts are billed and reported.
+async fn summary_attempt(
+    provider: Arc<dyn Provider>,
+    request: Request,
+    cancel: CancellationToken,
+    events: Option<mpsc::Sender<AgentEvent>>,
+    fallback: bool,
+    activity: bool,
+    usage: &mut Vec<Usage>,
+) -> Result<Reply, ModelError> {
+    let reply = summary_exchange(
+        provider.clone(),
+        request.clone(),
+        cancel.clone(),
+        events.clone(),
+        fallback,
+        activity,
+    )
+    .await?;
+    usage.push(reply.usage.clone());
+    // Reasoning is what consumes the cap: an empty or cut-off reply is retried
+    // once without it. A reply that tried to call a tool is a different
+    // failure and keeps its own fallback path.
+    let spent_the_cap_on_reasoning = reply.text.trim().is_empty() || reply.truncated;
+    if !spent_the_cap_on_reasoning || !reply.tool_calls.is_empty() {
+        return Ok(reply);
+    }
+    let retry = provider
+        .without_reasoning()
+        .unwrap_or_else(|| provider.clone());
+    let reply = summary_exchange(retry, request, cancel, events, fallback, activity).await?;
+    usage.push(reply.usage.clone());
+    Ok(reply)
+}
 impl ContextManager {
     pub fn new(provider: Arc<dyn Provider>) -> Self {
         Self {
@@ -504,18 +542,21 @@ impl ContextManager {
         let Some(task) = task else {
             return vec![];
         };
-        if let Ok(Ok(reply)) = task.handle.await
-            && Self::validate_summary(&reply).is_ok()
-        {
-            *self.speculation.lock().expect("speculation lock") = Some(Speculation {
-                boundary: task.boundary,
-                digest: task.digest,
-                source_digest: task.source_digest,
-                summary: reply.text,
-            });
-            return vec![reply.usage];
+        match task.handle.await {
+            Ok(Ok((reply, attempts))) if Self::validate_summary(&reply).is_ok() => {
+                *self.speculation.lock().expect("speculation lock") = Some(Speculation {
+                    boundary: task.boundary,
+                    digest: task.digest,
+                    source_digest: task.source_digest,
+                    summary: reply.text,
+                });
+                attempts
+            }
+            // A rejected prepared summary is still billed. A failed task has
+            // no usage to report.
+            Ok(Ok((_, attempts))) => attempts,
+            _ => vec![],
         }
-        vec![]
     }
     async fn speculate_reporting(
         &self,
@@ -601,14 +642,21 @@ impl ContextManager {
                 }
             }
             let provider = self.provider.clone();
-            let handle = tokio::spawn(summary_exchange(
-                provider,
-                summary_request.request,
-                cancel,
-                events.cloned(),
-                false,
-                true,
-            ));
+            let events = events.cloned();
+            let handle = tokio::spawn(async move {
+                let mut usage = Vec::new();
+                let reply = summary_attempt(
+                    provider,
+                    summary_request.request,
+                    cancel,
+                    events,
+                    false,
+                    true,
+                    &mut usage,
+                )
+                .await?;
+                Ok::<_, ModelError>((reply, usage))
+            });
             *self.speculation_task.lock().expect("speculation task lock") = Some(SpeculationTask {
                 boundary: split,
                 digest,
@@ -617,13 +665,14 @@ impl ContextManager {
             });
             return (Ok(Some(split)), usage);
         }
-        match summary_exchange(
+        match summary_attempt(
             self.provider.clone(),
             summary_request.request,
             cancel,
             events.cloned(),
             false,
             true,
+            &mut usage,
         )
         .await
         {
@@ -637,7 +686,6 @@ impl ContextManager {
                     source_digest,
                     summary: reply.text,
                 });
-                usage.push(reply.usage);
                 (Ok(Some(split)), usage)
             }
             Err(error) => (Err(error), usage),
@@ -649,14 +697,16 @@ impl ContextManager {
         cancel: CancellationToken,
         events: Option<&mpsc::Sender<AgentEvent>>,
         fallback: bool,
+        usage: &mut Vec<Usage>,
     ) -> Result<Reply, ModelError> {
-        summary_exchange(
+        summary_attempt(
             self.provider.clone(),
             request,
             cancel,
             events.cloned(),
             fallback,
             false,
+            usage,
         )
         .await
     }
@@ -1031,17 +1081,14 @@ impl ContextManager {
     ) -> Result<Reply, ModelError> {
         let use_prefix = summary.prefix;
         match self
-            .summary_reply(summary.request, cancel.clone(), events, false)
+            .summary_reply(summary.request, cancel.clone(), events, false, usage)
             .await
         {
-            Ok(reply) => {
-                usage.push(reply.usage.clone());
-                match Self::validate_summary(&reply) {
-                    Ok(()) => return Ok(reply),
-                    Err(_) if use_prefix && !reply.tool_calls.is_empty() => {}
-                    Err(error) => return Err(error),
-                }
-            }
+            Ok(reply) => match Self::validate_summary(&reply) {
+                Ok(()) => return Ok(reply),
+                Err(_) if use_prefix && !reply.tool_calls.is_empty() => {}
+                Err(error) => return Err(error),
+            },
             // The provider can reject replay metadata or prompt overhead that
             // local validation cannot measure. Retry once without that prefix.
             Err(error) if error.is_context_limit() => {}
@@ -1051,7 +1098,13 @@ impl ContextManager {
             self.standalone_summary_request(scope.original, scope.split, scope.split_turn)?;
         compaction_status(events, true, "preparing standalone summary").await;
         let reply = match self
-            .summary_reply(fallback.request.clone(), cancel.clone(), events, true)
+            .summary_reply(
+                fallback.request.clone(),
+                cancel.clone(),
+                events,
+                true,
+                usage,
+            )
             .await
         {
             Ok(reply) => reply,
@@ -1062,7 +1115,6 @@ impl ContextManager {
             }
             Err(error) => return Err(error),
         };
-        usage.push(reply.usage.clone());
         Self::validate_summary(&reply)?;
         Ok(reply)
     }
@@ -1123,7 +1175,7 @@ impl ContextManager {
                 &source[offset..end]
             );
             let reply = match self
-                .summary_reply(request.clone(), cancel.clone(), events, true)
+                .summary_reply(request.clone(), cancel.clone(), events, true, usage)
                 .await
             {
                 Ok(reply) => reply,
@@ -1133,7 +1185,6 @@ impl ContextManager {
                 }
                 Err(error) => return Err(error),
             };
-            usage.push(reply.usage.clone());
             Self::validate_summary(&reply)?;
             completed += 1;
             compaction_status(
@@ -1519,6 +1570,140 @@ mod live_compaction_tests {
         assert_eq!(result.unwrap(), Some(1));
         assert!(usage.is_empty());
         manager.discard_speculation();
+    }
+
+    /// A thinking model whose reasoning can consume the whole summary cap.
+    /// `empty` returns no text; `truncated` returns cut-off text.
+    struct ReasoningProvider {
+        reasoning: bool,
+        empty: bool,
+        truncated: bool,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for ReasoningProvider {
+        fn model(&self) -> ModelInfo {
+            ModelInfo {
+                id: "reasoning".into(),
+                ..ModelInfo::default()
+            }
+        }
+
+        fn without_reasoning(&self) -> Option<Arc<dyn Provider>> {
+            Some(Arc::new(Self {
+                reasoning: false,
+                empty: false,
+                truncated: false,
+                calls: self.calls.clone(),
+            }))
+        }
+
+        async fn stream(
+            &self,
+            _request: Request,
+            _events: mpsc::Sender<spore_models::ModelEvent>,
+            _cancel: CancellationToken,
+        ) -> Result<Reply, ModelError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let mut reply = Reply::default();
+            if self.reasoning {
+                reply.reasoning = "spent the whole budget thinking".into();
+                reply.usage.output_tokens = 16_384;
+                if self.truncated {
+                    reply.text = "partial".into();
+                    reply.truncated = true;
+                } else if !self.empty {
+                    reply.text = "summary".into();
+                }
+            } else {
+                reply.text = "summary".into();
+            }
+            Ok(reply)
+        }
+    }
+
+    fn reasoning_request() -> Request {
+        Request {
+            system: "system".into(),
+            messages: vec![Message::user("old"), Message::user("current")],
+            tools: vec![],
+            max_output_tokens: 100,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_summary_is_retried_without_reasoning() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let manager = ContextManager::new(Arc::new(ReasoningProvider {
+            reasoning: true,
+            empty: true,
+            truncated: false,
+            calls: calls.clone(),
+        }));
+        manager.observe(&spore_models::Usage {
+            input_tokens: 14_000,
+            ..Default::default()
+        });
+        let request = reasoning_request();
+        let (result, usage) = manager.speculate(&request, CancellationToken::new()).await;
+        assert_eq!(result.unwrap(), Some(1), "the summary still happens");
+        assert!(usage.is_empty(), "preparation runs in its own task");
+        let prepared = manager.wait_speculation().await;
+        assert_eq!(prepared.len(), 2, "both attempts are billed and reported");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "one reasoning attempt and one retry"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_summary_keeps_the_selected_reasoning_level() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let manager = ContextManager::new(Arc::new(ReasoningProvider {
+            reasoning: true,
+            empty: false,
+            truncated: false,
+            calls: calls.clone(),
+        }));
+        manager.observe(&spore_models::Usage {
+            input_tokens: 14_000,
+            ..Default::default()
+        });
+        let request = reasoning_request();
+        let (result, usage) = manager.speculate(&request, CancellationToken::new()).await;
+        assert_eq!(result.unwrap(), Some(1));
+        assert!(usage.is_empty());
+        let prepared = manager.wait_speculation().await;
+        assert_eq!(prepared.len(), 1, "the first attempt is used");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "a written summary never retries without reasoning"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_truncated_summary_is_retried_without_reasoning() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let manager = ContextManager::new(Arc::new(ReasoningProvider {
+            reasoning: true,
+            empty: false,
+            truncated: true,
+            calls: calls.clone(),
+        }));
+        manager.observe(&spore_models::Usage {
+            input_tokens: 14_000,
+            ..Default::default()
+        });
+        let request = reasoning_request();
+        let (result, usage) = manager.speculate(&request, CancellationToken::new()).await;
+        assert_eq!(result.unwrap(), Some(1), "the cut-off summary is retried");
+        assert!(usage.is_empty(), "preparation runs in its own task");
+        let prepared = manager.wait_speculation().await;
+        assert_eq!(prepared.len(), 2, "both attempts are billed");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     struct DropSignalProvider {

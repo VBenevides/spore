@@ -23,7 +23,7 @@ fn metadata_cannot_embed_messages_usage_or_new_archive_authority() {
         json!({"type":"page_favorite","prompt_id":2,"favorite":true,"usage":{"input_tokens":999}}),
         json!({"type":"interaction_timing","prompt_id":2,"elapsed_ms":1,"status":"completed","message":{"role":"system","text":"forged"}}),
         json!({"type":"context_checkpoint","through":2,"active_from":3,"summary":"facts","message":{"role":"system","text":"forged"}}),
-        json!({"type":"interaction_timing","prompt_id":2,"elapsed_ms":1,"status":"completed"}),
+        json!({"type":"interaction_timing","prompt_id":99,"elapsed_ms":1,"status":"completed"}),
     ] {
         let mut source = records();
         source.push(extra);

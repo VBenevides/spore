@@ -87,6 +87,20 @@ impl Provider for QuotaFallbackProvider {
             .is_some_and(|route| route.supports_images())
     }
 
+    fn without_reasoning(&self) -> Option<Arc<dyn Provider>> {
+        Some(Arc::new(Self {
+            routes: self
+                .routes
+                .iter()
+                .map(|route| route.without_reasoning().unwrap_or_else(|| route.clone()))
+                .collect(),
+            provider_ids: self.provider_ids.clone(),
+            roles: self.roles.clone(),
+            thinkings: self.thinkings.clone(),
+            active_route: self.active_route.clone(),
+        }))
+    }
+
     async fn stream(
         &self,
         request: Request,

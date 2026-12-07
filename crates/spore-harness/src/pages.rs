@@ -3,7 +3,7 @@ use crate::application::{last_prompt_tokens, regular_usage, usage_values};
 use serde::Deserialize;
 use serde_json::Value;
 use spore_agent::SessionStore;
-use spore_models::Message;
+use spore_models::{ImagePart, Message};
 use spore_protocol::{Page, timer::TimerTokens};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -130,19 +130,25 @@ struct TimingRecord {
     elapsed_ms: u64,
     status: String,
 }
+/// A page is the durable user message that started an interaction. Older
+/// journals saved a recovery line as a user message and finished the
+/// interrupted turn around it, so a terminal timing may arrive after a later
+/// page started; it still belongs to the page it names. A timing for a page
+/// that never started, a second timing for one page, an unknown field, or a
+/// non-terminal status stays invalid.
 fn timings(records: &[Value]) -> io::Result<BTreeMap<u64, u64>> {
-    let mut current = None;
+    let mut started = HashSet::new();
     let mut timings = BTreeMap::new();
     for (i, r) in records.iter().enumerate() {
         if r["type"] == "message" && r["message"]["role"] == "user" {
-            current = Some((i + 1) as u64);
+            started.insert((i + 1) as u64);
         }
         if r["type"] != "interaction_timing" {
             continue;
         }
         let entry: TimingRecord = serde_json::from_value(r.clone()).map_err(io::Error::other)?;
         if entry.kind != "interaction_timing"
-            || current != Some(entry.prompt_id)
+            || !started.contains(&entry.prompt_id)
             || !matches!(entry.status.as_str(), "completed" | "failed" | "cancelled")
             || timings.insert(entry.prompt_id, entry.elapsed_ms).is_some()
         {
@@ -211,6 +217,15 @@ struct Checkpoint {
     preserved_users: Vec<Message>,
     position: usize,
 }
+/// Image retention deletes referenced files, so a checkpoint that can no longer
+/// rehydrate an image may keep fewer than the journal. It may never add,
+/// reorder, or change one.
+fn images_are_journal_subset(preserved: &[ImagePart], journal: &[ImagePart]) -> bool {
+    let mut journal = journal.iter();
+    preserved
+        .iter()
+        .all(|image| journal.by_ref().any(|candidate| candidate == image))
+}
 fn checkpoint(records: &[Value]) -> io::Result<Option<Checkpoint>> {
     let mut latest: Option<Checkpoint> = None;
     let mut reset = None;
@@ -252,21 +267,25 @@ fn checkpoint(records: &[Value]) -> io::Result<Option<Checkpoint>> {
                 .map_err(|_| invalid())?
                 .checked_sub(1)
                 .ok_or_else(invalid)?;
-            if start >= position
-                || through >= active_from
-                || prompts
-                    .iter()
-                    .copied()
-                    .filter(|id| *id < active_from)
-                    .rev()
-                    .nth(usize::from(records[start]["message"]["role"] != "user"))
-                    .unwrap_or(0)
-                    != through
-                || records[start]["type"] != "message"
-                || !matches!(
-                    records[start]["message"]["role"].as_str(),
-                    Some("assistant" | "user")
-                )
+            if start >= position || through >= active_from {
+                return Err(invalid());
+            }
+            // The retained suffix may begin with a continuation, which reaches
+            // the model as a user message without opening a page.
+            let retained_role = match records[start]["type"].as_str() {
+                Some("continuation") => Some("user"),
+                Some("message") => records[start]["message"]["role"].as_str(),
+                _ => None,
+            };
+            if prompts
+                .iter()
+                .copied()
+                .filter(|id| *id < active_from)
+                .rev()
+                .nth(usize::from(retained_role != Some("user")))
+                .unwrap_or(0)
+                != through
+                || !matches!(retained_role, Some("assistant" | "user"))
             {
                 return Err(invalid());
             }
@@ -286,6 +305,12 @@ fn checkpoint(records: &[Value]) -> io::Result<Option<Checkpoint>> {
                         .push(Message::deserialize(&record["message"]).map_err(io::Error::other)?);
                 }
                 if index >= previous_start
+                    && index < start
+                    && spore_agent::continuation::is_continuation(record)
+                {
+                    expected.push(spore_agent::continuation::message(record)?);
+                }
+                if index >= previous_start
                     && record["type"] == "steering"
                     && record["prompt_id"]
                         .as_u64()
@@ -303,8 +328,9 @@ fn checkpoint(records: &[Value]) -> io::Result<Option<Checkpoint>> {
                         record["text"].as_str().ok_or_else(invalid)?,
                     );
                 }
-                let message = if matches!(record["type"].as_str(), Some("message" | "tool_outcome"))
-                {
+                let message = if spore_agent::continuation::is_continuation(record) {
+                    Some(spore_agent::continuation::message(record)?)
+                } else if matches!(record["type"].as_str(), Some("message" | "tool_outcome")) {
                     Some(Message::deserialize(&record["message"]).map_err(io::Error::other)?)
                 } else if record["type"] == "tool_reconciliation" {
                     Some(crate::recovery::message(record)?)
@@ -322,19 +348,25 @@ fn checkpoint(records: &[Value]) -> io::Result<Option<Checkpoint>> {
             // History rehydrates session images, while journal messages keep only
             // their source references. Compare those images in journal form and
             // restore from the canonical reference, never checkpoint payloads.
-            for (user, original) in users.iter_mut().zip(&expected) {
-                for (image, saved) in user.images.iter_mut().zip(&original.images) {
-                    if saved.data.is_empty()
-                        && saved.source.as_deref().is_some_and(|source| {
-                            source.starts_with(crate::attachments::SESSION_IMAGE_PREFIX)
-                        })
-                        && image.source == saved.source
-                    {
+            for message in users.iter_mut().chain(expected.iter_mut()) {
+                for image in message.images.iter_mut() {
+                    if image.source.as_deref().is_some_and(|source| {
+                        source.starts_with(crate::attachments::SESSION_IMAGE_PREFIX)
+                    }) {
                         image.data.clear();
                     }
                 }
             }
-            if *users != expected
+            // Image retention can delete a referenced file, so the checkpoint can
+            // no longer rehydrate that image and omits it. Text, steering, and
+            // every other field still have to match exactly.
+            let users_match = users.len() == expected.len()
+                && users.iter().zip(&expected).all(|(user, original)| {
+                    let mut candidate = original.clone();
+                    candidate.images = user.images.clone();
+                    candidate == *user && images_are_journal_subset(&user.images, &original.images)
+                });
+            if !users_match
                 || !spore_agent::complete_context_groups(&suffix)
                 || !spore_agent::complete_context_groups(&prefix)
             {
@@ -360,6 +392,7 @@ fn validate_non_checkpoint(records: &[Value]) -> io::Result<()> {
     crate::branching::validate(records)?;
     crate::recovery::inspect(records)?;
     spore_agent::steering::validate_records(records)?;
+    spore_agent::continuation::validate(records)?;
     btw(records)?;
     favorites(records)?;
     timings(records)?;
@@ -425,7 +458,9 @@ pub fn restore(records: &[Value]) -> io::Result<Vec<Message>> {
                     .ok_or_else(|| io::Error::other("invalid steering text"))?,
             );
         }
-        if matches!(record["type"].as_str(), Some("message" | "tool_outcome")) {
+        if spore_agent::continuation::is_continuation(record) {
+            messages.push(spore_agent::continuation::message(record)?);
+        } else if matches!(record["type"].as_str(), Some("message" | "tool_outcome")) {
             messages.push(Message::deserialize(&record["message"]).map_err(io::Error::other)?);
         }
     }
@@ -522,5 +557,78 @@ mod tests {
         assert_eq!(pages[1].prompt_id, 3);
         assert!(!pages[2].detached);
         assert_eq!(pages[2].prompt_id, 5);
+    }
+
+    #[test]
+    fn a_continuation_is_context_and_never_a_page() {
+        let records = vec![
+            user("current task"),
+            json!({"type":"continuation","text":"Continue the interrupted work"}),
+            assistant("done"),
+            json!({"type":"interaction_timing","prompt_id":1,"elapsed_ms":4_000,"status":"completed"}),
+        ];
+        assert_eq!(page_bounds(&records), vec![(0, 4, false)]);
+        assert_eq!(index(&records).len(), 1);
+        let restored = restore(&records).unwrap();
+        assert_eq!(restored.len(), 3);
+        assert_eq!(restored[1].role, "user");
+        assert_eq!(restored[1].text, "Continue the interrupted work");
+        assert_eq!(elapsed_ms(&records, 1).unwrap(), Some(4_000));
+    }
+
+    #[test]
+    fn a_late_terminal_timing_belongs_to_the_page_it_names() {
+        // Older writers saved a recovery line as a user message and wrote the
+        // interrupted turn's timing after it. The timing still belongs to the
+        // page it names, and only to that page.
+        let records = vec![
+            user("fix the bug"),
+            user("Continue the interrupted work"),
+            assistant("fixed"),
+            json!({"type":"interaction_timing","prompt_id":1,"elapsed_ms":509_743,"status":"completed"}),
+        ];
+        assert!(validate_metadata(&records).is_ok());
+        assert_eq!(index(&records).len(), 2);
+        assert_eq!(elapsed_ms(&records, 1).unwrap(), Some(509_743));
+        assert_eq!(elapsed_ms(&records, 2).unwrap(), None);
+
+        let mut duplicate = records.clone();
+        duplicate.push(
+            json!({"type":"interaction_timing","prompt_id":1,"elapsed_ms":1,"status":"completed"}),
+        );
+        assert!(elapsed_ms(&duplicate, 1).is_err());
+
+        let mut future = records.clone();
+        future.push(
+            json!({"type":"interaction_timing","prompt_id":9,"elapsed_ms":1,"status":"completed"}),
+        );
+        assert!(elapsed_ms(&future, 1).is_err());
+
+        let mut running = records.clone();
+        running[3] =
+            json!({"type":"interaction_timing","prompt_id":1,"elapsed_ms":1,"status":"running"});
+        assert!(elapsed_ms(&running, 1).is_err());
+    }
+
+    #[test]
+    fn a_checkpoint_can_start_its_retained_suffix_with_a_continuation() {
+        let records = vec![
+            json!({"type":"session","page_context_version":1}),
+            json!({"type":"continuation","text":"Continue the interrupted work"}),
+            assistant("more work"),
+            json!({
+                "type":"context_checkpoint",
+                "through":0,
+                "active_from":2,
+                "summary":"Earlier work",
+                "preserved_users":[]
+            }),
+        ];
+        assert!(validate_metadata(&records).is_ok());
+        let restored = restore(&records).unwrap();
+        assert_eq!(restored.len(), 3);
+        assert_eq!(restored[0].role, "assistant");
+        assert_eq!(restored[1].text, "Continue the interrupted work");
+        assert_eq!(restored[2].text, "more work");
     }
 }

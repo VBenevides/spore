@@ -16,6 +16,7 @@ pub use reasoning::{ReasoningPlan, ReasoningStyle};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -592,6 +593,13 @@ pub trait Provider: Send + Sync {
     /// keeps scripted and mock providers working without an implementation.
     fn supports_images(&self) -> bool {
         true
+    }
+    /// A provider that must not spend model reasoning on the next stream.
+    /// Compaction summaries use it, because a thinking budget can consume the
+    /// whole summary output and return no text. `None` keeps this provider as
+    /// it is, for routes with no reasoning control.
+    fn without_reasoning(&self) -> Option<Arc<dyn Provider>> {
+        None
     }
     async fn stream(
         &self,
