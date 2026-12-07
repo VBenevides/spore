@@ -976,6 +976,13 @@ pub enum EventKind {
     Notice {
         message: String,
     },
+    /// Host-written transcript block, shown apart from model output. The text is
+    /// already bounded and sanitized by the writer.
+    LocalBlock {
+        /// Block family. `job` uses the job-completion styling.
+        kind: String,
+        text: String,
+    },
     TurnStarted,
     /// The model now serving the turn after an automatic switch. Clients name
     /// this route instead of the one that was configured before the turn.

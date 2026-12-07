@@ -1661,9 +1661,17 @@ async fn dispatch_job_follow(
             start_prompt_turn(state, app, prompt, events_tx);
         }
         JobFollow::Block(text) => {
-            if let Some(message) = job_follow_notice(JobFollow::Block(text)) {
-                notify(output.0, output.1, EventKind::Notice { message }).await?;
-            }
+            // The approved off-mode block is a transcript block, not a strip
+            // notice, so it keeps the yellow job styling.
+            notify(
+                output.0,
+                output.1,
+                EventKind::LocalBlock {
+                    kind: "job".into(),
+                    text: format!("Automatic job response is off.\n{text}"),
+                },
+            )
+            .await?;
             state.set_application(app);
         }
         JobFollow::Limit(count) => {

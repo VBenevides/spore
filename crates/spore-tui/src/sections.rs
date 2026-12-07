@@ -806,6 +806,8 @@ pub enum Kind {
     Timer,
     Exec,
     Command,
+    /// Host-written job completion block.
+    Job,
 }
 
 impl Kind {
@@ -1263,6 +1265,7 @@ fn kind_tag(kind: Kind) -> u8 {
         Kind::Timer => 7,
         Kind::Exec => 8,
         Kind::Command => 9,
+        Kind::Job => 10,
     }
 }
 
@@ -1805,6 +1808,7 @@ fn plain_body_token(kind: Kind, diff_body: bool, body: &str) -> Token {
             Kind::Thinking => Token::Grey,
             Kind::Assistant => Token::TextBright,
             Kind::Command => Token::Bg,
+            Kind::Job => Token::Warning,
             _ => Token::Text,
         }
     }
@@ -1976,6 +1980,7 @@ pub(crate) fn block_background(kind: Kind) -> Token {
         Kind::Timer => Token::TimerBlock,
         Kind::Notice => Token::Surface,
         Kind::Command => Token::Blue,
+        Kind::Job => Token::Warning,
     }
 }
 
@@ -1991,6 +1996,7 @@ fn gutter_token(kind: Kind) -> Token {
         Kind::Timer => Token::Pink,
         Kind::Notice => Token::Muted,
         Kind::Command => Token::Cyan,
+        Kind::Job => Token::Warning,
     }
 }
 
