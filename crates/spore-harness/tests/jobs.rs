@@ -383,8 +383,7 @@ async fn storage_failure_never_reports_a_successful_durable_outcome() {
 async fn job_tool_requires_enabled_shell_execution_and_closed_arguments() {
     let (work, state, env) = setup().await;
     let manager = Manager::open(state.path().into(), "session", env.clone()).unwrap();
-    let arguments =
-        json!({"action":"start","session":"session","id":"one","command":"touch effect"});
+    let arguments = json!({"action":"start","session":"session","id":"one","command":"touch effect","objective":"create the effect file","next_step":"confirm the file exists"});
     for policy in [
         ToolPolicy::new(Mode::Ask, ["jobs", "bash"]),
         ToolPolicy::new(Mode::Act, ["jobs"]),
@@ -438,7 +437,7 @@ async fn job_tool_requires_enabled_shell_execution_and_closed_arguments() {
     );
     let missing_command = tool
         .execute(
-            json!({"action":"start","id":"one"}),
+            json!({"action":"start","id":"one","objective":"work","next_step":"continue"}),
             env.as_ref(),
             CancellationToken::new(),
         )
@@ -448,6 +447,33 @@ async fn job_tool_requires_enabled_shell_execution_and_closed_arguments() {
     assert!(
         missing_command.contains("jobs start requires a non-empty command"),
         "{missing_command}"
+    );
+    // A start without an objective cannot continue after it ends.
+    let missing_intent = tool
+        .execute(
+            json!({"action":"start","id":"one","command":"touch effect"}),
+            env.as_ref(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        missing_intent.contains("jobs start requires objective and next_step"),
+        "{missing_intent}"
+    );
+    let unexpected_intent = tool
+        .execute(
+            json!({"action":"status","id":"one","objective":"work"}),
+            env.as_ref(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        unexpected_intent.contains("jobs status does not accept objective"),
+        "{unexpected_intent}"
     );
     let wrong_session = tool
         .execute(
