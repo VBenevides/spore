@@ -176,3 +176,48 @@ fn e7_an_unreadable_journal_is_skipped_without_an_invented_time() {
         "an unreadable journal must not appear with a guessed time"
     );
 }
+
+#[test]
+fn a_prompt_past_the_prefix_window_still_reports_its_time() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    // A long journal puts the accepted prompt far past the 64 KiB prefix.
+    let filler = "x".repeat(48 * 1024);
+    let directory = config.sessions_dir();
+    spore_harness::state::ensure_private_dir(&directory).unwrap();
+    let workspace = config.workspace.display().to_string();
+    let mut text = format!(
+        "{}\n",
+        json!({"version":1,"id":1,"entry":{"type":"session","workspace":workspace,"page_context_version":1}})
+    );
+    text.push_str(&format!(
+        "{}\n",
+        json!({"version":1,"id":2,"entry":{"type":"message","at":1_700_000_000,"message":{"role":"user","text":"first"}}})
+    ));
+    for index in 0..4 {
+        text.push_str(&format!(
+            "{}\n",
+            json!({"version":1,"id":index + 3,"entry":{"type":"tool_outcome","output":filler}})
+        ));
+    }
+    text.push_str(&format!(
+        "{}\n",
+        json!({"version":1,"id":99,"entry":{"type":"message","at":1_700_009_999,"message":{"role":"user","text":"newest"}}})
+    ));
+    let path = directory.join("long.jsonl");
+    std::fs::write(&path, &text).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(
+        text.len() as u64 > 64 * 1024,
+        "the journal must exceed the prefix"
+    );
+    let rows = rows(&config, "long");
+    assert_eq!(rows.len(), 1);
+    // The newest prompt is at the end, so only a tail read can find it.
+    assert_eq!(rows[0]["last_message_at"], json!(1_700_009_999));
+    assert_eq!(
+        rows[0]["last_message_local"].as_str().map(str::len),
+        Some(19)
+    );
+}

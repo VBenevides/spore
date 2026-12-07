@@ -1,8 +1,8 @@
 use crate::{
     application::{
-        AppError, Application, SESSION_LIST_PREFIX_BYTES, catalog, complete_lines, context_manager,
-        is_message, provider, read_session_prefix, session_candidates, session_header,
-        session_record,
+        AppError, Application, SESSION_LIST_PREFIX_BYTES, SESSION_LIST_TAIL_BYTES, catalog,
+        complete_lines, context_manager, is_message, provider, read_session_prefix,
+        read_session_tail, session_candidates, session_header, session_record,
     },
     config::Config,
 };
@@ -1460,12 +1460,24 @@ fn list_session_menu(
         };
         // Only an accepted prompt moves a session in the resume list. Opening
         // it, compacting it, or resuming it writes no such record.
-        let last_message_at = records
-            .iter()
-            .map(journal_entry)
-            .filter(|entry| entry["type"] == "message" && entry["message"]["role"] == "user")
-            .filter_map(|entry| entry["at"].as_u64())
-            .max();
+        // Activity sits at the end of a long journal, while the prefix only
+        // holds the header and the first records. Read the tail as well.
+        let newest_prompt = |bytes: &[u8]| {
+            complete_lines(bytes)
+                .filter_map(session_record)
+                .filter_map(|record| {
+                    let entry = journal_entry(&record);
+                    let at = entry["at"].as_u64();
+                    let user = entry["type"] == "message" && entry["message"]["role"] == "user";
+                    user.then_some(at).flatten()
+                })
+                .max()
+        };
+        let last_message_at = newest_prompt(&bytes).max(
+            read_session_tail(&candidate.path, SESSION_LIST_TAIL_BYTES)
+                .ok()
+                .and_then(|bytes| newest_prompt(&bytes)),
+        );
         sessions.push(json!({
             "id": candidate.id,
             "workspace": workspace,

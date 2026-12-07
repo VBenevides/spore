@@ -84,6 +84,9 @@ impl AppError {
 /// Bounded directory and prefix scans shared by session listing and auto-resume.
 const SESSION_SCAN_LIMIT: usize = 10_000;
 const SESSION_LIST_PREFIX_BYTES: u64 = 64 * 1024;
+/// Tail window for the newest accepted prompt. Activity lives at the end of a
+/// long journal, so a prefix scan alone reports every old session as unknown.
+const SESSION_LIST_TAIL_BYTES: u64 = 64 * 1024;
 const AUTO_RESUME_CANDIDATES: usize = 20;
 const AUTO_RESUME_PREFIX_BYTES: u64 = 4 * 1024 * 1024;
 /// Detached replies are display-only, so their durable bound matches `pages`.
@@ -222,6 +225,27 @@ fn read_session_prefix(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     open_session_readonly(path)?
         .take(limit)
         .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Bounded read of the last bytes of a journal. A partial first line is
+/// dropped, so every returned line is a complete record.
+fn read_session_tail(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = open_session_readonly(path)?;
+    let length = file.metadata()?.len();
+    let start = length.saturating_sub(limit);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.take(limit).read_to_end(&mut bytes)?;
+    if start > 0 {
+        match bytes.iter().position(|byte| *byte == b'\n') {
+            Some(index) => {
+                bytes.drain(..=index);
+            }
+            None => bytes.clear(),
+        }
+    }
     Ok(bytes)
 }
 
