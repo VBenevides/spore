@@ -733,3 +733,37 @@ async fn jc05_e4_a_present_artifact_keeps_the_normal_follow_up() {
     assert!(!continuation_message(&events[0]).contains("Blocker:"));
     manager.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn jc03_e5_a_completion_in_one_session_never_dispatches_in_another() {
+    let (_work, state, env) = setup().await;
+    let first = Manager::open(state.path().into(), "session-a", env.clone()).unwrap();
+    let left = first.handle();
+    left.start_with_intent(
+        "session-a",
+        "build",
+        "true",
+        5_000,
+        Some(intent("objective of session a")),
+    )
+    .await
+    .unwrap();
+    left.wait("session-a", "build", 5_000, CancellationToken::new())
+        .await
+        .unwrap();
+    // Session B is the active application. It reads only its own record set.
+    let second = Manager::open(state.path().into(), "session-b", env).unwrap();
+    let right = second.handle();
+    assert_eq!(right.pending_continuations("session-b").await.unwrap(), 0);
+    assert!(
+        right
+            .claim_continuations("session-b", 64)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // The event of session A is still pending for session A.
+    assert_eq!(left.pending_continuations("session-a").await.unwrap(), 1);
+    second.shutdown().await.unwrap();
+    first.shutdown().await.unwrap();
+}
