@@ -414,6 +414,9 @@ struct LoopState {
     /// application still sees a change.
     guard: Option<std::sync::Arc<spore_policy::guard::Guard>>,
     policy: Option<std::sync::Arc<std::sync::RwLock<spore_policy::ToolPolicy>>>,
+    /// Automatic follow-up turns since the last user prompt. A user prompt
+    /// starts a new chain, so the limit bounds automatic work only.
+    job_chain: usize,
 }
 
 impl LoopState {
@@ -426,6 +429,7 @@ impl LoopState {
             journal: Some(application.journal_handle()),
             guard: application.guard_handle(),
             policy: Some(application.policy_handle()),
+            job_chain: 0,
             application: Some(application),
             running: None,
             turn_account: None,
@@ -778,6 +782,94 @@ fn goal_reported_notice(app: &Application, text: &str) -> Option<String> {
         Ok(None) => None,
         Err(error) => Some(format!("Goal not advanced: {error}")),
     }
+}
+
+/// What one idle application does about pending completions.
+enum JobFollow {
+    /// One continuation turn. Acknowledge `event` after the turn starts.
+    Turn { prompt: String, event: String },
+    /// Local blocks for off-mode. No provider call is made.
+    Block(String),
+    /// A chain limit stopped delivery. The events stay paused.
+    Limit(usize),
+}
+
+/// Status word used in a follow-up message and in the disabled-mode block.
+fn job_status_word(status: spore_protocol::JobStatus) -> &'static str {
+    use spore_protocol::JobStatus;
+    match status {
+        JobStatus::Succeeded => "succeeded",
+        JobStatus::Failed => "failed",
+        JobStatus::Cancelled => "cancelled",
+        JobStatus::Interrupted => "interrupted",
+        JobStatus::Running => "running",
+    }
+}
+
+/// The approved local block for a completion while automatic response is off.
+fn job_completion_block(job: &spore_harness::jobs::Continuation) -> String {
+    format!(
+        "The job {} finished with status {}.\n- Job objective: {}\n- Result: {}\nNext steps: Acknowledge the job and ask to analyze the result",
+        job.id,
+        job_status_word(job.status),
+        job.intent.objective,
+        job.result,
+    )
+}
+
+/// A completion may start a turn only when nothing else owns the
+/// application: user work, login, compaction, a side question, or any active
+/// turn wins.
+fn job_dispatch_allowed(
+    running: bool,
+    login: bool,
+    compacting: bool,
+    authenticating: bool,
+    side: bool,
+) -> bool {
+    !(running || login || compacting || authenticating || side)
+}
+
+/// Decide what one idle application does about pending completions. The
+/// setting is evaluated on every dispatch, so a change applies before the next
+/// event and a session that is not active never dispatches.
+async fn job_follow(app: &Application, chain: usize) -> io::Result<Option<JobFollow>> {
+    let Some(jobs) = app.job_handle() else {
+        return Ok(None);
+    };
+    let session = app.session_id().to_owned();
+    // A read-only host cannot run anything, so off-mode presentation applies.
+    let automatic = app.config.automatic_job_response && !app.config.read_only_host;
+    if automatic {
+        if chain >= spore_harness::jobs::MAX_CHAIN_TURNS {
+            let pending = jobs
+                .claim_continuations(&session, spore_harness::jobs::MAX_PENDING_EVENTS)
+                .await?;
+            for job in &pending {
+                jobs.pause_continuation(&session, &job.event).await?;
+            }
+            return Ok((!pending.is_empty()).then_some(JobFollow::Limit(pending.len())));
+        }
+        let mut pending = jobs.claim_continuations(&session, 1).await?;
+        return Ok(pending.pop().map(|job| JobFollow::Turn {
+            prompt: spore_harness::jobs::continuation_message(&job),
+            event: job.event,
+        }));
+    }
+    let pending = jobs
+        .claim_continuations(&session, spore_harness::jobs::MAX_PENDING_EVENTS)
+        .await?;
+    if pending.is_empty() {
+        return Ok(None);
+    }
+    let mut blocks = Vec::new();
+    for job in pending {
+        blocks.push(job_completion_block(&job));
+        // Off mode consumes the event with the block it rendered, so enabling
+        // the setting later cannot deliver it a second time.
+        jobs.acknowledge_continuation(&session, &job.event).await?;
+    }
+    Ok(Some(JobFollow::Block(blocks.join("\n\n"))))
 }
 
 /// Prompt that hands an unfinished goal back for its next turn.
@@ -1446,9 +1538,85 @@ async fn follow_goal_after_turn(
     if let Some(message) = notice {
         notify(output.0, output.1, EventKind::Notice { message }).await?;
     }
+    // A completion carries the job result, so it serves the turn the goal would
+    // otherwise start. The goal counter already advanced above. A block or a
+    // chain limit only reports; the goal prompt still runs.
+    let follow_notice = match job_follow(&app, state.job_chain).await {
+        Ok(Some(JobFollow::Turn { prompt, event })) => {
+            return dispatch_job_follow(
+                state,
+                app,
+                JobFollow::Turn { prompt, event },
+                events_tx,
+                output,
+            )
+            .await;
+        }
+        Ok(other) => other.and_then(job_follow_notice),
+        Err(error) => Some(format!("Job completion could not be delivered: {error}")),
+    };
+    if let Some(message) = follow_notice {
+        notify(output.0, output.1, EventKind::Notice { message }).await?;
+    }
     match next_prompt {
         Some(prompt) => start_prompt_turn(state, app, prompt, events_tx),
         None => state.set_application(app),
+    }
+    Ok(())
+}
+
+/// Local text for a decision that does not start a turn. Off mode never calls
+/// the provider. A chain limit reports how many completions wait.
+fn job_follow_notice(follow: JobFollow) -> Option<String> {
+    match follow {
+        JobFollow::Block(text) => Some(format!("Automatic job response is off.\n{text}")),
+        JobFollow::Limit(count) => Some(format!(
+            "Automatic follow-up paused after {} turns; {count} job completion(s) wait for you. Send a message to continue.",
+            spore_harness::jobs::MAX_CHAIN_TURNS
+        )),
+        JobFollow::Turn { .. } => None,
+    }
+}
+
+/// Run one completion decision. A turn acknowledges its event only after it is
+/// running, so a failed dispatch leaves the completion for the next attempt.
+async fn dispatch_job_follow(
+    state: &mut LoopState,
+    app: Application,
+    follow: JobFollow,
+    events_tx: &mpsc::Sender<AgentEvent>,
+    output: (&mpsc::Sender<Frame>, &mut u64),
+) -> io::Result<()> {
+    match follow {
+        JobFollow::Turn { prompt, event } => {
+            let session = app.session_id().to_owned();
+            if let Some(jobs) = app.job_handle()
+                && let Err(error) = jobs.acknowledge_continuation(&session, &event).await
+            {
+                notify(
+                    output.0,
+                    output.1,
+                    EventKind::Notice {
+                        message: format!("Job completion was not acknowledged: {error}"),
+                    },
+                )
+                .await?;
+            }
+            state.job_chain = state.job_chain.saturating_add(1);
+            start_prompt_turn(state, app, prompt, events_tx);
+        }
+        JobFollow::Block(text) => {
+            if let Some(message) = job_follow_notice(JobFollow::Block(text)) {
+                notify(output.0, output.1, EventKind::Notice { message }).await?;
+            }
+            state.set_application(app);
+        }
+        JobFollow::Limit(count) => {
+            if let Some(message) = job_follow_notice(JobFollow::Limit(count)) {
+                notify(output.0, output.1, EventKind::Notice { message }).await?;
+            }
+            state.set_application(app);
+        }
     }
     Ok(())
 }
@@ -1550,6 +1718,9 @@ async fn start_deferred_turn(
             .await?;
             let accepted = json!({"accepted":true,"turn_id":app.next_turn_id()});
             send(out_tx, result(&deferred.id, accepted)).await?;
+            // A user prompt starts a new automatic chain. The completion inbox
+            // keeps its events, so nothing is lost by the reset.
+            state.job_chain = 0;
             let body = text.clone();
             spawn_running(
                 state,
@@ -1906,7 +2077,32 @@ where
                         None => std::future::pending::<()>().await,
                     }
                 }=>{
-                    if initialized { job_notifications(job_handle.as_ref(), &mut sequence, &out_tx).await?; }
+                    if initialized {
+                        job_notifications(job_handle.as_ref(), &mut sequence, &out_tx).await?;
+                        // A completion may arrive while the server is idle. It
+                        // starts one turn only when nothing else owns the
+                        // application, so user work always wins.
+                        let idle = job_dispatch_allowed(
+                            state.running().is_some(),
+                            state.login_id.is_some(),
+                            state.compacting.is_some(),
+                            state.authenticating.is_some(),
+                            state.side_running.is_some(),
+                        );
+                        let follow = if idle {
+                            match state.application() {
+                                Some(app) => job_follow(app, state.job_chain).await?,
+                                None => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(follow) = follow
+                            && let Some(app) = state.take_application()
+                        {
+                            dispatch_job_follow(&mut state, app, follow, &events_tx, (&out_tx, &mut sequence)).await?;
+                        }
+                    }
                 }
                 _=stop.cancelled()=>break,
                 Some(done)=exec_tasks.join_next()=>{
@@ -3838,5 +4034,149 @@ mod command_contract_tests {
         }
         assert!(seen.contains(&"set_favorite"));
         assert!(seen.contains(&"goal_resume"));
+    }
+}
+
+#[cfg(test)]
+mod job_follow_up {
+    use super::*;
+    use spore_harness::{
+        config::Config,
+        jobs::{Authorization, Intent},
+    };
+
+    fn intent(objective: &str) -> Intent {
+        Intent {
+            objective: objective.into(),
+            next_step: "read the artifact".into(),
+            artifacts: Vec::new(),
+            objective_revision: 1,
+            authorization: Authorization::User,
+            workspace: String::new(),
+        }
+    }
+
+    async fn app(root: &std::path::Path, automatic: bool) -> (Application, tempfile::TempDir) {
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let config = Config {
+            workspace: work,
+            state_dir: root.join("state"),
+            backend: "none".into(),
+            delegation_enabled: false,
+            automatic_job_response: automatic,
+            ..Default::default()
+        };
+        let app = Application::open(config, std::env::current_exe().unwrap(), None)
+            .await
+            .unwrap();
+        (app, tempfile::tempdir().unwrap())
+    }
+
+    async fn finished_job(app: &Application, id: &str, objective: &str) {
+        let jobs = app.job_handle().expect("jobs tool is enabled by default");
+        let session = app.session_id().to_owned();
+        jobs.start_with_intent(&session, id, "printf done", 5_000, Some(intent(objective)))
+            .await
+            .unwrap();
+        jobs.wait(
+            &session,
+            id,
+            5_000,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn e1_one_completion_becomes_one_turn_and_stays_until_acknowledged() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _scratch) = app(root.path(), true).await;
+        finished_job(&app, "build", "ship the fix").await;
+        let follow = job_follow(&app, 0).await.unwrap().expect("one turn");
+        let JobFollow::Turn { prompt, event } = follow else {
+            panic!("expected a continuation turn")
+        };
+        assert!(prompt.contains("- Objective: ship the fix"));
+        assert!(prompt.contains("<untrusted-job-output>"));
+        assert_eq!(event, format!("{}:build:1", app.session_id()));
+        // Claimed but not acknowledged: no second turn is scheduled.
+        assert!(job_follow(&app, 1).await.unwrap().is_none());
+        app.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn e2_e3_e4_an_active_turn_login_compaction_or_side_question_blocks_dispatch() {
+        assert!(job_dispatch_allowed(false, false, false, false, false));
+        for (running, login, compacting, authenticating, side) in [
+            (true, false, false, false, false),
+            (false, true, false, false, false),
+            (false, false, true, false, false),
+            (false, false, false, true, false),
+            (false, false, false, false, true),
+        ] {
+            assert!(
+                !job_dispatch_allowed(running, login, compacting, authenticating, side),
+                "{running} {login} {compacting} {authenticating} {side}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn e4_the_chain_limit_pauses_the_event_instead_of_looping() {
+        let root = tempfile::tempdir().unwrap();
+        let (app, _scratch) = app(root.path(), true).await;
+        finished_job(&app, "build", "bounded chain").await;
+        let follow = job_follow(&app, spore_harness::jobs::MAX_CHAIN_TURNS)
+            .await
+            .unwrap()
+            .expect("limit");
+        assert!(matches!(follow, JobFollow::Limit(1)));
+        let jobs = app.job_handle().unwrap();
+        let session = app.session_id().to_owned();
+        assert_eq!(jobs.pending_continuations(&session).await.unwrap(), 0);
+        // The record stays readable after the pause.
+        assert_eq!(jobs.list(&session).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn e7_off_mode_renders_the_approved_block_and_consumes_the_event() {
+        let root = tempfile::tempdir().unwrap();
+        let (app, _scratch) = app(root.path(), false).await;
+        finished_job(&app, "build", "inspect the log").await;
+        let follow = job_follow(&app, 0).await.unwrap().expect("block");
+        let JobFollow::Block(text) = follow else {
+            panic!("expected an off-mode block")
+        };
+        assert!(text.starts_with("The job build finished with status succeeded."));
+        assert!(text.contains("- Job objective: inspect the log"));
+        assert!(text.contains("Next steps: Acknowledge the job and ask to analyze the result"));
+        // The event was consumed with the block, so enabling later is quiet.
+        assert!(job_follow(&app, 0).await.unwrap().is_none());
+    }
+
+    #[test]
+    fn e6_the_setting_defaults_on_and_accepts_an_explicit_false() {
+        assert!(Config::default().automatic_job_response);
+        let saved: Config =
+            serde_json::from_value(json!({"automatic_job_response":false})).unwrap();
+        assert!(!saved.automatic_job_response);
+        let update = spore_protocol::settings::Update {
+            revision: 1,
+            changes: std::collections::BTreeMap::from([(
+                "automatic_job_response".to_string(),
+                json!("yes"),
+            )]),
+        };
+        assert!(update.validate().is_err());
+        let valid = spore_protocol::settings::Update {
+            revision: 1,
+            changes: std::collections::BTreeMap::from([(
+                "automatic_job_response".to_string(),
+                json!(false),
+            )]),
+        };
+        valid.validate().unwrap();
     }
 }

@@ -21,7 +21,7 @@ pub fn authorize(
     update.validate()
 }
 
-const EDITABLE_KEYS: [&str; 29] = [
+const EDITABLE_KEYS: [&str; 30] = [
     "provider",
     "pinned_model",
     "model",
@@ -35,6 +35,7 @@ const EDITABLE_KEYS: [&str; 29] = [
     "max_agents",
     "provider_rotation",
     "auto_continue_on_quota",
+    "automatic_job_response",
     "fallback",
     "adhd",
     "compact_threshold_percent",
