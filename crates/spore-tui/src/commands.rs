@@ -1850,6 +1850,7 @@ pub enum Pending {
     Agents,
     AgentDetail,
     JobOutput,
+    JobFollowUp,
 }
 pub struct Action {
     pub command: Command,
@@ -2075,6 +2076,30 @@ impl Interaction {
             panel.selected = panel.visible_len().saturating_sub(1);
             panel.sync_scroll();
         }
+    }
+    /// Pause, resume, or cancel the follow-up of the selected finished job. A
+    /// running job has no completion, so the row yields no action.
+    pub fn selected_follow_up(&mut self, action: &str) -> Option<Action> {
+        if self.pending.is_some() {
+            return None;
+        }
+        let panel = self.ops_panel.as_ref()?;
+        if panel.kind != OpsKind::Jobs {
+            return None;
+        }
+        let OpsRow::Job(job) = panel.selected_row()? else {
+            return None;
+        };
+        if job.status == JobStatus::Running || job.follow_up == "none" {
+            return None;
+        }
+        Some(Action {
+            command: Command::JobFollowUp {
+                action: action.into(),
+                event: job.id.clone(),
+            },
+            pending: Pending::JobFollowUp,
+        })
     }
     pub fn open_selected_agent(&mut self) -> Option<Action> {
         if self.pending.is_some() {
@@ -2782,6 +2807,7 @@ impl Interaction {
                 | Pending::AccountLogout
                 | Pending::AgentDetail
                 | Pending::JobOutput
+                | Pending::JobFollowUp
                 | Pending::Delegate
                 | Pending::Steer
                 | Pending::Mode
@@ -4736,6 +4762,7 @@ impl Interaction {
             Pending::Tree | Pending::RewindPicker => self.receive_tree(message, state, pending),
             Pending::Jobs | Pending::Agents => self.receive_operations(message, state, pending),
             Pending::JobOutput => self.receive_job_output(message, state, pending),
+            Pending::JobFollowUp => self.receive_job_follow_up(message, state),
             Pending::AgentDetail => self.receive_agent_detail(message, state, pending),
             _ => self.receive_result(message, state, pending),
         }
@@ -5209,6 +5236,40 @@ impl Interaction {
             self.rebuild_ops(kind, rows, session);
         }
     }
+    /// Apply a follow-up control reply. The selected row keeps its place, and
+    /// the panel reloads so the waiting marker matches the stored state.
+    fn receive_job_follow_up(&mut self, message: &Value, state: &mut ClientState) {
+        if let Some(error) = message.get("error") {
+            state.note(
+                error["message"]
+                    .as_str()
+                    .unwrap_or("Follow-up request failed"),
+            );
+            return;
+        }
+        let delivery = message["result"]["delivery"]
+            .as_str()
+            .unwrap_or("unchanged");
+        state.note(format!("Follow-up {delivery}"));
+        let Some(panel) = self.ops_panel.as_mut() else {
+            return;
+        };
+        if panel.kind != OpsKind::Jobs {
+            return;
+        }
+        let Some(OpsRow::Job(selected)) = panel.selected_row() else {
+            return;
+        };
+        let (session_id, id) = (selected.session_id.clone(), selected.id.clone());
+        for row in &mut panel.rows {
+            if let OpsRow::Job(entry) = row
+                && entry.session_id == session_id
+                && entry.id == id
+            {
+                entry.follow_up = delivery.into();
+            }
+        }
+    }
     fn receive_job_output(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
         if !matches!(pending, Pending::JobOutput) {
             return;
@@ -5239,6 +5300,7 @@ impl Interaction {
                 command: summary.task.clone(),
                 started_at: summary.started_at,
                 finished_at: summary.finished_at,
+                follow_up: "none".into(),
             }),
             (None, Some(panel)) => panel.selected_row().and_then(|row| match row {
                 OpsRow::Job(job) => Some(job.clone()),
@@ -5444,6 +5506,7 @@ impl Interaction {
             | Pending::Jobs
             | Pending::Agents
             | Pending::JobOutput
+            | Pending::JobFollowUp
             | Pending::AgentDetail => {}
             Pending::Storage => report_storage(state, value),
             Pending::ApiProxy => {

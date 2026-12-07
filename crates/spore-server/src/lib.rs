@@ -2809,6 +2809,53 @@ where
                             }
                             continue;
                         }
+                        Command::JobFollowUp{action,event}=>{
+                            let Some(jobs)=job_handle.as_ref() else {
+                                send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"jobs are unavailable for this host")).await?;
+                                continue;
+                            };
+                            let Some(active)=state.application() else {
+                                send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"no active session")).await?;
+                                continue;
+                            };
+                            let session=active.session_id().to_owned();
+                            if !matches!(action.as_str(),"pause"|"resume"|"cancel"){
+                                send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"invalid follow-up action")).await?;
+                                continue;
+                            }
+                            // The panel sends the job ID. A completion event
+                            // also works, so a stored event stays addressable.
+                            let target=match jobs.open_events(&session).await {
+                                Ok(events)=>events.into_iter().find_map(|(candidate,delivery)|{
+                                    let matches=candidate.event==event||candidate.id==event;
+                                    let state=matches.then_some(match delivery{spore_harness::jobs::Delivery::Paused=>"paused",_=>"pending"});
+                                    state.map(|state|(candidate.event,state))
+                                }),
+                                Err(error)=>{
+                                    send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?;
+                                    continue;
+                                }
+                            };
+                            let Some((target,state_name))=target else {
+                                send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"no open completion matches that job")).await?;
+                                continue;
+                            };
+                            let outcome=match action.as_str(){
+                                "pause" if state_name=="paused"=>Ok("paused"),
+                                "pause"=>jobs.pause_continuation(&session,&target).await.map(|_|"paused"),
+                                "resume"=>jobs.resume_continuation(&session,&target).await.map(|_|"pending"),
+                                "cancel"=>jobs.cancel_follow_up(&session,&target).await.map(|_|"acknowledged"),
+                                _=>{
+                                    send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"invalid follow-up action")).await?;
+                                    continue;
+                                }
+                            };
+                            match outcome {
+                                Ok(delivery)=>send(&out_tx,result(&request.id,json!({"delivery":delivery}))).await?,
+                                Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?,
+                            }
+                            continue;
+                        }
                         Command::ListAgents{session}=>{
                             match spore_harness::delegation::list(&state_dir, session.as_deref()) {
                                 Ok(agents)=>send(&out_tx,result(&request.id,json!({"agents":agents}))).await?,

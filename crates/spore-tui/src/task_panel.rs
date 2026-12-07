@@ -40,6 +40,14 @@ fn agent_status(status: &str) -> Token {
     }
 }
 
+/// Text of one jobs or agents row. Exposed so a test can assert the visible
+/// label without a terminal.
+pub fn ops_line_text(row: &OpsRow, kind: OpsKind, now: u64) -> String {
+    let mut panel = OpsPanel::new(kind, Vec::new(), None);
+    panel.kind = kind;
+    ops_line(row, &panel, now).0
+}
+
 fn ops_line(row: &OpsRow, panel: &OpsPanel, now: u64) -> (String, Token) {
     let elapsed = ops_elapsed(row.started_at(), row.finished_at(), now);
     let (status, token) = match row {
@@ -49,13 +57,22 @@ fn ops_line(row: &OpsRow, panel: &OpsPanel, now: u64) -> (String, Token) {
     let id = sanitize(row.id());
     let status = sanitize(status);
     match (panel.kind, row) {
-        (OpsKind::Jobs, OpsRow::Job(entry)) => (
-            format!(
-                "{status:<11} {elapsed:>5}  {id} · {}",
-                sanitize(&entry.command)
-            ),
-            token,
-        ),
+        (OpsKind::Jobs, OpsRow::Job(entry)) => {
+            // A waiting follow-up is visible without opening the output.
+            let follow_up = match entry.follow_up.as_str() {
+                "pending" => " · waiting",
+                "paused" => " · paused",
+                "" | "none" | "claimed" | "acknowledged" => "",
+                _ => "",
+            };
+            (
+                format!(
+                    "{status:<11} {elapsed:>5}  {id} · {}{follow_up}",
+                    sanitize(&entry.command)
+                ),
+                token,
+            )
+        }
         (OpsKind::Agents, OpsRow::Agent(entry)) => (
             format!(
                 "{status:<11} {elapsed:>5}  {id} · {} · {}",
@@ -204,7 +221,7 @@ pub fn draw_ops_panel(frame: &mut Frame, panel: &OpsPanel, theme: Theme) -> Vec<
         );
     }
     let hint = match panel.kind {
-        OpsKind::Jobs => "Tab/←→ switch · ↑↓ select · Enter output · Esc close",
+        OpsKind::Jobs => "Tab/←→ switch · ↑↓ select · Enter output · p/r/x follow-up · Esc close",
         OpsKind::Agents => "Tab/←→ switch · ↑↓ select · Enter open · Esc close",
     };
     frame.render_widget(

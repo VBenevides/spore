@@ -92,6 +92,12 @@ pub enum Command {
     /// Stop starting new goal turns until `/goal resume`. A running turn
     /// finishes; the goal does not continue after it.
     GoalPause,
+    /// Change the delivery state of one job completion. `action` is `pause`,
+    /// `resume`, or `cancel`. The job record and its outcome stay untouched.
+    JobFollowUp {
+        action: String,
+        event: String,
+    },
     State,
     NewSession,
     Resume {
@@ -864,6 +870,10 @@ pub struct JobEntry {
     pub command: String,
     pub started_at: u64,
     pub finished_at: u64,
+    /// Delivery state of the automatic follow-up: `none`, `pending`, `paused`,
+    /// `claimed`, or `acknowledged`. Older records read as `none`.
+    #[serde(default)]
+    pub follow_up: String,
 }
 
 /// Bounded delegated-agent row for menu listings. It contains no workspace or

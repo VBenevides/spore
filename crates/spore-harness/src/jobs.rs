@@ -443,6 +443,14 @@ impl Record {
             command: self.command_preview.clone(),
             started_at: self.started_at,
             finished_at: self.finished_at,
+            follow_up: match self.delivery {
+                Delivery::None => "none",
+                Delivery::Pending => "pending",
+                Delivery::Claimed => "claimed",
+                Delivery::Acknowledged => "acknowledged",
+                Delivery::Paused => "paused",
+            }
+            .into(),
         }
     }
 }
@@ -896,6 +904,32 @@ impl Handle {
         selected.store.save(&marked)?;
         state.entries.get_mut(&id).expect("listed job").record = marked;
         Ok(())
+    }
+    /// Open completions with their delivery state. A target of a control may be
+    /// a completion event or a job ID.
+    pub async fn open_events(&self, session: &str) -> io::Result<Vec<(Continuation, Delivery)>> {
+        let selected = self.selected(session)?;
+        let state = selected.state.lock().await;
+        SessionJobs::healthy(&state)?;
+        let mut events: Vec<(u64, Continuation, Delivery)> = state
+            .entries
+            .values()
+            .filter(|entry| {
+                matches!(entry.record.delivery, Delivery::Pending | Delivery::Paused)
+                    && entry.record.status != Status::Running
+            })
+            .filter_map(|entry| {
+                entry
+                    .record
+                    .continuation()
+                    .map(|event| (entry.record.sequence, event, entry.record.delivery))
+            })
+            .collect();
+        events.sort_by_key(|(sequence, _, _)| *sequence);
+        Ok(events
+            .into_iter()
+            .map(|(_, event, delivery)| (event, delivery))
+            .collect())
     }
     /// Pending completions for the waiting counter. No state changes.
     pub async fn pending_continuations(&self, session: &str) -> io::Result<usize> {

@@ -1420,6 +1420,18 @@ async fn run_interactive(
                                     dispatch(action, &mut state, &mut interaction, connection).await?;
                                 }
                             }
+                            // Follow-up controls for a finished job. A running
+                            // job or a job without an intent yields nothing.
+                            KeyCode::Char(action @ ('p' | 'r' | 'x')) => {
+                                let name = match action {
+                                    'p' => "pause",
+                                    'r' => "resume",
+                                    _ => "cancel",
+                                };
+                                if let Some(action) = interaction.selected_follow_up(name) {
+                                    dispatch(action, &mut state, &mut interaction, connection).await?;
+                                }
+                            }
                             _ => {}
                         }
                         continue;

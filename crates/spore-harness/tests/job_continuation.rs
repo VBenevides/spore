@@ -968,3 +968,55 @@ async fn jc06_e3_cancelling_a_running_job_follow_up_fails_closed() {
     );
     manager.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn jc06_e5_open_events_names_the_waiting_row_and_its_state() {
+    let (_work, state, env) = setup().await;
+    let manager = Manager::open(state.path().into(), "session-one", env).unwrap();
+    let handle = manager.handle();
+    for id in ["one", "two"] {
+        handle
+            .start_with_intent(
+                "session-one",
+                id,
+                "true",
+                5_000,
+                Some(intent("waiting row")),
+            )
+            .await
+            .unwrap();
+        handle
+            .wait("session-one", id, 5_000, CancellationToken::new())
+            .await
+            .unwrap();
+    }
+    let open = handle.open_events("session-one").await.unwrap();
+    assert_eq!(open.len(), 2);
+    assert!(
+        open.iter()
+            .all(|(_, delivery)| *delivery == Delivery::Pending)
+    );
+    // The list rows carry the same state, so the panel needs no second source.
+    let rows = jobs::list(state.path(), Some("session-one")).unwrap();
+    assert!(rows.iter().all(|row| row.follow_up == "pending"));
+    let paused = open[0].0.event.clone();
+    handle
+        .pause_continuation("session-one", &paused)
+        .await
+        .unwrap();
+    let open = handle.open_events("session-one").await.unwrap();
+    assert!(
+        open.iter()
+            .any(|(event, delivery)| event.event == paused && *delivery == Delivery::Paused)
+    );
+    // A claimed event leaves the open set, so the row stops saying it waits.
+    handle.claim_continuations("session-one", 64).await.unwrap();
+    // The claim takes the pending event. The paused one stays open on purpose.
+    let open = handle.open_events("session-one").await.unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].1, Delivery::Paused);
+    let rows = jobs::list(state.path(), Some("session-one")).unwrap();
+    assert!(rows.iter().all(|row| row.follow_up != "pending"));
+    assert!(rows.iter().any(|row| row.follow_up == "paused"));
+    manager.shutdown().await.unwrap();
+}
