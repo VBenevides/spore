@@ -4,7 +4,10 @@
 use serde_json::json;
 use spore_harness::{
     config::Config,
-    jobs::{self, Authorization, Delivery, Intent, MAX_PENDING_EVENTS, Manager, resolve_artifact},
+    jobs::{
+        self, Authorization, Delivery, Intent, MAX_PENDING_EVENTS, Manager, continuation_message,
+        resolve_artifact,
+    },
 };
 use spore_policy::{ExecutionEnvironment, ExecutionProfile, select_backend};
 use std::{
@@ -676,4 +679,57 @@ async fn jc08_e4_a_tampered_record_never_starts_work() {
         Manager::open(state.path().into(), "session-one", env).is_err(),
         "a corrupt record must fail closed instead of starting work"
     );
+}
+
+#[tokio::test]
+async fn jc05_e4_a_missing_artifact_is_a_blocker_even_with_exit_zero() {
+    let (work, state, env) = setup().await;
+    std::fs::write(work.path().join("report.txt"), "ok").unwrap();
+    let manager = Manager::open(state.path().into(), "session-one", env).unwrap();
+    let handle = manager.handle();
+    let mut declared = intent("publish the report");
+    declared.artifacts = vec!["report.txt".into(), "missing.txt".into()];
+    handle
+        .start_with_intent("session-one", "build", "true", 5_000, Some(declared))
+        .await
+        .unwrap();
+    handle
+        .wait("session-one", "build", 5_000, CancellationToken::new())
+        .await
+        .unwrap();
+    let events = handle.claim_continuations("session-one", 64).await.unwrap();
+    assert_eq!(events.len(), 1);
+    // The exit status is zero, so only the artifact check can report the gap.
+    assert_eq!(events[0].exit_code, Some(0));
+    assert_eq!(events[0].missing_artifacts, vec!["missing.txt".to_string()]);
+    let message = continuation_message(&events[0]);
+    assert!(
+        message.contains("- Blocker: these declared artifacts are missing: missing.txt."),
+        "{message}"
+    );
+    assert!(message.contains("Exit status zero is not proof of success."));
+    assert!(!message.contains("missing: report.txt"));
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn jc05_e4_a_present_artifact_keeps_the_normal_follow_up() {
+    let (work, state, env) = setup().await;
+    std::fs::write(work.path().join("report.txt"), "ok").unwrap();
+    let manager = Manager::open(state.path().into(), "session-one", env).unwrap();
+    let handle = manager.handle();
+    let mut declared = intent("publish the report");
+    declared.artifacts = vec!["report.txt".into()];
+    handle
+        .start_with_intent("session-one", "build", "true", 5_000, Some(declared))
+        .await
+        .unwrap();
+    handle
+        .wait("session-one", "build", 5_000, CancellationToken::new())
+        .await
+        .unwrap();
+    let events = handle.claim_continuations("session-one", 64).await.unwrap();
+    assert!(events[0].missing_artifacts.is_empty());
+    assert!(!continuation_message(&events[0]).contains("Blocker:"));
+    manager.shutdown().await.unwrap();
 }
