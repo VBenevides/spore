@@ -826,6 +826,53 @@ impl Handle {
         self.finish_continuation(session, event, Delivery::Paused)
             .await
     }
+    /// Return a paused event to the inbox. The authority and the intent are the
+    /// ones stored at start, so a resume never adds scope.
+    pub async fn resume_continuation(&self, session: &str, event: &str) -> io::Result<()> {
+        self.reopen_continuation(session, event).await
+    }
+    /// Drop the follow-up and keep the job record. A cancelled follow-up is
+    /// never delivered, and the process and its saved outcome stay readable.
+    pub async fn cancel_follow_up(&self, session: &str, event: &str) -> io::Result<()> {
+        let selected = self.selected(session)?;
+        let mut state = selected.state.lock().await;
+        SessionJobs::healthy(&state)?;
+        let id = state
+            .entries
+            .values()
+            .find(|entry| {
+                entry.record.event == event
+                    && matches!(
+                        entry.record.delivery,
+                        Delivery::Pending | Delivery::Claimed | Delivery::Paused
+                    )
+            })
+            .map(|entry| entry.record.id.clone())
+            .ok_or_else(|| {
+                invalid("completion event is unknown, already delivered, or still running")
+            })?;
+        let mut marked = state.entries[&id].record.clone();
+        marked.delivery = Delivery::Acknowledged;
+        selected.store.save(&marked)?;
+        state.entries.get_mut(&id).expect("listed job").record = marked;
+        Ok(())
+    }
+    async fn reopen_continuation(&self, session: &str, event: &str) -> io::Result<()> {
+        let selected = self.selected(session)?;
+        let mut state = selected.state.lock().await;
+        SessionJobs::healthy(&state)?;
+        let id = state
+            .entries
+            .values()
+            .find(|entry| entry.record.event == event && entry.record.delivery == Delivery::Paused)
+            .map(|entry| entry.record.id.clone())
+            .ok_or_else(|| invalid("only a paused completion can resume"))?;
+        let mut marked = state.entries[&id].record.clone();
+        marked.delivery = Delivery::Pending;
+        selected.store.save(&marked)?;
+        state.entries.get_mut(&id).expect("listed job").record = marked;
+        Ok(())
+    }
     async fn finish_continuation(
         &self,
         session: &str,

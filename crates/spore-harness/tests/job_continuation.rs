@@ -829,3 +829,142 @@ async fn jc07_e5_replayed_transcript_text_never_creates_authority() {
     assert_eq!(records[0].id, "build");
     reopened.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn jc06_e2_a_resumed_event_is_delivered_once_with_its_original_authority() {
+    let (_work, state, env) = setup().await;
+    let manager = Manager::open(state.path().into(), "session-one", env).unwrap();
+    let handle = manager.handle();
+    handle
+        .start_with_intent(
+            "session-one",
+            "build",
+            "true",
+            5_000,
+            Some(intent("resume me")),
+        )
+        .await
+        .unwrap();
+    handle
+        .wait("session-one", "build", 5_000, CancellationToken::new())
+        .await
+        .unwrap();
+    let event = handle.pending_events("session-one").await.unwrap();
+    assert_eq!(event.len(), 1);
+    let id = event[0].event.clone();
+    handle.pause_continuation("session-one", &id).await.unwrap();
+    assert_eq!(
+        handle.pending_continuations("session-one").await.unwrap(),
+        0
+    );
+    assert!(
+        handle
+            .claim_continuations("session-one", 64)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    handle
+        .resume_continuation("session-one", &id)
+        .await
+        .unwrap();
+    assert_eq!(
+        handle.pending_continuations("session-one").await.unwrap(),
+        1
+    );
+    let claimed = handle.claim_continuations("session-one", 64).await.unwrap();
+    assert_eq!(claimed.len(), 1);
+    // The resume keeps the authority that started the job.
+    assert_eq!(claimed[0].intent.authorization, Authorization::User);
+    assert_eq!(claimed[0].intent.objective, "resume me");
+    assert!(
+        handle
+            .resume_continuation("session-one", &id)
+            .await
+            .is_err(),
+        "a claimed event is not paused"
+    );
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn jc06_e1_cancelling_a_follow_up_keeps_the_job_and_its_outcome() {
+    let (_work, state, env) = setup().await;
+    let manager = Manager::open(state.path().into(), "session-one", env).unwrap();
+    let handle = manager.handle();
+    handle
+        .start_with_intent(
+            "session-one",
+            "build",
+            "true",
+            5_000,
+            Some(intent("cancel the follow up")),
+        )
+        .await
+        .unwrap();
+    handle
+        .wait("session-one", "build", 5_000, CancellationToken::new())
+        .await
+        .unwrap();
+    let event = handle.pending_events("session-one").await.unwrap()[0]
+        .event
+        .clone();
+    handle
+        .cancel_follow_up("session-one", &event)
+        .await
+        .unwrap();
+    assert_eq!(
+        handle.pending_continuations("session-one").await.unwrap(),
+        0
+    );
+    assert!(
+        handle
+            .claim_continuations("session-one", 64)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // The record and its outcome stay readable.
+    let records = handle.list("session-one").await.unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].status, spore_protocol::JobStatus::Succeeded);
+    assert!(handle.output("session-one", "build").await.is_ok());
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn jc06_e3_cancelling_a_running_job_follow_up_fails_closed() {
+    let (_work, state, env) = setup().await;
+    let manager = Manager::open(state.path().into(), "session-one", env).unwrap();
+    let handle = manager.handle();
+    handle
+        .start_with_intent(
+            "session-one",
+            "build",
+            "sleep 1",
+            5_000,
+            Some(intent("still running")),
+        )
+        .await
+        .unwrap();
+    // A running job has no completion event, so no follow-up can be cancelled.
+    assert!(
+        handle
+            .cancel_follow_up("session-one", "session-one:build:1")
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        handle.status("session-one", "build").await.unwrap().status,
+        spore_protocol::JobStatus::Running
+    );
+    handle
+        .wait("session-one", "build", 5_000, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        handle.status("session-one", "build").await.unwrap().status,
+        spore_protocol::JobStatus::Succeeded
+    );
+    manager.shutdown().await.unwrap();
+}
