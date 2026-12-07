@@ -812,9 +812,13 @@ pub enum Kind {
 
 impl Kind {
     /// Blocks whose body can be folded independently. User prompts, answers,
-    /// notices, and timers always stay fully visible.
+    /// notices, and timers always stay fully visible. Reasoning folds like a
+    /// tool block, because one turn can stream hundreds of kilobytes of it.
     pub fn collapsible(self) -> bool {
-        matches!(self, Self::Tool | Self::Error | Self::Skill)
+        matches!(
+            self,
+            Self::Tool | Self::Error | Self::Skill | Self::Thinking
+        )
     }
 }
 

@@ -890,26 +890,44 @@ fn thinking_streams_all_grey_lines_without_a_surface() {
         .map(|line| format!("thought {line}"))
         .collect::<Vec<_>>()
         .join("\n");
-    let rendered = lines(
+    // Reasoning folds by default, because one turn can stream hundreds of
+    // kilobytes of it. The header keeps the block visible.
+    let folded = lines(
         &Section {
             kind: Kind::Thinking,
-            text,
+            text: text.clone(),
             images: Vec::new(),
         },
         60,
         false,
         true,
     );
+    let shown = folded
+        .iter()
+        .filter(|line| line.to_string().contains("thought "))
+        .count();
+    assert!(shown <= 5, "{shown}");
+    assert!(
+        folded
+            .iter()
+            .any(|line| line.to_string().contains("more lines"))
+    );
+    let expanded = lines(
+        &Section {
+            kind: Kind::Thinking,
+            text,
+            images: Vec::new(),
+        },
+        60,
+        true,
+        true,
+    );
+    let rendered = expanded;
     let body = rendered
         .iter()
         .filter(|line| line.to_string().contains("thought "))
         .collect::<Vec<_>>();
     assert_eq!(body.len(), 20);
-    assert!(
-        !rendered
-            .iter()
-            .any(|line| line.to_string().contains("more lines"))
-    );
     assert!(
         body.iter()
             .all(|line| line.style.bg == Some(theme.color(Token::Bg)))
