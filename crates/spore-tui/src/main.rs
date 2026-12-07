@@ -17,6 +17,7 @@ use spore_tui::{
     persistence::{Persistence, StateSearch},
     profiling::{self, Outcome, Startup},
     sanitize,
+    terminal_events::typed_char,
 };
 use std::{
     io::{self, IsTerminal, Write},
@@ -569,7 +570,8 @@ fn setup_terminal(
     // Ctrl+Backspace reaches us as a bare 0x08 (indistinguishable from Backspace)
     // unless the terminal reports keys with modifiers. Ask supporting terminals
     // (kitty, ghostty, wezterm, foot, kitty-aware tmux) to disambiguate; others
-    // ignore the sequence.
+    // ignore the sequence. Alternate keys carry the shifted character, so Kitty
+    // does not have to send `a` plus Shift for a capital `A`.
     let _ = crossterm::execute!(
         std::io::stdout(),
         // tmux/xterm negotiate modified keys with modifyOtherKeys, not Kitty flags.
@@ -577,6 +579,7 @@ fn setup_terminal(
         crossterm::event::PushKeyboardEnhancementFlags(
             crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
                 | crossterm::event::KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
+                | crossterm::event::KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
         )
     );
     Ok(terminal)
@@ -1691,7 +1694,7 @@ async fn run_interactive(
                             KeyCode::Char(' ') if matches!(&interaction.mode,Mode::Picker(p) if p.kind==PickerKind::Usage)=> {
                                 interaction.toggle_usage_detail();
                             },
-                            KeyCode::Char(c) if !control=>interaction.picker_text(c),
+                            KeyCode::Char(c) if !control=>interaction.picker_text(typed_char(key).unwrap_or(c)),
                             KeyCode::Backspace=>interaction.picker_backspace(),
                             _ => {},
                         }
@@ -1881,7 +1884,7 @@ async fn run_interactive(
                             }
                         }
                         KeyCode::Tab if interaction.is_chat()=>tab_complete_or_insert(&mut editor),
-                        KeyCode::Char(c) if !control=>editor.insert(c),
+                        KeyCode::Char(c) if !control=>editor.insert(typed_char(key).unwrap_or(c)),
                         _=>{}
                     }
                     // Deleting an [Image N] marker detaches that image so the next
