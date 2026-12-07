@@ -2457,16 +2457,24 @@ where
                             };
                             match app.switch_session(id).await{Ok(())=>{snapshot=app.snapshot();send(&out_tx,result(&request.id,snapshot.clone())).await?;},Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?}
                         }
-                        Command::DeleteSession{session}=>{
+                        Command::DeleteSession{session,target}=>{
                             if host_is_read_only(state.application(),&snapshot){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"read-only host inspection does not allow session deletion")).await?;continue;}
                             if state.running().is_some()||state.compacting.is_some()||state.authenticating.is_some()||state.login_id.is_some(){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"finish the active turn, compaction, or login before deleting a session")).await?;continue;}
                             if snapshot["session"]!=session {send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"stale delete session identity")).await?;continue;}
                             let Ok(app)=state.idle_mut() else {send(&out_tx,spore_protocol::error(Some(&request.id),-32000,LoopState::UNAVAILABLE)).await?;continue;};
-                            match app.delete_session().await {
+                            let target=target.unwrap_or_else(||session.clone());
+                            let deletion=if target==session {
+                                app.delete_session().await
+                            } else {
+                                spore_harness::trash::delete_idle(&app.config,&target).map_err(AppError::from)
+                            };
+                            match deletion {
                                 Ok(())=>{
                                     snapshot=app.snapshot();
                                     history_cache.replace(app.display_records());
-                                    send(&out_tx,result(&request.id,snapshot.clone())).await?;
+                                    let mut reply=snapshot.clone();
+                                    reply["trashed"]=json!(target);
+                                    send(&out_tx,result(&request.id,reply)).await?;
                                 }
                                 Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?,
                             }

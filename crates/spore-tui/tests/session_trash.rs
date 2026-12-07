@@ -11,7 +11,9 @@ fn session_subcommands_dispatch_and_reject_invalid_arguments() {
     let mut state = ClientState::default();
     state.snapshot = json!({"session":"current"});
     let action = ui.submit("/session delete", &mut state).unwrap().unwrap();
-    assert!(matches!(action.command, Command::DeleteSession { session } if session == "current"));
+    assert!(
+        matches!(action.command, Command::DeleteSession { session, target: None } if session == "current")
+    );
     assert!(matches!(action.pending, Pending::DeleteSession));
     let action = ui.submit("/session trash", &mut state).unwrap().unwrap();
     assert!(matches!(action.command, Command::ListSessionTrash));

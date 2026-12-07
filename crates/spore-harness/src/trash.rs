@@ -102,6 +102,25 @@ pub(crate) fn unmark(state_dir: &Path, id: &str) -> io::Result<()> {
     File::open(state_dir.join("trash"))?.sync_all()
 }
 
+/// Trash an idle session without switching the active session. Hold its writer
+/// lock through the tombstone write to reject concurrent use and deletion.
+pub fn delete_idle(config: &Config, id: &str) -> io::Result<()> {
+    validate_id(id)?;
+    if config.read_only_host() {
+        return Err(io::Error::other(
+            "read-only host inspection does not allow session deletion",
+        ));
+    }
+    let journal = IdleJournal::open(&state::session_path(&config.state_dir, id))?
+        .ok_or_else(|| io::Error::other("session is in use"))?;
+    if journal.records().first().map(|r| &r["workspace"])
+        != Some(&serde_json::json!(config.workspace))
+    {
+        return Err(io::Error::other("session belongs to another workspace"));
+    }
+    mark(&config.state_dir, id)
+}
+
 /// Restore without switching. The lock prevents racing writers or expiry cleanup.
 pub fn restore(config: &Config, id: &str) -> io::Result<()> {
     validate_id(id)?;

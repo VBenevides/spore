@@ -1353,6 +1353,8 @@ pub struct Interaction {
     pub confirmation: Option<Confirmation>,
     /// Template name fetched by a goal edit request.
     goal_edit_name: Option<String>,
+    /// Stable owner, target, and picker for one confirmed trash request.
+    session_deletion: Option<(String, String, Picker)>,
     pending: Option<(String, Pending)>,
     submitted_command: Option<String>,
     pending_command: Option<(String, String)>,
@@ -1808,6 +1810,7 @@ pub enum Pending {
     NewSession,
     Resume,
     DeleteSession,
+    DeletePickedSession,
     RestoreSession,
     SessionTrash,
     Model,
@@ -2226,6 +2229,7 @@ impl Interaction {
         if accept {
             Some(confirmation.action)
         } else {
+            self.session_deletion = None;
             if !matches!(self.mode, Mode::Picker(_)) {
                 self.mode = Mode::Chat;
             }
@@ -2785,6 +2789,8 @@ impl Interaction {
                 | Pending::Goal { .. }
                 | Pending::GoalManage
                 | Pending::GoalEdit
+                // The reply edits the open picker, so it must not be replaced by a wait modal.
+                | Pending::DeletePickedSession
         ) {
             self.wait("Please wait…");
         }
@@ -3271,6 +3277,45 @@ impl Interaction {
             command: Command::GoalList,
             pending: Pending::GoalEdit,
         })
+    }
+
+    /// Confirm trashing the selected resume row, never a typed search query.
+    pub fn delete_selected_session(&mut self, state: &ClientState) -> bool {
+        if self.confirmation.is_some() || self.pending.is_some() || self.session_deletion.is_some()
+        {
+            return false;
+        }
+        let Mode::Picker(picker) = &self.mode else {
+            return false;
+        };
+        if picker.kind != PickerKind::Sessions || picker.searching {
+            return false;
+        }
+        let Some(index) = picker.visible().get(picker.selected).copied() else {
+            return false;
+        };
+        let Some(Choice {
+            action: ChoiceAction::Send(Command::Resume { session: target }, _),
+            ..
+        }) = picker.items.get(index)
+        else {
+            return false;
+        };
+        let Some(owner) = session_id(state) else {
+            return false;
+        };
+        self.session_deletion = Some((owner.clone(), target.clone(), picker.clone()));
+        self.confirmation = Some(Confirmation {
+            prompt: format!("Move session '{target}' to trash for 7 days?"),
+            action: Action {
+                command: Command::DeleteSession {
+                    session: owner,
+                    target: Some(target.clone()),
+                },
+                pending: Pending::DeletePickedSession,
+            },
+        });
+        true
     }
 
     /// Delete the selected custom template after explicit confirmation.
@@ -4257,6 +4302,7 @@ impl Interaction {
                 [_, "delete"] => (
                     Command::DeleteSession {
                         session: session_id(state).ok_or("Session is not ready.")?,
+                        target: None,
                     },
                     Pending::DeleteSession,
                 ),
@@ -4616,6 +4662,34 @@ impl Interaction {
         let Some((_, pending)) = self.pending.take() else {
             return;
         };
+        if matches!(pending, Pending::DeletePickedSession) {
+            let Some((owner, target, mut picker)) = self.session_deletion.take() else {
+                return;
+            };
+            // The request id and owning session both have to match. A reply
+            // from a previous view cannot replace the current picker.
+            if state.snapshot["session"] != owner {
+                return;
+            }
+            if message.get("error").is_none() && message["result"]["trashed"] == target {
+                picker.items.retain(|choice| {
+                    !matches!(&choice.action,
+                    ChoiceAction::Send(Command::Resume { session }, _) if session == &target)
+                });
+                picker.selected = picker
+                    .selected
+                    .min(picker.visible().len().saturating_sub(1));
+                state.note(format!("Session {target} moved to trash for 7 days."));
+            } else {
+                state.note(
+                    message["error"]["message"]
+                        .as_str()
+                        .unwrap_or("Session deletion was not confirmed."),
+                );
+            }
+            self.mode = Mode::Picker(picker);
+            return;
+        }
         self.mode = Mode::Chat;
         if matches!(pending, Pending::Model | Pending::AccountSelect)
             && message["result"]["deferred"] == true
@@ -5488,6 +5562,8 @@ impl Interaction {
                     value["session"].as_str().unwrap_or("")
                 ));
             }
+            // Picker deletion replies are handled before the mode is reset.
+            Pending::DeletePickedSession => {}
             Pending::Model => {
                 let provider = value["provider"].as_str();
                 let model = value["model"].as_str();
@@ -5636,7 +5712,7 @@ impl Interaction {
             title: if trash {
                 "Session trash · select to restore · kept for 7 days"
             } else if sessions {
-                "Resume session"
+                "Resume session · X trash (confirmation required)"
             } else {
                 "Select model · API routes use API billing"
             }

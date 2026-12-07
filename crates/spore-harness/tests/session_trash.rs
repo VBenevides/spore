@@ -215,6 +215,79 @@ async fn expired_trash_is_unrestorable_and_purged_even_when_idle_cleanup_is_disa
 }
 
 #[tokio::test]
+async fn an_idle_delete_trashes_only_the_named_session_and_keeps_the_active_one() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = open(root.path(), "work").await;
+    let target = saved(&mut app).await;
+    // Switch to a second session so the first one is idle and not active.
+    app.switch_session(None).await.unwrap();
+    let active = app.session_id().to_owned();
+    assert_ne!(active, target);
+    trash::delete_idle(&app.config, &target).unwrap();
+    assert_eq!(app.session_id(), active);
+    assert!(
+        list_trash_at(&app.config)
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == target)
+    );
+    assert!(
+        !app.list_sessions()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == target)
+    );
+    let tombstone = |id: &str| {
+        app.config
+            .state_dir
+            .join("trash")
+            .join(format!("{id}.json"))
+            .exists()
+    };
+    // A read-only host, an unsafe id, and a foreign target must refuse.
+    let mut read_only = app.config.clone();
+    read_only.read_only_host = true;
+    assert!(trash::delete_idle(&read_only, &active).is_err());
+    assert!(trash::delete_idle(&app.config, "../escape").is_err());
+    assert!(!tombstone(&active));
+    // The active journal is untouched and still owned by this session.
+    assert!(state::session_path(&app.config.state_dir, &active).is_file());
+    assert_eq!(app.session_id(), active);
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_idle_delete_refuses_a_session_whose_journal_is_locked() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = open(root.path(), "work").await;
+    let target = saved(&mut app).await;
+    app.switch_session(None).await.unwrap();
+    // Another writer owns the journal: no tombstone may appear.
+    let holder = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(state::session_path(&app.config.state_dir, &target))
+        .unwrap();
+    holder.try_lock().unwrap();
+    assert!(
+        trash::delete_idle(&app.config, &target)
+            .unwrap_err()
+            .to_string()
+            .contains("in use")
+    );
+    assert!(
+        !app.config
+            .state_dir
+            .join("trash")
+            .join(format!("{target}.json"))
+            .exists()
+    );
+    drop(holder);
+    trash::delete_idle(&app.config, &target).unwrap();
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn deletion_rolls_back_if_the_fresh_session_cannot_be_opened() {
     let root = tempfile::tempdir().unwrap();
     let mut app = open(root.path(), "work").await;

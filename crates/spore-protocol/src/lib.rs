@@ -114,9 +114,12 @@ pub enum Command {
         session: String,
     },
     ListSessions,
-    /// Soft-delete the current session and start a fresh one.
+    /// Soft-delete a session. `session` guards the current client identity.
+    /// An omitted target deletes the current session and starts a fresh one.
     DeleteSession {
         session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
     },
     /// List this project's sessions still inside the seven-day restore window.
     ListSessionTrash,
@@ -616,9 +619,17 @@ fn validate_listing_command(command: &Command) -> Result<(), ProtocolError> {
         {
             return Err(ProtocolError::Invalid("invalid rewind request".into()));
         }
-        Command::DeleteSession { session } | Command::RestoreSession { session }
-            if !valid_display_session(session) =>
+        Command::DeleteSession { session, target }
+            if !valid_display_session(session)
+                || target
+                    .as_deref()
+                    .is_some_and(|id| !valid_display_session(id)) =>
         {
+            return Err(ProtocolError::Invalid(
+                "invalid trash session identity".into(),
+            ));
+        }
+        Command::RestoreSession { session } if !valid_display_session(session) => {
             return Err(ProtocolError::Invalid(
                 "invalid trash session identity".into(),
             ));

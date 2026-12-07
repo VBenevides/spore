@@ -1679,6 +1679,9 @@ async fn run_interactive(
                             KeyCode::Char('f'|'F') if control && !alt && matches!(&interaction.mode,Mode::Picker(p) if p.kind==PickerKind::Models)=> {
                                 if let Some(action)=interaction.set_fallback_selected(shift){dispatch(action,&mut state,&mut interaction,connection).await?;}
                             },
+                            KeyCode::Char('x'|'X') if !control && !alt && matches!(&interaction.mode,Mode::Picker(p) if p.kind==PickerKind::Sessions && !p.searching)=> {
+                                interaction.delete_selected_session(&state);
+                            },
                             KeyCode::Char('x'|'X') if matches!(&interaction.mode,Mode::Picker(p) if p.kind==PickerKind::Accounts)=> {
                                 if let Some(action)=interaction.logout_selected(){dispatch(action,&mut state,&mut interaction,connection).await?;}
                             },
