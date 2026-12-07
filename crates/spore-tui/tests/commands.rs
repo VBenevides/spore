@@ -692,6 +692,7 @@ fn resume_picker_shows_workspace_preview_messages_and_current() {
             "path":"~/Projects/app",
             "label":"Fix tests",
             "preview":"Fix tests",
+            "last_message_local":"2026-12-07 18:03:05",
             "messages":7,
             "pages":3,
             "current":true
@@ -702,7 +703,7 @@ fn resume_picker_shows_workspace_preview_messages_and_current() {
         panic!("expected resume picker");
     };
     let label = &picker.items[0].label;
-    assert!(label.contains("/work/app"), "{label}");
+    assert!(label.starts_with("2026-12-07 18:03:05"), "{label}");
     assert!(label.contains("Fix tests"), "{label}");
     assert!(label.contains("3 pages"), "{label}");
     assert!(label.contains("7 msgs"), "{label}");

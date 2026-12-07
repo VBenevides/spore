@@ -1324,6 +1324,68 @@ pub fn list_trash_at(config: &Config) -> Result<Vec<Value>, AppError> {
     list_session_menu(config, "", true)
 }
 
+/// Journals may wrap a record in a versioned `entry` envelope.
+fn journal_entry(record: &Value) -> &Value {
+    if record.get("entry").is_some() {
+        &record["entry"]
+    } else {
+        record
+    }
+}
+
+/// Local wall-clock `YYYY-MM-DD HH:mm:ss` for one Unix second. A platform
+/// without local time reports UTC, never a guessed offset.
+fn local_timestamp(seconds: u64) -> String {
+    #[cfg(unix)]
+    {
+        let time = seconds.min(i64::MAX as u64) as libc::time_t;
+        let mut broken: libc::tm = unsafe { std::mem::zeroed() };
+        // SAFETY: `localtime_r` writes only into the provided `tm` value.
+        if !unsafe { libc::localtime_r(&time, &mut broken) }.is_null() {
+            return format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+                broken.tm_year + 1900,
+                broken.tm_mon + 1,
+                broken.tm_mday,
+                broken.tm_hour,
+                broken.tm_min,
+                broken.tm_sec
+            );
+        }
+    }
+    utc_timestamp(seconds)
+}
+
+fn utc_timestamp(seconds: u64) -> String {
+    let (year, month, day) = civil_from_days((seconds / 86_400) as i64);
+    let rem = seconds % 86_400;
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+/// Days since 1970-01-01 to a civil date, after Howard Hinnant's algorithm.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let zipped = days + 719_468;
+    let era = zipped.div_euclid(146_097);
+    let day_of_era = zipped.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted = (5 * day_of_year + 2) / 153;
+    let day = (day_of_year - (153 * shifted + 2) / 5 + 1) as u32;
+    let month = if shifted < 10 {
+        shifted + 3
+    } else {
+        shifted - 9
+    } as u32;
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
 fn list_session_menu(
     config: &Config,
     session_id: &str,
@@ -1396,6 +1458,14 @@ fn list_session_menu(
         let Ok(pages) = session_page_count(&candidate.path) else {
             continue;
         };
+        // Only an accepted prompt moves a session in the resume list. Opening
+        // it, compacting it, or resuming it writes no such record.
+        let last_message_at = records
+            .iter()
+            .map(journal_entry)
+            .filter(|entry| entry["type"] == "message" && entry["message"]["role"] == "user")
+            .filter_map(|entry| entry["at"].as_u64())
+            .max();
         sessions.push(json!({
             "id": candidate.id,
             "workspace": workspace,
@@ -1403,6 +1473,8 @@ fn list_session_menu(
             "label": label,
             "preview": preview,
             "modified": candidate.modified_seconds(),
+            "last_message_at": last_message_at,
+            "last_message_local": last_message_at.map(local_timestamp),
             "messages": messages,
             "pages": pages,
             "current": candidate.id == session_id,
@@ -1411,6 +1483,16 @@ fn list_session_menu(
     }
     if trash {
         sessions.sort_by_key(|item| std::cmp::Reverse(item["deleted_at"].as_u64().unwrap_or(0)));
+    } else {
+        // Newest accepted prompt first. A session without a timestamp sorts
+        // last, and the session identity breaks ties.
+        sessions.sort_by(|left, right| {
+            right["last_message_at"]
+                .as_u64()
+                .unwrap_or(0)
+                .cmp(&left["last_message_at"].as_u64().unwrap_or(0))
+                .then_with(|| right["id"].as_str().cmp(&left["id"].as_str()))
+        });
     }
     sessions.truncate(128);
     Ok(sessions)

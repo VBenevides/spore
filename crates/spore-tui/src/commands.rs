@@ -5859,12 +5859,10 @@ fn challenge_target(value: &Value) -> Result<ChallengeTarget, &'static str> {
 fn menu_choice(item: &Value, sessions: bool, state: &ClientState) -> Option<Choice> {
     let id = item["id"].as_str()?;
     let (label, command, model) = if sessions {
-        let workspace = safe_text(item["workspace"].as_str().unwrap_or(""), 80);
-        let path = safe_text(item["path"].as_str().unwrap_or(""), 80);
-        let location = workspace
-            .or(path)
-            .or_else(|| safe_text(id, 80))
-            .unwrap_or_default();
+        // The timestamp replaces the directory path: the workspace is already
+        // the scope of this list, while activity is what the user sorts by.
+        let when = safe_text(item["last_message_local"].as_str().unwrap_or(""), 80)
+            .unwrap_or_else(|| "unknown · no prompt yet".into());
         let preview = safe_text(item["preview"].as_str().unwrap_or(""), 80);
         let label = safe_text(item["label"].as_str().unwrap_or(""), 80);
         let description = preview
@@ -5880,7 +5878,7 @@ fn menu_choice(item: &Value, sessions: bool, state: &ClientState) -> Option<Choi
         };
         (
             format!(
-                "{location} · {} · {description} · {pages} pages · {messages} msgs{current}",
+                "{when} · {} · {description} · {pages} pages · {messages} msgs{current}",
                 safe_text(id, 80).unwrap_or_default()
             ),
             if item["deleted_at"].as_u64().is_some() {

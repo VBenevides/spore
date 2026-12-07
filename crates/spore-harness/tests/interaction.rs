@@ -78,8 +78,13 @@ fn write_session(
         .append(json!({"type":"session","workspace":workspace,"page_context_version":1}))
         .unwrap();
     for text in messages {
+        // Activity equals the fixture's file time, so ordering stays meaningful.
+        let at = modified
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or(0);
         session
-            .append(json!({"type":"message","message":{"role":"user","text":text}}))
+            .append(json!({"type":"message","at":at,"message":{"role":"user","text":text}}))
             .unwrap();
     }
     drop(session);
@@ -175,10 +180,20 @@ async fn session_listing_skips_bad_files_sorts_newest_and_reports_metadata() {
     assert_eq!(newer["messages"], 2);
     assert_eq!(newer["pages"], 2);
     assert_eq!(newer["current"], false);
+    assert_eq!(
+        newer["last_message_at"],
+        json!(
+            (now - Duration::from_secs(60))
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        )
+    );
     assert!(
         sessions
             .windows(2)
-            .all(|pair| pair[0]["modified"].as_u64() >= pair[1]["modified"].as_u64())
+            .all(|pair| pair[0]["last_message_at"].as_u64().unwrap_or(0)
+                >= pair[1]["last_message_at"].as_u64().unwrap_or(0))
     );
     app.shutdown().await.unwrap();
 }

@@ -2108,8 +2108,14 @@ impl Agent {
         emit(events, AgentEvent::Started).await?;
         let mut user = Message::user(turn.prompt);
         user.images = std::mem::take(&mut *self.images.lock().expect("image lock"));
+        // The resume list orders sessions by the moment a prompt was accepted.
+        // Resuming a session never writes this record.
+        let accepted = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or(0);
         turn.store
-            .append(json!({"type":"message", "message":user}))?;
+            .append(json!({"type":"message", "at":accepted, "message":user}))?;
         turn.history.push(user);
         let current_prompt_id = turn.store.records().len() as u64;
         emit(events, prompt_saved(turn.store.records())).await?;
