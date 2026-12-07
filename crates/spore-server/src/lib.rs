@@ -4213,6 +4213,41 @@ mod job_follow_up {
     }
 
     #[tokio::test]
+    async fn jc05_the_lifecycle_holds_delivers_once_and_respects_off_mode() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _scratch) = app(root.path(), true).await;
+        // E1: a completion that arrives while the user works stays pending.
+        app.config.mode = spore_policy::Mode::Ask;
+        finished_job(&app, "build", "inspect the log").await;
+        assert!(matches!(
+            job_follow(&app, 0).await.unwrap(),
+            Some(JobFollow::Hold(_))
+        ));
+        let jobs = app.job_handle().unwrap();
+        let session = app.session_id().to_owned();
+        assert_eq!(jobs.pending_continuations(&session).await.unwrap(), 1);
+        // E3: the user returns. Exactly one client schedules the continuation.
+        app.config.mode = spore_policy::Mode::Act;
+        assert!(matches!(
+            job_follow(&app, 0).await.unwrap(),
+            Some(JobFollow::Turn { .. })
+        ));
+        assert_eq!(jobs.pending_continuations(&session).await.unwrap(), 0);
+        assert!(job_follow(&app, 0).await.unwrap().is_none());
+        // E6: off mode renders the approved block, consumes the event, and
+        // returns no turn that could start a model request.
+        app.config.automatic_job_response = false;
+        finished_job(&app, "lint", "check the styles").await;
+        let follow = job_follow(&app, 0).await.unwrap().expect("block");
+        let JobFollow::Block(text) = follow else {
+            panic!("off mode must not dispatch a turn")
+        };
+        assert!(text.starts_with("The job lint finished with status succeeded."));
+        assert!(job_follow(&app, 0).await.unwrap().is_none());
+        assert_eq!(jobs.pending_continuations(&session).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
     async fn e4_the_chain_limit_pauses_the_event_instead_of_looping() {
         let root = tempfile::tempdir().unwrap();
         let (app, _scratch) = app(root.path(), true).await;

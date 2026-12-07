@@ -176,6 +176,20 @@ The server saves the start record before launch and the outcome before confirmat
 
 Changing sessions cancels and joins old-session jobs before rebinding. Shutdown also cancels jobs and cleans up process groups. Reconnect can read saved outcomes through the `jobs` RPC command. Completion events contain summaries, not commands or output. Their stable session, job ID, and completion sequence support client deduplication. Unsupported private-storage platforms reject job activation.
 
+## Job continuation and automatic follow-up
+
+A finished job can continue the conversation without an interrupt. The job records an intent at start: the objective, the next step, the expected artifacts, the revision, and the workspace binding. The server builds the follow-up from that intent and from bounded job output. The model cannot claim authority that the user did not grant. A job started by the `jobs` tool records `user` authority.
+
+Completion does not cut into a running turn. The event waits in the session inbox as `pending`. The server dispatches one turn after the current interaction ends. User input wins: an accepted message, an approval, or a question holds the dispatch. A stale objective pauses the event. A cancelled follow-up stays cancelled.
+
+Automatic job response is on by default. Find it under Settings → AI Capabilities → Other. When it is off, the server writes one yellow transcript block and sends no model request. The block shows the status, the objective, the result, and the manual next step. The block is not model context. Re-enabling the setting later stays quiet, because the pending event was consumed.
+
+Limits bound the cost. A session holds at most 64 pending events. One chain runs at most three automatic turns. One turn carries at most three events and 8 KiB of completion text. Completions with the same objective coalesce into one turn. The chain counter resets on an accepted user message. Pause, resume, and cancel act on one event.
+
+Sessions never resume automatically. Reopening a session shows the saved page and the pending events. It does not start a follow-up turn. Terminal closure ends the jobs of that session. A restart does not replay a completed tool side effect, and an unclaimed event survives one restart.
+
+To diagnose a missing follow-up, check the setting, the mode, the chain counter, and the pending count. ASK mode holds automatic dispatch, so the event waits until ACT mode or a user message. A goal that cannot advance pauses instead of retrying on the idle tick. A storage error reports an uncertain outcome, so inspect effects before a retry. Keep the bounded `jobs wait` for work that must finish before the next step.
+
 ## Optional background checks
 
 Enable `checks`, `jobs`, and `bash` explicitly. Add a `background_checks` map to trusted host configuration. Each named check specifies `configuration`, reviewed `command` name in the `checks` family, explicit relative file `inputs`, and `timeout_ms`. Check names have at most 12 ASCII letters, digits, or hyphens. Limits allow eight checks with 32 input files each. Each input must be a regular file of at most 1 MiB.
