@@ -786,8 +786,8 @@ fn goal_reported_notice(app: &Application, text: &str) -> Option<String> {
 
 /// What one idle application does about pending completions.
 enum JobFollow {
-    /// One continuation turn. Acknowledge `event` after the turn starts.
-    Turn { prompt: String, event: String },
+    /// One continuation turn. Acknowledge every event after the turn starts.
+    Turn { prompt: String, events: Vec<String> },
     /// Local blocks for off-mode. No provider call is made.
     Block(String),
     /// A chain limit stopped delivery. The events stay paused.
@@ -815,6 +815,23 @@ fn job_completion_block(job: &spore_harness::jobs::Continuation) -> String {
         job.intent.objective,
         job.result,
     )
+}
+
+/// One bounded prompt for every completion of the same objective. Three
+/// messages fit under the byte ceiling, so a burst never expands the turn.
+fn coalesced_message(batch: &[spore_harness::jobs::Continuation]) -> String {
+    if let [only] = batch {
+        return spore_harness::jobs::continuation_message(only);
+    }
+    let mut text = format!(
+        "{} jobs finished for the same objective. Continue the authorized objective.\n",
+        batch.len()
+    );
+    for job in batch {
+        text.push_str("\n---\n");
+        text.push_str(&spore_harness::jobs::continuation_message(job));
+    }
+    spore_harness::jobs::bounded_excerpt(&text, spore_harness::jobs::MAX_BATCH_BYTES)
 }
 
 /// A completion may start a turn only when nothing else owns the
@@ -850,11 +867,31 @@ async fn job_follow(app: &Application, chain: usize) -> io::Result<Option<JobFol
             }
             return Ok((!pending.is_empty()).then_some(JobFollow::Limit(pending.len())));
         }
-        let mut pending = jobs.claim_continuations(&session, 1).await?;
-        return Ok(pending.pop().map(|job| JobFollow::Turn {
-            prompt: spore_harness::jobs::continuation_message(&job),
-            event: job.event,
-        }));
+        let pending = jobs.pending_events(&session).await?;
+        // One turn carries one objective. Try each objective in age order so a
+        // stale batch cannot starve the next one.
+        let mut objectives: Vec<&str> = Vec::new();
+        for job in &pending {
+            let objective = job.intent.objective.as_str();
+            if !objectives.contains(&objective) {
+                objectives.push(objective);
+            }
+        }
+        for objective in objectives {
+            let batch = jobs
+                .claim_objective(&session, objective, spore_harness::jobs::MAX_BATCH_EVENTS)
+                .await?;
+            if batch.is_empty() {
+                // Every event of this objective was stale and is now paused.
+                continue;
+            }
+            let events = batch.iter().map(|job| job.event.clone()).collect();
+            return Ok(Some(JobFollow::Turn {
+                prompt: coalesced_message(&batch),
+                events,
+            }));
+        }
+        return Ok(None);
     }
     let pending = jobs
         .claim_continuations(&session, spore_harness::jobs::MAX_PENDING_EVENTS)
@@ -1542,11 +1579,11 @@ async fn follow_goal_after_turn(
     // otherwise start. The goal counter already advanced above. A block or a
     // chain limit only reports; the goal prompt still runs.
     let follow_notice = match job_follow(&app, state.job_chain).await {
-        Ok(Some(JobFollow::Turn { prompt, event })) => {
+        Ok(Some(JobFollow::Turn { prompt, events })) => {
             return dispatch_job_follow(
                 state,
                 app,
-                JobFollow::Turn { prompt, event },
+                JobFollow::Turn { prompt, events },
                 events_tx,
                 output,
             )
@@ -1588,19 +1625,22 @@ async fn dispatch_job_follow(
     output: (&mpsc::Sender<Frame>, &mut u64),
 ) -> io::Result<()> {
     match follow {
-        JobFollow::Turn { prompt, event } => {
+        JobFollow::Turn { prompt, events } => {
             let session = app.session_id().to_owned();
-            if let Some(jobs) = app.job_handle()
-                && let Err(error) = jobs.acknowledge_continuation(&session, &event).await
-            {
-                notify(
-                    output.0,
-                    output.1,
-                    EventKind::Notice {
-                        message: format!("Job completion was not acknowledged: {error}"),
-                    },
-                )
-                .await?;
+            if let Some(jobs) = app.job_handle() {
+                for event in &events {
+                    if let Err(error) = jobs.acknowledge_continuation(&session, event).await {
+                        notify(
+                            output.0,
+                            output.1,
+                            EventKind::Notice {
+                                message: format!("Job completion was not acknowledged: {error}"),
+                            },
+                        )
+                        .await?;
+                        break;
+                    }
+                }
             }
             state.job_chain = state.job_chain.saturating_add(1);
             start_prompt_turn(state, app, prompt, events_tx);
@@ -4095,12 +4135,12 @@ mod job_follow_up {
         let (mut app, _scratch) = app(root.path(), true).await;
         finished_job(&app, "build", "ship the fix").await;
         let follow = job_follow(&app, 0).await.unwrap().expect("one turn");
-        let JobFollow::Turn { prompt, event } = follow else {
+        let JobFollow::Turn { prompt, events } = follow else {
             panic!("expected a continuation turn")
         };
         assert!(prompt.contains("- Objective: ship the fix"));
         assert!(prompt.contains("<untrusted-job-output>"));
-        assert_eq!(event, format!("{}:build:1", app.session_id()));
+        assert_eq!(events, vec![format!("{}:build:1", app.session_id())]);
         // Claimed but not acknowledged: no second turn is scheduled.
         assert!(job_follow(&app, 1).await.unwrap().is_none());
         app.shutdown().await.unwrap();
@@ -4154,6 +4194,141 @@ mod job_follow_up {
         assert!(text.contains("Next steps: Acknowledge the job and ask to analyze the result"));
         // The event was consumed with the block, so enabling later is quiet.
         assert!(job_follow(&app, 0).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn e1_same_objective_completions_coalesce_into_one_bounded_turn() {
+        let root = tempfile::tempdir().unwrap();
+        let (app, _scratch) = app(root.path(), true).await;
+        for id in ["one", "two", "three", "four"] {
+            finished_job(&app, id, "shared objective").await;
+        }
+        let follow = job_follow(&app, 0).await.unwrap().expect("batch");
+        let JobFollow::Turn { prompt, events } = follow else {
+            panic!("expected a batch turn")
+        };
+        assert_eq!(events.len(), spore_harness::jobs::MAX_BATCH_EVENTS);
+        assert!(prompt.starts_with("3 jobs finished for the same objective."));
+        for id in ["one", "two", "three"] {
+            assert!(prompt.contains(&format!("Job {id} finished")), "{id}");
+        }
+        assert!(
+            !prompt.contains("Job four finished"),
+            "the batch stays bounded"
+        );
+        assert!(prompt.len() <= spore_harness::jobs::MAX_BATCH_BYTES);
+        // The fourth completion waits for the next turn.
+        let jobs = app.job_handle().unwrap();
+        let session = app.session_id().to_owned();
+        assert_eq!(jobs.pending_continuations(&session).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn e2_a_different_objective_never_joins_the_batch() {
+        let root = tempfile::tempdir().unwrap();
+        let (app, _scratch) = app(root.path(), true).await;
+        finished_job(&app, "first", "objective one").await;
+        finished_job(&app, "second", "objective two").await;
+        let follow = job_follow(&app, 0).await.unwrap().expect("first batch");
+        let JobFollow::Turn { prompt, events } = follow else {
+            panic!("expected a turn")
+        };
+        assert_eq!(events.len(), 1);
+        assert!(prompt.contains("- Objective: objective one"));
+        assert!(!prompt.contains("objective two"));
+        // The other objective keeps its own event.
+        let next = job_follow(&app, 1).await.unwrap().expect("second batch");
+        let JobFollow::Turn { prompt, events } = next else {
+            panic!("expected the second turn")
+        };
+        assert_eq!(events.len(), 1);
+        assert!(prompt.contains("- Objective: objective two"));
+    }
+
+    #[tokio::test]
+    async fn e3_a_job_started_by_a_continuation_keeps_the_chain_counter() {
+        let root = tempfile::tempdir().unwrap();
+        let (app, _scratch) = app(root.path(), true).await;
+        finished_job(&app, "first", "chain objective").await;
+        assert!(matches!(
+            job_follow(&app, 0).await.unwrap(),
+            Some(JobFollow::Turn { .. })
+        ));
+        // The turn started by that dispatch runs at chain 1. A job it starts
+        // completes at the same counter, so it still continues.
+        finished_job(&app, "second", "chain objective").await;
+        assert!(matches!(
+            job_follow(&app, 1).await.unwrap(),
+            Some(JobFollow::Turn { .. })
+        ));
+        // At the limit the same event pauses instead.
+        finished_job(&app, "third", "chain objective").await;
+        assert!(matches!(
+            job_follow(&app, spore_harness::jobs::MAX_CHAIN_TURNS)
+                .await
+                .unwrap(),
+            Some(JobFollow::Limit(1))
+        ));
+    }
+
+    #[tokio::test]
+    async fn e4_an_exit_zero_job_never_completes_the_objective() {
+        let root = tempfile::tempdir().unwrap();
+        let (app, _scratch) = app(root.path(), true).await;
+        let goals = spore_harness::goals::Goals::for_session(
+            app.config.state_dir.clone(),
+            app.session_id(),
+        )
+        .unwrap();
+        assert!(goals.load().unwrap().is_none());
+        finished_job(&app, "build", "measured objective").await;
+        let follow = job_follow(&app, 0).await.unwrap().expect("turn");
+        let JobFollow::Turn { prompt, .. } = follow else {
+            panic!("expected a turn")
+        };
+        assert!(prompt.contains("status succeeded"));
+        // The harness reports the result; only the model or the user settles a goal.
+        assert!(goals.load().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn e5_terminal_states_stay_distinct_with_one_event_each() {
+        let root = tempfile::tempdir().unwrap();
+        let (app, _scratch) = app(root.path(), true).await;
+        let jobs = app.job_handle().unwrap();
+        let session = app.session_id().to_owned();
+        jobs.start_with_intent(
+            &session,
+            "bad",
+            "exit 3",
+            5_000,
+            Some(intent("failing objective")),
+        )
+        .await
+        .unwrap();
+        jobs.wait(
+            &session,
+            "bad",
+            5_000,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let follow = job_follow(&app, 0).await.unwrap().expect("turn");
+        let JobFollow::Turn { prompt, events } = follow else {
+            panic!("expected a turn")
+        };
+        assert_eq!(events.len(), 1, "one generation, one event");
+        assert!(prompt.contains("finished with status failed"), "{prompt}");
+        assert_eq!(
+            job_status_word(spore_protocol::JobStatus::Cancelled),
+            "cancelled"
+        );
+        assert_eq!(
+            job_status_word(spore_protocol::JobStatus::Interrupted),
+            "interrupted"
+        );
+        assert_eq!(jobs.pending_continuations(&session).await.unwrap(), 0);
     }
 
     #[test]

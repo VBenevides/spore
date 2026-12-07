@@ -152,6 +152,10 @@ pub const JOB_RETENTION_SECONDS: u64 = 24 * 60 * 60;
 pub const MAX_PENDING_EVENTS: usize = 64;
 /// Automatic follow-up turns one chain may run.
 pub const MAX_CHAIN_TURNS: usize = 3;
+/// Completions one follow-up turn may carry. The rest stay pending.
+pub const MAX_BATCH_EVENTS: usize = 3;
+/// Byte ceiling for one coalesced follow-up message.
+pub const MAX_BATCH_BYTES: usize = 8_192;
 const MAX_OBJECTIVE: usize = 512;
 const MAX_NEXT_STEP: usize = 512;
 const MAX_ARTIFACTS: usize = 8;
@@ -692,6 +696,45 @@ impl Handle {
         session: &str,
         limit: usize,
     ) -> io::Result<Vec<Continuation>> {
+        self.claim_matching(session, limit, None).await
+    }
+    /// Hand over the pending completions of one objective. A different
+    /// objective or session never joins the batch.
+    pub async fn claim_objective(
+        &self,
+        session: &str,
+        objective: &str,
+        limit: usize,
+    ) -> io::Result<Vec<Continuation>> {
+        self.claim_matching(session, limit, Some(objective)).await
+    }
+    /// Pending completions, oldest first, without changing delivery state.
+    pub async fn pending_events(&self, session: &str) -> io::Result<Vec<Continuation>> {
+        let selected = self.selected(session)?;
+        let state = selected.state.lock().await;
+        SessionJobs::healthy(&state)?;
+        let mut events: Vec<(u64, Continuation)> = state
+            .entries
+            .values()
+            .filter(|entry| {
+                entry.record.delivery == Delivery::Pending && entry.record.status != Status::Running
+            })
+            .filter_map(|entry| {
+                entry
+                    .record
+                    .continuation()
+                    .map(|event| (entry.record.sequence, event))
+            })
+            .collect();
+        events.sort_by_key(|(sequence, _)| *sequence);
+        Ok(events.into_iter().map(|(_, event)| event).collect())
+    }
+    async fn claim_matching(
+        &self,
+        session: &str,
+        limit: usize,
+        objective: Option<&str>,
+    ) -> io::Result<Vec<Continuation>> {
         let selected = self.selected(session)?;
         let mut state = selected.state.lock().await;
         SessionJobs::healthy(&state)?;
@@ -700,7 +743,16 @@ impl Handle {
             .entries
             .iter()
             .filter(|(_, entry)| {
-                entry.record.delivery == Delivery::Pending && entry.record.status != Status::Running
+                entry.record.delivery == Delivery::Pending
+                    && entry.record.status != Status::Running
+                    && objective.is_none_or(|objective| {
+                        entry
+                            .record
+                            .intent
+                            .as_ref()
+                            .map(|intent| intent.objective.as_str())
+                            == Some(objective)
+                    })
             })
             .map(|(id, _)| id.clone())
             .collect();
