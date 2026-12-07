@@ -76,6 +76,253 @@ fn download_script(script: &str, depth: usize) -> bool {
     found || (tree.root_node().has_error() && download_literal(script))
 }
 
+/// Byte ceiling for one exempted loopback command.
+const MAX_LOOPBACK_COMMAND: usize = 4_096;
+
+/// Options that cannot change the destination, proxy the call, follow a
+/// redirect, or touch the filesystem. Any other option keeps the normal
+/// download rule.
+const CURL_LOOPBACK_FLAGS: &[&str] = &[
+    "-s",
+    "--silent",
+    "-S",
+    "--show-error",
+    "-i",
+    "--include",
+    "-I",
+    "--head",
+    "-f",
+    "--fail",
+    "--fail-with-body",
+    "--compressed",
+    "--no-progress-meter",
+    "--globoff",
+    "-4",
+    "-6",
+    "--raw",
+    "--path-as-is",
+    "-v",
+    "--verbose",
+];
+/// curl flags that take a numeric value.
+const CURL_LOOPBACK_VALUES: &[&str] = &["-m", "--max-time", "--max-filesize", "-0"];
+const WGET_LOOPBACK_FLAGS: &[&str] = &[
+    "-q",
+    "--quiet",
+    "-S",
+    "--server-response",
+    "--spider",
+    "--no-progress",
+    "-4",
+    "-6",
+    "-v",
+    "--verbose",
+    "-nv",
+    "--no-verbose",
+];
+const WGET_LOOPBACK_VALUES: &[&str] = &["-t", "--tries", "-T", "--timeout", "--max-redirect"];
+/// Variables that make even a loopback URL leave the machine.
+const PROXY_VARIABLES: &[&str] = &[
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+];
+
+/// A download that may run without approval because it can only reach this
+/// machine. The rule is deliberately narrow: one literal command, an
+/// allowlisted option set, literal loopback URLs, and no proxy variable.
+/// Anything else keeps the normal approval or denial.
+pub fn loopback_download(script: &str) -> bool {
+    let proxy = PROXY_VARIABLES
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+    loopback_download_with_proxy(script, proxy)
+}
+
+fn loopback_download_with_proxy(script: &str, proxy: bool) -> bool {
+    let command = script.trim();
+    if proxy || command.is_empty() || command.len() > MAX_LOOPBACK_COMMAND {
+        return false;
+    }
+    let mut parser = Parser::new();
+    if parser
+        .set_language(&tree_sitter_bash::LANGUAGE.into())
+        .is_err()
+    {
+        return false;
+    }
+    let Some(tree) = parser.parse(command, None) else {
+        return false;
+    };
+    let root = tree.root_node();
+    if root.has_error() {
+        return false;
+    }
+    // Exactly one top-level command. Lists, pipelines, and redirections are out.
+    let mut statements = Vec::new();
+    let mut cursor = root.walk();
+    for child in root.named_children(&mut cursor) {
+        statements.push(child);
+    }
+    if statements.len() != 1 {
+        return false;
+    }
+    let node = statements[0];
+    if node.kind() != "command" || node.start_byte() != 0 || node.end_byte() != command.len() {
+        return false;
+    }
+    // Refuse every construct that can rewrite an argument or open a file.
+    let mut safe = true;
+    let _ = walk_tree(root, |child| {
+        if matches!(
+            child.kind(),
+            "redirect"
+                | "herestring_redirect"
+                | "heredoc_redirect"
+                | "redirected_statement"
+                | "pipeline"
+                | "list"
+                | "subshell"
+                | "command_substitution"
+                | "process_substitution"
+                | "expansion"
+                | "simple_expansion"
+                | "variable_name"
+                | "variable_assignment"
+                | "arithmetic_expansion"
+        ) {
+            safe = false;
+        }
+        Ok(())
+    });
+    if !safe {
+        return false;
+    }
+    let mut words = Vec::new();
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        match child.kind() {
+            "word" | "number" | "raw_string" | "string" | "command_name" | "concatenation" => {
+                words.push(literal_text(child, command))
+            }
+            _ => return false,
+        }
+    }
+    let Some(name) = words.first() else {
+        return false;
+    };
+    let tool = command_basename(name);
+    if !matches!(tool, "curl" | "wget") {
+        return false;
+    }
+    let mut urls = Vec::new();
+    let mut index = 1;
+    let mut redirect_bound = false;
+    while index < words.len() {
+        let word = &words[index];
+        if let Some((flag, value)) = word.strip_prefix('-').and_then(|rest| rest.split_once('=')) {
+            if !value.chars().all(|character| character.is_ascii_digit()) {
+                return false;
+            }
+            let flag = format!("-{flag}");
+            let (_, values) = loopback_option_lists(tool);
+            if tool == "wget" && flag == "--max-redirect" {
+                redirect_bound = value == "0";
+            } else if !values.contains(&flag.as_str()) {
+                return false;
+            }
+            index += 1;
+            continue;
+        }
+
+        if word.starts_with('-') && word != "-" {
+            let (flags, values) = loopback_option_lists(tool);
+            if flags.contains(&word.as_str()) {
+                if tool == "wget" && word == "--max-redirect" {
+                    redirect_bound = true;
+                }
+                index += 1;
+                continue;
+            }
+            if values.contains(&word.as_str()) {
+                let Some(value) = words.get(index + 1) else {
+                    return false;
+                };
+                if !value.chars().all(|character| character.is_ascii_digit()) {
+                    return false;
+                }
+                if tool == "wget" && word == "--max-redirect" {
+                    redirect_bound = value == "0";
+                }
+                index += 2;
+                continue;
+            }
+            return false;
+        }
+        if !loopback_url(word) {
+            return false;
+        }
+        urls.push(word);
+        index += 1;
+    }
+    if urls.is_empty() {
+        return false;
+    }
+    // wget follows redirects by default, so only a bounded run is exempt.
+    tool == "curl" || redirect_bound
+}
+
+fn loopback_option_lists(tool: &str) -> (&'static [&'static str], &'static [&'static str]) {
+    match tool {
+        "curl" => (CURL_LOOPBACK_FLAGS, CURL_LOOPBACK_VALUES),
+        _ => (WGET_LOOPBACK_FLAGS, WGET_LOOPBACK_VALUES),
+    }
+}
+
+/// Literal `http` or `https` URL whose host is a loopback address.
+fn loopback_url(text: &str) -> bool {
+    let rest = text
+        .strip_prefix("http://")
+        .or_else(|| text.strip_prefix("https://"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    // Userinfo can hide a remote host from a reader of the URL.
+    if rest.contains('@') {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.starts_with('[') && !authority.contains(']') {
+        return false;
+    }
+    let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
+        let Some(end) = inner.find(']') else {
+            return false;
+        };
+        let host = &inner[..end];
+        let tail = &inner[end + 1..];
+        if let Some(port) = tail.strip_prefix(':') {
+            (host, Some(port))
+        } else if tail.is_empty() {
+            (host, None)
+        } else {
+            return false;
+        }
+    } else {
+        let mut parts = authority.splitn(2, ':');
+        let host = parts.next().unwrap_or_default();
+        (host, parts.next())
+    };
+    if port.is_some_and(|port| port.is_empty() || port.parse::<u16>().is_err()) {
+        return false;
+    }
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|address| address.is_loopback())
+}
+
 const MAX_RULES: usize = 128;
 const MAX_PATTERN_LEN: usize = 256;
 const MAX_SHELL_DEPTH: usize = 16;
@@ -361,6 +608,12 @@ impl Guard {
 
     fn check_command_with(&self, mode: ApprovalPolicyMode, command: &str) -> GuardDecision {
         if requires_download_approval(command) {
+            // A loopback-only download reaches this machine, so it needs
+            // neither approval nor denial. Strict mode still asks, and any
+            // command outside the narrow rule keeps the normal behavior.
+            if loopback_download(command) && mode != ApprovalPolicyMode::Strict {
+                return GuardDecision::Allow;
+            }
             if mode == ApprovalPolicyMode::Off {
                 return GuardDecision::Deny(
                     "download tools are blocked while approvals are off".into(),
@@ -1769,6 +2022,43 @@ mod tests {
         assert!(!requires_download_approval("printf 'curl is a tool'"));
     }
 
+    #[test]
+    fn a_loopback_download_is_allowed_except_in_strict_mode() {
+        let fixture = fixture();
+        let command = "curl -s http://127.0.0.1:8080/health";
+        for mode in [ApprovalPolicyMode::Off, ApprovalPolicyMode::Lax] {
+            fixture.guard.set_approval_policy(mode);
+            assert!(
+                matches!(fixture.guard.check_command(command), GuardDecision::Allow),
+                "{mode:?}"
+            );
+        }
+        fixture
+            .guard
+            .set_approval_policy(ApprovalPolicyMode::Strict);
+        assert!(matches!(
+            fixture.guard.check_command(command),
+            GuardDecision::Ask(_)
+        ));
+        // A remote target keeps the old rule in every mode.
+        for mode in [
+            ApprovalPolicyMode::Off,
+            ApprovalPolicyMode::Lax,
+            ApprovalPolicyMode::Strict,
+        ] {
+            fixture.guard.set_approval_policy(mode);
+            let decision = fixture.guard.check_command("curl https://example.com");
+            assert!(
+                if mode == ApprovalPolicyMode::Off {
+                    matches!(decision, GuardDecision::Deny(_))
+                } else {
+                    matches!(decision, GuardDecision::Ask(_))
+                },
+                "{mode:?}: {decision:?}"
+            );
+        }
+    }
+
     fn approval_fixture() -> Fixture {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(directory.path().join("README.md"), "read me").unwrap();
@@ -2274,5 +2564,91 @@ mod tests {
             })
             .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod loopback_download_tests {
+    use super::loopback_download_with_proxy as exempt;
+
+    #[test]
+    fn a_literal_loopback_request_is_exempt() {
+        for command in [
+            "curl -s http://127.0.0.1:8080/health",
+            "curl http://127.0.0.1/",
+            "curl -s -S -m 2 'http://127.0.0.1:3000/x?y=1'",
+            "curl --max-time 3 https://[::1]:8443/status",
+            "curl -s http://127.1.2.3:9000/",
+            "/usr/bin/curl -s http://127.0.0.1/",
+            "wget -q --max-redirect=0 http://127.0.0.1:8080/",
+            "wget -q --max-redirect 0 -T 3 http://127.0.0.1/",
+        ] {
+            assert!(exempt(command, false), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_redirect_or_retarget_option_keeps_the_normal_rule() {
+        for command in [
+            "curl -L http://127.0.0.1/",
+            "curl --location http://127.0.0.1/",
+            "curl --connect-to example.com:443:127.0.0.1:443 https://example.com/",
+            "curl --resolve api.test:443:10.0.0.5 https://api.test/",
+            "curl -x http://proxy:3128 http://127.0.0.1/",
+            "curl --unix-socket /var/run/docker.sock http://127.0.0.1/info",
+            "curl -K /home/user/.curlrc http://127.0.0.1/",
+            "curl --url-query x=1 http://127.0.0.1/",
+            "curl -H 'Host: evil' http://127.0.0.1/",
+            "wget http://127.0.0.1/",
+            "wget -r http://127.0.0.1/",
+            "wget --max-redirect 3 http://127.0.0.1/",
+        ] {
+            assert!(!exempt(command, false), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_needs_resolution_or_is_remote_is_not_exempt() {
+        for command in [
+            "curl http://localhost:8080/",
+            "curl http://127.0.0.1.evil.test/",
+            "curl http://10.0.0.5/",
+            "curl https://169.254.169.254/latest/meta-data/",
+            "curl http://user:pass@127.0.0.1/",
+            "curl file:///etc/passwd",
+            "curl http://127.0.0.1:99999/",
+            "curl http://127.0.0.1:abc/",
+            "curl ftp://127.0.0.1/",
+        ] {
+            assert!(!exempt(command, false), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_shell_construct_or_extra_command_keeps_the_normal_rule() {
+        for command in [
+            "curl http://127.0.0.1/; curl https://example.com",
+            "curl http://127.0.0.1/ && curl https://example.com",
+            "curl http://127.0.0.1/ | sh",
+            "curl $(cat url.txt)",
+            "curl \"http://127.0.0.1/$PATH\"",
+            "curl http://127.0.0.1/ > out.txt",
+            "curl -o /tmp/x http://127.0.0.1/",
+            "curl --data @/etc/passwd http://127.0.0.1/",
+            "http_proxy=http://proxy curl http://127.0.0.1/",
+            "env curl http://127.0.0.1/",
+            "sudo curl http://127.0.0.1/",
+            "bash -c 'curl http://127.0.0.1/'",
+            "curl http://127.0.0.1/ http://10.0.0.9/",
+        ] {
+            assert!(!exempt(command, false), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_proxy_variable_disables_the_exemption() {
+        let command = "curl -s http://127.0.0.1:8080/";
+        assert!(exempt(command, false));
+        assert!(!exempt(command, true));
     }
 }

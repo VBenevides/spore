@@ -15,10 +15,20 @@ on `Allow once` for every new request.
 ## When approvals appear
 
 The approval gate stays attached in every mode, independently of `tool_approvals`.
-Download tools (`curl`, `wget`, `aria2c`, and httpie `http`/`https`) require approval in `lax` and `strict`, unless a matching Always allow grant exists.
+Download tools (`curl`, `wget`, `aria2c`, and httpie `http`/`https`) require approval in `strict`, and in `lax` unless a matching Always allow grant exists.
 Allow once applies only to that call; Always allow saves the same scoped grant used for other tools.
 
-- `off` blocks download tools without prompting and allows other enabled tools inside the sandbox.
+One narrow exemption runs without approval in `off` and `lax`: a `curl` or `wget` call that can reach only this machine. All of these conditions must hold.
+
+1. The command is one literal `curl` or `wget` command, with no pipe, list, redirection, substitution, variable, glob, or wrapper.
+2. Every URL starts with `http://` or `https://` and names a literal address, `127.0.0.0/8` or `[::1]`. Names such as `localhost` are not exempt.
+3. Only allowlisted options appear. Options that retarget, proxy, tunnel, follow a redirect, or read and write files keep the normal rule.
+4. No proxy variable (`http_proxy`, `https_proxy`, `all_proxy`, and their uppercase forms) is set in the environment.
+5. `wget` also needs `--max-redirect=0`, because it follows redirects by default.
+
+`strict` never exempts a download. A remote target keeps the old rule in every mode.
+
+- `off` blocks download tools without prompting and allows other enabled tools inside the sandbox. Off mode is not a network boundary: interpreters, package managers, and `git` can still reach the network.
 - `lax` asks for dangerous writes such as protected paths, writes outside the
   workspace, destructive deletes, forced git rewrites, and opaque interpreter or
   script commands (`python script.py`, `node script.js`, or shell script
