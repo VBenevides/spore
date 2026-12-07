@@ -575,3 +575,105 @@ fn the_minimal_profile_keeps_the_jobs_tool_available() {
     assert!(Config::default().tools.contains(&"jobs".to_string()));
     assert!(matches!(Delivery::default(), Delivery::None));
 }
+
+#[tokio::test]
+async fn jc08_e1_an_unclaimed_completion_survives_a_restart_and_is_delivered_once() {
+    let (_work, state, env) = setup().await;
+    let manager = Manager::open(state.path().into(), "session-one", env.clone()).unwrap();
+    let handle = manager.handle();
+    handle
+        .start_with_intent(
+            "session-one",
+            "build",
+            "true",
+            5_000,
+            Some(intent("durable objective")),
+        )
+        .await
+        .unwrap();
+    handle
+        .wait("session-one", "build", 5_000, CancellationToken::new())
+        .await
+        .unwrap();
+    // The process stops before anything claims the completion.
+    drop(handle);
+    manager.shutdown().await.unwrap();
+    drop(manager);
+    let manager = Manager::open(state.path().into(), "session-one", env).unwrap();
+    let handle = manager.handle();
+    let events = handle.claim_continuations("session-one", 64).await.unwrap();
+    assert_eq!(events.len(), 1, "one logical event after the restart");
+    assert_eq!(events[0].intent.objective, "durable objective");
+    assert!(
+        handle
+            .claim_continuations("session-one", 64)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn jc08_e2_a_command_is_never_replayed_after_a_restart() {
+    let (work, state, env) = setup().await;
+    let manager = Manager::open(state.path().into(), "session-one", env.clone()).unwrap();
+    let handle = manager.handle();
+    handle
+        .start("session-one", "write", "printf x >> count", 5_000)
+        .await
+        .unwrap();
+    handle
+        .wait("session-one", "write", 5_000, CancellationToken::new())
+        .await
+        .unwrap();
+    // A job still running when the process stops is recorded as interrupted,
+    // not replayed: its side effect stays exactly once.
+    handle
+        .start(
+            "session-one",
+            "slow",
+            "while [ ! -e stop ]; do sleep .01; done",
+            60_000,
+        )
+        .await
+        .unwrap();
+    drop(handle);
+    manager.shutdown().await.unwrap();
+    drop(manager);
+    std::fs::write(work.path().join("stop"), "").unwrap();
+    let manager = Manager::open(state.path().into(), "session-one", env).unwrap();
+    let handle = manager.handle();
+    // Terminal closure terminates the owned job and records that outcome. A
+    // process crash without shutdown records `interrupted` instead; neither
+    // path replays the command.
+    assert_eq!(
+        handle.status("session-one", "slow").await.unwrap().status,
+        spore_protocol::JobStatus::Cancelled
+    );
+    assert_eq!(
+        std::fs::read_to_string(work.path().join("count")).unwrap(),
+        "x"
+    );
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn jc08_e4_a_tampered_record_never_starts_work() {
+    let (_work, state, env) = setup().await;
+    let root = state.path().join("jobs").join("session-one");
+    private_directory(&root);
+    // A record whose event does not match its generation is corrupt.
+    let mut forged = saved_event("session-one", "forged", 1);
+    forged["event"] = json!("session-one:other:9");
+    std::fs::write(root.join("forged.json"), forged.to_string()).unwrap();
+    std::fs::set_permissions(
+        root.join("forged.json"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    assert!(
+        Manager::open(state.path().into(), "session-one", env).is_err(),
+        "a corrupt record must fail closed instead of starting work"
+    );
+}
