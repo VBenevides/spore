@@ -200,14 +200,7 @@ pub fn report(session: &str, journal: &Path, records: &[Value], pages: usize) ->
     let mut other = 0u64;
     let mut other_bytes = 0u64;
     let mut retained = 0u64;
-    let mut placeholders = 0u64;
     for record in records {
-        // An archived record the model never sees again holds no data. It keeps
-        // its place so page identities stay stable, so it is counted alone.
-        if crate::sessions::is_placeholder(record) {
-            placeholders += 1;
-            continue;
-        }
         let entry = if record.get("entry").is_some() {
             &record["entry"]
         } else {
@@ -271,7 +264,6 @@ pub fn report(session: &str, journal: &Path, records: &[Value], pages: usize) ->
         "checkpoint_bytes": checkpoint_bytes,
         "other_records": other,
         "other_bytes": other_bytes,
-        "archived_placeholders": placeholders,
         "rss_bytes": rss,
         "untracked_bytes": untracked,
         "heap_in_use": heap_in_use,
