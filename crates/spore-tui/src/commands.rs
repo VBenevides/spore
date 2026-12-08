@@ -5528,11 +5528,12 @@ impl Interaction {
             | Pending::AgentDetail => {}
             Pending::Stats => {
                 let report = stats_report(value);
+                state.local_block("command", report.clone());
                 // The transcript can sit on an older page, so the report also
-                // opens in the scrollable overlay.
-                state.overlay_text = Some(report.clone());
+                // opens in the scrollable overlay. `local_block` clears the
+                // overlay scroll, so open it after the block.
+                state.overlay_text = Some(report);
                 state.help_scroll = Some(0);
-                state.local_block("command", report);
                 state.note(stats_summary(value));
             }
             Pending::Storage => report_storage(state, value),

@@ -2372,6 +2372,17 @@ fn the_stats_reply_is_formatted_with_every_memory_line() {
     ] {
         assert!(block.text.contains(expected), "{expected}: {}", block.text);
     }
+    assert_eq!(
+        state.help_scroll,
+        Some(0),
+        "the report must open in the overlay"
+    );
+    assert!(
+        state
+            .overlay_text
+            .as_deref()
+            .is_some_and(|text| text.contains("Spore memory"))
+    );
     let note = state.notes.back().cloned().unwrap_or_default();
     assert!(
         note.starts_with("Memory: server 390 MiB (41.0 MB records)"),
