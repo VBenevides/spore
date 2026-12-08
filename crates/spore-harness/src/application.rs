@@ -1261,7 +1261,7 @@ impl Application {
         skills.sort_by(|left, right| left.name.cmp(&right.name));
         let project_snapshot = crate::prompt::project_snapshot(&config.workspace);
         mark("Workspace context");
-        Ok(Self {
+        let open = Self {
             project_snapshot,
             startup_steps,
             read_only_host: config.read_only_host(),
@@ -1299,7 +1299,11 @@ impl Application {
             primary_endpoint,
             fallback_used,
             fallback_routes,
-        })
+        };
+        // Startup holds every skill, module, and journal copy at once. The live
+        // set is smaller, so return the peak pages before the first turn.
+        crate::memory::release_free_memory();
+        Ok(open)
     }
 
     /// Open an application that must never attach to a session another agent
