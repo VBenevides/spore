@@ -5,7 +5,7 @@ use spore_models::{ImagePart, Message};
 use std::{
     collections::HashSet,
     fs::{File, OpenOptions},
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, BufRead, BufReader, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, Weak},
 };
@@ -19,10 +19,26 @@ struct Record {
     entry: Value,
 }
 
-fn parse_records(bytes: &[u8]) -> io::Result<Vec<Value>> {
+/// Parse one journal line at a time. The reader owns a bounded buffer, so a
+/// large journal never needs a second copy of the whole file in memory. The
+/// result is the records, the durable byte count, and whether the file ended
+/// on a record boundary. A torn final append stays out of the records and out
+/// of the durable count.
+fn parse_records(read: &mut impl BufRead) -> io::Result<(Vec<Value>, u64, bool)> {
+    const BUFFER: usize = 64 * 1024;
     let mut records = vec![];
-    for line in bytes.split_inclusive(|b| *b == b'\n') {
-        let record: Record = serde_json::from_slice(line).map_err(io::Error::other)?;
+    let mut durable = 0u64;
+    let mut line = Vec::with_capacity(BUFFER);
+    loop {
+        line.clear();
+        let read_bytes = read.read_until(b'\n', &mut line)?;
+        if read_bytes == 0 {
+            return Ok((records, durable, true));
+        }
+        if line.last() != Some(&b'\n') {
+            return Ok((records, durable, false));
+        }
+        let record: Record = serde_json::from_slice(&line).map_err(io::Error::other)?;
         if record.version != 1
             || record.id != records.len() + 1
             || record.parent != records.len().checked_sub(1).map(|i| i + 1)
@@ -32,8 +48,8 @@ fn parse_records(bytes: &[u8]) -> io::Result<Vec<Value>> {
             ));
         }
         records.push(record.entry);
+        durable += read_bytes as u64;
     }
-    Ok(records)
 }
 
 /// Read the durable records of an append-only session journal without taking
@@ -62,10 +78,9 @@ pub fn read_live_records(state_dir: &Path, session: &str) -> io::Result<Vec<Valu
     if metadata.len() > 64 * 1024 * 1024 {
         return Err(io::Error::other("session exceeds 64 MiB"));
     }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    let durable_end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-    parse_records(&bytes[..durable_end])
+    let mut read = BufReader::with_capacity(64 * 1024, &mut file);
+    let (records, _, _) = parse_records(&mut read)?;
+    Ok(records)
 }
 
 /// Writer state shared by the session owner and any `JournalHandle`. One lock
@@ -273,17 +288,17 @@ impl Session {
         if file.metadata()?.len() > 64 * 1024 * 1024 {
             return Err(io::Error::other("session exceeds 64 MiB"));
         }
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        let durable_end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-        if !repair && durable_end != bytes.len() {
+        let (records, durable_end, complete) = {
+            let mut read = BufReader::with_capacity(64 * 1024, &mut file);
+            parse_records(&mut read)?
+        };
+        if !repair && !complete {
             return Err(io::Error::other(
                 "source journal has an incomplete final record",
             ));
         }
-        let records = parse_records(&bytes[..durable_end])?;
-        if durable_end != bytes.len() {
-            file.set_len(durable_end as u64)?;
+        if !complete {
+            file.set_len(durable_end)?;
             file.sync_data()?;
         }
         file.seek(SeekFrom::End(0))?;
@@ -495,10 +510,10 @@ impl IdleJournal {
         if metadata.len() > 64 * 1024 * 1024 {
             return Err(io::Error::other("session exceeds 64 MiB"));
         }
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        let durable_end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-        let records = parse_records(&bytes[..durable_end])?;
+        let (records, _, _) = {
+            let mut read = BufReader::with_capacity(64 * 1024, &mut file);
+            parse_records(&mut read)?
+        };
         Ok(Some(Self {
             file,
             path: path.to_owned(),

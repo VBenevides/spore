@@ -6022,7 +6022,7 @@ fn stats_report(value: &Value) -> String {
     }
     if number("untracked_bytes") > 0 || rss > 0 {
         lines.push(format!(
-            "- runtime and allocator: {}{}",
+            "- runtime and allocator: {}{} · not held by parsed records",
             size(number("untracked_bytes")),
             share(number("untracked_bytes"), rss)
         ));

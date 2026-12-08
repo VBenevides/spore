@@ -2796,6 +2796,9 @@ impl Application {
         self.session = session;
         self.session_id = selected;
         self.history = history;
+        // The replaced session and its history are gone. Return that heap now,
+        // because one journal can hold a large part of the resident set.
+        crate::memory::release_free_memory();
         self.model = provider.model();
         if let Some(pool) = &self.delegation {
             pool.set_provider(provider.clone());

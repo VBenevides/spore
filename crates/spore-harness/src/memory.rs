@@ -36,6 +36,20 @@ fn and_then_close_paren() -> char {
     ')'
 }
 
+/// Return free heap pages to the operating system. glibc keeps a freed session
+/// in its own free lists, so the resident set can stay high after a switch.
+/// Allocators without an explicit trim call reclaim on their own.
+pub fn release_free_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // SAFETY: `malloc_trim` takes no pointer. It only returns already free
+        // heap pages, so no live allocation changes.
+        unsafe {
+            libc::malloc_trim(0);
+        }
+    }
+}
+
 /// Count bytes written through it. Used to size the retained JSON without
 /// building another string for every record.
 struct Counter(u64);
@@ -189,5 +203,13 @@ mod tests {
     fn an_unreadable_process_reports_nothing() {
         assert!(rss_kib(u32::MAX).is_none());
         assert!(parent_pid().is_some());
+    }
+
+    #[test]
+    fn releasing_free_memory_keeps_live_data_readable() {
+        let live: Vec<String> = (0..1024).map(|index| format!("record {index}")).collect();
+        release_free_memory();
+        assert_eq!(live.len(), 1024);
+        assert_eq!(live[1023], "record 1023");
     }
 }
