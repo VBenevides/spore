@@ -2500,16 +2500,17 @@ where
                             // there: the reader pages into it without owning that agent.
                             let live=snapshot["session"].as_str().unwrap_or_default();
                             let named=page_session.as_deref().filter(|named|!named.is_empty()&&*named!=live);
-                            let records=match named {
+                            // An idle application lends its records. Only a read from disk owns a copy.
+                            let records:std::borrow::Cow<[Value]>=match named {
                                 Some(named)=>{
                                     if !spore_protocol::valid_display_session(named){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"invalid session identity")).await?;continue;}
                                     let state_dir=snapshot["state_dir"].as_str().unwrap_or_default();
                                     match spore_harness::sessions::read_live_records(std::path::Path::new(state_dir),named){
-                                        Ok(records)=>records,
+                                        Ok(records)=>std::borrow::Cow::Owned(records),
                                         Err(error)=>{send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&format!("the detached session could not be read: {error}"))).await?;continue;}
                                     }
                                 }
-                                None=>if let Some(app)=state.application(){app.display_records().to_vec()}else{let state_dir=snapshot["state_dir"].as_str().unwrap_or_default();spore_harness::sessions::read_live_records(std::path::Path::new(state_dir),live).unwrap_or_else(|_|history_cache.records().to_vec())},
+                                None=>if let Some(app)=state.application(){std::borrow::Cow::Borrowed(app.display_records())}else{let state_dir=snapshot["state_dir"].as_str().unwrap_or_default();match spore_harness::sessions::read_live_records(std::path::Path::new(state_dir),live){Ok(records)=>std::borrow::Cow::Owned(records),Err(_)=>std::borrow::Cow::Borrowed(history_cache.records())}},
                             };
                             match history::read(&records,index,direction,offset,tail){Ok(page)=>send(&out_tx,result(&request.id,page)).await?,Err(reason)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&reason)).await?,}
                         }
@@ -3264,11 +3265,11 @@ where
                                 // A new detached agent works from the caller's current
                                 // context: its own session is seeded with the conversation
                                 // so far, and the answer becomes the next page there.
-                                let context:Vec<Value>=match state.application() {
-                                    Some(app)=>app.display_records().to_vec(),
-                                    None=>history_cache.records().to_vec(),
+                                let context:&[Value]=match state.application() {
+                                    Some(app)=>app.display_records(),
+                                    None=>history_cache.records(),
                                 };
-                                let messages=match spore_harness::pages::restore(&context) {
+                                let messages=match spore_harness::pages::restore(context) {
                                     Ok(messages)=>messages,
                                     Err(error)=>{send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&format!("the current context could not be read: {error}"))).await?;continue;}
                                 };
