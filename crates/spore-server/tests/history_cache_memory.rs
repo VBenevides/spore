@@ -505,7 +505,11 @@ fn a_read_during_an_append_never_sees_a_torn_record() {
                 .append(true)
                 .open(&journal)
                 .unwrap();
-            while !stop.load(Ordering::Relaxed) {
+            // The journal stays far below the 64 MiB session limit even when
+            // the reader is starved of CPU, so a slow read never fails on size.
+            let mut budget: usize = 16 * 1024 * 1024;
+            while !stop.load(Ordering::Relaxed) && budget > 0 {
+                budget = budget.saturating_sub(8192);
                 let record = json!({"version":1,"id":next,"parent":next - 1,
                     "entry":{"type":"message","message":{"role":"assistant","text":"r".repeat(8192)}}});
                 writeln!(file, "{record}").unwrap();
