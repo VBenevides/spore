@@ -331,7 +331,10 @@ fn checkpoint(records: &[Value]) -> io::Result<Option<Checkpoint>> {
                 let message = if spore_agent::continuation::is_continuation(record) {
                     Some(spore_agent::continuation::message(record)?)
                 } else if matches!(record["type"].as_str(), Some("message" | "tool_outcome")) {
-                    Some(Message::deserialize(&record["message"]).map_err(io::Error::other)?)
+                    // An archived stub carries only its role and its call
+                    // identities, so the pairing check reads it through the
+                    // accessor instead of deserializing an empty message.
+                    crate::sessions::message(record)?
                 } else if record["type"] == "tool_reconciliation" {
                     Some(crate::recovery::message(record)?)
                 } else {

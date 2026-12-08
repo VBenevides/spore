@@ -1,6 +1,6 @@
 mod archive;
 
-pub use archive::{ArchiveReader, STUB_KEY, is_stub};
+pub use archive::{ArchiveReader, STUB_KEY, is_stub, message};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

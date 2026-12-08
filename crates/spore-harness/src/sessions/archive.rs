@@ -16,7 +16,7 @@
 use super::Record;
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use spore_models::Message;
+use spore_models::{Message, ToolCall};
 use std::{
     borrow::Cow,
     fs::File,
@@ -106,40 +106,22 @@ fn small(entry: &Value, keys: &[&str]) -> Map<String, Value> {
     kept
 }
 
-/// The fields of a stored message that pairing and validation read.
-fn message_stub(message: &Value) -> Value {
-    let mut kept = small(message, &["role", "tool_call_id"]);
-    kept.insert("text".into(), Value::String(String::new()));
-    if message["is_error"] == true {
-        kept.insert("is_error".into(), Value::Bool(true));
-    }
-    if let Some(calls) = message["tool_calls"].as_array().filter(|c| !c.is_empty()) {
-        let calls = calls
-            .iter()
-            .map(|call| {
-                let mut kept = small(call, &["id", "name"]);
-                kept.insert("arguments".into(), Value::Null);
-                Value::Object(kept)
-            })
-            .collect();
-        kept.insert("tool_calls".into(), Value::Array(calls));
-    }
-    Value::Object(kept)
-}
-
 /// Replace one archived record with its stub. Roles, identities, tool call
 /// pairing, user text, usage, and every small control record stay as they are.
+/// A stub keeps the role and the tool call identities flat, because validation
+/// and recovery read pairing and nothing else. One map with short entries costs
+/// far less than a nested message object for every archived record.
 pub(super) fn stub(entry: Value) -> Value {
     let kind = entry["type"].as_str().unwrap_or("").to_owned();
     let mut kept = match kind.as_str() {
         "message" if entry["message"]["role"] != "user" => {
             let mut kept = small(&entry, &["type"]);
-            kept.insert("message".into(), message_stub(&entry["message"]));
+            pairing(&mut kept, &entry["message"]);
             kept
         }
         "tool_outcome" => {
             let mut kept = small(&entry, &["type", "id"]);
-            kept.insert("message".into(), message_stub(&entry["message"]));
+            pairing(&mut kept, &entry["message"]);
             kept
         }
         "reasoning" => small(&entry, &["type"]),
@@ -156,6 +138,68 @@ pub(super) fn stub(entry: Value) -> Value {
     };
     kept.insert(STUB_KEY.into(), Value::Bool(true));
     Value::Object(kept)
+}
+
+/// The message fields that pairing reads: the role, the call an outcome answers,
+/// and the calls a request announces.
+fn pairing(kept: &mut Map<String, Value>, message: &Value) {
+    if let Some(role) = message["role"].as_str() {
+        kept.insert("role".into(), Value::String(role.into()));
+    }
+    if let Some(call) = message["tool_call_id"].as_str() {
+        kept.insert("call".into(), Value::String(call.into()));
+    }
+    if let Some(calls) = message["tool_calls"]
+        .as_array()
+        .filter(|calls| !calls.is_empty())
+    {
+        let ids = calls
+            .iter()
+            .filter_map(|call| call["id"].as_str())
+            .map(|id| Value::String(id.into()))
+            .collect();
+        kept.insert("calls".into(), Value::Array(ids));
+    }
+}
+
+/// The message of a record. A stub keeps only the role and the tool call
+/// identities, so a caller that needs pairing reads it here. `None` means the
+/// record carries no message.
+pub fn message(record: &Value) -> io::Result<Option<Message>> {
+    if !matches!(record["type"].as_str(), Some("message" | "tool_outcome")) {
+        return Ok(None);
+    }
+    if let Some(stored) = record.get("message") {
+        return Message::deserialize(stored)
+            .map(Some)
+            .map_err(io::Error::other);
+    }
+    if !is_stub(record) {
+        return Err(io::Error::other("message record has no message"));
+    }
+    let calls = record["calls"]
+        .as_array()
+        .map(|calls| {
+            calls
+                .iter()
+                .filter_map(|id| id.as_str())
+                .map(|id| ToolCall {
+                    id: id.into(),
+                    name: String::new(),
+                    arguments: Value::Null,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(Some(Message {
+        role: record["role"].as_str().unwrap_or_default().into(),
+        text: String::new(),
+        tool_calls: calls,
+        tool_call_id: record["call"].as_str().map(str::to_owned),
+        is_error: false,
+        images: Vec::new(),
+        provider_data: None,
+    }))
 }
 
 /// True for a record that [`stub`] replaced.
