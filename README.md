@@ -139,6 +139,8 @@ Interactive launches enable auto-resume by default. The server's own default is 
 
 Compaction preserves the current interaction while removing older prompts, answers, and tool content from active model requests. Archived pages remain readable through the TUI, subject to storage retention and archived-output pruning. Startup runs asynchronous cleanup. The defaults delete closed sessions untouched for seven days and cap archived tool output at 32 KB. Favorites do not exempt sessions. `/storage` opens the controls, and `/storage clean` runs cleanup immediately. Set either bound to `0` to disable it. See [state storage](docs/state.md).
 
+A resumed or switched session loads only the records that the model can still see. The server holds the older records of a journal of 1 MiB or more as small stubs and reads the original text from disk when a page, a branch, or a favorite needs it. The server also returns free heap pages after startup, a turn, a compaction, and a session switch on Linux with glibc. Run `/stats` to see the resident size of the server and the TUI, the peak, and the parsed records by kind. See [memory use](docs/memory.md).
+
 ### Command results and choices
 
 Explicit TUI command results use blue output blocks, with `$ /command arguments` on the first line when the invocation is known. Automatic notices stay above the composer. A space after a command with finite arguments opens its choices, including template names after `/goal select `. Tab or Enter inserts a choice without executing it. See [TUI commands and results](docs/tui.md#commands).
@@ -167,7 +169,7 @@ The terminal client provides a full-screen conversation view, colored prompt/too
 
 | Group | Commands | What they do |
 |---|---|---|
-| Session | `/new`, `/resume`, `/session`, `/branch`, `/rewind`, `/tree`, `/compact` | Start or resume sessions, show status, fork at a current or earlier page, browse the session tree, or compact now. |
+| Session | `/new`, `/resume`, `/session`, `/branch`, `/rewind`, `/tree`, `/compact`, `/stats` | Start or resume sessions, show status, fork at a current or earlier page, browse the session tree, compact now, or show the memory of this instance. |
 | Model and auth | `/model`, `/login`, `/accounts`, `/usage` | Select the primary/secondary model, log in, manage accounts, and inspect quota and reset status. |
 | Workflow | `/settings`, `/storage`, `/api-proxy`, `/goal`, `/mode`, `/delegate`, `/adhd`, `/send-queue`, `/send-steer`, `/jobs`, `/agents` | Open settings, switch ASK/ACT, toggle delegation or ADHD output, choose the send mode, or inspect background jobs and delegated agents. |
 | Context and files | `/attach`, `/fs`, `/clear` | Attach an image, insert a workspace path, or clear the composer without sending. |
@@ -408,6 +410,7 @@ Both Ouro **fast** and **deep** quality gates pass. The Sonar project gate enfor
 | API proxy | [docs/api-proxy.md](docs/api-proxy.md) |
 | Reasoning effort | [docs/reasoning.md](docs/reasoning.md) |
 | State directory | [docs/state.md](docs/state.md) |
+| Memory use and `/stats` | [docs/memory.md](docs/memory.md) |
 | Prompt overrides | [docs/prompt.md](docs/prompt.md) |
 | Skills and resources | [docs/resources.md](docs/resources.md) |
 | Delegation | [docs/delegation.md](docs/delegation.md) |
