@@ -240,6 +240,8 @@ pub struct ClientState {
     pub vim_command: Option<String>,
     /// Wrapped help scroll offset while the local help panel is open.
     pub help_scroll: Option<u16>,
+    /// Text shown by the full-screen overlay instead of the help table.
+    pub overlay_text: Option<String>,
     pub help_search: Option<String>,
     pub help_match: Option<String>,
     pub help_match_row: Option<usize>,

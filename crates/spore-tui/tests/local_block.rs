@@ -67,3 +67,17 @@ fn an_unknown_block_kind_uses_the_plain_local_block() {
     // Every local block is a transcript row, so it never doubles as a strip note.
     assert!(state.command_note.is_none());
 }
+
+#[test]
+fn the_overlay_shows_the_memory_report_over_the_conversation() {
+    let mut state = ClientState::default();
+    state.overlay_text = Some("Spore memory\n- parsed records kept in memory: 41.0 MB".into());
+    state.help_scroll = Some(0);
+    let text = render(&state);
+    assert!(text.contains("Spore memory"), "{text}");
+    assert!(text.contains("parsed records kept in memory"), "{text}");
+    assert!(
+        text.contains("Memory · Wheel/Up/Down scroll · Esc close"),
+        "{text}"
+    );
+}

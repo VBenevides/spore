@@ -790,17 +790,24 @@ fn render(
             Block, Borders, Clear, Scrollbar, ScrollbarOrientation, ScrollbarState,
         };
         let area = frame.area();
-        let text = crate::help::TEXT;
+        let text = state.overlay_text.as_deref().unwrap_or(crate::help::TEXT);
+        let title = if state.overlay_text.is_some() {
+            "Memory · Wheel/Up/Down scroll · Esc close"
+        } else {
+            ""
+        };
         frame.render_widget(Clear, area);
         let block = Block::default()
             .borders(Borders::ALL)
-            .title(
+            .title(if title.is_empty() {
                 state
                     .help_search
                     .as_ref()
                     .map(|query| format!("Help · /{query} · Enter finish · Esc cancel"))
-                    .unwrap_or("Help · / find · Wheel/Up/Down scroll · Esc close".into()),
-            )
+                    .unwrap_or("Help · / find · Wheel/Up/Down scroll · Esc close".into())
+            } else {
+                title.into()
+            })
             .style(theme.canvas());
         let mut inner = block.inner(area);
         inner.width = inner.width.saturating_sub(1);

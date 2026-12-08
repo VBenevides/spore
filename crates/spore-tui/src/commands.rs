@@ -5527,9 +5527,12 @@ impl Interaction {
             | Pending::JobFollowUp
             | Pending::AgentDetail => {}
             Pending::Stats => {
-                state.local_block("command", stats_report(value));
-                // A short summary stays above the composer, so the report is
-                // visible even when the transcript is on an older page.
+                let report = stats_report(value);
+                // The transcript can sit on an older page, so the report also
+                // opens in the scrollable overlay.
+                state.overlay_text = Some(report.clone());
+                state.help_scroll = Some(0);
+                state.local_block("command", report);
                 state.note(stats_summary(value));
             }
             Pending::Storage => report_storage(state, value),
