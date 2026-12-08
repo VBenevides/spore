@@ -2825,6 +2825,7 @@ impl Interaction {
                 | Pending::Goal { .. }
                 | Pending::GoalManage
                 | Pending::GoalEdit
+                | Pending::Stats
                 // The reply edits the open picker, so it must not be replaced by a wait modal.
                 | Pending::DeletePickedSession
         ) {

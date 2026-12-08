@@ -2321,6 +2321,10 @@ fn the_stats_reply_is_formatted_with_every_memory_line() {
     assert!(matches!(action.command, Command::Stats));
     assert!(matches!(action.pending, Pending::Stats));
     interaction.track("stats".into(), Pending::Stats);
+    assert!(
+        matches!(interaction.mode, spore_tui::commands::Mode::Chat),
+        "a fast reply must not replace the conversation with a wait modal"
+    );
     let reply = json!({"id":"stats","result":{
         "session":"s1",
         "server":{"pid":11,"rss_kib":401408},
