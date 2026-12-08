@@ -376,3 +376,153 @@ async fn an_empty_journal_replies_without_a_panic() {
     drop(lines);
     let _ = task.await;
 }
+
+/// Write one journal under `state/sessions` with the given session id and text.
+fn write_journal(root: &std::path::Path, session: &str, text: &str) -> std::path::PathBuf {
+    let state = root.join("state");
+    let sessions = spore_harness::state::sessions_dir(&state);
+    std::fs::create_dir_all(&sessions).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let path = sessions.join(format!("{session}.jsonl"));
+    let mut journal = spore_harness::sessions::Session::create_new(&path).unwrap();
+    use spore_agent::SessionStore;
+    journal
+        .append(json!({"type":"session","workspace":root.join("work"),"page_context_version":1}))
+        .unwrap();
+    journal
+        .append(json!({"type":"message","message":{"role":"user","text":text}}))
+        .unwrap();
+    journal
+        .append(json!({"type":"message","message":{"role":"assistant","text":"ack"}}))
+        .unwrap();
+    drop(journal);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    path
+}
+
+#[tokio::test]
+async fn a_session_switch_leaves_no_page_from_the_old_session() {
+    // E3: switching sessions must not leave the old session's pages behind. The
+    // branch and delete halves of this case run in `branching.rs` and
+    // `session_trash.rs`.
+    let root = tempfile::tempdir().unwrap();
+    write_journal(root.path(), "Old00001", "OLD-MARKER prompt");
+    write_journal(root.path(), "New00002", "NEW-MARKER prompt");
+    let script = root.path().join("script.json");
+    std::fs::write(&script, b"[]").unwrap();
+    let config = Config {
+        workspace: root.path().join("work"),
+        state_dir: root.path().join("state"),
+        script: Some(script),
+        backend: "none".into(),
+        delegation_enabled: false,
+        ..Default::default()
+    };
+    std::fs::create_dir_all(root.path().join("work")).unwrap();
+    let (mut write, mut lines, task) = serve(root.path(), config, Some("Old00001")).await;
+    let page = request(
+        &mut write,
+        &mut lines,
+        "old",
+        "read_interaction",
+        json!({"index":0,"direction":0,"offset":0,"tail":false}),
+    )
+    .await;
+    assert!(
+        page["result"]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("OLD-MARKER"),
+        "{page}"
+    );
+    let switched = request(
+        &mut write,
+        &mut lines,
+        "switch",
+        "resume",
+        json!({"session":"New00002"}),
+    )
+    .await;
+    assert!(switched["error"].is_null(), "{switched}");
+    let page = request(
+        &mut write,
+        &mut lines,
+        "new",
+        "read_interaction",
+        json!({"index":0,"direction":0,"offset":0,"tail":false}),
+    )
+    .await;
+    let text = page["result"]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(text.contains("NEW-MARKER"), "{page}");
+    assert!(
+        !text.contains("OLD-MARKER"),
+        "the old session stayed: {text}"
+    );
+    let tree = request(
+        &mut write,
+        &mut lines,
+        "tree",
+        "session_tree",
+        json!({"session":"New00002"}),
+    )
+    .await;
+    assert!(
+        !tree.to_string().contains("OLD-MARKER"),
+        "the tree shows the old session: {tree}"
+    );
+    drop(write);
+    drop(lines);
+    let _ = task.await;
+}
+
+#[test]
+fn a_read_during_an_append_never_sees_a_torn_record() {
+    // E5: a reader parses the journal while another task appends. Every read
+    // succeeds, so no reply carries a half-written record.
+    let root = tempfile::tempdir().unwrap();
+    let journal = write_journal(root.path(), "Live0001", "start");
+    let state = root.path().join("state");
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = {
+        let stop = stop.clone();
+        let journal = journal.clone();
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let mut next = std::fs::read_to_string(&journal).unwrap().lines().count() as u64 + 1;
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&journal)
+                .unwrap();
+            while !stop.load(Ordering::Relaxed) {
+                let record = json!({"version":1,"id":next,"parent":next - 1,
+                    "entry":{"type":"message","message":{"role":"assistant","text":"r".repeat(8192)}}});
+                writeln!(file, "{record}").unwrap();
+                next += 1;
+                std::thread::yield_now();
+            }
+        })
+    };
+    let mut reads = 0;
+    for _ in 0..40 {
+        let (records, _) = spore_harness::sessions::read_live_lite(&state, "Live0001")
+            .expect("a read during an append must parse");
+        assert!(!records.is_empty());
+        reads += 1;
+        std::thread::yield_now();
+    }
+    stop.store(true, Ordering::Relaxed);
+    writer.join().unwrap();
+    assert_eq!(reads, 40);
+}
