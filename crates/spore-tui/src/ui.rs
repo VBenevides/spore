@@ -789,12 +789,27 @@ fn render(
         use ratatui::widgets::{
             Block, Borders, Clear, Scrollbar, ScrollbarOrientation, ScrollbarState,
         };
-        let area = frame.area();
         let text = state.overlay_text.as_deref().unwrap_or(crate::help::TEXT);
         let title = if state.overlay_text.is_some() {
             "Memory · Wheel/Up/Down scroll · Esc close"
         } else {
             ""
+        };
+        // The memory report uses the same centred panel as `/usage`, not a
+        // full-screen takeover.
+        let area = if state.overlay_text.is_some() {
+            let full = frame.area();
+            let width = (full.width.saturating_mul(7) / 10).clamp(40.min(full.width), full.width);
+            let height =
+                (full.height.saturating_mul(7) / 10).clamp(10.min(full.height), full.height);
+            ratatui::layout::Rect {
+                x: full.x + (full.width - width) / 2,
+                y: full.y + (full.height - height) / 2,
+                width,
+                height,
+            }
+        } else {
+            frame.area()
         };
         frame.render_widget(Clear, area);
         let block = Block::default()

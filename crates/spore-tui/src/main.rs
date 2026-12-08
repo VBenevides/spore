@@ -1192,7 +1192,10 @@ async fn run_interactive(
                             KeyCode::PageDown => *scroll = scroll.saturating_add(10).min(max),
                             KeyCode::Home => *scroll = 0,
                             KeyCode::End => *scroll = max,
-                            KeyCode::Esc => state.help_scroll = None,
+                            KeyCode::Esc => {
+                                state.help_scroll = None;
+                                state.overlay_text = None;
+                            }
                             _ => {}
                         } }
                         cancel.reset();
