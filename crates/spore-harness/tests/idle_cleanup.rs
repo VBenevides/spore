@@ -344,3 +344,62 @@ fn idle_deletion_reads_no_record() {
     assert_eq!(report.sessions_deleted, 1);
     assert!(!path.exists());
 }
+
+#[test]
+fn a_pruned_journal_reopens_with_offsets_that_match_the_new_bytes() {
+    // E9 for MEM-11: pruning rewrites the archived records, so the offsets of a
+    // later load must come from the pruned file, and a page read must return the
+    // shortened text.
+    let root = tempfile::tempdir().unwrap();
+    let state_dir = layout(root.path());
+    // Keep the file above the archive threshold after the prune, so the load
+    // takes the stubbed path with an archive reader.
+    let path = journal(&state_dir, "Prune001", 40, 60_000);
+    let report = clean(&state_dir, &limit(40_000), None);
+    assert_eq!(report.tools_pruned, 40);
+    assert!(std::fs::metadata(&path).unwrap().len() > 1024 * 1024);
+
+    let before = std::fs::read(&path).unwrap();
+    // The server reads another session with the lite reader, which is the path
+    // that keeps the archive on disk.
+    let (records, archive) =
+        spore_harness::sessions::read_live_lite(&state_dir, "Prune001").unwrap();
+    let _ = &records;
+    let archive = archive.expect("an archived journal");
+    let archived = archive.archived();
+    assert!(archived > 0);
+    let records = archive.read(0, archived).unwrap();
+    // The offsets point at real lines of the pruned file, so every record reads
+    // back and the shortened outputs are the ones on disk.
+    let on_disk = String::from_utf8(before.clone()).unwrap();
+    assert_eq!(records.len(), archived);
+    // Every archived tool output reads back at or below the prune limit, and the
+    // text is the text the pruned file holds.
+    let mut shortened = 0;
+    for record in records
+        .iter()
+        .filter(|record| record["type"] == "tool_outcome")
+    {
+        let text = record["message"]["text"].as_str().unwrap_or_default();
+        // The prune keeps a short notice after the cut, so allow it.
+        assert!(
+            text.len() <= 41_000,
+            "an archived output kept {} bytes",
+            text.len()
+        );
+        assert!(
+            on_disk.contains(&json!(text).to_string()[1..text.len().min(60) + 1]),
+            "the archived text is not in the pruned file"
+        );
+        shortened += 1;
+    }
+    assert_eq!(shortened, 40, "every pruned output reads back");
+    // A second cleanup changes no byte and leaves the offsets usable.
+    let again = clean(&state_dir, &limit(40_000), None);
+    assert_eq!(again.tools_pruned, 0);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let (_, reopened) = spore_harness::sessions::read_live_lite(&state_dir, "Prune001").unwrap();
+    let reopened = reopened.expect("an archived journal");
+    let after = reopened.read(0, reopened.archived()).unwrap();
+    assert_eq!(after, records);
+}

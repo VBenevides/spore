@@ -13,6 +13,17 @@ use spore_models::{Message, ToolCall};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
+/// The counters are process wide, so the tests that read them run one at a time.
+/// A semaphore is awaited, so a guard never crosses an await point.
+static SERIAL: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+    std::sync::OnceLock::new();
+
+fn serial() -> std::sync::Arc<tokio::sync::Semaphore> {
+    SERIAL
+        .get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
+        .clone()
+}
+
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 
@@ -127,6 +138,7 @@ async fn open(root: &std::path::Path, workspace: std::path::PathBuf) -> Applicat
 
 #[tokio::test]
 async fn an_archived_page_shows_its_original_text_and_the_load_stays_small() {
+    let _serial = serial().acquire_owned().await.unwrap();
     let root = tempfile::tempdir().unwrap();
     let workspace = root.path().join("work");
     std::fs::create_dir(&workspace).unwrap();
@@ -243,6 +255,116 @@ async fn an_archived_page_shows_its_original_text_and_the_load_stays_small() {
         "the archived answer lost its text"
     );
 
+    drop(write);
+    drop(lines);
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn fifty_archived_reads_leave_the_heap_flat() {
+    let _serial = serial().acquire_owned().await.unwrap();
+    // E8 for MEM-11: every archived read parses the journal for one reply and
+    // drops it. Fifty reads must not add up.
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("work");
+    std::fs::create_dir(&workspace).unwrap();
+    let state = root.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for directory in [&state, &spore_harness::state::sessions_dir(&state)] {
+            std::fs::create_dir_all(directory).unwrap();
+            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+    journal(&state, &workspace);
+    let app = open(root.path(), workspace).await;
+    let (client, server) = tokio::io::duplex(1 << 20);
+    let (read, write) = tokio::io::split(server);
+    let task = tokio::spawn(spore_server::serve(
+        app,
+        read,
+        write,
+        CancellationToken::new(),
+    ));
+    let (read, mut write) = tokio::io::split(client);
+    let mut lines = BufReader::new(read).lines();
+    let ask = |id: &str, params: Value| {
+        format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","id":id,"method":"read_interaction","params":params})
+        )
+    };
+    write
+        .write_all(
+            format!(
+                "{}\n",
+                json!({"jsonrpc":"2.0","id":"init","method":"initialize",
+                    "params":{"version":spore_protocol::VERSION}})
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    loop {
+        let value: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        if value["id"] == "init" {
+            break;
+        }
+    }
+    // Read one archived page twice to settle any one-time growth.
+    for id in ["warm", "warm2"] {
+        write
+            .write_all(ask(id, json!({"index":1,"direction":0,"offset":0,"tail":false})).as_bytes())
+            .await
+            .unwrap();
+        loop {
+            let value: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            if value["id"] == id {
+                assert!(value["error"].is_null(), "{value}");
+                break;
+            }
+        }
+    }
+    let baseline = LIVE.load(Ordering::Relaxed);
+    PEAK.store(baseline, Ordering::Relaxed);
+    for index in 0..50 {
+        let id = format!("r{index}");
+        let page = 1 + index % 5;
+        write
+            .write_all(
+                ask(
+                    &id,
+                    json!({"index":page,"direction":0,"offset":0,"tail":false}),
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        loop {
+            let value: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            if value["id"] == id {
+                assert!(value["error"].is_null(), "{value}");
+                break;
+            }
+        }
+    }
+    let growth = LIVE.load(Ordering::Relaxed).saturating_sub(baseline);
+    let peak = PEAK.load(Ordering::Relaxed).saturating_sub(baseline);
+    // The journal is about 2 MB. A retained copy per read would grow by that
+    // much fifty times over.
+    assert!(
+        growth < 4 * 1024 * 1024,
+        "fifty archived reads kept {growth} bytes"
+    );
+    assert!(
+        peak < 8 * 1024 * 1024,
+        "one archived read peaked at {peak} bytes over the baseline"
+    );
     drop(write);
     drop(lines);
     let _ = task.await;
