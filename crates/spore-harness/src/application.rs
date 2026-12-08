@@ -307,6 +307,9 @@ pub struct Application {
     session_id: String,
     auto_resumed: bool,
     history: Vec<Message>,
+    /// Resident bytes this process gained while it loaded the active journal and
+    /// its derived history. Measured once per open or switch.
+    records_rss_bytes: u64,
     modules: Modules,
     jobs: Option<crate::jobs::Manager>,
     workers: Option<Arc<crate::workers::Workers>>,
@@ -1144,6 +1147,7 @@ impl Application {
         mark("Model route selection");
         // The session is reserved before the backend starts so the execution
         // profile can name the scratch directory that the session owns.
+        let resident_before = crate::memory::rss_bytes(std::process::id()).unwrap_or(0);
         let (id, mut session, auto_resumed) = Self::open_session(&config, resume)?;
         mark("Session open");
         let default_mode = config.mode;
@@ -1162,6 +1166,9 @@ impl Application {
         }
         mark("Provider setup");
         let history = session.history()?;
+        let records_rss_bytes = crate::memory::rss_bytes(std::process::id())
+            .unwrap_or(0)
+            .saturating_sub(resident_before);
         mark("History load");
         let jobs = if Self::has_tool(&config, "jobs") {
             Some(crate::jobs::Manager::open(
@@ -1271,6 +1278,7 @@ impl Application {
             session_id: id,
             auto_resumed,
             history,
+            records_rss_bytes,
             modules,
             jobs,
             workers,
@@ -1357,12 +1365,9 @@ impl Application {
             .join(format!("{}.jsonl", self.session_id()));
         let records = self.session.records();
         let pages = crate::pages::page_bounds(records).len();
-        Ok(crate::memory::report(
-            self.session_id(),
-            &journal,
-            records,
-            pages,
-        ))
+        let mut report = crate::memory::report(self.session_id(), &journal, records, pages)?;
+        report["records_rss_bytes"] = json!(self.records_rss_bytes);
+        Ok(report)
     }
     /// A writer for the session journal that stays usable while a turn owns
     /// this application. It stops working after the session changes.
@@ -2746,6 +2751,7 @@ impl Application {
     }
 
     pub async fn switch_session(&mut self, id: Option<&str>) -> Result<(), AppError> {
+        let resident_before = crate::memory::rss_bytes(std::process::id());
         let (selected, mut session) = match id {
             Some(id) => {
                 if !valid_id(id) {
@@ -2776,6 +2782,11 @@ impl Application {
             ));
         }
         let history = session.history()?;
+        let records_rss_bytes = resident_before.map_or(0, |before| {
+            crate::memory::rss_bytes(std::process::id())
+                .map(|now| now.saturating_sub(before))
+                .unwrap_or(0)
+        });
         // Validate the destination route before changing the active session.
         let mut base = self.config.clone();
         base.mode = self.default_mode;
@@ -2796,6 +2807,7 @@ impl Application {
         self.session = session;
         self.session_id = selected;
         self.history = history;
+        self.records_rss_bytes = records_rss_bytes;
         // The replaced session and its history are gone. Return that heap now,
         // because one journal can hold a large part of the resident set.
         crate::memory::release_free_memory();

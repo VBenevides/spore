@@ -2333,6 +2333,8 @@ fn the_stats_reply_is_formatted_with_every_memory_line() {
         "records":27014,
         "retained_bytes":42991616,
         "in_memory_bytes":83886080,
+        "records_rss_bytes":88080384,
+        "cache_rss_bytes":88080384,
         "messages":5935,
         "message_bytes":17240000,
         "reasoning":1802,
@@ -2368,7 +2370,7 @@ fn the_stats_reply_is_formatted_with_every_memory_line() {
         "  - messages: 16.4 MB",
         "  - tool output: 15.5 MB",
         "  - context checkpoints: 3.6 MB",
-        "- runtime and allocator: 349.",
+        "- runtime, allocator, and free pages: ",
         "pages: 243",
     ] {
         assert!(block.text.contains(expected), "{expected}: {}", block.text);

@@ -23,6 +23,11 @@ pub fn rss_kib(pid: u32) -> Option<u64> {
     None
 }
 
+/// Resident set size of one process in bytes. Measured, never estimated.
+pub fn rss_bytes(pid: u32) -> Option<u64> {
+    rss_kib(pid).map(|kib| kib.saturating_mul(1024))
+}
+
 /// Parent process of this one. The TUI spawns the server, so it owns the other
 /// half of the instance.
 pub fn parent_pid() -> Option<u32> {
@@ -149,8 +154,8 @@ pub fn report(session: &str, journal: &Path, records: &[Value], pages: usize) ->
     let rss = rss_kib(std::process::id()).map(|kib| kib.saturating_mul(1024));
     // Serialized size understates the parsed form by about a factor of two,
     // because every string, array, and map entry has its own allocation.
-    let in_memory = std::mem::size_of_val(records) as u64
-        + records.iter().map(value_heap_bytes).sum::<u64>();
+    let in_memory =
+        std::mem::size_of_val(records) as u64 + records.iter().map(value_heap_bytes).sum::<u64>();
     // Everything the process holds beyond the parsed records is runtime, the
     // allocator, and copies made during a request. Report it as one row.
     let untracked = rss.map(|rss| rss.saturating_sub(in_memory));

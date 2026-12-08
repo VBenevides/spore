@@ -529,16 +529,23 @@ struct HistoryCache {
     records: Vec<Value>,
     pages: Vec<Page>,
     dirty: bool,
+    /// Resident bytes measured when this copy of the records was built.
+    rss_bytes: u64,
 }
 
 impl HistoryCache {
     fn new(records: &[Value]) -> Self {
+        let before = spore_harness::memory::rss_bytes(std::process::id()).unwrap_or(0);
         let records = records.to_vec();
+        let rss_bytes = spore_harness::memory::rss_bytes(std::process::id())
+            .unwrap_or(0)
+            .saturating_sub(before);
         let pages = spore_harness::pages::index(&records);
         Self {
             records,
             pages,
             dirty: false,
+            rss_bytes,
         }
     }
 
@@ -546,8 +553,15 @@ impl HistoryCache {
         if self.records == records {
             return;
         }
+        let before = spore_harness::memory::rss_bytes(std::process::id()).unwrap_or(0);
         self.records.clear();
         self.records.extend_from_slice(records);
+        // `clear` keeps the allocation, so a refresh usually measures nothing.
+        // Keep the largest copy that this cache has held.
+        let grown = spore_harness::memory::rss_bytes(std::process::id())
+            .unwrap_or(0)
+            .saturating_sub(before);
+        self.rss_bytes = self.rss_bytes.max(grown);
         self.dirty = true;
     }
 
@@ -2821,7 +2835,10 @@ where
                                 continue;
                             };
                             match active.memory_report() {
-                                Ok(report)=>send(&out_tx,result(&request.id,report)).await?,
+                                Ok(mut report)=>{
+                                    report["cache_rss_bytes"]=json!(history_cache.rss_bytes);
+                                    send(&out_tx,result(&request.id,report)).await?;
+                                }
                                 Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?,
                             }
                             continue;

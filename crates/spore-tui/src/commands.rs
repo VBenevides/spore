@@ -6025,13 +6025,33 @@ fn stats_report(value: &Value) -> String {
             lines.push(row);
         }
     }
-    if number("untracked_bytes") > 0 || rss > 0 {
+    // The estimate above is a lower bound. These two rows are measured when the
+    // structure is built, so they explain the resident set directly.
+    let measured_records = number("records_rss_bytes");
+    let measured_cache = number("cache_rss_bytes");
+    if measured_records > 0 {
         lines.push(format!(
-            "- runtime and allocator: {}{} · not held by parsed records",
-            size(number("untracked_bytes")),
-            share(number("untracked_bytes"), rss)
+            "- records measured at load: {}{}",
+            size(measured_records),
+            share(measured_records, rss)
         ));
     }
+    if measured_cache > 0 {
+        lines.push(format!(
+            "- display cache copy: {}{}",
+            size(measured_cache),
+            share(measured_cache, rss)
+        ));
+    }
+    let accounted = in_memory
+        .max(measured_records)
+        .saturating_add(measured_cache);
+    let other = rss.saturating_sub(accounted);
+    lines.push(format!(
+        "- runtime, allocator, and free pages: {}{}",
+        size(other),
+        share(other, rss)
+    ));
     lines.push(format!("- pages: {}", number("pages")));
     lines.join("\n")
 }
