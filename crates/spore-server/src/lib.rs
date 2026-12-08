@@ -531,6 +531,8 @@ struct HistoryCache {
     dirty: bool,
     /// Resident bytes measured when this copy of the records was built.
     rss_bytes: u64,
+    /// Reads the originals of archived records that `records` holds as stubs.
+    archive: Option<spore_harness::sessions::ArchiveReader>,
 }
 
 impl HistoryCache {
@@ -546,7 +548,24 @@ impl HistoryCache {
             pages,
             dirty: false,
             rss_bytes,
+            archive: None,
         }
+    }
+
+    /// Mirror the application's records and its archive reader.
+    fn replace_from(&mut self, app: &Application) {
+        self.archive = app.display_archive();
+        self.replace(app.display_records());
+    }
+
+    fn archive(&self) -> Option<&spore_harness::sessions::ArchiveReader> {
+        self.archive.as_ref()
+    }
+
+    fn from_app(app: &Application) -> Self {
+        let mut cache = Self::new(app.display_records());
+        cache.archive = app.display_archive();
+        cache
     }
 
     fn replace(&mut self, records: &[Value]) {
@@ -1782,7 +1801,7 @@ async fn start_deferred_turn(
         publish_selection_state(&app, context.snapshot, out_tx, sequence).await?;
     }
     state.side_config = app.config.clone();
-    context.history_cache.replace(app.display_records());
+    context.history_cache.replace_from(&app);
     match deferred.command {
         Command::Prompt { text, attachments } => {
             if let Err(error) = app.attach_images(&attachments) {
@@ -1941,7 +1960,7 @@ async fn finish_running_turn(
     };
     let (app, _) = current.task.await.map_err(io::Error::other)?;
     *cache.0 = app.snapshot();
-    cache.1.replace(app.display_records());
+    cache.1.replace_from(&app);
     let (notice, next_prompt) = goal_follow(&app, &text, &status, &previous, cache.0);
     state.set_application(app);
     // A turn builds request bodies and history copies that are gone now.
@@ -2056,8 +2075,7 @@ where
     let mut settings_snapshot = settings_store
         .snapshot(&state.application().expect("application").config)
         .map_err(io::Error::other)?;
-    let mut history_cache =
-        HistoryCache::new(state.application().expect("application").display_records());
+    let mut history_cache = HistoryCache::from_app(state.application().expect("application"));
     spawn_storage_cleanup(state.application().expect("application"), state_dir.clone());
     let mut initialized = false;
     let mut ids = RequestIds::new(100_000);
@@ -2250,7 +2268,7 @@ where
                     state.compacting.take();
                     let (app,outcome)=completed.map_err(io::Error::other)?;
                     notify(&out_tx,&mut sequence,EventKind::ContextCompaction{active:false,stage:Some("complete".into())}).await?;
-                    snapshot=app.snapshot();history_cache.replace(app.display_records());state.set_application(app);
+                    snapshot=app.snapshot();history_cache.replace_from(&app);state.set_application(app);
                     publish_compaction_outcome(outcome,&snapshot,&out_tx,&mut sequence).await?;
                     if let Some(deferred)=deferred_turn.take() {
                         start_deferred_turn(&mut state,deferred,DeferredContext{settings_store:&settings_store,pending_selections:&mut pending_selections,snapshot:&mut snapshot,history_cache:&mut history_cache,events_tx:&events_tx},(&out_tx,&mut sequence)).await?;
@@ -2395,7 +2413,7 @@ where
                                 publish_selection_state(&app,&mut snapshot,&out_tx,&mut sequence).await?;
                             }
                             state.side_config=app.config.clone();
-                            history_cache.replace(app.display_records());
+                            history_cache.replace_from(&app);
                             // Attachment paths pass the workspace read policy before the turn starts.
                             if let Err(error)=app.attach_images(&attachments) {
                                 send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?;
@@ -2453,7 +2471,7 @@ where
                                 send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::ContextCompaction{active:false,stage:Some("complete".into())}})).await?;
                                 match outcome {
                                     Ok(CompactionOutcome::Compacted{through,active_from,..})=>{
-                                        snapshot=app.snapshot();history_cache.replace(app.display_records());state.set_application(app);
+                                        snapshot=app.snapshot();history_cache.replace_from(&app);state.set_application(app);
                                         sequence+=1;
                                         send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::ContextArchived{through}})).await?;
                                         sequence+=1;
@@ -2463,13 +2481,13 @@ where
                                         send(&out_tx,result(&request.id,json!({"compacted":true,"through":through,"active_from":active_from}))).await?;
                                     }
                                     Ok(CompactionOutcome::Nothing)=>{
-                                        snapshot=app.snapshot();history_cache.replace(app.display_records());state.set_application(app);
+                                        snapshot=app.snapshot();history_cache.replace_from(&app);state.set_application(app);
                                         sequence+=1;
                                         send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::Notice{message:"No older interaction to compact.".into()}})).await?;
                                         send(&out_tx,result(&request.id,json!({"compacted":false,"reason":"no older interaction"}))).await?;
                                     }
                                     Err(error)=>{
-                                        snapshot=app.snapshot();history_cache.replace(app.display_records());state.set_application(app);
+                                        snapshot=app.snapshot();history_cache.replace_from(&app);state.set_application(app);
                                         send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?;
                                     }
                                 }
@@ -2481,7 +2499,7 @@ where
                             }
                             if let Some(app)=state.application_mut() {
                                 let reply=app.set_favorite(update);
-                                snapshot=app.snapshot();history_cache.replace(app.display_records());
+                                snapshot=app.snapshot();history_cache.replace_from(app);
                                 send(&out_tx,match reply {Ok(value)=>result(&request.id,value),Err(e)=>spore_protocol::error(Some(&request.id),-32000,&e.to_string())}).await?;
                             } else if state.running().is_some() {
                                 // A turn owns the application, so the favorite goes through
@@ -2492,7 +2510,8 @@ where
                         }
                         Command::ReadFavorite{session,prompt_id,direction}=>{
                             let records=state.application().map(|a|a.display_records()).unwrap_or(history_cache.records());
-                            let reply=if snapshot["session"]!=session {Err("stale favorite session identity".into())}else{history::favorite(records,prompt_id,direction)};
+                            let archive=match state.application(){Some(app)=>app.display_archive(),None=>history_cache.archive().cloned()};
+                            let reply=if snapshot["session"]!=session {Err("stale favorite session identity".into())}else{history::favorite_archived(records,archive.as_ref(),prompt_id,direction)};
                             send(&out_tx,match reply {Ok(value)=>result(&request.id,value),Err(e)=>spore_protocol::error(Some(&request.id),-32000,&e)}).await?;
                         }
                         Command::ReadInteraction{index,direction,offset,tail,session:page_session}=>{
@@ -2501,18 +2520,19 @@ where
                             let live=snapshot["session"].as_str().unwrap_or_default();
                             let named=page_session.as_deref().filter(|named|!named.is_empty()&&*named!=live);
                             // An idle application lends its records. Only a read from disk owns a copy.
+                            let archive:Option<spore_harness::sessions::ArchiveReader>;
                             let records:std::borrow::Cow<[Value]>=match named {
                                 Some(named)=>{
                                     if !spore_protocol::valid_display_session(named){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"invalid session identity")).await?;continue;}
                                     let state_dir=snapshot["state_dir"].as_str().unwrap_or_default();
-                                    match spore_harness::sessions::read_live_records(std::path::Path::new(state_dir),named){
-                                        Ok(records)=>std::borrow::Cow::Owned(records),
+                                    match spore_harness::sessions::read_live_lite(std::path::Path::new(state_dir),named){
+                                        Ok((records,found))=>{archive=found;std::borrow::Cow::Owned(records)}
                                         Err(error)=>{send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&format!("the detached session could not be read: {error}"))).await?;continue;}
                                     }
                                 }
-                                None=>if let Some(app)=state.application(){std::borrow::Cow::Borrowed(app.display_records())}else{let state_dir=snapshot["state_dir"].as_str().unwrap_or_default();match spore_harness::sessions::read_live_records(std::path::Path::new(state_dir),live){Ok(records)=>std::borrow::Cow::Owned(records),Err(_)=>std::borrow::Cow::Borrowed(history_cache.records())}},
+                                None=>if let Some(app)=state.application(){archive=app.display_archive();std::borrow::Cow::Borrowed(app.display_records())}else{let state_dir=snapshot["state_dir"].as_str().unwrap_or_default();match spore_harness::sessions::read_live_lite(std::path::Path::new(state_dir),live){Ok((records,found))=>{archive=found;std::borrow::Cow::Owned(records)},Err(_)=>{archive=history_cache.archive().cloned();std::borrow::Cow::Borrowed(history_cache.records())}}},
                             };
-                            match history::read(&records,index,direction,offset,tail){Ok(page)=>send(&out_tx,result(&request.id,page)).await?,Err(reason)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&reason)).await?,}
+                            match history::read_archived(&records,archive.as_ref(),index,direction,offset,tail){Ok(page)=>send(&out_tx,result(&request.id,page)).await?,Err(reason)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&reason)).await?,}
                         }
                         Command::ApiProxy(action)=>{
                             if !proxy_action_allowed(host_is_read_only(state.application(),&snapshot),&action) {
@@ -2755,7 +2775,7 @@ where
                             match deletion {
                                 Ok(())=>{
                                     snapshot=app.snapshot();
-                                    history_cache.replace(app.display_records());
+                                    history_cache.replace_from(app);
                                     let mut reply=snapshot.clone();
                                     reply["trashed"]=json!(target);
                                     send(&out_tx,result(&request.id,reply)).await?;
@@ -2784,7 +2804,7 @@ where
                             match app.branch_session(page,name.as_deref()).await {
                                 Ok(value)=>{
                                     snapshot=value;
-                                    history_cache.replace(app.display_records());
+                                    history_cache.replace_from(app);
                                     sequence+=1;
                                     send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::State{snapshot:snapshot.clone().into()}})).await?;
                                     send(&out_tx,result(&request.id,snapshot.clone())).await?;
@@ -2805,7 +2825,7 @@ where
                             match app.branch_session(page,Some("rewind")).await {
                                 Ok(value)=>{
                                     snapshot=value;
-                                    history_cache.replace(app.display_records());
+                                    history_cache.replace_from(app);
                                     sequence+=1;
                                     send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::State{snapshot:snapshot.clone().into()}})).await?;
                                     send(&out_tx,result(&request.id,snapshot.clone())).await?;
@@ -3300,7 +3320,7 @@ where
                             let Ok(app)=state.take_idle() else {
                                 send(&out_tx,spore_protocol::error(Some(&request.id),-32000,LoopState::UNAVAILABLE)).await?;continue;
                             };
-                            history_cache.replace(app.display_records());
+                            history_cache.replace_from(&app);
                             let turn=app.next_turn_id();let cancel=CancellationToken::new();let task_cancel=cancel.clone();let tx=events_tx.clone();
                             send(&out_tx,result(&request.id,json!({"accepted":true,"turn_id":turn,"detached":true}))).await?;
                             let prompt=text.clone();

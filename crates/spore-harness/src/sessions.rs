@@ -1,8 +1,13 @@
+mod archive;
+
+pub use archive::{ArchiveReader, STUB_KEY, is_stub};
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use spore_agent::SessionStore;
 use spore_models::{ImagePart, Message};
 use std::{
+    borrow::Cow,
     collections::HashSet,
     fs::{File, OpenOptions},
     io::{self, BufRead, BufReader, Seek, SeekFrom, Write},
@@ -52,9 +57,75 @@ fn parse_records(read: &mut impl BufRead) -> io::Result<(Vec<Value>, u64, bool)>
     }
 }
 
-/// Read the durable records of an append-only session journal without taking
-/// the writer lock. Trailing bytes from an interrupted append are ignored.
-pub fn read_live_records(state_dir: &Path, session: &str) -> io::Result<Vec<Value>> {
+type Loaded = (Vec<Value>, u64, bool, Option<ArchiveReader>);
+
+/// Load with archived records as stubs. `None` means the journal does not
+/// qualify or this path could not prove the result, and the caller reads it in
+/// full from the start.
+fn load_lite(path: &Path, file: &mut File, wanted: bool) -> io::Result<Option<Loaded>> {
+    if !wanted {
+        return Ok(None);
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let Ok(reader) = options.open(path) else {
+        return Ok(None);
+    };
+    // The reader must be the file this session locked, not a swapped path.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (locked, opened) = (file.metadata()?, reader.metadata()?);
+        if locked.dev() != opened.dev() || locked.ino() != opened.ino() {
+            return Ok(None);
+        }
+    }
+    let plan = {
+        let mut read = BufReader::with_capacity(64 * 1024, &reader);
+        archive::scan(&mut read)
+    };
+    let Some(plan) = plan else {
+        return Ok(None);
+    };
+    let parsed = {
+        let mut read = BufReader::with_capacity(64 * 1024, &mut *file);
+        archive::parse(&mut read, &plan)
+    };
+    // Any doubt falls back to the full load, which reports a real error itself.
+    let usable = match &parsed {
+        Ok(lite) => {
+            lite.records.len() > plan.boundary
+                && crate::pages::validate_metadata(&lite.records).is_ok()
+                && crate::pages::archived_end(&lite.records).is_ok_and(|end| end == plan.boundary)
+        }
+        Err(_) => false,
+    };
+    let Ok(mut lite) = parsed else {
+        file.seek(SeekFrom::Start(0))?;
+        return Ok(None);
+    };
+    if !usable {
+        file.seek(SeekFrom::Start(0))?;
+        return Ok(None);
+    }
+    lite.offsets.truncate(plan.boundary + 1);
+    let archive = ArchiveReader::new(Arc::new(reader), &lite.offsets);
+    Ok(Some((
+        lite.records,
+        lite.durable,
+        lite.complete,
+        Some(archive),
+    )))
+}
+
+/// Open a journal for a read without the writer lock. The file must be a real,
+/// owner-only file of bounded size.
+fn open_live(state_dir: &Path, session: &str) -> io::Result<File> {
     let path = crate::state::session_path(state_dir, session);
     let mut options = OpenOptions::new();
     options.read(true);
@@ -63,7 +134,7 @@ pub fn read_live_records(state_dir: &Path, session: &str) -> io::Result<Vec<Valu
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let mut file = options.open(&path)?;
+    let file = options.open(&path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(io::Error::other("session is not a regular file"));
@@ -78,9 +149,51 @@ pub fn read_live_records(state_dir: &Path, session: &str) -> io::Result<Vec<Valu
     if metadata.len() > 64 * 1024 * 1024 {
         return Err(io::Error::other("session exceeds 64 MiB"));
     }
+    Ok(file)
+}
+
+/// Read the durable records of an append-only session journal without taking
+/// the writer lock. Trailing bytes from an interrupted append are ignored.
+pub fn read_live_records(state_dir: &Path, session: &str) -> io::Result<Vec<Value>> {
+    let mut file = open_live(state_dir, session)?;
     let mut read = BufReader::with_capacity(64 * 1024, &mut file);
     let (records, _, _) = parse_records(&mut read)?;
     Ok(records)
+}
+
+/// Like [`read_live_records`], but a large journal with a context checkpoint
+/// returns its archived records as stubs. The reader gives back the originals.
+/// A page read during a turn uses this, so it does not parse the whole journal.
+pub fn read_live_lite(
+    state_dir: &Path,
+    session: &str,
+) -> io::Result<(Vec<Value>, Option<ArchiveReader>)> {
+    let mut file = open_live(state_dir, session)?;
+    if file.metadata()?.len() >= archive::MIN_JOURNAL_BYTES {
+        let plan = {
+            let mut read = BufReader::with_capacity(64 * 1024, &file);
+            archive::scan(&mut read)
+        };
+        file.seek(SeekFrom::Start(0))?;
+        if let Some(plan) = plan {
+            let parsed = {
+                let mut read = BufReader::with_capacity(64 * 1024, &mut file);
+                archive::parse(&mut read, &plan)
+            };
+            if let Ok(mut lite) = parsed
+                && lite.records.len() > plan.boundary
+                && crate::pages::archived_end(&lite.records).is_ok_and(|end| end == plan.boundary)
+            {
+                lite.offsets.truncate(plan.boundary + 1);
+                let archive = ArchiveReader::new(Arc::new(file), &lite.offsets);
+                return Ok((lite.records, Some(archive)));
+            }
+            file.seek(SeekFrom::Start(0))?;
+        }
+    }
+    let mut read = BufReader::with_capacity(64 * 1024, &mut file);
+    let (records, _, _) = parse_records(&mut read)?;
+    Ok((records, None))
 }
 
 /// Writer state shared by the session owner and any `JournalHandle`. One lock
@@ -170,6 +283,9 @@ pub struct Session {
     records: Vec<Value>,
     session: String,
     images: PathBuf,
+    /// Present when archived records were loaded as stubs. It reads their
+    /// original text back from the journal.
+    archive: Option<ArchiveReader>,
 }
 
 /// `sessions/<id>.jsonl` uses `sessions/<id>/images`; a legacy root
@@ -252,17 +368,24 @@ fn rehydrate_session_images(messages: &mut [Message], images: &Path, session: &s
 }
 impl Session {
     pub fn open(path: &Path) -> io::Result<Self> {
-        Self::open_with(path, false, true)
+        Self::open_with(path, false, true, false)
+    }
+    /// Open the journal the application will keep for a whole run. A large
+    /// journal with a context checkpoint loads its archived records as stubs,
+    /// so the load peak stays near the live set. The original records stay on
+    /// disk. Read them through [`Session::archive`] or [`Session::full_records`].
+    pub fn open_active(path: &Path) -> io::Result<Self> {
+        Self::open_with(path, false, true, true)
     }
     /// Reserve a fresh ID atomically. Existing files must never become new sessions.
     pub fn create_new(path: &Path) -> io::Result<Self> {
-        Self::open_with(path, true, true)
+        Self::open_with(path, true, true, false)
     }
     /// Read a complete existing journal without repairing or creating source bytes.
     pub fn open_complete(path: &Path) -> io::Result<Self> {
-        Self::open_with(path, false, false)
+        Self::open_with(path, false, false, false)
     }
-    fn open_with(path: &Path, fresh: bool, repair: bool) -> io::Result<Self> {
+    fn open_with(path: &Path, fresh: bool, repair: bool, lite: bool) -> io::Result<Self> {
         let (session, images) = image_location(path)?;
         let mut options = OpenOptions::new();
         options
@@ -288,9 +411,15 @@ impl Session {
         if file.metadata()?.len() > 64 * 1024 * 1024 {
             return Err(io::Error::other("session exceeds 64 MiB"));
         }
-        let (records, durable_end, complete) = {
-            let mut read = BufReader::with_capacity(64 * 1024, &mut file);
-            parse_records(&mut read)?
+        let wanted =
+            lite && !fresh && repair && file.metadata()?.len() >= archive::MIN_JOURNAL_BYTES;
+        let (records, durable_end, complete, archive) = match load_lite(path, &mut file, wanted)? {
+            Some(loaded) => loaded,
+            None => {
+                let mut read = BufReader::with_capacity(64 * 1024, &mut file);
+                let (records, durable_end, complete) = parse_records(&mut read)?;
+                (records, durable_end, complete, None)
+            }
         };
         if !repair && !complete {
             return Err(io::Error::other(
@@ -312,11 +441,30 @@ impl Session {
             records,
             session,
             images,
+            archive,
         };
         if repair {
             opened.recover_context_checkpoint()?;
         }
         Ok(opened)
+    }
+
+    /// Reader for the archived records, when this session loaded them as stubs.
+    pub fn archive(&self) -> Option<&ArchiveReader> {
+        self.archive.as_ref()
+    }
+
+    /// Every record in full. A session with stubs reads the archived part back
+    /// from disk, so the caller owns a large copy until it drops it. Use this
+    /// only where the original bytes matter, such as a branch.
+    pub fn full_records(&self) -> io::Result<Cow<'_, [Value]>> {
+        let Some(archive) = &self.archive else {
+            return Ok(Cow::Borrowed(&self.records));
+        };
+        let archived = archive.archived();
+        let mut records = archive.read(0, archived)?;
+        records.extend_from_slice(&self.records[archived..]);
+        Ok(Cow::Owned(records))
     }
 
     /// Ignore only invalid compaction state, retaining the journal and every
@@ -325,6 +473,14 @@ impl Session {
         self.sync_external();
         if !crate::pages::needs_checkpoint_reset(&self.records)? {
             return Ok(false);
+        }
+        // A reset sends the whole journal back into the model context, so the
+        // archived records must be real. Read them back before the reset.
+        if let Some(archive) = self.archive.take() {
+            let archived = archive.archived();
+            let mut full = archive.read(0, archived)?;
+            full.extend(self.records.drain(archived..));
+            self.records = full;
         }
         self.append(serde_json::json!({
             "type":"context_checkpoint_reset", "through":self.records.len()
@@ -510,6 +666,9 @@ impl SessionStore for Session {
         &self.records
     }
     fn append(&mut self, entry: Value) -> io::Result<()> {
+        if is_stub(&entry) {
+            return Err(io::Error::other("an archived stub is never written"));
+        }
         let mut entry = entry;
         strip_session_images(&mut entry, &self.images, &self.session)?;
         let mut writer = lock_writer(&self.shared)?;

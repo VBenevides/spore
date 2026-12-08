@@ -273,7 +273,7 @@ fn auto_resume_session(config: &Config) -> Option<(String, Session)> {
         {
             continue;
         }
-        let Ok(session) = Session::open(&candidate.path) else {
+        let Ok(session) = Session::open_active(&candidate.path) else {
             continue;
         };
         // Automatic startup resume still skips a session with an unfinished
@@ -988,7 +988,7 @@ impl Application {
                 if !path.is_file() {
                     return Err(AppError::Config("session does not exist".into()));
                 }
-                Ok((id.to_owned(), Session::open(&path)?, false))
+                Ok((id.to_owned(), Session::open_active(&path)?, false))
             }
             None if config.auto_resume && config.script.is_none() => {
                 match auto_resume_session(config) {
@@ -1361,6 +1361,10 @@ impl Application {
     pub fn display_records(&self) -> &[Value] {
         self.session.records()
     }
+    /// Reader for the archived records that `display_records` holds as stubs.
+    pub fn display_archive(&self) -> Option<crate::sessions::ArchiveReader> {
+        self.session.archive().cloned()
+    }
     /// Bounded memory report of the active session. Read-only.
     pub fn memory_report(&self) -> Result<Value, AppError> {
         let journal = self
@@ -1439,13 +1443,16 @@ impl Application {
         page: u64,
         label: Option<&str>,
     ) -> Result<Value, AppError> {
+        // A stub never reaches a branch: the fork copies the original records.
+        let records = self.session.full_records()?;
         let fork = crate::branching::fork_records(
             &self.config.state_dir,
             &self.session_id,
-            self.session.records(),
+            &records,
             page,
             label,
         )?;
+        drop(records);
         self.switch_session(Some(&fork.session)).await?;
         let mut snapshot = self.snapshot();
         snapshot["branch"] = json!({
@@ -2773,7 +2780,7 @@ impl Application {
                 if !path.is_file() {
                     return Err(AppError::Config("session does not exist".into()));
                 }
-                (id.to_owned(), Session::open(&path)?)
+                (id.to_owned(), Session::open_active(&path)?)
             }
             None => names::create(&self.config.sessions_dir())?,
         };
