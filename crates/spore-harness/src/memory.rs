@@ -75,6 +75,16 @@ fn serialized_bytes(value: &Value) -> u64 {
     counter.0
 }
 
+/// JSON length of any value, counted without building the text. A value that
+/// cannot serialize reports zero, the same as the buffer it replaces.
+pub fn serialized_len<T: serde::Serialize + ?Sized>(value: &T) -> usize {
+    let mut counter = Counter(0);
+    match serde_json::to_writer(&mut counter, value) {
+        Ok(()) => usize::try_from(counter.0).unwrap_or(usize::MAX),
+        Err(_) => 0,
+    }
+}
+
 /// Journal, retained records, pages, and this process. The caller adds the
 /// other half of the instance.
 /// Heap held by one value, as a conservative estimate. A string owns its
@@ -230,6 +240,33 @@ mod tests {
         assert_eq!(report["pages"], 3);
         assert_eq!(report["journal_bytes"], 3);
         assert!(report["retained_bytes"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn the_counted_length_matches_the_built_buffer() {
+        let empty: Vec<Value> = Vec::new();
+        assert_eq!(
+            serialized_len(&empty),
+            serde_json::to_vec(&empty).unwrap().len()
+        );
+        assert_eq!(serialized_len(&empty), 2);
+        let nested = json!([
+            {"role": "user", "text": "héllo \"quoted\"", "images": [{"data": "AAAA"}]},
+            {"role": "assistant", "provider_data": [{"type": "reasoning", "encrypted_content": "x".repeat(5000)}]},
+        ]);
+        assert_eq!(
+            serialized_len(&nested),
+            serde_json::to_vec(&nested).unwrap().len()
+        );
+    }
+
+    #[test]
+    fn a_value_that_cannot_serialize_counts_zero() {
+        // A map with a non-string key has no JSON form.
+        let mut map = std::collections::BTreeMap::new();
+        map.insert((1, 2), "value");
+        assert!(serde_json::to_vec(&map).is_err());
+        assert_eq!(serialized_len(&map), 0);
     }
 
     #[test]

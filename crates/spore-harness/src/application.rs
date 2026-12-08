@@ -1956,7 +1956,7 @@ impl Application {
             (active_model.context_tokens > 0).then_some(active_model.context_tokens as u64);
         let compact_limit = self.context.compaction_limit();
         let context_used = last_context_size(self.session.records());
-        let history_bytes = serde_json::to_vec(&self.history).map_or(0, |bytes| bytes.len());
+        let history_bytes = crate::memory::serialized_len(&self.history);
         let pages = crate::pages::index(self.session.records());
         let inspection_tools = if self.read_only_host {
             json!(["read", "inspect"])
