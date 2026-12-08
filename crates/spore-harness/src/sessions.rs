@@ -410,18 +410,67 @@ impl Session {
                 pending.remove(id);
             }
             if let Some(message) = record.get("message") {
-                let message: Message =
-                    serde_json::from_value(message.clone()).map_err(io::Error::other)?;
+                // Borrow the identities. A full `Message` would copy the text and
+                // the provider payload of every record just to read two fields.
+                let message = MessageCalls::deserialize(message).map_err(io::Error::other)?;
                 for call in &message.tool_calls {
-                    pending.insert(call.id.clone());
+                    pending.insert(call.id.to_owned());
                 }
-                if let Some(id) = &message.tool_call_id {
+                if let Some(id) = message.tool_call_id {
                     pending.remove(id);
                 }
             }
         }
         Ok(pending)
     }
+}
+
+/// The fields of a journal message that decide whether a tool call is still
+/// open. Required fields keep the checks of `Message`: a message without a role,
+/// text, or call identity is still refused. Everything else is skipped without
+/// a copy.
+#[derive(Deserialize)]
+struct MessageCalls<'a> {
+    #[serde(borrow)]
+    #[allow(dead_code)]
+    role: &'a str,
+    #[serde(borrow)]
+    #[allow(dead_code)]
+    text: &'a str,
+    #[serde(default, borrow)]
+    tool_calls: Vec<CallIdentity<'a>>,
+    #[serde(default, borrow)]
+    tool_call_id: Option<&'a str>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    is_error: bool,
+    #[serde(default)]
+    #[allow(dead_code)]
+    images: Vec<ImageShape>,
+}
+
+/// Same shape rules as `ImagePart`, with no copy of the payload.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImageShape {
+    #[allow(dead_code)]
+    media_type: serde::de::IgnoredAny,
+    #[allow(dead_code)]
+    data: serde::de::IgnoredAny,
+    #[serde(default)]
+    #[allow(dead_code)]
+    source: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct CallIdentity<'a> {
+    #[serde(borrow)]
+    id: &'a str,
+    #[serde(borrow)]
+    #[allow(dead_code)]
+    name: &'a str,
+    #[allow(dead_code)]
+    arguments: serde::de::IgnoredAny,
 }
 
 /// Result text for a tool call whose outcome never reached the journal.
