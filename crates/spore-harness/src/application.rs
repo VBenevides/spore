@@ -1375,6 +1375,11 @@ impl Application {
         let pages = crate::pages::page_bounds(records).len();
         let mut report = crate::memory::report(self.session_id(), &journal, records, pages);
         report["records_rss_bytes"] = json!(self.records_rss_bytes);
+        // The peak never falls, so the report can show the worst moment as well
+        // as the current size.
+        if let Some(peak) = crate::memory::peak_rss_bytes(std::process::id()) {
+            report["peak_rss_bytes"] = json!(peak);
+        }
         Ok(report)
     }
     /// A writer for the session journal that stays usable while a turn owns

@@ -5969,11 +5969,14 @@ fn stats_report(value: &Value) -> String {
         }
     }
     let number = |key: &str| value[key].as_u64().unwrap_or(0);
+    // A share of the whole cannot exceed the whole. A load difference can be
+    // larger than the current size after a shrink, so clamp it.
     let share = |bytes: u64, rss: u64| {
         if rss == 0 {
             String::new()
         } else {
-            format!(" · {:.0}% of RSS", 100.0 * bytes as f64 / rss as f64)
+            let percent = (100.0 * bytes as f64 / rss as f64).min(100.0);
+            format!(" · {percent:.0}% of RSS")
         }
     };
     let rss = number("rss_bytes");
@@ -6025,13 +6028,13 @@ fn stats_report(value: &Value) -> String {
             lines.push(row);
         }
     }
-    // The estimate above is a lower bound. These two rows are measured when the
-    // structure is built, so they explain the resident set directly.
+    // The estimate above is a lower bound. This row is a difference of the
+    // resident size between two moments of the load, so it names that moment.
     let measured_records = number("records_rss_bytes");
     let measured_cache = number("cache_rss_bytes");
     if measured_records > 0 {
         lines.push(format!(
-            "- records measured at load: {}{}",
+            "- resident growth at load: {}{}",
             size(measured_records),
             share(measured_records, rss)
         ));
@@ -6042,6 +6045,11 @@ fn stats_report(value: &Value) -> String {
             size(measured_cache),
             share(measured_cache, rss)
         ));
+    }
+    // The peak never falls, so it explains a high reading that already passed.
+    let peak = number("peak_rss_bytes");
+    if peak > 0 {
+        lines.push(format!("- peak resident size: {}", size(peak)));
     }
     let accounted = in_memory
         .max(measured_records)

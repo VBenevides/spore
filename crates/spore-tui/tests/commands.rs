@@ -1,5 +1,5 @@
 use ratatui::layout::Rect;
-use serde_json::json;
+use serde_json::{Value, json};
 use spore_protocol::{Command, Event, EventKind};
 use spore_tui::{
     ClientState, Editor, QueuedPrompt,
@@ -2313,6 +2313,89 @@ fn approval_policy_profile_requests_the_stored_history_and_summarizes_it() {
     assert!(!state.busy);
 }
 
+/// The formatted memory block of one `/stats` reply.
+fn memory_block(reply: Value) -> String {
+    let mut state = ClientState::default();
+    let mut interaction = Interaction::default();
+    interaction.submit("/stats", &mut state).unwrap().unwrap();
+    interaction.track("stats".into(), Pending::Stats);
+    interaction.receive(&reply, &mut state);
+    state
+        .entries
+        .iter()
+        .rev()
+        .find(|entry| entry.role == "command")
+        .map(|entry| entry.text.clone())
+        .unwrap_or_default()
+}
+
+fn stats_reply(rows: Value) -> Value {
+    let mut reply = json!({"id":"stats","result":{
+        "session_id":"s1",
+        "server":{"pid":11,"rss_kib":400000},
+        "parent":{"pid":22,"rss_kib":102400},
+        "journal_bytes":1024,
+        "records":10,
+        "pages":3
+    }});
+    if let (Some(target), Some(source)) = (reply["result"].as_object_mut(), rows.as_object()) {
+        for (key, value) in source {
+            target.insert(key.clone(), value.clone());
+        }
+    }
+    reply
+}
+
+#[test]
+fn a_missing_peak_line_omits_the_peak_row() {
+    let block = memory_block(stats_reply(json!({"records_rss_bytes":1024})));
+    assert!(!block.contains("peak resident size"), "{block}");
+    let block = memory_block(stats_reply(
+        json!({"records_rss_bytes":1024,"peak_rss_bytes":2048}),
+    ));
+    assert!(block.contains("- peak resident size: 2 KiB"), "{block}");
+}
+
+#[test]
+fn an_older_reply_without_the_peak_field_renders_no_peak_row() {
+    // A server from before this change sends no `peak_rss_bytes` at all.
+    let reply = stats_reply(json!({"records_rss_bytes":1024}));
+    assert!(reply["result"].get("peak_rss_bytes").is_none());
+    let block = memory_block(reply);
+    assert!(!block.contains("peak resident size"), "{block}");
+    assert!(block.contains("Spore memory"), "{block}");
+}
+
+#[test]
+fn a_zero_resident_size_shows_no_share_and_no_division() {
+    let block = memory_block(stats_reply(
+        json!({"rss_bytes":0,"in_memory_bytes":0,"records_rss_bytes":0,"peak_rss_bytes":0}),
+    ));
+    assert!(block.contains("Spore memory"), "{block}");
+    assert!(!block.contains("% of RSS"), "{block}");
+    assert!(!block.contains("NaN"), "{block}");
+}
+
+#[test]
+fn a_share_never_exceeds_one_hundred_percent() {
+    // A load difference can exceed the current size after a shrink. The row must
+    // not print more than the whole.
+    let block = memory_block(stats_reply(
+        json!({"rss_bytes":1024,"records_rss_bytes":4096}),
+    ));
+    let row = block
+        .lines()
+        .find(|line| line.starts_with("- resident growth at load:"))
+        .unwrap_or_else(|| panic!("no load row: {block}"));
+    let share = row
+        .split("% of RSS")
+        .next()
+        .and_then(|head| head.rsplit(' ').next())
+        .unwrap_or("0");
+    let share: f64 = share.parse().unwrap_or(0.0);
+    assert!(share <= 100.0, "{row}");
+}
+
 #[test]
 fn the_stats_reply_is_formatted_with_every_memory_line() {
     let mut state = ClientState::default();
@@ -2335,6 +2418,7 @@ fn the_stats_reply_is_formatted_with_every_memory_line() {
         "in_memory_bytes":83886080,
         "records_rss_bytes":88080384,
         "cache_rss_bytes":88080384,
+        "peak_rss_bytes":480247808,
         "messages":5935,
         "message_bytes":17240000,
         "reasoning":1802,
@@ -2371,6 +2455,9 @@ fn the_stats_reply_is_formatted_with_every_memory_line() {
         "  - tool output: 15.5 MB",
         "  - context checkpoints: 3.6 MB",
         "- runtime, allocator, and free pages: ",
+        "- resident growth at load: 84.0 MB",
+        "- display cache copy: 84.0 MB",
+        "- peak resident size: ",
         "pages: 243",
     ] {
         assert!(block.text.contains(expected), "{expected}: {}", block.text);

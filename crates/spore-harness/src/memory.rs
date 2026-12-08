@@ -28,6 +28,27 @@ pub fn rss_bytes(pid: u32) -> Option<u64> {
     rss_kib(pid).map(|kib| kib.saturating_mul(1024))
 }
 
+/// Peak resident set size of one process in KiB. The kernel keeps this value for
+/// the life of the process, so it never falls.
+pub fn peak_rss_kib(pid: u32) -> Option<u64> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    for line in status.lines() {
+        let Some(rest) = line.strip_prefix("VmHWM:") else {
+            continue;
+        };
+        return rest
+            .split_whitespace()
+            .next()
+            .and_then(|value| value.parse::<u64>().ok());
+    }
+    None
+}
+
+/// Peak resident set size of one process in bytes.
+pub fn peak_rss_bytes(pid: u32) -> Option<u64> {
+    peak_rss_kib(pid).map(|kib| kib.saturating_mul(1024))
+}
+
 /// Parent process of this one. The TUI spawns the server, so it owns the other
 /// half of the instance.
 pub fn parent_pid() -> Option<u32> {
@@ -365,6 +386,20 @@ mod tests {
         // A build with an explicit trim call trims. Any other build reports that
         // it did nothing, so the caller sees the truth.
         assert_eq!(trimmed, cfg!(all(target_os = "linux", target_env = "gnu")));
+    }
+
+    #[test]
+    fn a_peak_and_a_current_size_come_from_the_same_file() {
+        // The peak is at least the current size. A process with no status file
+        // reports nothing.
+        let pid = std::process::id();
+        // Read the current size first. The process may grow between the reads,
+        // and the peak only keeps the largest size so far.
+        let current = rss_kib(pid).unwrap();
+        let current_bytes = rss_bytes(pid).unwrap();
+        assert!(peak_rss_kib(pid).unwrap() >= current);
+        assert!(peak_rss_bytes(pid).unwrap() >= current_bytes);
+        assert!(peak_rss_kib(u32::MAX).is_none());
     }
 
     #[test]
