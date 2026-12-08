@@ -6060,6 +6060,20 @@ fn stats_report(value: &Value) -> String {
         size(other),
         share(other, rss)
     ));
+    // The allocator counters separate a live heap from pages it keeps for reuse.
+    // A large free half means a trim can return memory, so the reading is not
+    // a live leak.
+    let heap_in_use = number("heap_in_use");
+    let heap_free = number("heap_free");
+    if heap_in_use > 0 {
+        lines.push(format!("  - live heap: {}", size(heap_in_use)));
+    }
+    if heap_free > 0 {
+        lines.push(format!(
+            "  - free heap kept by the allocator: {}",
+            size(heap_free)
+        ));
+    }
     lines.push(format!("- pages: {}", number("pages")));
     lines.join("\n")
 }

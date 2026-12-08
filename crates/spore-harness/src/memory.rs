@@ -49,6 +49,24 @@ pub fn peak_rss_bytes(pid: u32) -> Option<u64> {
     peak_rss_kib(pid).map(|kib| kib.saturating_mul(1024))
 }
 
+/// Allocator totals in bytes. `in_use` counts arena chunks plus mapped chunks,
+/// and `free` counts arena space that glibc keeps for reuse. A large `free` half
+/// explains a high resident set with no live owner.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn allocator_totals() -> Option<(u64, u64)> {
+    // SAFETY: `mallinfo2` takes no pointer. It reads the allocator counters and
+    // changes nothing.
+    let info = unsafe { libc::mallinfo2() };
+    let in_use = (info.uordblks as u64).saturating_add(info.hblkhd as u64);
+    Some((in_use, info.fordblks as u64))
+}
+
+/// Allocators without counters report nothing instead of a guess.
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub fn allocator_totals() -> Option<(u64, u64)> {
+    None
+}
+
 /// Parent process of this one. The TUI spawns the server, so it owns the other
 /// half of the instance.
 pub fn parent_pid() -> Option<u32> {
@@ -182,7 +200,14 @@ pub fn report(session: &str, journal: &Path, records: &[Value], pages: usize) ->
     let mut other = 0u64;
     let mut other_bytes = 0u64;
     let mut retained = 0u64;
+    let mut placeholders = 0u64;
     for record in records {
+        // An archived record the model never sees again holds no data. It keeps
+        // its place so page identities stay stable, so it is counted alone.
+        if crate::sessions::is_placeholder(record) {
+            placeholders += 1;
+            continue;
+        }
         let entry = if record.get("entry").is_some() {
             &record["entry"]
         } else {
@@ -225,6 +250,8 @@ pub fn report(session: &str, journal: &Path, records: &[Value], pages: usize) ->
     // Everything the process holds beyond the parsed records is runtime, the
     // allocator, and copies made during a request. Report it as one row.
     let untracked = rss.map(|rss| rss.saturating_sub(in_memory));
+    // The allocator split separates a live heap from pages it keeps for reuse.
+    let (heap_in_use, heap_free) = allocator_totals().unwrap_or((0, 0));
     json!({
         "session_id": session,
         "server": {"pid": std::process::id(), "rss_kib": rss_kib(std::process::id())},
@@ -244,8 +271,11 @@ pub fn report(session: &str, journal: &Path, records: &[Value], pages: usize) ->
         "checkpoint_bytes": checkpoint_bytes,
         "other_records": other,
         "other_bytes": other_bytes,
+        "archived_placeholders": placeholders,
         "rss_bytes": rss,
         "untracked_bytes": untracked,
+        "heap_in_use": heap_in_use,
+        "heap_free": heap_free,
         "pages": pages,
     })
 }
@@ -349,6 +379,20 @@ mod tests {
     fn an_unreadable_process_reports_nothing() {
         assert!(rss_kib(u32::MAX).is_none());
         assert!(parent_pid().is_some());
+    }
+
+    #[test]
+    fn the_allocator_split_counts_this_live_heap() {
+        let live = vec![0u8; 4 * 1024 * 1024];
+        let Some((in_use, free)) = allocator_totals() else {
+            return;
+        };
+        assert!(
+            in_use >= 4 * 1024 * 1024,
+            "a live 4 MiB block must appear in use: {in_use}"
+        );
+        assert!(free < in_use * 64, "free bytes stay bounded: {free}");
+        assert_eq!(live.len(), 4 * 1024 * 1024);
     }
 
     #[test]
