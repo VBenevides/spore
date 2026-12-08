@@ -55,6 +55,41 @@ pub fn release_free_memory() {
     }
 }
 
+/// How often a large read may ask for a trim. Scrolling must not trim on every
+/// request, because each trim walks the free lists and hands pages back.
+const TRIM_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A trim that runs only when the last one is older than [`TRIM_WINDOW`]. It
+/// returns true when this call trimmed. It never trims on a target with no
+/// explicit trim call, so the answer matches what the allocator did.
+pub fn release_free_memory_throttled(
+    last: &std::sync::atomic::AtomicU64,
+    now: std::time::Duration,
+) -> bool {
+    use std::sync::atomic::Ordering;
+    let previous = last.load(Ordering::Relaxed);
+    if previous != 0 && now.saturating_sub(std::time::Duration::from_nanos(previous)) < TRIM_WINDOW
+    {
+        return false;
+    }
+    if last
+        .compare_exchange(
+            previous,
+            now.as_nanos().min(u128::from(u64::MAX)) as u64,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        )
+        .is_err()
+    {
+        return false;
+    }
+    if cfg!(all(target_os = "linux", target_env = "gnu")) {
+        release_free_memory();
+        return true;
+    }
+    false
+}
+
 /// Count bytes written through it. Used to size the retained JSON without
 /// building another string for every record.
 struct Counter(u64);
@@ -293,6 +328,43 @@ mod tests {
     fn an_unreadable_process_reports_nothing() {
         assert!(rss_kib(u32::MAX).is_none());
         assert!(parent_pid().is_some());
+    }
+
+    #[test]
+    fn a_throttled_trim_runs_once_per_window() {
+        use std::sync::atomic::AtomicU64;
+        use std::time::Duration;
+        let last = AtomicU64::new(0);
+        // The first call is due. Later calls inside the window are not.
+        assert!(release_free_memory_throttled(
+            &last,
+            Duration::from_secs(10)
+        ));
+        for step in 1..10 {
+            assert!(
+                !release_free_memory_throttled(
+                    &last,
+                    Duration::from_secs(10) + Duration::from_millis(step * 100)
+                ),
+                "a trim ran inside the window at step {step}"
+            );
+        }
+        // After the window it runs again.
+        assert!(release_free_memory_throttled(
+            &last,
+            Duration::from_secs(20)
+        ));
+    }
+
+    #[test]
+    fn a_trim_target_matches_the_build() {
+        use std::sync::atomic::AtomicU64;
+        use std::time::Duration;
+        let last = AtomicU64::new(0);
+        let trimmed = release_free_memory_throttled(&last, Duration::from_secs(1));
+        // A build with an explicit trim call trims. Any other build reports that
+        // it did nothing, so the caller sees the truth.
+        assert_eq!(trimmed, cfg!(all(target_os = "linux", target_env = "gnu")));
     }
 
     #[test]

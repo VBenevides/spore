@@ -416,6 +416,11 @@ struct LoopState {
     /// Automatic follow-up turns since the last user prompt. A user prompt
     /// starts a new chain, so the limit bounds automatic work only.
     job_chain: usize,
+    /// Time of the last trim after a read from disk, in nanoseconds since the
+    /// server started. A scroll session must not trim on every request.
+    last_trim: std::sync::atomic::AtomicU64,
+    /// When the server started. It turns `last_trim` into a clock reading.
+    started: std::time::Instant,
 }
 
 impl LoopState {
@@ -436,7 +441,25 @@ impl LoopState {
             compacting: None,
             authenticating: None,
             login_id: None,
+            last_trim: std::sync::atomic::AtomicU64::new(0),
+            started: std::time::Instant::now(),
         }
+    }
+    /// Return free pages after a read from disk, at most once per window. A
+    /// running turn is never trimmed, because its own buffers are live.
+    fn trim_after_read(&self) {
+        if self.running.is_some() || self.compacting.is_some() {
+            return;
+        }
+        spore_harness::memory::release_free_memory_throttled(
+            &self.last_trim,
+            self.started.elapsed(),
+        );
+    }
+    /// Time of the last trim, for the throttled-trim tests.
+    #[cfg(test)]
+    fn trim_clock(&self) -> &std::sync::atomic::AtomicU64 {
+        &self.last_trim
     }
     /// Take the detached side application for a new or continued side turn.
     /// Without a named session, every detached question owns a fresh session, so
@@ -2517,6 +2540,8 @@ where
                             let named=page_session.as_deref().filter(|named|!named.is_empty()&&*named!=live);
                             // An idle application lends its records. Only a read from disk owns a copy.
                             let archive:Option<spore_harness::sessions::ArchiveReader>;
+                            // True when this read parsed its own copy of the records.
+                            let mut owned=true;
                             let records:std::borrow::Cow<[Value]>=match named {
                                 Some(named)=>{
                                     if !spore_protocol::valid_display_session(named){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"invalid session identity")).await?;continue;}
@@ -2526,9 +2551,15 @@ where
                                         Err(error)=>{send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&format!("the detached session could not be read: {error}"))).await?;continue;}
                                     }
                                 }
-                                None=>if let Some(app)=state.application(){archive=app.display_archive();std::borrow::Cow::Borrowed(app.display_records())}else{let state_dir=snapshot["state_dir"].as_str().unwrap_or_default();match spore_harness::sessions::read_live_lite(std::path::Path::new(state_dir),live){Ok((records,found))=>{archive=found;std::borrow::Cow::Owned(records)},Err(error)=>{send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&format!("the session could not be read: {error}"))).await?;continue;}}},
+                                None=>if let Some(app)=state.application(){owned=false;archive=app.display_archive();std::borrow::Cow::Borrowed(app.display_records())}else{let state_dir=snapshot["state_dir"].as_str().unwrap_or_default();match spore_harness::sessions::read_live_lite(std::path::Path::new(state_dir),live){Ok((records,found))=>{archive=found;std::borrow::Cow::Owned(records)},Err(error)=>{send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&format!("the session could not be read: {error}"))).await?;continue;}}},
                             };
                             match history::read_archived(&records,archive.as_ref(),index,direction,offset,tail){Ok(page)=>send(&out_tx,result(&request.id,page)).await?,Err(reason)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&reason)).await?,}
+                            // A read from disk holds a full copy for one reply, so
+                            // return its pages afterwards. A scroll must not trim
+                            // on every step.
+                            if owned {
+                                state.trim_after_read();
+                            }
                         }
                         Command::ApiProxy(action)=>{
                             if !proxy_action_allowed(host_is_read_only(state.application(),&snapshot),&action) {
@@ -3377,6 +3408,85 @@ mod read_only_guard_tests {
         assert!(proxy_action_allowed(true, &Action::Status));
         assert!(proxy_action_allowed(true, &Action::Disable));
         assert!(!proxy_action_allowed(true, &Action::Enable));
+    }
+}
+
+#[cfg(test)]
+mod trim_tests {
+    use super::*;
+
+    async fn idle_state() -> (tempfile::TempDir, LoopState) {
+        let root = tempfile::tempdir().unwrap();
+        let app = Application::open(
+            Config {
+                workspace: root.path().into(),
+                state_dir: root.path().join("state"),
+                backend: "none".into(),
+                delegation_enabled: false,
+                ..Default::default()
+            },
+            std::env::current_exe().unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        let state = LoopState::new(app);
+        (root, state)
+    }
+
+    #[tokio::test]
+    async fn ten_reads_start_at_most_one_trim() {
+        let (_root, state) = idle_state().await;
+        assert_eq!(
+            state
+                .trim_clock()
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        for _ in 0..10 {
+            state.trim_after_read();
+        }
+        // The window admits one trim, so the clock holds one time.
+        assert!(
+            state
+                .trim_clock()
+                .load(std::sync::atomic::Ordering::Relaxed)
+                > 0
+        );
+        let first = state
+            .trim_clock()
+            .load(std::sync::atomic::Ordering::Relaxed);
+        for _ in 0..10 {
+            state.trim_after_read();
+        }
+        assert_eq!(
+            state
+                .trim_clock()
+                .load(std::sync::atomic::Ordering::Relaxed),
+            first,
+            "a second trim ran inside the window"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_trim_starts_while_a_turn_runs() {
+        let (_root, mut state) = idle_state().await;
+        let app = state.take_application().unwrap();
+        let turn = app.next_turn_id();
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(async move { (app, Ok::<String, AppError>(String::new())) });
+        state.set_running(Running { task, cancel, turn });
+        state.trim_after_read();
+        assert_eq!(
+            state
+                .trim_clock()
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "a trim ran while a turn owned the application"
+        );
+        if let Some(running) = state.running.take() {
+            running.task.abort();
+        }
     }
 }
 
