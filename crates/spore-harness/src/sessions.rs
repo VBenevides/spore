@@ -682,11 +682,48 @@ impl SessionStore for Session {
 }
 
 /// A journal locked for maintenance. A live writer holds the same lock, so an
-/// open session is never rewritten or deleted underneath its agent.
+/// open session is never rewritten or deleted underneath its agent. Opening it
+/// reads no record: deleting a session needs only the lock, and the callers
+/// that read records stream them one line at a time.
 pub struct IdleJournal {
     file: File,
     path: PathBuf,
-    records: Vec<Value>,
+}
+
+/// Marker text of an archived tool output that was already shortened.
+const PRUNE_NOTICE: &str = "\n\n[archived tool output pruned: ";
+
+/// The stored text without a previous notice, and the size it was cut from.
+fn pruned_body(text: &str) -> (&str, Option<usize>) {
+    if let Some(at) = text.rfind(PRUNE_NOTICE)
+        && let Some(rest) = text[at + PRUNE_NOTICE.len()..].strip_suffix(" bytes stored]")
+        && let Some((_, stored)) = rest.split_once(" of ")
+        && let Ok(stored) = stored.parse::<usize>()
+    {
+        return (&text[..at], Some(stored));
+    }
+    (text, None)
+}
+
+/// The shortened form of `text`, or `None` when it already fits. A text that an
+/// earlier pass shortened keeps its original size in the notice and is cut again
+/// only when the limit became smaller.
+fn pruned_text(text: &str, limit: usize) -> Option<(String, u64)> {
+    let (body, stored) = pruned_body(text);
+    if body.len() <= limit {
+        return None;
+    }
+    let mut cut = limit;
+    while !body.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let stored = stored.unwrap_or(body.len());
+    let replacement = format!(
+        "{}{PRUNE_NOTICE}{cut} of {stored} bytes stored]",
+        &body[..cut]
+    );
+    let saved = text.len().saturating_sub(replacement.len()) as u64;
+    Some((replacement, saved))
 }
 
 impl IdleJournal {
@@ -700,7 +737,7 @@ impl IdleJournal {
             use std::os::unix::fs::OpenOptionsExt;
             options.custom_flags(libc::O_NOFOLLOW);
         }
-        let mut file = options.open(path)?;
+        let file = options.open(path)?;
         if file.try_lock().is_err() {
             return Ok(None);
         }
@@ -718,79 +755,90 @@ impl IdleJournal {
         if metadata.len() > 64 * 1024 * 1024 {
             return Err(io::Error::other("session exceeds 64 MiB"));
         }
-        let (records, _, _) = {
-            let mut read = BufReader::with_capacity(64 * 1024, &mut file);
-            parse_records(&mut read)?
-        };
         Ok(Some(Self {
             file,
             path: path.to_owned(),
-            records,
         }))
     }
 
-    pub fn records(&self) -> &[Value] {
-        &self.records
+    fn reader(&self) -> BufReader<archive::At<'_>> {
+        BufReader::with_capacity(
+            64 * 1024,
+            archive::At {
+                file: &self.file,
+                position: 0,
+            },
+        )
+    }
+
+    /// The first record of the journal, which names its workspace. Nothing
+    /// after the first line is read.
+    pub fn header(&self) -> io::Result<Option<Value>> {
+        let mut line = Vec::new();
+        if self.reader().read_until(b'\n', &mut line)? == 0 || line.last() != Some(&b'\n') {
+            return Ok(None);
+        }
+        let record: Record = serde_json::from_slice(&line).map_err(io::Error::other)?;
+        Ok(Some(record.entry))
     }
 
     /// Truncate tool output text in archived records to `limit` bytes. Returns
     /// the number of records shortened and the bytes no longer stored. Archived
     /// records are never part of a request, so only the page display changes.
+    ///
+    /// A journal with nothing to shorten costs one streamed pass and no parsed
+    /// record. Only a journal that needs a rewrite is parsed again, with its
+    /// archived records as stubs, to prove that its checkpoint is valid before
+    /// anything changes. A checkpoint that the engine would ignore leaves every
+    /// record in the model context, so it must never trigger a prune.
     pub fn prune_archived_tools(&mut self, limit: usize) -> io::Result<(usize, u64)> {
         if limit == 0 {
             return Ok((0, 0));
         }
-        let end = crate::pages::archived_end(&self.records)?;
-        let mut pruned = 0usize;
-        let mut saved = 0u64;
-        for record in self.records.iter_mut().take(end) {
-            if record["type"] != "tool_outcome" {
-                continue;
-            }
-            let Some(message) = record.get_mut("message") else {
-                continue;
-            };
-            let Some(text) = message.get("text").and_then(Value::as_str) else {
-                continue;
-            };
-            if text.len() <= limit {
-                continue;
-            }
-            let mut cut = limit;
-            while !text.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            let stored = text.len();
-            let replacement = format!(
-                "{}\n\n[archived tool output pruned: {} of {} bytes stored]",
-                &text[..cut],
-                cut,
-                stored
-            );
-            message["text"] = Value::String(replacement);
-            pruned += 1;
-            saved += stored.saturating_sub(cut) as u64;
-        }
-        if pruned == 0 {
+        let Some(plan) = archive::scan(&mut self.reader()) else {
+            return Ok((0, 0));
+        };
+        if !self.needs_prune(&plan, limit)? {
             return Ok((0, 0));
         }
-        self.rewrite()?;
-        Ok((pruned, saved))
+        let lite = archive::parse(&mut self.reader(), &plan)?;
+        let valid = lite.records.len() > plan.boundary
+            && crate::pages::validate_metadata(&lite.records).is_ok()
+            && crate::pages::archived_end(&lite.records).is_ok_and(|end| end == plan.boundary);
+        drop(lite);
+        if !valid {
+            return Err(io::Error::other(
+                "invalid context checkpoint; archived output was not shortened",
+            ));
+        }
+        self.rewrite_pruned(&plan, limit)
     }
 
-    /// Replace the journal atomically, keeping the same record chain.
-    fn rewrite(&mut self) -> io::Result<()> {
-        let mut bytes = Vec::new();
-        for (index, entry) in self.records.iter().enumerate() {
-            let record = Record {
-                version: 1,
-                id: index + 1,
-                parent: index.checked_sub(1).map(|previous| previous + 1),
-                entry: entry.clone(),
-            };
-            bytes.extend(serde_json::to_vec(&record).map_err(io::Error::other)?);
-            bytes.push(b'\n');
+    /// True when an archived tool output is longer than `limit`.
+    fn needs_prune(&self, plan: &archive::Plan, limit: usize) -> io::Result<bool> {
+        let mut read = self.reader();
+        let mut line = Vec::with_capacity(64 * 1024);
+        for _ in 0..plan.boundary {
+            line.clear();
+            if read.read_until(b'\n', &mut line)? == 0 {
+                break;
+            }
+            if !archive::is_tool_outcome_line(&line) {
+                continue;
+            }
+            let record: Record = serde_json::from_slice(&line).map_err(io::Error::other)?;
+            if let Some(text) = record.entry["message"]["text"].as_str()
+                && pruned_text(text, limit).is_some()
+            {
+                return Ok(true);
+            }
         }
+        Ok(false)
+    }
+
+    /// Stream the journal into a new file, shortening archived tool output, and
+    /// replace the old file atomically. The record chain stays as it was.
+    fn rewrite_pruned(&mut self, plan: &archive::Plan, limit: usize) -> io::Result<(usize, u64)> {
         let temporary = self.path.with_extension("jsonl.prune");
         let _ = std::fs::remove_file(&temporary);
         let mut options = OpenOptions::new();
@@ -800,18 +848,57 @@ impl IdleJournal {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
-        let mut file = options.open(&temporary)?;
-        let written = file
-            .write_all(&bytes)
-            .and_then(|_| file.sync_all())
-            .and_then(|_| {
-                drop(file);
-                std::fs::rename(&temporary, &self.path)
-            });
-        if written.is_err() {
-            let _ = std::fs::remove_file(&temporary);
+        let mut out = io::BufWriter::with_capacity(64 * 1024, options.open(&temporary)?);
+        let result = (|| -> io::Result<(usize, u64)> {
+            let mut read = self.reader();
+            let mut line = Vec::with_capacity(64 * 1024);
+            let (mut pruned, mut saved) = (0usize, 0u64);
+            let mut index = 0usize;
+            loop {
+                line.clear();
+                if read.read_until(b'\n', &mut line)? == 0 {
+                    break;
+                }
+                if line.last() != Some(&b'\n') {
+                    return Err(io::Error::other("journal ends with a partial record"));
+                }
+                if index < plan.boundary && archive::is_tool_outcome_line(&line) {
+                    let mut record: Record =
+                        serde_json::from_slice(&line).map_err(io::Error::other)?;
+                    let shortened = record.entry["message"]["text"]
+                        .as_str()
+                        .and_then(|text| pruned_text(text, limit));
+                    if let Some((text, gained)) = shortened {
+                        record.entry["message"]["text"] = Value::String(text);
+                        pruned += 1;
+                        saved += gained;
+                        out.write_all(&serde_json::to_vec(&record).map_err(io::Error::other)?)?;
+                        out.write_all(b"\n")?;
+                        index += 1;
+                        continue;
+                    }
+                }
+                out.write_all(&line)?;
+                index += 1;
+            }
+            out.flush()?;
+            out.get_ref().sync_all()?;
+            Ok((pruned, saved))
+        })();
+        drop(out);
+        match result {
+            Ok(counts) => {
+                if let Err(error) = std::fs::rename(&temporary, &self.path) {
+                    let _ = std::fs::remove_file(&temporary);
+                    return Err(error);
+                }
+                Ok(counts)
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(&temporary);
+                Err(error)
+            }
         }
-        written
     }
 
     /// Refresh idle retention while still holding the journal lock.
@@ -823,7 +910,7 @@ impl IdleJournal {
     /// Remove the journal while the lock is still held, so a writer cannot
     /// reopen the identity between the check and the removal.
     pub fn delete(self) -> io::Result<()> {
-        let Self { file, path, .. } = self;
+        let Self { file, path } = self;
         #[cfg(unix)]
         {
             let result = std::fs::remove_file(&path);

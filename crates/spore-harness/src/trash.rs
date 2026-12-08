@@ -113,8 +113,8 @@ pub fn delete_idle(config: &Config, id: &str) -> io::Result<()> {
     }
     let journal = IdleJournal::open(&state::session_path(&config.state_dir, id))?
         .ok_or_else(|| io::Error::other("session is in use"))?;
-    if journal.records().first().map(|r| &r["workspace"])
-        != Some(&serde_json::json!(config.workspace))
+    if journal.header()?.map(|header| header["workspace"].clone())
+        != Some(serde_json::json!(config.workspace))
     {
         return Err(io::Error::other("session belongs to another workspace"));
     }
@@ -131,8 +131,8 @@ pub fn restore(config: &Config, id: &str) -> io::Result<()> {
     }
     let journal = IdleJournal::open(&state::session_path(&config.state_dir, id))?
         .ok_or_else(|| io::Error::other("session is in use"))?;
-    if journal.records().first().map(|r| &r["workspace"])
-        != Some(&serde_json::json!(config.workspace))
+    if journal.header()?.map(|header| header["workspace"].clone())
+        != Some(serde_json::json!(config.workspace))
     {
         return Err(io::Error::other("session belongs to another workspace"));
     }

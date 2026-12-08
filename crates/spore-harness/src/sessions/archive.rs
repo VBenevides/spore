@@ -90,6 +90,12 @@ pub(super) fn scan(read: &mut impl BufRead) -> Option<Plan> {
     (boundary > 0).then_some(Plan { boundary })
 }
 
+/// True for a line that may hold a tool outcome. A cheap test that avoids a
+/// parse of every other line.
+pub(super) fn is_tool_outcome_line(line: &[u8]) -> bool {
+    contains(line, b"\"type\":\"tool_outcome\"")
+}
+
 fn small(entry: &Value, keys: &[&str]) -> Map<String, Value> {
     let mut kept = Map::new();
     for key in keys {
@@ -227,9 +233,9 @@ fn read_at(_: &File, _: &mut [u8], _: u64) -> io::Result<usize> {
 
 /// A `Read` over a file at a fixed position. It never moves the cursor that the
 /// writer of the same journal uses.
-struct At<'a> {
-    file: &'a File,
-    position: u64,
+pub(super) struct At<'a> {
+    pub file: &'a File,
+    pub position: u64,
 }
 
 impl Read for At<'_> {
