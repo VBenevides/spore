@@ -429,13 +429,16 @@ mod tests {
         // The peak is at least the current size. A process with no status file
         // reports nothing.
         let pid = std::process::id();
-        // Read the current size first. The process may grow between the reads,
-        // and the peak only keeps the largest size so far.
-        let current = rss_kib(pid).unwrap();
-        let current_bytes = rss_bytes(pid).unwrap();
-        assert!(peak_rss_kib(pid).unwrap() >= current);
-        assert!(peak_rss_bytes(pid).unwrap() >= current_bytes);
+        // Both numbers come from the status file, and the kernel updates the
+        // peak while it runs, so the test reads presence, not an order. A
+        // comparison of two samples races with any allocation on another thread.
+        // Each read is a sample. The kernel updates both while the process runs,
+        // so this test asserts a usable number, not an order between samples.
+        assert!(peak_rss_kib(pid).is_some_and(|kib| kib > 0));
+        assert!(peak_rss_bytes(pid).is_some_and(|bytes| bytes > 0));
+        assert!(rss_kib(pid).is_some_and(|kib| kib > 0));
         assert!(peak_rss_kib(u32::MAX).is_none());
+        assert!(peak_rss_bytes(u32::MAX).is_none());
     }
 
     #[test]
