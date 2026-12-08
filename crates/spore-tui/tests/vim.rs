@@ -780,10 +780,12 @@ fn a_vim_history_recall_leaves_the_completion_closed_until_the_user_types() {
     let mut vim = Vim::default();
     let mut completion = Completion::default();
     // The host mirrors main: compare the text and close the menu on a recall.
-    let before = editor.text();
     assert!(arrow(&mut vim, &mut editor, KeyCode::Up));
     assert_eq!(editor.text(), "/goal");
-    assert_ne!(editor.text(), before);
+    assert!(
+        vim.take_history_recall(),
+        "the client dismisses only on a recall"
+    );
     completion.dismiss(&editor);
     completion.refresh_with_workspace(&editor, true, &[], None);
     assert!(
@@ -798,4 +800,42 @@ fn a_vim_history_recall_leaves_the_completion_closed_until_the_user_types() {
     );
     completion.refresh_with_workspace(&editor, true, &[], None);
     assert!(completion.is_open(), "typing opens the menu");
+}
+
+#[test]
+fn typing_a_slash_in_vim_insert_mode_is_not_a_history_recall() {
+    use spore_tui::completion::Completion;
+    let mut editor = Editor::default();
+    let mut vim = Vim::default();
+    let mut completion = Completion::default();
+    vim.key(
+        KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE),
+        &mut editor,
+    );
+    for character in "/goal".chars() {
+        vim.key(
+            KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),
+            &mut editor,
+        );
+        assert!(
+            !vim.take_history_recall(),
+            "typing must not count as a recall"
+        );
+        completion.refresh_with_workspace(&editor, true, &[], None);
+    }
+    assert_eq!(editor.text(), "/goal");
+    assert!(completion.is_open(), "typing a command opens the menu");
+}
+
+#[test]
+fn a_second_key_clears_the_recall_flag() {
+    let mut editor = Editor::default();
+    editor.load_history(vec!["older".to_owned()]);
+    let mut vim = Vim::default();
+    assert!(arrow(&mut vim, &mut editor, KeyCode::Up));
+    assert!(vim.take_history_recall());
+    assert!(
+        !vim.take_history_recall(),
+        "the flag is consumed once, so a later keystroke is not a recall"
+    );
 }

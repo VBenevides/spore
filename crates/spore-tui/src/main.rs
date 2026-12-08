@@ -1318,8 +1318,8 @@ async fn run_interactive(
                         if let Some(area) = state.composer_area.get() {
                             vim.set_composer_width(usize::from(area.width));
                         }
-                        let before_key = editor.text();
                         let handled = vim.key_with_cancel(*key, &mut editor, &mut cancel);
+                        let recalled = vim.take_history_recall();
                         state.vim_mode.set(vim.mode);
                         state.vim_command = vim.command_line().map(str::to_owned);
                         if let Some(text) = vim.take_clipboard_yank() {
@@ -1335,9 +1335,9 @@ async fn run_interactive(
                         };
                         crossterm::execute!(io::stdout(), shape)?;
                         if handled {
-                            // A Vim key can recall history. Recalled text must
-                            // not reopen the command menu on its own.
-                            if key.code == KeyCode::Esc || editor.text() != before_key {
+                            // A history recall must not reopen the command menu
+                            // on its own. Typing still opens it.
+                            if key.code == KeyCode::Esc || recalled {
                                 completion.dismiss(&editor);
                             }
                             cancel.reset();
