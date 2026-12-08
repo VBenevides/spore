@@ -78,6 +78,46 @@ async fn request(
     }
 }
 
+/// Run the server against `state_dir` and return its pipes.
+async fn serve(
+    root: &std::path::Path,
+    config: Config,
+    resume: Option<&str>,
+) -> (
+    Writer,
+    Lines,
+    tokio::task::JoinHandle<std::io::Result<Option<String>>>,
+) {
+    let app = Application::open(config, std::env::current_exe().unwrap(), resume)
+        .await
+        .unwrap();
+    let (client, server) = tokio::io::duplex(1 << 16);
+    let (read, write) = tokio::io::split(server);
+    let task = tokio::spawn(spore_server::serve(
+        app,
+        read,
+        write,
+        CancellationToken::new(),
+    ));
+    let (read, mut write) = tokio::io::split(client);
+    let mut lines = BufReader::new(read).lines();
+    let init = request(
+        &mut write,
+        &mut lines,
+        "init",
+        "initialize",
+        json!({"version":spore_protocol::VERSION}),
+    )
+    .await;
+    assert!(init["error"].is_null(), "{init}");
+    let session = init["result"]["state"]["session"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let _ = (root, session);
+    (write, lines, task)
+}
+
 /// A journal of `count` pages with a scripted turn that waits on the provider,
 /// so the application is owned by the turn during the whole measurement.
 fn large_journal(root: &std::path::Path, count: usize) -> (Config, std::path::PathBuf) {
@@ -147,6 +187,9 @@ async fn a_running_turn_keeps_no_second_record_copy() {
     let app = Application::open(config, std::env::current_exe().unwrap(), Some("Dup00001"))
         .await
         .unwrap();
+    // The application holds one copy of its records. Measure that baseline so a
+    // second copy in the server shows up against it.
+    let loaded = LIVE.load(Ordering::Relaxed);
     let (client, server) = tokio::io::duplex(1 << 16);
     let (read, write) = tokio::io::split(server);
     let task = tokio::spawn(spore_server::serve(
@@ -166,6 +209,14 @@ async fn a_running_turn_keeps_no_second_record_copy() {
     )
     .await;
     assert!(init["error"].is_null(), "{init}");
+    // The server built its display state from the loaded application. A second
+    // record copy would cost about one serialized journal here. The page list
+    // costs a small fraction of that.
+    let after_init = LIVE.load(Ordering::Relaxed).saturating_sub(loaded);
+    assert!(
+        after_init < size as usize / 2,
+        "the display state added {after_init} bytes for a {size} byte journal"
+    );
 
     // Start a turn that waits on the provider, so the application is owned by
     // the task. The server now holds only the page list and the count.
@@ -216,6 +267,111 @@ async fn a_running_turn_keeps_no_second_record_copy() {
         "a display read used {transient} bytes for a {size} byte journal"
     );
 
+    drop(write);
+    drop(lines);
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn a_record_appended_during_a_turn_is_visible_to_the_next_read() {
+    // E1: the turn owns the application, so a read must see what the journal
+    // already holds. The server reads the confirmed records from disk.
+    let root = tempfile::tempdir().unwrap();
+    let (config, journal) = large_journal(root.path(), 4);
+    let expected =
+        spore_harness::sessions::read_live_records(&config.state_dir, "Dup00001").unwrap();
+    let (mut write, mut lines, task) = serve(root.path(), config.clone(), Some("Dup00001")).await;
+    let started = request(
+        &mut write,
+        &mut lines,
+        "start",
+        "prompt",
+        json!({"text":"go"}),
+    )
+    .await;
+    assert!(started["error"].is_null(), "{started}");
+
+    // The turn owns the journal lock, so a second session handle is refused. A
+    // direct append writes the same bytes through the open file, which is how
+    // the turn adds a record while it runs.
+    {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&journal)
+            .unwrap();
+        // Every record carries its own id. Chain the new record after the last.
+        let last = std::fs::read_to_string(&journal)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .count() as u64;
+        let next = last + 1;
+        let record = json!({"version":1,"id":next,"parent":next - 1,
+            "entry":{"type":"message","message":{"role":"user","text":"while the turn runs"}}});
+        writeln!(file, "{record}").unwrap();
+    }
+
+    let page = request(
+        &mut write,
+        &mut lines,
+        "page",
+        "read_interaction",
+        json!({"index":expected.len().div_ceil(2),"direction":0,"offset":0,"tail":false}),
+    )
+    .await;
+    assert!(page["error"].is_null(), "{page}");
+    let text = page["result"]["text"].as_str().unwrap().to_owned();
+    assert!(
+        text.contains("while the turn runs"),
+        "the read did not see the appended record: {text}"
+    );
+    drop(write);
+    drop(lines);
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn an_empty_journal_replies_without_a_panic() {
+    // E4: no pages yet. The page list is empty, and a read says so.
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("work");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let script = root.path().join("script.json");
+    std::fs::write(&script, b"[]").unwrap();
+    let config = Config {
+        workspace,
+        state_dir: root.path().join("state"),
+        script: Some(script),
+        backend: "none".into(),
+        delegation_enabled: false,
+        ..Default::default()
+    };
+    let app_dir = root.path().join("state");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&app_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let (mut write, mut lines, task) = serve(root.path(), config, None).await;
+    let page = request(
+        &mut write,
+        &mut lines,
+        "page",
+        "read_interaction",
+        json!({"index":0,"direction":0,"offset":0,"tail":false}),
+    )
+    .await;
+    assert!(
+        page["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("no interactions"),
+        "{page}"
+    );
+    // `session_tree` without a session field never replies, so this case covers
+    // the page read only.
     drop(write);
     drop(lines);
     let _ = task.await;
