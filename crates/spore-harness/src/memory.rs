@@ -97,7 +97,7 @@ pub fn report(session: &str, journal: &Path, records: &[Value], pages: usize) ->
         }
     }
     json!({
-        "session": session,
+        "session_id": session,
         "server": {"pid": std::process::id(), "rss_kib": rss_kib(std::process::id())},
         "parent": {"pid": parent_pid(), "rss_kib": parent_pid().and_then(rss_kib)},
         "journal_bytes": journal_bytes,

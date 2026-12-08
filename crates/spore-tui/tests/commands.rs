@@ -2326,7 +2326,7 @@ fn the_stats_reply_is_formatted_with_every_memory_line() {
         "a fast reply must not replace the conversation with a wait modal"
     );
     let reply = json!({"id":"stats","result":{
-        "session":"s1",
+        "session_id":"s1",
         "server":{"pid":11,"rss_kib":401408},
         "parent":{"pid":22,"rss_kib":102400},
         "journal_bytes":40894464,
@@ -2341,7 +2341,12 @@ fn the_stats_reply_is_formatted_with_every_memory_line() {
         "other_records":292,
         "pages":222
     }});
+    let snapshot_before = state.snapshot.clone();
     interaction.receive(&reply, &mut state);
+    assert_eq!(
+        state.snapshot, snapshot_before,
+        "a stats reply must not replace the session snapshot"
+    );
     let block = state
         .entries
         .iter()

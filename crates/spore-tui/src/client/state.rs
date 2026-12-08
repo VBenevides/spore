@@ -1906,7 +1906,8 @@ impl ClientState {
                 self.status = "Ready".into();
             } else if result.get("session").is_some() && result.get("accepted").is_none() {
                 // A `/btw` acknowledgement names the side session but is not a
-                // snapshot; replacing the main one would blank the footer.
+                // snapshot; replacing the main one would blank the footer. A
+                // status reply must not use `session` for the same reason.
                 if self.busy {
                     self.snapshot = result.clone();
                     self.track_cache_route();
