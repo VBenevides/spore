@@ -1365,7 +1365,7 @@ impl Application {
             .join(format!("{}.jsonl", self.session_id()));
         let records = self.session.records();
         let pages = crate::pages::page_bounds(records).len();
-        let mut report = crate::memory::report(self.session_id(), &journal, records, pages)?;
+        let mut report = crate::memory::report(self.session_id(), &journal, records, pages);
         report["records_rss_bytes"] = json!(self.records_rss_bytes);
         Ok(report)
     }
