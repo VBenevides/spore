@@ -1,5 +1,6 @@
 //! Application composition, sessions, and context.
 
+pub mod acks;
 pub mod application;
 pub mod approval_grants;
 pub mod approval_policy;

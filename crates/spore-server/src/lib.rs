@@ -937,6 +937,13 @@ async fn job_follow(app: &Application, chain: usize) -> io::Result<Option<JobFol
         return Ok(None);
     };
     let session = app.session_id().to_owned();
+    // A completion the journal already acknowledges was consumed once. The job
+    // store can be reset, copied, or rebound to another session, so the journal
+    // is the record that stops it acting twice.
+    let acknowledged: Vec<String> = spore_harness::acks::job_events(app.display_records())
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
     // A read-only host cannot run anything, so off-mode presentation applies.
     let automatic = app.config.automatic_job_response && !app.config.read_only_host;
     if automatic {
@@ -960,7 +967,16 @@ async fn job_follow(app: &Application, chain: usize) -> io::Result<Option<JobFol
             }
             return Ok((!pending.is_empty()).then_some(JobFollow::Limit(pending.len())));
         }
-        let pending = jobs.pending_events(&session).await?;
+        let all = jobs.pending_events(&session).await?;
+        // The journal says these completions were consumed. Close them in the
+        // store too, so both records agree and the inbox stays empty.
+        for job in all.iter().filter(|job| acknowledged.contains(&job.event)) {
+            let _ = jobs.acknowledge_continuation(&session, &job.event).await;
+        }
+        let pending: Vec<_> = all
+            .into_iter()
+            .filter(|job| !acknowledged.contains(&job.event))
+            .collect();
         // One turn carries one objective. Try each objective in age order so a
         // stale batch cannot starve the next one.
         let mut objectives: Vec<&str> = Vec::new();
@@ -978,6 +994,19 @@ async fn job_follow(app: &Application, chain: usize) -> io::Result<Option<JobFol
                 // Every event of this objective was stale and is now paused.
                 continue;
             }
+            // A claimed event that the journal already acknowledges is closed in
+            // the store as well, so the two records agree.
+            let mut batch = batch;
+            let (done, kept): (Vec<_>, Vec<_>) = batch
+                .drain(..)
+                .partition(|job| acknowledged.contains(&job.event));
+            for job in &done {
+                let _ = jobs.acknowledge_continuation(&session, &job.event).await;
+            }
+            let batch = kept;
+            if batch.is_empty() {
+                continue;
+            }
             let events = batch.iter().map(|job| job.event.clone()).collect();
             return Ok(Some(JobFollow::Turn {
                 prompt: coalesced_message(&batch),
@@ -986,9 +1015,12 @@ async fn job_follow(app: &Application, chain: usize) -> io::Result<Option<JobFol
         }
         return Ok(None);
     }
-    let pending = jobs
+    let pending: Vec<_> = jobs
         .claim_continuations(&session, spore_harness::jobs::MAX_PENDING_EVENTS)
-        .await?;
+        .await?
+        .into_iter()
+        .filter(|job| !acknowledged.contains(&job.event))
+        .collect();
     if pending.is_empty() {
         return Ok(None);
     }
@@ -1000,6 +1032,40 @@ async fn job_follow(app: &Application, chain: usize) -> io::Result<Option<JobFol
         jobs.acknowledge_continuation(&session, &job.event).await?;
     }
     Ok(Some(JobFollow::Block(blocks.join("\n\n"))))
+}
+
+/// Record in the journal that these completions were consumed. The job store
+/// keeps its own state, but the journal is what a resumed session reads, so a
+/// reset or copied store cannot hand the same completion to a second turn.
+fn acknowledge_jobs(app: &Application, session: &str, events: &[String]) {
+    let journal = app.journal_handle();
+    for event in events {
+        let record = spore_harness::acks::job_record(session, event, event);
+        let _ = journal.append(record);
+    }
+}
+
+/// The records a decision about one input reads. An idle application lends its
+/// own, so no copy is made.
+fn display_records<'a>(state: &'a LoopState, snapshot: &Value) -> std::borrow::Cow<'a, [Value]> {
+    if let Some(app) = state.application() {
+        return std::borrow::Cow::Borrowed(app.display_records());
+    }
+    let state_dir = snapshot["state_dir"].as_str().unwrap_or_default();
+    let session = snapshot["session"].as_str().unwrap_or_default();
+    spore_harness::sessions::read_live_lite(std::path::Path::new(state_dir), session)
+        .map(|(records, _)| std::borrow::Cow::Owned(records))
+        .unwrap_or_else(|_| std::borrow::Cow::Owned(Vec::new()))
+}
+
+/// Record in the journal that this question received its answer, so a resumed
+/// session never answers it again.
+fn record_question_answer(state: &LoopState, session: &str, question_id: &str) {
+    let Some(journal) = state.journal.as_ref() else {
+        return;
+    };
+    let record = spore_harness::acks::question_record(session, question_id);
+    let _ = journal.append(record);
 }
 
 /// Prompt that hands an unfinished goal back for its next turn.
@@ -1735,6 +1801,7 @@ async fn dispatch_job_follow(
                     }
                 }
             }
+            acknowledge_jobs(&app, &session, &events);
             state.job_chain = state.job_chain.saturating_add(1);
             start_prompt_turn(state, app, prompt, events_tx);
         }
@@ -2674,9 +2741,22 @@ where
                             send(&out_tx,response).await?;
                         }
                         Command::AnswerQuestion(answer)=>{
-                            let response = match questions.answer(answer) {
-                                Ok(())=>result(&request.id,json!({"answered":true})),
-                                Err(error)=>spore_protocol::error(Some(&request.id),-32000,&error.to_string()),
+                            // A question the journal already records as answered
+                            // is never answered a second time.
+                            let session=answer.session.clone();
+                            let question_id=answer.question_id.clone();
+                            let answered=spore_harness::acks::answered(&display_records(&state,&snapshot))
+                                .iter().any(|known|*known==question_id.as_str());
+                            let response = if answered {
+                                spore_protocol::error(Some(&request.id),-32000,"question was already answered")
+                            } else {
+                                match questions.answer(answer) {
+                                    Ok(())=>{
+                                        record_question_answer(&state,&session,&question_id);
+                                        result(&request.id,json!({"answered":true}))
+                                    }
+                                    Err(error)=>spore_protocol::error(Some(&request.id),-32000,&error.to_string()),
+                                }
                             };
                             send(&out_tx,response).await?;
                         }
@@ -3408,6 +3488,109 @@ mod read_only_guard_tests {
         assert!(proxy_action_allowed(true, &Action::Status));
         assert!(proxy_action_allowed(true, &Action::Disable));
         assert!(!proxy_action_allowed(true, &Action::Enable));
+    }
+}
+
+#[cfg(test)]
+mod ack_tests {
+    use super::*;
+    use spore_harness::jobs::{Authorization, Intent};
+
+    async fn opened(root: &std::path::Path) -> Application {
+        std::fs::create_dir_all(root.join("work")).unwrap();
+        Application::open(
+            Config {
+                workspace: root.join("work"),
+                state_dir: root.join("state"),
+                backend: "none".into(),
+                delegation_enabled: false,
+                mode: spore_policy::Mode::Act,
+                automatic_job_response: true,
+                ..Default::default()
+            },
+            std::env::current_exe().unwrap(),
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    fn intent() -> Intent {
+        Intent {
+            objective: "finish the build".into(),
+            next_step: "read the artifact".into(),
+            artifacts: vec![],
+            objective_revision: 1,
+            authorization: Authorization::User,
+            workspace: String::new(),
+        }
+    }
+
+    /// Start one job that carries a continuation, and park its event back at
+    /// pending so a resume would deliver it.
+    async fn pending_event(app: &Application) -> (String, String) {
+        let session = app.session_id().to_owned();
+        let jobs = app.job_handle().unwrap();
+        jobs.start_with_intent(&session, "build", "true", 5_000, Some(intent()))
+            .await
+            .unwrap();
+        jobs.wait(&session, "build", 10_000, CancellationToken::new())
+            .await
+            .unwrap();
+        let claimed = jobs.claim_continuations(&session, 16).await.unwrap();
+        assert_eq!(claimed.len(), 1);
+        let event = claimed[0].event.clone();
+        jobs.pause_continuation(&session, &event).await.unwrap();
+        jobs.resume_continuation(&session, &event).await.unwrap();
+        (session, event)
+    }
+
+    #[tokio::test]
+    async fn an_unacknowledged_completion_starts_one_turn() {
+        let root = tempfile::tempdir().unwrap();
+        let app = opened(root.path()).await;
+        let (_session, event) = pending_event(&app).await;
+        let follow = job_follow(&app, 0).await.unwrap();
+        match follow {
+            Some(JobFollow::Turn { events, .. }) => assert_eq!(events, vec![event]),
+            _ => panic!("an acknowledged completion produced no turn"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_acknowledged_completion_starts_no_turn() {
+        let root = tempfile::tempdir().unwrap();
+        let app = opened(root.path()).await;
+        let (session, event) = pending_event(&app).await;
+        // The journal records that this completion was already consumed.
+        acknowledge_jobs(&app, &session, std::slice::from_ref(&event));
+        // The application reads its own records, so reopen it as a resume does.
+        drop(app);
+        let app = Application::open(
+            Config {
+                workspace: root.path().join("work"),
+                state_dir: root.path().join("state"),
+                backend: "none".into(),
+                delegation_enabled: false,
+                mode: spore_policy::Mode::Act,
+                automatic_job_response: true,
+                ..Default::default()
+            },
+            std::env::current_exe().unwrap(),
+            Some(&session),
+        )
+        .await
+        .unwrap();
+        let events = spore_harness::acks::job_events(app.display_records());
+        assert!(events.contains(event.as_str()), "the ack is in the journal");
+        let follow = job_follow(&app, 0).await.unwrap();
+        assert!(follow.is_none(), "a consumed completion started a turn");
+        // The store agrees after the decision: the event is closed, not pending.
+        let jobs = app.job_handle().unwrap();
+        assert!(
+            jobs.pending_events(&session).await.unwrap().is_empty(),
+            "the acknowledged event stays in the inbox"
+        );
     }
 }
 
