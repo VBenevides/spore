@@ -5978,6 +5978,7 @@ fn stats_report(value: &Value) -> String {
     };
     let rss = number("rss_bytes");
     let retained = number("retained_bytes");
+    let in_memory = number("in_memory_bytes");
     let kind = |label: &str, bytes: u64| {
         if bytes == 0 {
             String::new()
@@ -6006,7 +6007,11 @@ fn stats_report(value: &Value) -> String {
             size(number("journal_bytes")),
             number("records")
         ),
-        format!("- parsed records kept in memory: {}", size(retained)),
+        format!(
+            "- parsed records: at least {} in memory · {} serialized",
+            size(in_memory),
+            size(retained)
+        ),
     ];
     for row in [
         kind("messages", number("message_bytes")),
@@ -6038,7 +6043,7 @@ fn stats_summary(value: &Value) -> String {
     format!(
         "Memory: server {:.0} MiB ({:.1} MB records) · client {} KiB · journal {:.1} MB / {} records · {} pages",
         mib(number("rss_bytes")),
-        mib(number("retained_bytes")),
+        mib(number("in_memory_bytes")),
         number("client_rss_kib"),
         mib(number("journal_bytes")),
         number("records"),

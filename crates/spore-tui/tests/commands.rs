@@ -2332,6 +2332,7 @@ fn the_stats_reply_is_formatted_with_every_memory_line() {
         "journal_bytes":40894464,
         "records":27014,
         "retained_bytes":42991616,
+        "in_memory_bytes":83886080,
         "messages":5935,
         "message_bytes":17240000,
         "reasoning":1802,
@@ -2363,7 +2364,7 @@ fn the_stats_reply_is_formatted_with_every_memory_line() {
         "spore-server: pid 11 · 390.",
         "spore-tui: pid 22 · 100.0 MB",
         "journal on disk: 39.0 MB · 27014 records",
-        "parsed records kept in memory: 41.0 MB",
+        "parsed records: at least 80.0 MB in memory · 41.0 MB serialized",
         "  - messages: 16.4 MB",
         "  - tool output: 15.5 MB",
         "  - context checkpoints: 3.6 MB",
@@ -2385,7 +2386,7 @@ fn the_stats_reply_is_formatted_with_every_memory_line() {
     );
     let note = state.notes.back().cloned().unwrap_or_default();
     assert!(
-        note.starts_with("Memory: server 390 MiB (41.0 MB records)"),
+        note.starts_with("Memory: server 390 MiB (80.0 MB records)"),
         "{note}"
     );
     assert!(note.contains("39.0 MB / 27014 records"), "{note}");

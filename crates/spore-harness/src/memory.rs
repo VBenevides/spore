@@ -72,6 +72,29 @@ fn serialized_bytes(value: &Value) -> u64 {
 
 /// Journal, retained records, pages, and this process. The caller adds the
 /// other half of the instance.
+/// Heap held by one value, as a conservative estimate. A string owns its
+/// capacity. A sequence owns its items. A map owns one node per entry, plus the
+/// keys and values. The estimate counts the memory a reader can explain, so
+/// `/stats` never claims an exact allocator size.
+fn value_heap_bytes(value: &Value) -> u64 {
+    match value {
+        Value::String(text) => text.capacity() as u64,
+        Value::Array(items) => {
+            (items.capacity() * std::mem::size_of::<Value>()) as u64
+                + items.iter().map(value_heap_bytes).sum::<u64>()
+        }
+        Value::Object(map) => {
+            const NODE: u64 = 64;
+            (map.len() as u64) * (NODE + std::mem::size_of::<Value>() as u64)
+                + map
+                    .iter()
+                    .map(|(key, entry)| key.capacity() as u64 + value_heap_bytes(entry))
+                    .sum::<u64>()
+        }
+        _ => 0,
+    }
+}
+
 pub fn report(session: &str, journal: &Path, records: &[Value], pages: usize) -> Value {
     let journal_bytes = std::fs::metadata(journal)
         .map(|meta| meta.len())
@@ -124,9 +147,13 @@ pub fn report(session: &str, journal: &Path, records: &[Value], pages: usize) ->
         }
     }
     let rss = rss_kib(std::process::id()).map(|kib| kib.saturating_mul(1024));
+    // Serialized size understates the parsed form by about a factor of two,
+    // because every string, array, and map entry has its own allocation.
+    let in_memory = std::mem::size_of_val(records) as u64
+        + records.iter().map(value_heap_bytes).sum::<u64>();
     // Everything the process holds beyond the parsed records is runtime, the
     // allocator, and copies made during a request. Report it as one row.
-    let untracked = rss.map(|rss| rss.saturating_sub(retained));
+    let untracked = rss.map(|rss| rss.saturating_sub(in_memory));
     json!({
         "session_id": session,
         "server": {"pid": std::process::id(), "rss_kib": rss_kib(std::process::id())},
@@ -134,6 +161,7 @@ pub fn report(session: &str, journal: &Path, records: &[Value], pages: usize) ->
         "journal_bytes": journal_bytes,
         "records": records.len(),
         "retained_bytes": retained,
+        "in_memory_bytes": in_memory,
         "messages": messages,
         "message_bytes": message_bytes,
         "reasoning": reasoning,
@@ -197,6 +225,26 @@ mod tests {
         assert_eq!(report["pages"], 3);
         assert_eq!(report["journal_bytes"], 3);
         assert!(report["retained_bytes"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn the_in_memory_estimate_counts_strings_and_nested_nodes() {
+        let text = "x".repeat(1000);
+        let record = json!({
+            "version": 1,
+            "entry": {"type": "message", "message": {"role": "user", "text": text}}
+        });
+        let serialized = serde_json::to_string(&record).unwrap().len() as u64;
+        let estimate = value_heap_bytes(&record);
+        assert!(
+            estimate > serialized,
+            "the parsed form is larger than its text: {estimate} against {serialized}"
+        );
+        // The nested string must be counted, not only the outer object.
+        assert!(estimate >= 1000, "{estimate}");
+        assert_eq!(value_heap_bytes(&Value::Null), 0);
+        assert_eq!(value_heap_bytes(&json!(7)), 0);
+        assert_eq!(value_heap_bytes(&json!([])), 0);
     }
 
     #[test]

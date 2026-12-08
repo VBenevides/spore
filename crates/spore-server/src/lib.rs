@@ -1528,7 +1528,11 @@ async fn publish_compaction_outcome(
             let message = format!("Compaction failed: {error}");
             notify(out_tx, sequence, EventKind::Notice { message }).await
         }
-    }
+    }?;
+    // A summary request builds copies of the whole context. Return those pages
+    // once the reply is published, so the resident set follows the live set.
+    spore_harness::memory::release_free_memory();
+    Ok(())
 }
 
 /// Start a prompt turn on the application and record it as the running turn.
@@ -1926,6 +1930,8 @@ async fn finish_running_turn(
     cache.1.replace(app.display_records());
     let (notice, next_prompt) = goal_follow(&app, &text, &status, &previous, cache.0);
     state.set_application(app);
+    // A turn builds request bodies and history copies that are gone now.
+    spore_harness::memory::release_free_memory();
     forward(output.0, event, &current.turn, output.1).await?;
     // This path takes the task before the completion arm runs, so the
     // route-change notice must happen here or the footer keeps the old model.
