@@ -29,7 +29,11 @@ class ReleaseInstallerTests(unittest.TestCase):
         (self.repo / "Cargo.toml").write_text(
             '[workspace]\nmembers = []\n\n[workspace.package]\nversion = "1.2.3"\n'
         )
-        (self.repo / "CHANGELOG.md").write_text("## [1.2.3] - 2026-11-30\n")
+        (self.repo / "CHANGELOG.md").write_text(
+            "# Changelog\n\n"
+            "## [1.2.3] - 2026-11-30\n\n### Features\n\n- Added the notes fixture.\n\n"
+            "## [1.2.2] - 2026-11-01\n\n- Older change.\n"
+        )
         (self.repo / ".gitignore").write_text("/target/\n")
         skill = self.repo / "skills" / "example"
         (skill / "references").mkdir(parents=True)
@@ -217,11 +221,17 @@ done
             "config", f"url.{remote}.insteadOf", "git@github.com:example/spore.git"
         )
         self.log = self.root / "gh.log"
+        self.notes = self.root / "gh.notes"
+        # Record the value that follows --notes, byte for byte.
         self.tool(
             "gh",
             f'''#!/bin/sh
 echo "$@" >> "{self.log}"
 case "$1 $2" in "release view") exit 1;; esac
+while [ $# -gt 0 ]; do
+    if [ "$1" = --notes ]; then printf '%s' "$2" > "{self.notes}"; fi
+    shift
+done
 exit 0
 ''',
         )
@@ -263,6 +273,28 @@ exit 0
         self.assertEqual(len(create), 1)
         self.assertIn("spore-v1.2.3-linux-x86_64.tar.gz.sha256", create[0])
         self.assertIn("--verify-tag", create[0])
+
+    def test_publish_notes_are_the_changelog_entry_of_the_version(self):
+        self.publish_setup()
+        result = self.publish()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        notes = self.notes.read_text()
+        self.assertIn("Static Linux x86-64 release.", notes)
+        self.assertIn("### Features", notes)
+        self.assertIn("- Added the notes fixture.", notes)
+        self.assertNotIn("## [1.2.3]", notes)
+        self.assertNotIn("Older change", notes)
+
+    def test_publish_stops_before_build_when_the_entry_is_empty(self):
+        self.publish_setup()
+        (self.repo / "CHANGELOG.md").write_text(
+            "## [1.2.3] - 2026-11-30\n\n## [1.2.2] - 2026-11-01\n\n- Older change.\n"
+        )
+        self.commit()
+        result = self.publish()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no content for the release notes", result.stderr)
+        self.assertEqual(self.git("tag", "--list").stdout, "")
 
     def test_publish_stops_before_build_when_release_exists(self):
         self.publish_setup()

@@ -94,11 +94,11 @@ No push, GitHub release creation, or asset upload happens without `--publish`.
 
 Prerequisites: `gh` is installed and authenticated, and `origin` is a GitHub SSH or HTTPS URL. Push the release commit first with `git push origin main`.
 
-1. The script checks `gh`, its login, and that no GitHub release exists for the tag. These checks run before the build.
+1. The script checks `gh`, its login, and that no GitHub release exists for the tag. It also reads the `CHANGELOG.md` entry of the version and stops if the entry has no content. These checks run before the build.
 2. It builds the release as described above. If the local tag already points at the current commit and the archive and checksum exist, it reuses them.
 3. It verifies the archive against its checksum file.
 4. It pushes only `refs/tags/v<VERSION>`, without force. Git rejects a different tag already on the remote.
-5. It creates the GitHub release with the archive and checksum attached.
+5. It creates the GitHub release with the archive and checksum attached. The release notes are one install sentence followed by the changelog entry of `VERSION`. The entry is every line between its `## [<VERSION>]` heading and the next `##` heading.
 
 The script never pushes `main` and never overwrites a release. If the push or release step fails, fix the cause and run the command again.
 

@@ -40,6 +40,13 @@ if (( publish )); then
     if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
         fail "GitHub release $tag already exists."
     fi
+    # The release notes are the changelog entry of this version. Check them before the long build.
+    changes=$(awk -v version="$version" '
+        $1 == "##" { if (on) exit; on = ($2 == "[" version "]" || $2 == version); next }
+        on { print }' CHANGELOG.md)
+    changes=${changes#"${changes%%[![:space:]]*}"}
+    [[ -n $changes ]] || fail "The CHANGELOG.md entry for $version has no content for the release notes."
+    notes="Static Linux x86-64 release. Download the archive and checksum, extract the archive, then run ./install.sh."$'\n\n'"$changes"
 fi
 
 reuse=0
@@ -106,5 +113,5 @@ actual=$(sha256sum -- "$archive")
 git push origin "refs/tags/$tag:refs/tags/$tag"
 gh release create "$tag" "$archive" "$checksum" \
     --repo "$repo" --verify-tag --title "Version $version" \
-    --notes 'Static Linux x86-64 release. Download the archive and checksum, extract the archive, then run ./install.sh.'
+    --notes "$notes"
 printf 'Published %s to %s. The main branch was not pushed.\n' "$tag" "$repo"
