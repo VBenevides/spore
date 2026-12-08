@@ -411,7 +411,19 @@ fn trim_to_budget(mut retained: Vec<ImageFile>) -> usize {
 
 pub fn prune_session_images(sessions: &Path) -> usize {
     let now = std::time::SystemTime::now();
-    let directories = image_directories(sessions);
+    let directories: Vec<_> = image_directories(sessions)
+        .into_iter()
+        .filter(|images| {
+            let id = images
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str());
+            !sessions
+                .parent()
+                .zip(id)
+                .is_some_and(|(state_dir, id)| crate::trash::contains(state_dir, id))
+        })
+        .collect();
     let mut removed = 0usize;
     let mut retained = Vec::new();
     for images in &directories {

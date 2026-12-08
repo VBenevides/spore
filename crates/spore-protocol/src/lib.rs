@@ -92,6 +92,15 @@ pub enum Command {
     /// Stop starting new goal turns until `/goal resume`. A running turn
     /// finishes; the goal does not continue after it.
     GoalPause,
+    /// Change the delivery state of one job completion. `action` is `pause`,
+    /// `resume`, or `cancel`. The job record and its outcome stay untouched.
+    JobFollowUp {
+        action: String,
+        event: String,
+    },
+    /// Memory report for this instance: this process, the journal, and the
+    /// retained records.
+    Stats,
     State,
     NewSession,
     Resume {
@@ -114,6 +123,19 @@ pub enum Command {
         session: String,
     },
     ListSessions,
+    /// Soft-delete a session. `session` guards the current client identity.
+    /// An omitted target deletes the current session and starts a fresh one.
+    DeleteSession {
+        session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+    },
+    /// List this project's sessions still inside the seven-day restore window.
+    ListSessionTrash,
+    /// Restore to the resume list without switching the active session.
+    RestoreSession {
+        session: String,
+    },
     Jobs {
         session: String,
     },
@@ -275,6 +297,9 @@ pub const ALL_COMMAND_METHODS: &[&str] = &[
     "rewind_session",
     "session_tree",
     "list_sessions",
+    "delete_session",
+    "list_session_trash",
+    "restore_session",
     "jobs",
     "list_jobs",
     "job_output",
@@ -603,6 +628,21 @@ fn validate_listing_command(command: &Command) -> Result<(), ProtocolError> {
         {
             return Err(ProtocolError::Invalid("invalid rewind request".into()));
         }
+        Command::DeleteSession { session, target }
+            if !valid_display_session(session)
+                || target
+                    .as_deref()
+                    .is_some_and(|id| !valid_display_session(id)) =>
+        {
+            return Err(ProtocolError::Invalid(
+                "invalid trash session identity".into(),
+            ));
+        }
+        Command::RestoreSession { session } if !valid_display_session(session) => {
+            return Err(ProtocolError::Invalid(
+                "invalid trash session identity".into(),
+            ));
+        }
         Command::SessionTree { session } if !valid_display_session(session) => {
             return Err(ProtocolError::Invalid(
                 "invalid session tree identity".into(),
@@ -833,6 +873,10 @@ pub struct JobEntry {
     pub command: String,
     pub started_at: u64,
     pub finished_at: u64,
+    /// Delivery state of the automatic follow-up: `none`, `pending`, `paused`,
+    /// `claimed`, or `acknowledged`. Older records read as `none`.
+    #[serde(default)]
+    pub follow_up: String,
 }
 
 /// Bounded delegated-agent row for menu listings. It contains no workspace or
@@ -944,6 +988,13 @@ pub enum EventKind {
     /// Fixed host notice for the status/notice strip. No provider text.
     Notice {
         message: String,
+    },
+    /// Host-written transcript block, shown apart from model output. The text is
+    /// already bounded and sanitized by the writer.
+    LocalBlock {
+        /// Block family. `job` uses the job-completion styling.
+        kind: String,
+        text: String,
     },
     TurnStarted,
     /// The model now serving the turn after an automatic switch. Clients name

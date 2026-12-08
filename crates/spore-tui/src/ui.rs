@@ -782,15 +782,21 @@ fn render(
     }
     draw_session_panels(frame, state, composer_area, theme);
     draw_input_overlays(frame, state, completion, composer_rect, theme);
-    if let Some(scroll) = state
+    if let Some(report) = state
+        .overlay_text
+        .as_deref()
+        .filter(|_| state.approval.is_none() && state.question.is_none())
+    {
+        draw_text_panel(frame, state, report, theme);
+    } else if let Some(scroll) = state
         .help_scroll
         .filter(|_| state.approval.is_none() && state.question.is_none())
     {
         use ratatui::widgets::{
             Block, Borders, Clear, Scrollbar, ScrollbarOrientation, ScrollbarState,
         };
-        let area = frame.area();
         let text = crate::help::TEXT;
+        let area = frame.area();
         frame.render_widget(Clear, area);
         let block = Block::default()
             .borders(Borders::ALL)
@@ -1159,5 +1165,61 @@ fn paint_transcript_selection(
                 buffer[(x, y)].set_style(theme.selection());
             }
         }
+    }
+}
+
+/// Scrollable report in the same panel as `/usage`: shared border, surface,
+/// and one column of padding.
+fn draw_text_panel(frame: &mut Frame, state: &ClientState, text: &str, theme: crate::theme::Theme) {
+    use ratatui::widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState};
+    let rect = crate::theme::panel_below(
+        frame.area(),
+        (frame.area().height / 2).max(12),
+        crate::theme::MODAL_RESERVED_TOP,
+    );
+    let inner = crate::components::panel(
+        frame,
+        rect,
+        "Memory · Wheel/Up/Down scroll · Esc close",
+        theme,
+        crate::theme::Token::Cyan,
+    );
+    let width = usize::from(inner.width.saturating_sub(2).max(1));
+    let rows = crate::components::wrap_lines(text, width);
+    let max = rows.len().saturating_sub(usize::from(inner.height));
+    let max = u16::try_from(max).unwrap_or(u16::MAX);
+    state.help_max_scroll.set(max);
+    let offset = state.help_scroll.unwrap_or(0).min(max);
+    let body = Rect {
+        x: inner.x + 1,
+        y: inner.y,
+        width: inner.width.saturating_sub(2),
+        height: inner.height,
+    };
+    let lines: Vec<ratatui::text::Line> = rows
+        .iter()
+        .map(|row| ratatui::text::Line::raw(row.clone()))
+        .collect();
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(theme.surface())
+            .scroll((offset, 0)),
+        body,
+    );
+    if max > 0 {
+        let mut bar = ScrollbarState::new(usize::from(max)).position(usize::from(offset));
+        frame.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .style(theme.style(crate::theme::Token::Muted))
+                .begin_symbol(None)
+                .end_symbol(None),
+            Rect {
+                x: rect.right().saturating_sub(1),
+                y: rect.y + 1,
+                width: 1,
+                height: rect.height.saturating_sub(2),
+            },
+            &mut bar,
+        );
     }
 }

@@ -42,6 +42,9 @@ pub struct Vim {
     insert_undo: Option<usize>,
     composer_width: Option<usize>,
     visual_column: Option<usize>,
+    /// Set when a handled key recalled an older draft, so the host can close a
+    /// completion menu that the recalled text would otherwise reopen.
+    history_recalled: bool,
 }
 
 fn class(c: char) -> u8 {
@@ -75,6 +78,11 @@ impl Vim {
 
     pub fn take_notice(&mut self) -> Option<String> {
         self.notice.take()
+    }
+
+    /// True when the last handled key browsed input history instead of editing.
+    pub fn take_history_recall(&mut self) -> bool {
+        std::mem::take(&mut self.history_recalled)
     }
 
     fn command_key(&mut self, key: KeyEvent, editor: &mut Editor) -> bool {
@@ -170,6 +178,7 @@ impl Vim {
             }
             return true;
         }
+        self.history_recalled = false;
         let before = editor.buffer.clone();
         if self.sequence.len() < crate::EDIT_CAPACITY {
             self.sequence.push(key);
@@ -307,8 +316,15 @@ impl Vim {
                 KeyCode::Enter | KeyCode::Tab => return false,
                 KeyCode::Left => editor.left(),
                 KeyCode::Right => editor.right(),
-                KeyCode::Up => editor.up(),
-                KeyCode::Down => editor.down(),
+                KeyCode::Up | KeyCode::Down => {
+                    let before = editor.text();
+                    if key.code == KeyCode::Up {
+                        editor.up();
+                    } else {
+                        editor.down();
+                    }
+                    self.history_recalled |= editor.text() != before;
+                }
                 KeyCode::Home => editor.home(),
                 KeyCode::End => editor.end(),
                 _ => return false,
@@ -335,11 +351,13 @@ impl Vim {
             return true;
         }
         if matches!(key.code, KeyCode::Up | KeyCode::Down) {
+            let before = editor.text();
             if key.code == KeyCode::Up {
                 editor.up();
             } else {
                 editor.down();
             }
+            self.history_recalled |= editor.text() != before;
             return true;
         }
         let c = match key.code {

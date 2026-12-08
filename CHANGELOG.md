@@ -2,6 +2,51 @@
 
 All notable changes to Spore are documented here.
 
+## [0.1.3] - 2026-12-08
+
+This release focuses on performance. It reduces the memory that the server uses to hold session journals.
+
+### Features
+
+- Added `/stats`. It shows the resident size of the server and the TUI, the peak resident size, the journal size, and the parsed records by kind. It also splits the remainder into live heap and free heap, and it opens as a scrollable overlay. A one-line memory summary appears above the composer. Values come from `/proc`, the allocator, and the journal on disk.
+- Added soft delete for sessions. `/session delete` moves the current session to a seven-day trash. `/session trash` restores a session. In the `/resume` picker, `X` trashes the selected idle session after a confirmation. Expired trash is removed at startup and by `/storage clean`.
+- Ordered `/resume` by the time of the last accepted prompt. Each row shows the local time and the session identity. A journal without a timestamp sorts last.
+- Continued authorized work after a job completes. A job records its objective, next step, and expected artifacts at start. The server dispatches one bounded follow-up turn after the current interaction ends. User input, approvals, and questions hold the dispatch. ASK mode holds the follow-up.
+- Added **Automatic job response** under Settings → AI Capabilities → Other. When it is off, the server shows one yellow transcript block and sends no model request.
+- Added `p`, `r`, and `x` in the jobs panel to pause, resume, or cancel the follow-up of a finished job. A row shows `· waiting` or `· paused`.
+- Recorded `job_ack` and `question_ack` in the journal. A resumed session no longer answers the same job completion or question twice.
+- Allowed `curl` and `wget` calls that reach only `127.0.0.0/8` or `[::1]` to run without approval in `off` and `lax`. The call must use a literal address, allowlisted options, and no proxy. `strict` and remote targets keep the earlier rule.
+- Folded long reasoning blocks like tool details. Ctrl+O or a click expands them.
+- Recovered a summary input that exceeds the model context instead of failing the compaction.
+- Added the requested read range to the `tool_started` event.
+
+### Bugfixes
+
+- Kept a truncated shell read successful. It no longer records an edit receipt.
+- Kept the captured output after a foreground command deadline. The error states that execution stopped and was not retried.
+- Kept recovery continuations and summaries out of pages.
+- Kept uppercase typing correct under the Kitty keyboard protocol.
+- Kept the command menu closed after a history recall. Typing `/` still opens the menu.
+- Read the newest prompt time from the journal tail, so long journals no longer report an unknown time.
+- Updated `serde_json` to 1.0.157. This fixes RUSTSEC-2026-0649, RUSTSEC-2026-0650, and RUSTSEC-2026-0659.
+- Reported a missing declared job artifact as a blocker.
+- Added requirement and validation checkpoints to the base prompt.
+
+### Other
+
+- Performance, memory: streamed the journal one line at a time with a bounded buffer. The earlier read held the complete file in memory next to the parsed records.
+- Performance, memory: loaded only the non-archived records of a resumed or switched session. Archived records become small stubs, and the original records stay on disk. Pages, branches, favorites, and context resets read the original text back by byte offset. A stub is never written to the journal or sent to the model.
+- Performance, memory: stored an archived stub as a flat role and call identity instead of a nested message object. On a 41.3 MB journal with 28,638 records, the resident size after resume fell from 76 MB to 64 MB. Display replies stayed byte-identical.
+- Performance, memory: cleaned idle journals, trashed sessions, and pruned archived tool output without parsing the whole journal. Cleanup of an unchanged journal costs no parsed record and no write. A 43 MB journal no longer raises the server start peak to 196 MB. The peak is now 16 MB.
+- Performance, memory: shortened an archived tool output only once. A text that was already at the limit was cut again on every start.
+- Performance, memory: kept only the record count and the page list in the history cache. A reply during a turn reads the confirmed records from disk.
+- Performance, memory: borrowed the application records for page reads and detached questions instead of copying the record list.
+- Performance, memory: counted the history size and the tool-call identity without building the text or cloning messages.
+- Performance, memory: returned free heap pages to the operating system after startup, a turn, a compaction, and a session switch. Page reads from disk trim at most once in five seconds, and never while a turn or a compaction runs. The trim applies to glibc builds on Linux.
+- Added tests for the streamed journal, stub shape, torn tails, corrupt chains, page reads, and the heap use of one page read of a 9 MiB journal.
+- Limited the append writer in `a_read_during_an_append_never_sees_a_torn_record` to 16 MiB, so a slow reader cannot pass the 64 MiB session limit.
+- Bumped the workspace version to 0.1.3.
+
 ## [0.1.2] - 2026-12-04
 
 ### Features

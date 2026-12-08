@@ -17,6 +17,7 @@ use spore_tui::{
     persistence::{Persistence, StateSearch},
     profiling::{self, Outcome, Startup},
     sanitize,
+    terminal_events::typed_char,
 };
 use std::{
     io::{self, IsTerminal, Write},
@@ -569,7 +570,8 @@ fn setup_terminal(
     // Ctrl+Backspace reaches us as a bare 0x08 (indistinguishable from Backspace)
     // unless the terminal reports keys with modifiers. Ask supporting terminals
     // (kitty, ghostty, wezterm, foot, kitty-aware tmux) to disambiguate; others
-    // ignore the sequence.
+    // ignore the sequence. Alternate keys carry the shifted character, so Kitty
+    // does not have to send `a` plus Shift for a capital `A`.
     let _ = crossterm::execute!(
         std::io::stdout(),
         // tmux/xterm negotiate modified keys with modifyOtherKeys, not Kitty flags.
@@ -577,6 +579,7 @@ fn setup_terminal(
         crossterm::event::PushKeyboardEnhancementFlags(
             crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
                 | crossterm::event::KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
+                | crossterm::event::KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
         )
     );
     Ok(terminal)
@@ -1189,7 +1192,10 @@ async fn run_interactive(
                             KeyCode::PageDown => *scroll = scroll.saturating_add(10).min(max),
                             KeyCode::Home => *scroll = 0,
                             KeyCode::End => *scroll = max,
-                            KeyCode::Esc => state.help_scroll = None,
+                            KeyCode::Esc => {
+                                state.help_scroll = None;
+                                state.overlay_text = None;
+                            }
                             _ => {}
                         } }
                         cancel.reset();
@@ -1316,6 +1322,7 @@ async fn run_interactive(
                             vim.set_composer_width(usize::from(area.width));
                         }
                         let handled = vim.key_with_cancel(*key, &mut editor, &mut cancel);
+                        let recalled = vim.take_history_recall();
                         state.vim_mode.set(vim.mode);
                         state.vim_command = vim.command_line().map(str::to_owned);
                         if let Some(text) = vim.take_clipboard_yank() {
@@ -1331,7 +1338,11 @@ async fn run_interactive(
                         };
                         crossterm::execute!(io::stdout(), shape)?;
                         if handled {
-                            if key.code == KeyCode::Esc { completion.dismiss(&editor); }
+                            // A history recall must not reopen the command menu
+                            // on its own. Typing still opens it.
+                            if key.code == KeyCode::Esc || recalled {
+                                completion.dismiss(&editor);
+                            }
                             cancel.reset();
                             state.cancel_prompt = false;
                             redraw.input_changed();
@@ -1414,6 +1425,18 @@ async fn run_interactive(
                             KeyCode::PageDown => interaction.ops_move(10),
                             KeyCode::Enter => {
                                 if let Some(action) = interaction.open_selected_agent() {
+                                    dispatch(action, &mut state, &mut interaction, connection).await?;
+                                }
+                            }
+                            // Follow-up controls for a finished job. A running
+                            // job or a job without an intent yields nothing.
+                            KeyCode::Char(action @ ('p' | 'r' | 'x')) => {
+                                let name = match action {
+                                    'p' => "pause",
+                                    'r' => "resume",
+                                    _ => "cancel",
+                                };
+                                if let Some(action) = interaction.selected_follow_up(name) {
                                     dispatch(action, &mut state, &mut interaction, connection).await?;
                                 }
                             }
@@ -1679,6 +1702,9 @@ async fn run_interactive(
                             KeyCode::Char('f'|'F') if control && !alt && matches!(&interaction.mode,Mode::Picker(p) if p.kind==PickerKind::Models)=> {
                                 if let Some(action)=interaction.set_fallback_selected(shift){dispatch(action,&mut state,&mut interaction,connection).await?;}
                             },
+                            KeyCode::Char('x'|'X') if !control && !alt && matches!(&interaction.mode,Mode::Picker(p) if p.kind==PickerKind::Sessions && !p.searching)=> {
+                                interaction.delete_selected_session(&state);
+                            },
                             KeyCode::Char('x'|'X') if matches!(&interaction.mode,Mode::Picker(p) if p.kind==PickerKind::Accounts)=> {
                                 if let Some(action)=interaction.logout_selected(){dispatch(action,&mut state,&mut interaction,connection).await?;}
                             },
@@ -1688,7 +1714,7 @@ async fn run_interactive(
                             KeyCode::Char(' ') if matches!(&interaction.mode,Mode::Picker(p) if p.kind==PickerKind::Usage)=> {
                                 interaction.toggle_usage_detail();
                             },
-                            KeyCode::Char(c) if !control=>interaction.picker_text(c),
+                            KeyCode::Char(c) if !control=>interaction.picker_text(typed_char(key).unwrap_or(c)),
                             KeyCode::Backspace=>interaction.picker_backspace(),
                             _ => {},
                         }
@@ -1842,6 +1868,9 @@ async fn run_interactive(
                                         editor.insert(character);
                                     }
                                     state.note("Recalled queued message for editing. Send it when ready.");
+                                    // A recalled message must not open the
+                                    // command menu before the user types.
+                                    completion.dismiss(&editor);
                                     redraw.changed();
                                 }
                             }
@@ -1878,7 +1907,7 @@ async fn run_interactive(
                             }
                         }
                         KeyCode::Tab if interaction.is_chat()=>tab_complete_or_insert(&mut editor),
-                        KeyCode::Char(c) if !control=>editor.insert(c),
+                        KeyCode::Char(c) if !control=>editor.insert(typed_char(key).unwrap_or(c)),
                         _=>{}
                     }
                     // Deleting an [Image N] marker detaches that image so the next

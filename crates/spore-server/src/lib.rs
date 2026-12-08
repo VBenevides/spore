@@ -164,7 +164,6 @@ struct Running {
     task: JoinHandle<(Application, Result<String, AppError>)>,
     cancel: CancellationToken,
     turn: String,
-    prompt: String,
 }
 struct Compacting {
     task: JoinHandle<(Application, Result<CompactionOutcome, AppError>)>,
@@ -414,6 +413,14 @@ struct LoopState {
     /// application still sees a change.
     guard: Option<std::sync::Arc<spore_policy::guard::Guard>>,
     policy: Option<std::sync::Arc<std::sync::RwLock<spore_policy::ToolPolicy>>>,
+    /// Automatic follow-up turns since the last user prompt. A user prompt
+    /// starts a new chain, so the limit bounds automatic work only.
+    job_chain: usize,
+    /// Time of the last trim after a read from disk, in nanoseconds since the
+    /// server started. A scroll session must not trim on every request.
+    last_trim: std::sync::atomic::AtomicU64,
+    /// When the server started. It turns `last_trim` into a clock reading.
+    started: std::time::Instant,
 }
 
 impl LoopState {
@@ -426,6 +433,7 @@ impl LoopState {
             journal: Some(application.journal_handle()),
             guard: application.guard_handle(),
             policy: Some(application.policy_handle()),
+            job_chain: 0,
             application: Some(application),
             running: None,
             turn_account: None,
@@ -433,7 +441,25 @@ impl LoopState {
             compacting: None,
             authenticating: None,
             login_id: None,
+            last_trim: std::sync::atomic::AtomicU64::new(0),
+            started: std::time::Instant::now(),
         }
+    }
+    /// Return free pages after a read from disk, at most once per window. A
+    /// running turn is never trimmed, because its own buffers are live.
+    fn trim_after_read(&self) {
+        if self.running.is_some() || self.compacting.is_some() {
+            return;
+        }
+        spore_harness::memory::release_free_memory_throttled(
+            &self.last_trim,
+            self.started.elapsed(),
+        );
+    }
+    /// Time of the last trim, for the throttled-trim tests.
+    #[cfg(test)]
+    fn trim_clock(&self) -> &std::sync::atomic::AtomicU64 {
+        &self.last_trim
     }
     /// Take the detached side application for a new or continued side turn.
     /// Without a named session, every detached question owns a fresh session, so
@@ -520,75 +546,132 @@ impl LoopState {
     }
 }
 
-/// Records plus a page index that rebuilds only after a record change.
+/// What the server must know about the session while a turn owns the
+/// application: how many records the journal holds and its page list. The
+/// records themselves stay in the application and on disk. Reads that happen
+/// during a turn load them from disk, so the server never keeps a second copy.
 struct HistoryCache {
-    records: Vec<Value>,
+    /// Records the confirmed journal holds.
+    len: usize,
     pages: Vec<Page>,
-    dirty: bool,
 }
 
 impl HistoryCache {
     fn new(records: &[Value]) -> Self {
-        let records = records.to_vec();
-        let pages = spore_harness::pages::index(&records);
         Self {
-            records,
-            pages,
-            dirty: false,
+            len: records.len(),
+            pages: spore_harness::pages::index(records),
         }
     }
 
-    fn replace(&mut self, records: &[Value]) {
-        if self.records == records {
-            return;
-        }
-        self.records.clear();
-        self.records.extend_from_slice(records);
-        self.dirty = true;
+    fn from_app(app: &Application) -> Self {
+        Self::new(app.display_records())
     }
 
-    fn push(&mut self, record: Value) {
-        self.records.push(record);
-        self.dirty = true;
+    /// Mirror the application's journal.
+    fn replace_from(&mut self, app: &Application) {
+        *self = Self::from_app(app);
     }
 
     fn len(&self) -> usize {
-        self.records.len()
+        self.len
     }
 
-    fn records(&self) -> &[Value] {
-        &self.records
-    }
-
-    fn pages(&mut self) -> &[Page] {
-        if self.dirty {
-            self.pages = spore_harness::pages::index(&self.records);
-            self.dirty = false;
-        }
+    fn pages(&self) -> &[Page] {
         &self.pages
+    }
+
+    /// A user prompt became durable. It opens one page after the last page.
+    fn add_prompt(&mut self, prompt_id: u64, archived: Option<bool>) {
+        self.len += 1;
+        self.pages.push(Page {
+            prompt_id,
+            index: self.pages.len(),
+            archived,
+            favorite: false,
+            detached: false,
+        });
+    }
+
+    /// A checkpoint became durable. Every earlier page is archived.
+    fn add_checkpoint(&mut self, through: u64) {
+        self.len += 1;
+        for page in self.pages.iter_mut().filter(|page| !page.detached) {
+            page.archived = Some(page.prompt_id <= through);
+        }
+    }
+
+    /// A favorite record became durable.
+    fn add_favorite(&mut self, prompt_id: u64, favorite: bool) {
+        self.len += 1;
+        if let Some(page) = self
+            .pages
+            .iter_mut()
+            .find(|page| page.prompt_id == prompt_id)
+        {
+            page.favorite = favorite;
+        }
+    }
+}
+
+/// The journal records the confirmed cache covers, read from disk. A turn keeps
+/// appending, so the read stops at the records the cache counts. The archived
+/// part comes back as stubs with a reader for the originals.
+fn confirmed_records(
+    state_dir: &str,
+    session: &str,
+    cache: &HistoryCache,
+) -> std::io::Result<(Vec<Value>, Option<spore_harness::sessions::ArchiveReader>)> {
+    let (mut records, archive) =
+        spore_harness::sessions::read_live_lite(std::path::Path::new(state_dir), session)?;
+    records.truncate(cache.len());
+    Ok((records, archive))
+}
+
+/// The records a display read needs. An idle application lends its own. While a
+/// turn owns it, the confirmed records come from disk and live for one reply.
+fn display_records_for<'a>(
+    app: Option<&'a Application>,
+    state_dir: &str,
+    session: &str,
+    cache: &HistoryCache,
+) -> std::io::Result<(
+    std::borrow::Cow<'a, [Value]>,
+    Option<spore_harness::sessions::ArchiveReader>,
+)> {
+    match app {
+        Some(app) => Ok((
+            std::borrow::Cow::Borrowed(app.display_records()),
+            app.display_archive(),
+        )),
+        None => {
+            let (records, archive) = confirmed_records(state_dir, session, cache)?;
+            Ok((std::borrow::Cow::Owned(records), archive))
+        }
     }
 }
 
 /// Save a favorite while a turn owns the application. The check runs on the
-/// cached records, and the write goes through the shared journal handle.
+/// confirmed records, and the write goes through the shared journal handle.
 fn favorite_during_turn(
     journal: Option<&spore_harness::sessions::JournalHandle>,
     cache: &mut HistoryCache,
+    state_dir: &str,
     update: &FavoriteUpdate,
 ) -> Result<Value, String> {
     let journal = journal.ok_or("session unavailable")?;
-    spore_harness::pages::validate_metadata(cache.records()).map_err(|error| error.to_string())?;
-    let mut page = spore_harness::pages::index(cache.records())
+    let (records, _) =
+        confirmed_records(state_dir, &update.session, cache).map_err(|error| error.to_string())?;
+    spore_harness::pages::validate_metadata(&records).map_err(|error| error.to_string())?;
+    let mut page = spore_harness::pages::index(&records)
         .into_iter()
         .find(|page| page.prompt_id == update.prompt_id)
         .ok_or("prompt identity does not exist")?;
     if page.favorite != update.favorite {
         let record =
             json!({"type":"page_favorite","prompt_id":update.prompt_id,"favorite":update.favorite});
-        journal
-            .append(record.clone())
-            .map_err(|error| error.to_string())?;
-        cache.push(record);
+        journal.append(record).map_err(|error| error.to_string())?;
+        cache.add_favorite(update.prompt_id, update.favorite);
         page.favorite = update.favorite;
     }
     Ok(json!({"session_id":update.session,"page":page}))
@@ -780,6 +863,211 @@ fn goal_reported_notice(app: &Application, text: &str) -> Option<String> {
     }
 }
 
+/// What one idle application does about pending completions.
+enum JobFollow {
+    /// One continuation turn. Acknowledge every event after the turn starts.
+    Turn { prompt: String, events: Vec<String> },
+    /// Local blocks for off-mode. No provider call is made.
+    Block(String),
+    /// A chain limit stopped delivery. The events stay paused.
+    Limit(usize),
+    /// A restriction blocked dispatch. The events stay pending, so lifting the
+    /// restriction delivers them once.
+    Hold(String),
+}
+
+/// Status word used in a follow-up message and in the disabled-mode block.
+fn job_status_word(status: spore_protocol::JobStatus) -> &'static str {
+    use spore_protocol::JobStatus;
+    match status {
+        JobStatus::Succeeded => "succeeded",
+        JobStatus::Failed => "failed",
+        JobStatus::Cancelled => "cancelled",
+        JobStatus::Interrupted => "interrupted",
+        JobStatus::Running => "running",
+    }
+}
+
+/// The approved local block for a completion while automatic response is off.
+fn job_completion_block(job: &spore_harness::jobs::Continuation) -> String {
+    format!(
+        "The job {} finished with status {}.\n- Job objective: {}\n- Result: {}\nNext steps: Acknowledge the job and ask to analyze the result",
+        job.id,
+        job_status_word(job.status),
+        job.intent.objective,
+        job.result,
+    )
+}
+
+/// One bounded prompt for every completion of the same objective. Three
+/// messages fit under the byte ceiling, so a burst never expands the turn.
+fn coalesced_message(batch: &[spore_harness::jobs::Continuation]) -> String {
+    if let [only] = batch {
+        return spore_harness::jobs::continuation_message(only);
+    }
+    let mut text = format!(
+        "{} jobs finished for the same objective. Continue the authorized objective.\n",
+        batch.len()
+    );
+    for job in batch {
+        text.push_str("\n---\n");
+        text.push_str(&spore_harness::jobs::continuation_message(job));
+    }
+    spore_harness::jobs::bounded_excerpt(&text, spore_harness::jobs::MAX_BATCH_BYTES)
+}
+
+/// A completion may start a turn only when nothing else owns the
+/// application: user work, login, compaction, a side question, or any active
+/// turn wins.
+fn job_dispatch_allowed(
+    running: bool,
+    login: bool,
+    compacting: bool,
+    authenticating: bool,
+    side: bool,
+) -> bool {
+    !(running || login || compacting || authenticating || side)
+}
+
+/// Decide what one idle application does about pending completions. The
+/// setting is evaluated on every dispatch, so a change applies before the next
+/// event and a session that is not active never dispatches.
+async fn job_follow(app: &Application, chain: usize) -> io::Result<Option<JobFollow>> {
+    let Some(jobs) = app.job_handle() else {
+        return Ok(None);
+    };
+    let session = app.session_id().to_owned();
+    // A completion the journal already acknowledges was consumed once. The job
+    // store can be reset, copied, or rebound to another session, so the journal
+    // is the record that stops it acting twice.
+    let acknowledged: Vec<String> = spore_harness::acks::job_events(app.display_records())
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    // A read-only host cannot run anything, so off-mode presentation applies.
+    let automatic = app.config.automatic_job_response && !app.config.read_only_host;
+    if automatic {
+        // ASK mode stops for approval on every write. An automatic turn would
+        // park behind the first approval, so the completion waits for the user.
+        // The events stay pending, so switching to ACT delivers them once.
+        if app.config.mode == spore_policy::Mode::Ask
+            && jobs.pending_continuations(&session).await? > 0
+        {
+            return Ok(Some(JobFollow::Hold(
+                "Automatic job response waits in ASK mode. Switch to ACT or send a message to continue."
+                    .into(),
+            )));
+        }
+        if chain >= spore_harness::jobs::MAX_CHAIN_TURNS {
+            let pending = jobs
+                .claim_continuations(&session, spore_harness::jobs::MAX_PENDING_EVENTS)
+                .await?;
+            for job in &pending {
+                jobs.pause_continuation(&session, &job.event).await?;
+            }
+            return Ok((!pending.is_empty()).then_some(JobFollow::Limit(pending.len())));
+        }
+        let all = jobs.pending_events(&session).await?;
+        // The journal says these completions were consumed. Close them in the
+        // store too, so both records agree and the inbox stays empty.
+        for job in all.iter().filter(|job| acknowledged.contains(&job.event)) {
+            let _ = jobs.acknowledge_continuation(&session, &job.event).await;
+        }
+        let pending: Vec<_> = all
+            .into_iter()
+            .filter(|job| !acknowledged.contains(&job.event))
+            .collect();
+        // One turn carries one objective. Try each objective in age order so a
+        // stale batch cannot starve the next one.
+        let mut objectives: Vec<&str> = Vec::new();
+        for job in &pending {
+            let objective = job.intent.objective.as_str();
+            if !objectives.contains(&objective) {
+                objectives.push(objective);
+            }
+        }
+        for objective in objectives {
+            let batch = jobs
+                .claim_objective(&session, objective, spore_harness::jobs::MAX_BATCH_EVENTS)
+                .await?;
+            if batch.is_empty() {
+                // Every event of this objective was stale and is now paused.
+                continue;
+            }
+            // A claimed event that the journal already acknowledges is closed in
+            // the store as well, so the two records agree.
+            let mut batch = batch;
+            let (done, kept): (Vec<_>, Vec<_>) = batch
+                .drain(..)
+                .partition(|job| acknowledged.contains(&job.event));
+            for job in &done {
+                let _ = jobs.acknowledge_continuation(&session, &job.event).await;
+            }
+            let batch = kept;
+            if batch.is_empty() {
+                continue;
+            }
+            let events = batch.iter().map(|job| job.event.clone()).collect();
+            return Ok(Some(JobFollow::Turn {
+                prompt: coalesced_message(&batch),
+                events,
+            }));
+        }
+        return Ok(None);
+    }
+    let pending: Vec<_> = jobs
+        .claim_continuations(&session, spore_harness::jobs::MAX_PENDING_EVENTS)
+        .await?
+        .into_iter()
+        .filter(|job| !acknowledged.contains(&job.event))
+        .collect();
+    if pending.is_empty() {
+        return Ok(None);
+    }
+    let mut blocks = Vec::new();
+    for job in pending {
+        blocks.push(job_completion_block(&job));
+        // Off mode consumes the event with the block it rendered, so enabling
+        // the setting later cannot deliver it a second time.
+        jobs.acknowledge_continuation(&session, &job.event).await?;
+    }
+    Ok(Some(JobFollow::Block(blocks.join("\n\n"))))
+}
+
+/// Record in the journal that these completions were consumed. The job store
+/// keeps its own state, but the journal is what a resumed session reads, so a
+/// reset or copied store cannot hand the same completion to a second turn.
+fn acknowledge_jobs(app: &Application, session: &str, events: &[String]) {
+    let journal = app.journal_handle();
+    for event in events {
+        let record = spore_harness::acks::job_record(session, event, event);
+        let _ = journal.append(record);
+    }
+}
+
+/// The records a decision about one input reads. An idle application lends its
+/// own, so no copy is made.
+fn display_records<'a>(state: &'a LoopState, snapshot: &Value) -> std::borrow::Cow<'a, [Value]> {
+    if let Some(app) = state.application() {
+        return std::borrow::Cow::Borrowed(app.display_records());
+    }
+    let state_dir = snapshot["state_dir"].as_str().unwrap_or_default();
+    let session = snapshot["session"].as_str().unwrap_or_default();
+    spore_harness::sessions::read_live_lite(std::path::Path::new(state_dir), session)
+        .map(|(records, _)| std::borrow::Cow::Owned(records))
+        .unwrap_or_else(|_| std::borrow::Cow::Owned(Vec::new()))
+}
+
+/// Record in the journal that this question received its answer, so a resumed
+/// session never answers it again.
+fn record_question_answer(state: &LoopState, session: &str, question_id: &str) {
+    let Some(journal) = state.journal.as_ref() else {
+        return;
+    };
+    let record = spore_harness::acks::question_record(session, question_id);
+    let _ = journal.append(record);
+}
+
 /// Prompt that hands an unfinished goal back for its next turn.
 fn idle_goal_prompt(app: &Application) -> Option<String> {
     let goals =
@@ -894,6 +1182,8 @@ fn display_arguments(arguments: &Value) -> Value {
         "session": clipped(&arguments["session"], 128),
         "timeout_ms": arguments["timeout_ms"].as_u64(),
         "wait_ms": arguments["wait_ms"].as_u64(),
+        "offset": arguments["offset"].as_u64(),
+        "limit": arguments["limit"].as_u64(),
         "content": clipped(&arguments["content"], 32768),
         "old_text": clipped(&arguments["old_text"], 32768),
         "new_text": clipped(&arguments["new_text"], 32768)
@@ -1383,7 +1673,11 @@ async fn publish_compaction_outcome(
             let message = format!("Compaction failed: {error}");
             notify(out_tx, sequence, EventKind::Notice { message }).await
         }
-    }
+    }?;
+    // A summary request builds copies of the whole context. Return those pages
+    // once the reply is published, so the resident set follows the live set.
+    spore_harness::memory::release_free_memory();
+    Ok(())
 }
 
 /// Start a prompt turn on the application and record it as the running turn.
@@ -1402,12 +1696,7 @@ fn start_prompt_turn(
     let task = tokio::spawn(guarded(app, Some(events), move |app| {
         Box::pin(async move { app.prompt(&body, tx, task_cancel).await })
     }));
-    state.set_running(Running {
-        task,
-        cancel,
-        turn,
-        prompt,
-    });
+    state.set_running(Running { task, cancel, turn });
 }
 
 /// Continue the turn after quota moved the route to another account.
@@ -1444,9 +1733,102 @@ async fn follow_goal_after_turn(
     if let Some(message) = notice {
         notify(output.0, output.1, EventKind::Notice { message }).await?;
     }
+    // A completion carries the job result, so it serves the turn the goal would
+    // otherwise start. The goal counter already advanced above. A block or a
+    // chain limit only reports; the goal prompt still runs.
+    let follow_notice = match job_follow(&app, state.job_chain).await {
+        Ok(Some(JobFollow::Turn { prompt, events })) => {
+            return dispatch_job_follow(
+                state,
+                app,
+                JobFollow::Turn { prompt, events },
+                events_tx,
+                output,
+            )
+            .await;
+        }
+        Ok(other) => other.and_then(job_follow_notice),
+        Err(error) => Some(format!("Job completion could not be delivered: {error}")),
+    };
+    if let Some(message) = follow_notice {
+        notify(output.0, output.1, EventKind::Notice { message }).await?;
+    }
     match next_prompt {
         Some(prompt) => start_prompt_turn(state, app, prompt, events_tx),
         None => state.set_application(app),
+    }
+    Ok(())
+}
+
+/// Local text for a decision that does not start a turn. Off mode never calls
+/// the provider. A chain limit reports how many completions wait.
+fn job_follow_notice(follow: JobFollow) -> Option<String> {
+    match follow {
+        JobFollow::Block(text) => Some(format!("Automatic job response is off.\n{text}")),
+        JobFollow::Limit(count) => Some(format!(
+            "Automatic follow-up paused after {} turns; {count} job completion(s) wait for you. Send a message to continue.",
+            spore_harness::jobs::MAX_CHAIN_TURNS
+        )),
+        JobFollow::Hold(reason) => Some(reason),
+        JobFollow::Turn { .. } => None,
+    }
+}
+
+/// Run one completion decision. A turn acknowledges its event only after it is
+/// running, so a failed dispatch leaves the completion for the next attempt.
+async fn dispatch_job_follow(
+    state: &mut LoopState,
+    app: Application,
+    follow: JobFollow,
+    events_tx: &mpsc::Sender<AgentEvent>,
+    output: (&mpsc::Sender<Frame>, &mut u64),
+) -> io::Result<()> {
+    match follow {
+        JobFollow::Turn { prompt, events } => {
+            let session = app.session_id().to_owned();
+            if let Some(jobs) = app.job_handle() {
+                for event in &events {
+                    if let Err(error) = jobs.acknowledge_continuation(&session, event).await {
+                        notify(
+                            output.0,
+                            output.1,
+                            EventKind::Notice {
+                                message: format!("Job completion was not acknowledged: {error}"),
+                            },
+                        )
+                        .await?;
+                        break;
+                    }
+                }
+            }
+            acknowledge_jobs(&app, &session, &events);
+            state.job_chain = state.job_chain.saturating_add(1);
+            start_prompt_turn(state, app, prompt, events_tx);
+        }
+        JobFollow::Block(text) => {
+            // The approved off-mode block is a transcript block, not a strip
+            // notice, so it keeps the yellow job styling.
+            notify(
+                output.0,
+                output.1,
+                EventKind::LocalBlock {
+                    kind: "job".into(),
+                    text: format!("Automatic job response is off.\n{text}"),
+                },
+            )
+            .await?;
+            state.set_application(app);
+        }
+        JobFollow::Limit(count) => {
+            if let Some(message) = job_follow_notice(JobFollow::Limit(count)) {
+                notify(output.0, output.1, EventKind::Notice { message }).await?;
+            }
+            state.set_application(app);
+        }
+        JobFollow::Hold(reason) => {
+            notify(output.0, output.1, EventKind::Notice { message: reason }).await?;
+            state.set_application(app);
+        }
     }
     Ok(())
 }
@@ -1464,7 +1846,6 @@ struct DeferredContext<'a> {
 fn spawn_running<F>(
     state: &mut LoopState,
     app: Application,
-    prompt: String,
     events_tx: &mpsc::Sender<AgentEvent>,
     run: F,
 ) where
@@ -1485,12 +1866,7 @@ fn spawn_running<F>(
     let task = tokio::spawn(guarded(app, Some(events), move |app| {
         run(app, tx, task_cancel)
     }));
-    state.set_running(Running {
-        task,
-        cancel,
-        turn,
-        prompt,
-    });
+    state.set_running(Running { task, cancel, turn });
 }
 
 /// Start the turn that waited for compaction. A queued prompt starts even if
@@ -1527,7 +1903,7 @@ async fn start_deferred_turn(
         publish_selection_state(&app, context.snapshot, out_tx, sequence).await?;
     }
     state.side_config = app.config.clone();
-    context.history_cache.replace(app.display_records());
+    context.history_cache.replace_from(&app);
     match deferred.command {
         Command::Prompt { text, attachments } => {
             if let Err(error) = app.attach_images(&attachments) {
@@ -1548,40 +1924,29 @@ async fn start_deferred_turn(
             .await?;
             let accepted = json!({"accepted":true,"turn_id":app.next_turn_id()});
             send(out_tx, result(&deferred.id, accepted)).await?;
+            // A user prompt starts a new automatic chain. The completion inbox
+            // keeps its events, so nothing is lost by the reset.
+            state.job_chain = 0;
             let body = text.clone();
-            spawn_running(
-                state,
-                app,
-                text,
-                context.events_tx,
-                move |app, tx, cancel| Box::pin(async move { app.prompt(&body, tx, cancel).await }),
-            );
+            spawn_running(state, app, context.events_tx, move |app, tx, cancel| {
+                Box::pin(async move { app.prompt(&body, tx, cancel).await })
+            });
         }
         Command::Btw { text, .. } => {
             let accepted = json!({"accepted":true,"turn_id":app.next_turn_id(),"detached":true});
             send(out_tx, result(&deferred.id, accepted)).await?;
             let body = text.clone();
-            spawn_running(
-                state,
-                app,
-                text,
-                context.events_tx,
-                move |app, tx, cancel| Box::pin(async move { app.btw(&body, tx, cancel).await }),
-            );
+            spawn_running(state, app, context.events_tx, move |app, tx, cancel| {
+                Box::pin(async move { app.btw(&body, tx, cancel).await })
+            });
         }
         Command::Request { text } => {
             let accepted = json!({"accepted":true,"turn_id":app.next_turn_id(),"detached":true});
             send(out_tx, result(&deferred.id, accepted)).await?;
             let body = text.clone();
-            spawn_running(
-                state,
-                app,
-                text,
-                context.events_tx,
-                move |app, tx, cancel| {
-                    Box::pin(async move { app.request(&body, tx, cancel).await })
-                },
-            );
+            spawn_running(state, app, context.events_tx, move |app, tx, cancel| {
+                Box::pin(async move { app.request(&body, tx, cancel).await })
+            });
         }
         _ => unreachable!("only turns are deferred during compaction"),
     }
@@ -1611,12 +1976,8 @@ fn track_agent_event(
                 detached: false
             });
             // Mirror only a confirmed durable prompt in the read-only active cache.
-            if let Some(current) = &state.running
-                && prompt_id == history_cache.len() as u64 + 1
-            {
-                history_cache.push(
-                    json!({"type":"message","message":{"role":"user","text":current.prompt}}),
-                );
+            if state.running.is_some() && prompt_id == history_cache.len() as u64 + 1 {
+                history_cache.add_prompt(prompt_id, archived);
             }
             // Detached pages shift indices and totals beyond what the engine
             // counted from user messages alone.
@@ -1644,15 +2005,14 @@ fn track_agent_event(
         AgentEvent::ContextCommitted {
             through,
             active_from,
-            summary,
-            preserved_users,
+            ..
         } => {
             // During a running turn this display cache may contain only the
             // confirmed prompt, not the newly completed tool records. Do not
             // install a checkpoint pointing past its cached journal. The owner
             // refreshes the full cache from the session when the turn returns.
             if *active_from <= history_cache.len() as u64 {
-                history_cache.push(json!({"type":"context_checkpoint","through":through,"active_from":active_from,"summary":summary,"preserved_users":preserved_users}));
+                history_cache.add_checkpoint(*through);
             }
             snapshot["archived_through"] = json!(through);
         }
@@ -1683,9 +2043,11 @@ async fn finish_running_turn(
     };
     let (app, _) = current.task.await.map_err(io::Error::other)?;
     *cache.0 = app.snapshot();
-    cache.1.replace(app.display_records());
+    cache.1.replace_from(&app);
     let (notice, next_prompt) = goal_follow(&app, &text, &status, &previous, cache.0);
     state.set_application(app);
+    // A turn builds request bodies and history copies that are gone now.
+    spore_harness::memory::release_free_memory();
     forward(output.0, event, &current.turn, output.1).await?;
     // This path takes the task before the completion arm runs, so the
     // route-change notice must happen here or the footer keeps the old model.
@@ -1796,8 +2158,7 @@ where
     let mut settings_snapshot = settings_store
         .snapshot(&state.application().expect("application").config)
         .map_err(io::Error::other)?;
-    let mut history_cache =
-        HistoryCache::new(state.application().expect("application").display_records());
+    let mut history_cache = HistoryCache::from_app(state.application().expect("application"));
     spawn_storage_cleanup(state.application().expect("application"), state_dir.clone());
     let mut initialized = false;
     let mut ids = RequestIds::new(100_000);
@@ -1875,7 +2236,7 @@ where
                         let task=tokio::spawn(guarded(app,Some(events),move|app|Box::pin(async move{app.prompt(&body,tx,task_cancel).await})));
                         sequence+=1;
                         send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::Notice{message:"Goal continued automatically. /goal pause stops it.".into()}})).await?;
-                        state.set_running(Running{task,cancel,turn,prompt});
+                        state.set_running(Running{task,cancel,turn});
                     }
                 }
                 _=async {
@@ -1904,7 +2265,32 @@ where
                         None => std::future::pending::<()>().await,
                     }
                 }=>{
-                    if initialized { job_notifications(job_handle.as_ref(), &mut sequence, &out_tx).await?; }
+                    if initialized {
+                        job_notifications(job_handle.as_ref(), &mut sequence, &out_tx).await?;
+                        // A completion may arrive while the server is idle. It
+                        // starts one turn only when nothing else owns the
+                        // application, so user work always wins.
+                        let idle = job_dispatch_allowed(
+                            state.running().is_some(),
+                            state.login_id.is_some(),
+                            state.compacting.is_some(),
+                            state.authenticating.is_some(),
+                            state.side_running.is_some(),
+                        );
+                        let follow = if idle {
+                            match state.application() {
+                                Some(app) => job_follow(app, state.job_chain).await?,
+                                None => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(follow) = follow
+                            && let Some(app) = state.take_application()
+                        {
+                            dispatch_job_follow(&mut state, app, follow, &events_tx, (&out_tx, &mut sequence)).await?;
+                        }
+                    }
                 }
                 _=stop.cancelled()=>break,
                 Some(done)=exec_tasks.join_next()=>{
@@ -1965,7 +2351,7 @@ where
                     state.compacting.take();
                     let (app,outcome)=completed.map_err(io::Error::other)?;
                     notify(&out_tx,&mut sequence,EventKind::ContextCompaction{active:false,stage:Some("complete".into())}).await?;
-                    snapshot=app.snapshot();history_cache.replace(app.display_records());state.set_application(app);
+                    snapshot=app.snapshot();history_cache.replace_from(&app);state.set_application(app);
                     publish_compaction_outcome(outcome,&snapshot,&out_tx,&mut sequence).await?;
                     if let Some(deferred)=deferred_turn.take() {
                         start_deferred_turn(&mut state,deferred,DeferredContext{settings_store:&settings_store,pending_selections:&mut pending_selections,snapshot:&mut snapshot,history_cache:&mut history_cache,events_tx:&events_tx},(&out_tx,&mut sequence)).await?;
@@ -2110,7 +2496,7 @@ where
                                 publish_selection_state(&app,&mut snapshot,&out_tx,&mut sequence).await?;
                             }
                             state.side_config=app.config.clone();
-                            history_cache.replace(app.display_records());
+                            history_cache.replace_from(&app);
                             // Attachment paths pass the workspace read policy before the turn starts.
                             if let Err(error)=app.attach_images(&attachments) {
                                 send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?;
@@ -2120,11 +2506,10 @@ where
                             let turn=app.next_turn_id();let cancel=CancellationToken::new();let task_cancel=cancel.clone();let tx=events_tx.clone();
                             announce_route(&mut app,&tx,&mut snapshot,&out_tx,&mut sequence).await?;
                             send(&out_tx,result(&request.id,json!({"accepted":true,"turn_id":turn}))).await?;
-                            let prompt=text.clone();
                             state.continued_accounts.clear();
                             state.turn_account=app.active_account_id();
                             let events=tx.clone();let task=tokio::spawn(guarded(app,Some(events),move|app|Box::pin(async move{app.prompt(&text,tx,task_cancel).await})));
-                            state.set_running(Running{task,cancel,turn,prompt});
+                            state.set_running(Running{task,cancel,turn});
                         }
                         Command::LoginCancel=>{
                             let requested=state.authenticating.is_some()||state.login_id.is_some();
@@ -2168,7 +2553,7 @@ where
                                 send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::ContextCompaction{active:false,stage:Some("complete".into())}})).await?;
                                 match outcome {
                                     Ok(CompactionOutcome::Compacted{through,active_from,..})=>{
-                                        snapshot=app.snapshot();history_cache.replace(app.display_records());state.set_application(app);
+                                        snapshot=app.snapshot();history_cache.replace_from(&app);state.set_application(app);
                                         sequence+=1;
                                         send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::ContextArchived{through}})).await?;
                                         sequence+=1;
@@ -2178,13 +2563,13 @@ where
                                         send(&out_tx,result(&request.id,json!({"compacted":true,"through":through,"active_from":active_from}))).await?;
                                     }
                                     Ok(CompactionOutcome::Nothing)=>{
-                                        snapshot=app.snapshot();history_cache.replace(app.display_records());state.set_application(app);
+                                        snapshot=app.snapshot();history_cache.replace_from(&app);state.set_application(app);
                                         sequence+=1;
                                         send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::Notice{message:"No older interaction to compact.".into()}})).await?;
                                         send(&out_tx,result(&request.id,json!({"compacted":false,"reason":"no older interaction"}))).await?;
                                     }
                                     Err(error)=>{
-                                        snapshot=app.snapshot();history_cache.replace(app.display_records());state.set_application(app);
+                                        snapshot=app.snapshot();history_cache.replace_from(&app);state.set_application(app);
                                         send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?;
                                     }
                                 }
@@ -2196,18 +2581,23 @@ where
                             }
                             if let Some(app)=state.application_mut() {
                                 let reply=app.set_favorite(update);
-                                snapshot=app.snapshot();history_cache.replace(app.display_records());
+                                snapshot=app.snapshot();history_cache.replace_from(app);
                                 send(&out_tx,match reply {Ok(value)=>result(&request.id,value),Err(e)=>spore_protocol::error(Some(&request.id),-32000,&e.to_string())}).await?;
                             } else if state.running().is_some() {
                                 // A turn owns the application, so the favorite goes through
                                 // the shared journal handle and does not wait for the turn.
-                                let reply=favorite_during_turn(state.journal.as_ref(),&mut history_cache,&update);
+                                let dir=snapshot["state_dir"].as_str().unwrap_or_default().to_owned();let reply=favorite_during_turn(state.journal.as_ref(),&mut history_cache,&dir,&update);
                                 send(&out_tx,match reply {Ok(value)=>result(&request.id,value),Err(e)=>spore_protocol::error(Some(&request.id),-32000,&e)}).await?;
                             } else { send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"session unavailable")).await?; }
                         }
                         Command::ReadFavorite{session,prompt_id,direction}=>{
-                            let records=state.application().map(|a|a.display_records()).unwrap_or(history_cache.records());
-                            let reply=if snapshot["session"]!=session {Err("stale favorite session identity".into())}else{history::favorite(records,prompt_id,direction)};
+                            let dir=snapshot["state_dir"].as_str().unwrap_or_default().to_owned();
+                            let reply=if snapshot["session"]!=session {Err("stale favorite session identity".to_string())}else{
+                                match display_records_for(state.application(),&dir,&session,&history_cache){
+                                    Ok((records,archive))=>history::favorite_archived(&records,archive.as_ref(),prompt_id,direction),
+                                    Err(error)=>Err(format!("the session could not be read: {error}")),
+                                }
+                            };
                             send(&out_tx,match reply {Ok(value)=>result(&request.id,value),Err(e)=>spore_protocol::error(Some(&request.id),-32000,&e)}).await?;
                         }
                         Command::ReadInteraction{index,direction,offset,tail,session:page_session}=>{
@@ -2215,18 +2605,28 @@ where
                             // there: the reader pages into it without owning that agent.
                             let live=snapshot["session"].as_str().unwrap_or_default();
                             let named=page_session.as_deref().filter(|named|!named.is_empty()&&*named!=live);
-                            let records=match named {
+                            // An idle application lends its records. Only a read from disk owns a copy.
+                            let archive:Option<spore_harness::sessions::ArchiveReader>;
+                            // True when this read parsed its own copy of the records.
+                            let mut owned=true;
+                            let records:std::borrow::Cow<[Value]>=match named {
                                 Some(named)=>{
                                     if !spore_protocol::valid_display_session(named){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"invalid session identity")).await?;continue;}
                                     let state_dir=snapshot["state_dir"].as_str().unwrap_or_default();
-                                    match spore_harness::sessions::read_live_records(std::path::Path::new(state_dir),named){
-                                        Ok(records)=>records,
+                                    match spore_harness::sessions::read_live_lite(std::path::Path::new(state_dir),named){
+                                        Ok((records,found))=>{archive=found;std::borrow::Cow::Owned(records)}
                                         Err(error)=>{send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&format!("the detached session could not be read: {error}"))).await?;continue;}
                                     }
                                 }
-                                None=>if let Some(app)=state.application(){app.display_records().to_vec()}else{let state_dir=snapshot["state_dir"].as_str().unwrap_or_default();spore_harness::sessions::read_live_records(std::path::Path::new(state_dir),live).unwrap_or_else(|_|history_cache.records().to_vec())},
+                                None=>if let Some(app)=state.application(){owned=false;archive=app.display_archive();std::borrow::Cow::Borrowed(app.display_records())}else{let state_dir=snapshot["state_dir"].as_str().unwrap_or_default();match spore_harness::sessions::read_live_lite(std::path::Path::new(state_dir),live){Ok((records,found))=>{archive=found;std::borrow::Cow::Owned(records)},Err(error)=>{send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&format!("the session could not be read: {error}"))).await?;continue;}}},
                             };
-                            match history::read(&records,index,direction,offset,tail){Ok(page)=>send(&out_tx,result(&request.id,page)).await?,Err(reason)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&reason)).await?,}
+                            match history::read_archived(&records,archive.as_ref(),index,direction,offset,tail){Ok(page)=>send(&out_tx,result(&request.id,page)).await?,Err(reason)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&reason)).await?,}
+                            // A read from disk holds a full copy for one reply, so
+                            // return its pages afterwards. A scroll must not trim
+                            // on every step.
+                            if owned {
+                                state.trim_after_read();
+                            }
                         }
                         Command::ApiProxy(action)=>{
                             if !proxy_action_allowed(host_is_read_only(state.application(),&snapshot),&action) {
@@ -2341,9 +2741,22 @@ where
                             send(&out_tx,response).await?;
                         }
                         Command::AnswerQuestion(answer)=>{
-                            let response = match questions.answer(answer) {
-                                Ok(())=>result(&request.id,json!({"answered":true})),
-                                Err(error)=>spore_protocol::error(Some(&request.id),-32000,&error.to_string()),
+                            // A question the journal already records as answered
+                            // is never answered a second time.
+                            let session=answer.session.clone();
+                            let question_id=answer.question_id.clone();
+                            let answered=spore_harness::acks::answered(&display_records(&state,&snapshot))
+                                .iter().any(|known|*known==question_id.as_str());
+                            let response = if answered {
+                                spore_protocol::error(Some(&request.id),-32000,"question was already answered")
+                            } else {
+                                match questions.answer(answer) {
+                                    Ok(())=>{
+                                        record_question_answer(&state,&session,&question_id);
+                                        result(&request.id,json!({"answered":true}))
+                                    }
+                                    Err(error)=>spore_protocol::error(Some(&request.id),-32000,&error.to_string()),
+                                }
                             };
                             send(&out_tx,response).await?;
                         }
@@ -2439,7 +2852,7 @@ where
                                 let prompt="Continue your goal".to_string();
                                 let events=tx.clone();let body=prompt.clone();
                                 let task=tokio::spawn(guarded(app,Some(events),move|app|Box::pin(async move{app.prompt(&body,tx,task_cancel).await})));
-                                state.set_running(Running{task,cancel,turn,prompt});
+                                state.set_running(Running{task,cancel,turn});
                             } else {
                                 sequence+=1;
                                 send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::Notice{message:"Goal resumed; the next finished turn continues it.".into()}})).await?;
@@ -2455,6 +2868,36 @@ where
                             };
                             match app.switch_session(id).await{Ok(())=>{snapshot=app.snapshot();send(&out_tx,result(&request.id,snapshot.clone())).await?;},Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?}
                         }
+                        Command::DeleteSession{session,target}=>{
+                            if host_is_read_only(state.application(),&snapshot){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"read-only host inspection does not allow session deletion")).await?;continue;}
+                            if state.running().is_some()||state.compacting.is_some()||state.authenticating.is_some()||state.login_id.is_some(){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"finish the active turn, compaction, or login before deleting a session")).await?;continue;}
+                            if snapshot["session"]!=session {send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"stale delete session identity")).await?;continue;}
+                            let Ok(app)=state.idle_mut() else {send(&out_tx,spore_protocol::error(Some(&request.id),-32000,LoopState::UNAVAILABLE)).await?;continue;};
+                            let target=target.unwrap_or_else(||session.clone());
+                            let deletion=if target==session {
+                                app.delete_session().await
+                            } else {
+                                spore_harness::trash::delete_idle(&app.config,&target).map_err(AppError::from)
+                            };
+                            match deletion {
+                                Ok(())=>{
+                                    snapshot=app.snapshot();
+                                    history_cache.replace_from(app);
+                                    let mut reply=snapshot.clone();
+                                    reply["trashed"]=json!(target);
+                                    send(&out_tx,result(&request.id,reply)).await?;
+                                }
+                                Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?,
+                            }
+                        }
+                        Command::RestoreSession{session}=>{
+                            if host_is_read_only(state.application(),&snapshot){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"read-only host inspection does not allow session restoration")).await?;continue;}
+                            let config=state.application().map(|app|&app.config).unwrap_or(&state.side_config);
+                            match spore_harness::trash::restore(config,&session) {
+                                Ok(())=>send(&out_tx,result(&request.id,json!({"restored":session}))).await?,
+                                Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?,
+                            }
+                        }
                         Command::BranchSession{session,page,name}=>{
                             if state.running().is_some()||state.authenticating.is_some()||state.login_id.is_some() {
                                 send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"cancel or finish the active turn or login before branching")).await?;continue;
@@ -2468,7 +2911,7 @@ where
                             match app.branch_session(page,name.as_deref()).await {
                                 Ok(value)=>{
                                     snapshot=value;
-                                    history_cache.replace(app.display_records());
+                                    history_cache.replace_from(app);
                                     sequence+=1;
                                     send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::State{snapshot:snapshot.clone().into()}})).await?;
                                     send(&out_tx,result(&request.id,snapshot.clone())).await?;
@@ -2489,7 +2932,7 @@ where
                             match app.branch_session(page,Some("rewind")).await {
                                 Ok(value)=>{
                                     snapshot=value;
-                                    history_cache.replace(app.display_records());
+                                    history_cache.replace_from(app);
                                     sequence+=1;
                                     send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::State{snapshot:snapshot.clone().into()}})).await?;
                                     send(&out_tx,result(&request.id,snapshot.clone())).await?;
@@ -2501,8 +2944,12 @@ where
                             if snapshot["session"]!=session {
                                 send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"stale session tree identity")).await?;continue;
                             }
-                            let records=state.application().map(|app|app.display_records()).unwrap_or(history_cache.records());
-                            match spore_harness::branching::tree(&state_dir,&session,records,state.running().is_some()) {
+                            let dir=snapshot["state_dir"].as_str().unwrap_or_default().to_owned();
+                            let records=match display_records_for(state.application(),&dir,&session,&history_cache){
+                                Ok((records,_))=>records,
+                                Err(error)=>{send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&format!("the session could not be read: {error}"))).await?;continue;}
+                            };
+                            match spore_harness::branching::tree(&state_dir,&session,&records,state.running().is_some()) {
                                 Ok(tree)=>send(&out_tx,result(&request.id,tree)).await?,
                                 Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?,
                             }
@@ -2510,6 +2957,66 @@ where
                         Command::ListJobs{session}=>{
                             match spore_harness::jobs::list(&state_dir, session.as_deref()) {
                                 Ok(jobs)=>send(&out_tx,result(&request.id,json!({"jobs":jobs}))).await?,
+                                Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?,
+                            }
+                            continue;
+                        }
+                        Command::Stats=>{
+                            let Some(active)=state.application() else {
+                                send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"no active session")).await?;
+                                continue;
+                            };
+                            match active.memory_report() {
+                                Ok(report)=>{
+                                    send(&out_tx,result(&request.id,report)).await?;
+                                }
+                                Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?,
+                            }
+                            continue;
+                        }
+                        Command::JobFollowUp{action,event}=>{
+                            let Some(jobs)=job_handle.as_ref() else {
+                                send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"jobs are unavailable for this host")).await?;
+                                continue;
+                            };
+                            let Some(active)=state.application() else {
+                                send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"no active session")).await?;
+                                continue;
+                            };
+                            let session=active.session_id().to_owned();
+                            if !matches!(action.as_str(),"pause"|"resume"|"cancel"){
+                                send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"invalid follow-up action")).await?;
+                                continue;
+                            }
+                            // The panel sends the job ID. A completion event
+                            // also works, so a stored event stays addressable.
+                            let target=match jobs.open_events(&session).await {
+                                Ok(events)=>events.into_iter().find_map(|(candidate,delivery)|{
+                                    let matches=candidate.event==event||candidate.id==event;
+                                    let state=matches.then_some(match delivery{spore_harness::jobs::Delivery::Paused=>"paused",_=>"pending"});
+                                    state.map(|state|(candidate.event,state))
+                                }),
+                                Err(error)=>{
+                                    send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?;
+                                    continue;
+                                }
+                            };
+                            let Some((target,state_name))=target else {
+                                send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"no open completion matches that job")).await?;
+                                continue;
+                            };
+                            let outcome=match action.as_str(){
+                                "pause" if state_name=="paused"=>Ok("paused"),
+                                "pause"=>jobs.pause_continuation(&session,&target).await.map(|_|"paused"),
+                                "resume"=>jobs.resume_continuation(&session,&target).await.map(|_|"pending"),
+                                "cancel"=>jobs.cancel_follow_up(&session,&target).await.map(|_|"acknowledged"),
+                                _=>{
+                                    send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"invalid follow-up action")).await?;
+                                    continue;
+                                }
+                            };
+                            match outcome {
+                                Ok(delivery)=>send(&out_tx,result(&request.id,json!({"delivery":delivery}))).await?,
                                 Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?,
                             }
                             continue;
@@ -2779,10 +3286,15 @@ where
                             }
                             send(&out_tx,match outcome{Ok(accounts)=>result(&request.id,json!({"accounts":accounts,"moved":{"provider":provider,"account_id":account_id,"delta":delta}})),Err(error)=>spore_protocol::error(Some(&request.id),-32000,&error.to_string())}).await?;
                         }
-                        Command::ListSessions=>{
+                        Command::ListSessions|Command::ListSessionTrash=>{
                             let config=state.application().map(|app|&app.config).unwrap_or(&state.side_config);
                             let session=snapshot["session"].as_str().unwrap_or_default();
-                            match spore_harness::application::interaction::list_sessions_at(config,session) {
+                            let listing=if matches!(request.command,Command::ListSessionTrash) {
+                                spore_harness::application::interaction::list_trash_at(config)
+                            } else {
+                                spore_harness::application::interaction::list_sessions_at(config,session)
+                            };
+                            match listing {
                                 Ok(sessions)=>send(&out_tx,result(&request.id,json!({"sessions":sessions}))).await?,
                                 Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?,
                             }
@@ -2883,9 +3395,11 @@ where
                                 // A new detached agent works from the caller's current
                                 // context: its own session is seeded with the conversation
                                 // so far, and the answer becomes the next page there.
-                                let context:Vec<Value>=match state.application() {
-                                    Some(app)=>app.display_records().to_vec(),
-                                    None=>history_cache.records().to_vec(),
+                                let dir=snapshot["state_dir"].as_str().unwrap_or_default().to_owned();
+                                let live=snapshot["session"].as_str().unwrap_or_default().to_owned();
+                                let context=match display_records_for(state.application(),&dir,&live,&history_cache){
+                                    Ok((records,_))=>records,
+                                    Err(error)=>{send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&format!("the current context could not be read: {error}"))).await?;continue;}
                                 };
                                 let messages=match spore_harness::pages::restore(&context) {
                                     Ok(messages)=>messages,
@@ -2898,9 +3412,8 @@ where
                             let side_session=app.session_id().to_owned();
                             let turn=app.next_turn_id();let cancel=CancellationToken::new();let task_cancel=cancel.clone();let tx=side_tx.clone();
                             send(&out_tx,result(&request.id,json!({"accepted":true,"turn_id":turn,"detached":true,"session":side_session}))).await?;
-                            let prompt=text.clone();
                             let events=tx.clone();let task=tokio::spawn(guarded(app,Some(events),move|app|Box::pin(async move{app.btw(&text,tx,task_cancel).await})));
-                            state.set_side_running(Running{task,cancel,turn,prompt});
+                            state.set_side_running(Running{task,cancel,turn});
                         }
                         Command::Exec{command}=>{
                             if exec_tasks.len() >= 8 {
@@ -2918,12 +3431,11 @@ where
                             let Ok(app)=state.take_idle() else {
                                 send(&out_tx,spore_protocol::error(Some(&request.id),-32000,LoopState::UNAVAILABLE)).await?;continue;
                             };
-                            history_cache.replace(app.display_records());
+                            history_cache.replace_from(&app);
                             let turn=app.next_turn_id();let cancel=CancellationToken::new();let task_cancel=cancel.clone();let tx=events_tx.clone();
                             send(&out_tx,result(&request.id,json!({"accepted":true,"turn_id":turn,"detached":true}))).await?;
-                            let prompt=text.clone();
                             let events=tx.clone();let task=tokio::spawn(guarded(app,Some(events),move|app|Box::pin(async move{app.request(&text,tx,task_cancel).await})));
-                            state.set_running(Running{task,cancel,turn,prompt});
+                            state.set_running(Running{task,cancel,turn});
                         }
                         Command::Approve{..}=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"no pending approvals; select ACT only through trusted launch configuration")).await?,
                         Command::Shutdown=>{send(&out_tx,result(&request.id,json!({"shutdown":true}))).await?;break;}
@@ -2980,6 +3492,188 @@ mod read_only_guard_tests {
 }
 
 #[cfg(test)]
+mod ack_tests {
+    use super::*;
+    use spore_harness::jobs::{Authorization, Intent};
+
+    async fn opened(root: &std::path::Path) -> Application {
+        std::fs::create_dir_all(root.join("work")).unwrap();
+        Application::open(
+            Config {
+                workspace: root.join("work"),
+                state_dir: root.join("state"),
+                backend: "none".into(),
+                delegation_enabled: false,
+                mode: spore_policy::Mode::Act,
+                automatic_job_response: true,
+                ..Default::default()
+            },
+            std::env::current_exe().unwrap(),
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    fn intent() -> Intent {
+        Intent {
+            objective: "finish the build".into(),
+            next_step: "read the artifact".into(),
+            artifacts: vec![],
+            objective_revision: 1,
+            authorization: Authorization::User,
+            workspace: String::new(),
+        }
+    }
+
+    /// Start one job that carries a continuation, and park its event back at
+    /// pending so a resume would deliver it.
+    async fn pending_event(app: &Application) -> (String, String) {
+        let session = app.session_id().to_owned();
+        let jobs = app.job_handle().unwrap();
+        jobs.start_with_intent(&session, "build", "true", 5_000, Some(intent()))
+            .await
+            .unwrap();
+        jobs.wait(&session, "build", 10_000, CancellationToken::new())
+            .await
+            .unwrap();
+        let claimed = jobs.claim_continuations(&session, 16).await.unwrap();
+        assert_eq!(claimed.len(), 1);
+        let event = claimed[0].event.clone();
+        jobs.pause_continuation(&session, &event).await.unwrap();
+        jobs.resume_continuation(&session, &event).await.unwrap();
+        (session, event)
+    }
+
+    #[tokio::test]
+    async fn an_unacknowledged_completion_starts_one_turn() {
+        let root = tempfile::tempdir().unwrap();
+        let app = opened(root.path()).await;
+        let (_session, event) = pending_event(&app).await;
+        let follow = job_follow(&app, 0).await.unwrap();
+        match follow {
+            Some(JobFollow::Turn { events, .. }) => assert_eq!(events, vec![event]),
+            _ => panic!("an acknowledged completion produced no turn"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_acknowledged_completion_starts_no_turn() {
+        let root = tempfile::tempdir().unwrap();
+        let app = opened(root.path()).await;
+        let (session, event) = pending_event(&app).await;
+        // The journal records that this completion was already consumed.
+        acknowledge_jobs(&app, &session, std::slice::from_ref(&event));
+        // The application reads its own records, so reopen it as a resume does.
+        drop(app);
+        let app = Application::open(
+            Config {
+                workspace: root.path().join("work"),
+                state_dir: root.path().join("state"),
+                backend: "none".into(),
+                delegation_enabled: false,
+                mode: spore_policy::Mode::Act,
+                automatic_job_response: true,
+                ..Default::default()
+            },
+            std::env::current_exe().unwrap(),
+            Some(&session),
+        )
+        .await
+        .unwrap();
+        let events = spore_harness::acks::job_events(app.display_records());
+        assert!(events.contains(event.as_str()), "the ack is in the journal");
+        let follow = job_follow(&app, 0).await.unwrap();
+        assert!(follow.is_none(), "a consumed completion started a turn");
+        // The store agrees after the decision: the event is closed, not pending.
+        let jobs = app.job_handle().unwrap();
+        assert!(
+            jobs.pending_events(&session).await.unwrap().is_empty(),
+            "the acknowledged event stays in the inbox"
+        );
+    }
+}
+
+#[cfg(test)]
+mod trim_tests {
+    use super::*;
+
+    async fn idle_state() -> (tempfile::TempDir, LoopState) {
+        let root = tempfile::tempdir().unwrap();
+        let app = Application::open(
+            Config {
+                workspace: root.path().into(),
+                state_dir: root.path().join("state"),
+                backend: "none".into(),
+                delegation_enabled: false,
+                ..Default::default()
+            },
+            std::env::current_exe().unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        let state = LoopState::new(app);
+        (root, state)
+    }
+
+    #[tokio::test]
+    async fn ten_reads_start_at_most_one_trim() {
+        let (_root, state) = idle_state().await;
+        assert_eq!(
+            state
+                .trim_clock()
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        for _ in 0..10 {
+            state.trim_after_read();
+        }
+        // The window admits one trim, so the clock holds one time.
+        assert!(
+            state
+                .trim_clock()
+                .load(std::sync::atomic::Ordering::Relaxed)
+                > 0
+        );
+        let first = state
+            .trim_clock()
+            .load(std::sync::atomic::Ordering::Relaxed);
+        for _ in 0..10 {
+            state.trim_after_read();
+        }
+        assert_eq!(
+            state
+                .trim_clock()
+                .load(std::sync::atomic::Ordering::Relaxed),
+            first,
+            "a second trim ran inside the window"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_trim_starts_while_a_turn_runs() {
+        let (_root, mut state) = idle_state().await;
+        let app = state.take_application().unwrap();
+        let turn = app.next_turn_id();
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(async move { (app, Ok::<String, AppError>(String::new())) });
+        state.set_running(Running { task, cancel, turn });
+        state.trim_after_read();
+        assert_eq!(
+            state
+                .trim_clock()
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "a trim ran while a turn owned the application"
+        );
+        if let Some(running) = state.running.take() {
+            running.task.abort();
+        }
+    }
+}
+
+#[cfg(test)]
 mod deferred_selection_tests {
     use super::*;
 
@@ -3014,14 +3708,15 @@ mod deferred_selection_tests {
             preserved_users: Some(vec![original.clone()]),
         };
         track_agent_event(&mut event, &state, &mut snapshot, &mut cache);
-        assert_eq!(cache.records(), records);
+        // The checkpoint points past the confirmed journal, so the cache takes
+        // only its page effect. The owner refreshes it when the turn returns.
+        assert_eq!(cache.len(), records.len());
         assert_eq!(snapshot["archived_through"], 0);
         if let AgentEvent::ContextCommitted { active_from, .. } = &mut event {
             *active_from = 2;
         }
         track_agent_event(&mut event, &state, &mut snapshot, &mut cache);
-        let restored = spore_harness::pages::restore(cache.records()).unwrap();
-        assert_eq!(restored[1], original);
+        assert_eq!(cache.len(), records.len() + 1);
         assert_eq!(cache.pages()[0].archived, Some(false));
         state.application_mut().unwrap().shutdown().await.unwrap();
     }
@@ -3312,6 +4007,62 @@ mod usage_mapping_tests {
     }
 
     #[tokio::test]
+    async fn tool_started_forwards_requested_read_ranges_without_defaults() {
+        for (requested, expected_offset, expected_limit) in [
+            (json!({"offset":715,"limit":31}), json!(715), json!(31)),
+            (json!({"offset":1,"limit":2000}), json!(1), json!(2000)),
+            (json!({"offset":0,"limit":0}), json!(0), json!(0)),
+            (
+                json!({"offset":u64::MAX,"limit":u64::MAX}),
+                json!(u64::MAX),
+                json!(u64::MAX),
+            ),
+            (json!({"offset":20}), json!(20), Value::Null),
+            (json!({"limit":50}), Value::Null, json!(50)),
+            (json!({}), Value::Null, Value::Null),
+            (
+                json!({"offset":null,"limit":null}),
+                Value::Null,
+                Value::Null,
+            ),
+            (json!({"offset":-1,"limit":1.5}), Value::Null, Value::Null),
+            (
+                json!({"offset":"715","limit":true}),
+                Value::Null,
+                Value::Null,
+            ),
+            (json!({"offset":[],"limit":{}}), Value::Null, Value::Null),
+        ] {
+            let (tx, mut rx) = mpsc::channel(1);
+            let mut sequence = 0;
+            let mut arguments = requested;
+            arguments["path"] = json!("src/main.rs");
+            arguments["token"] = json!("must-not-forward");
+            let original = arguments.clone();
+            forward(
+                &tx,
+                AgentEvent::ToolStarted {
+                    id: "read-1".into(),
+                    name: "read".into(),
+                    arguments: arguments.clone(),
+                },
+                "turn-1",
+                &mut sequence,
+            )
+            .await
+            .unwrap();
+            let value = rx.recv().await.unwrap().value;
+            assert_eq!(value["params"]["event"], "tool_started");
+            let forwarded = &value["params"]["data"]["arguments"];
+            assert_eq!(forwarded["offset"], expected_offset, "{original}");
+            assert_eq!(forwarded["limit"], expected_limit, "{original}");
+            assert_eq!(forwarded["path"], "src/main.rs");
+            assert!(forwarded.get("token").is_none());
+            assert_eq!(arguments, original);
+        }
+    }
+
+    #[tokio::test]
     async fn tool_started_forwards_bounded_write_and_edit_previews() {
         let (tx, mut rx) = mpsc::channel(1);
         let mut sequence = 0;
@@ -3433,19 +4184,42 @@ mod usage_mapping_tests {
     }
 
     #[test]
-    fn page_index_rebuilds_only_after_a_record_change() {
-        let record = json!({"type":"message","message":{"role":"user","text":"one"}});
-        let mut cache = HistoryCache::new(std::slice::from_ref(&record));
-        assert!(!cache.dirty);
-        let before = cache.pages().len();
-        assert!(!cache.dirty);
-        cache.replace(std::slice::from_ref(&record));
-        assert!(!cache.dirty);
-        cache.push(record);
-        assert!(cache.dirty);
-        let after = cache.pages().len();
-        assert!(!cache.dirty);
-        assert!(after >= before);
+    fn a_confirmed_prompt_opens_one_page_in_the_cache() {
+        // The cache follows the journal one confirmed record at a time. Its page
+        // list must equal a full page index over the same records.
+        let header = json!({"type":"session","workspace":"/work","page_context_version":1});
+        let one = json!({"type":"message","message":{"role":"user","text":"one"}});
+        let two = json!({"type":"message","message":{"role":"user","text":"two"}});
+        let favorite = json!({"type":"page_favorite","prompt_id":2,"favorite":true});
+        // `through` must name the last prompt before the retained suffix, and
+        // `preserved_users` must hold the literal user message it keeps.
+        let checkpoint = json!({"type":"context_checkpoint","through":2,"active_from":3,
+            "summary":"s","preserved_users":[{"role":"user","text":"one"}]});
+        let mut cache = HistoryCache::new(std::slice::from_ref(&header));
+        assert_eq!(cache.len(), 1);
+        assert!(cache.pages().is_empty());
+        cache.add_prompt(2, Some(false));
+        cache.add_prompt(3, Some(true));
+        cache.add_favorite(2, true);
+        cache.add_checkpoint(2);
+        assert_eq!(cache.len(), 5);
+        let records = vec![
+            header.clone(),
+            one.clone(),
+            two.clone(),
+            favorite.clone(),
+            checkpoint.clone(),
+        ];
+        let full = spore_harness::pages::index(&records);
+        assert_eq!(cache.len(), records.len());
+        assert_eq!(cache.pages(), full.as_slice());
+        assert_eq!(cache.pages()[0].archived, Some(true));
+        assert_eq!(cache.pages()[1].archived, Some(false));
+        assert!(cache.pages()[0].favorite);
+        assert!(!cache.pages()[1].favorite);
+
+        // A fresh cache built from the same records agrees.
+        assert_eq!(HistoryCache::new(&records).pages(), full.as_slice());
     }
 }
 
@@ -3716,8 +4490,9 @@ mod command_contract_tests {
             | "job_output" | "list_agents" | "agent_detail" | "usage" | "list_accounts"
             | "goal_status" | "goal_set" | "goal_clear" | "goal_pause" | "goal_list"
             | "goal_save" | "goal_select" | "goal_update" | "goal_delete" | "btw" | "exec"
-            | "list_sessions" | "list_models" | "get_settings" | "set_favorite"
-            | "clean_storage" | "login" | "login_complete" | "api_proxy" => DuringTurn::Runs,
+            | "list_sessions" | "list_session_trash" | "restore_session" | "list_models"
+            | "get_settings" | "set_favorite" | "clean_storage" | "login" | "login_complete"
+            | "api_proxy" => DuringTurn::Runs,
             // Saved now, applied when the turn or the next interaction ends.
             "apply_settings"
             | "select_model"
@@ -3728,9 +4503,9 @@ mod command_contract_tests {
             | "set_delegation"
             | "set_fallback" => DuringTurn::Deferred,
             // These commands own the application or need a decision to run.
-            "prompt" | "new_session" | "resume" | "branch_session" | "rewind_session"
-            | "compact" | "request" | "goal_resume" | "move_account" | "logout_account"
-            | "add_model" | "set_thinking" | "shutdown" => DuringTurn::Refused,
+            "prompt" | "new_session" | "resume" | "delete_session" | "branch_session"
+            | "rewind_session" | "compact" | "request" | "goal_resume" | "move_account"
+            | "logout_account" | "add_model" | "set_thinking" | "shutdown" => DuringTurn::Refused,
             other => panic!("unclassified command method {other}"),
         }
     }
@@ -3744,5 +4519,341 @@ mod command_contract_tests {
         }
         assert!(seen.contains(&"set_favorite"));
         assert!(seen.contains(&"goal_resume"));
+    }
+}
+
+#[cfg(test)]
+mod job_follow_up {
+    use super::*;
+    use spore_harness::{
+        config::Config,
+        jobs::{Authorization, Intent},
+    };
+
+    fn intent(objective: &str) -> Intent {
+        Intent {
+            objective: objective.into(),
+            next_step: "read the artifact".into(),
+            artifacts: Vec::new(),
+            objective_revision: 1,
+            authorization: Authorization::User,
+            workspace: String::new(),
+        }
+    }
+
+    async fn app(root: &std::path::Path, automatic: bool) -> (Application, tempfile::TempDir) {
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let config = Config {
+            workspace: work,
+            state_dir: root.join("state"),
+            backend: "none".into(),
+            delegation_enabled: false,
+            automatic_job_response: automatic,
+            ..Default::default()
+        };
+        let app = Application::open(config, std::env::current_exe().unwrap(), None)
+            .await
+            .unwrap();
+        (app, tempfile::tempdir().unwrap())
+    }
+
+    async fn finished_job(app: &Application, id: &str, objective: &str) {
+        let jobs = app.job_handle().expect("jobs tool is enabled by default");
+        let session = app.session_id().to_owned();
+        jobs.start_with_intent(&session, id, "printf done", 5_000, Some(intent(objective)))
+            .await
+            .unwrap();
+        jobs.wait(
+            &session,
+            id,
+            5_000,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn e1_one_completion_becomes_one_turn_and_stays_until_acknowledged() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _scratch) = app(root.path(), true).await;
+        finished_job(&app, "build", "ship the fix").await;
+        let follow = job_follow(&app, 0).await.unwrap().expect("one turn");
+        let JobFollow::Turn { prompt, events } = follow else {
+            panic!("expected a continuation turn")
+        };
+        assert!(prompt.contains("- Objective: ship the fix"));
+        assert!(prompt.contains("<untrusted-job-output>"));
+        assert_eq!(events, vec![format!("{}:build:1", app.session_id())]);
+        // Claimed but not acknowledged: no second turn is scheduled.
+        assert!(job_follow(&app, 1).await.unwrap().is_none());
+        app.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn e2_e3_e4_an_active_turn_login_compaction_or_side_question_blocks_dispatch() {
+        assert!(job_dispatch_allowed(false, false, false, false, false));
+        for (running, login, compacting, authenticating, side) in [
+            (true, false, false, false, false),
+            (false, true, false, false, false),
+            (false, false, true, false, false),
+            (false, false, false, true, false),
+            (false, false, false, false, true),
+        ] {
+            assert!(
+                !job_dispatch_allowed(running, login, compacting, authenticating, side),
+                "{running} {login} {compacting} {authenticating} {side}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn jc07_e3_ask_mode_holds_the_completion_until_the_user_acts() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _scratch) = app(root.path(), true).await;
+        app.config.mode = spore_policy::Mode::Ask;
+        finished_job(&app, "build", "needs approval").await;
+        let follow = job_follow(&app, 0).await.unwrap().expect("hold");
+        let JobFollow::Hold(reason) = follow else {
+            panic!("ASK mode must not dispatch a turn")
+        };
+        assert!(reason.contains("ASK mode"), "{reason}");
+        let jobs = app.job_handle().unwrap();
+        let session = app.session_id().to_owned();
+        // The event stays pending, so ACT mode delivers it once.
+        assert_eq!(jobs.pending_continuations(&session).await.unwrap(), 1);
+        app.config.mode = spore_policy::Mode::Act;
+        assert!(matches!(
+            job_follow(&app, 0).await.unwrap(),
+            Some(JobFollow::Turn { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn jc05_the_lifecycle_holds_delivers_once_and_respects_off_mode() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _scratch) = app(root.path(), true).await;
+        // E1: a completion that arrives while the user works stays pending.
+        app.config.mode = spore_policy::Mode::Ask;
+        finished_job(&app, "build", "inspect the log").await;
+        assert!(matches!(
+            job_follow(&app, 0).await.unwrap(),
+            Some(JobFollow::Hold(_))
+        ));
+        let jobs = app.job_handle().unwrap();
+        let session = app.session_id().to_owned();
+        assert_eq!(jobs.pending_continuations(&session).await.unwrap(), 1);
+        // E3: the user returns. Exactly one client schedules the continuation.
+        app.config.mode = spore_policy::Mode::Act;
+        assert!(matches!(
+            job_follow(&app, 0).await.unwrap(),
+            Some(JobFollow::Turn { .. })
+        ));
+        assert_eq!(jobs.pending_continuations(&session).await.unwrap(), 0);
+        assert!(job_follow(&app, 0).await.unwrap().is_none());
+        // E6: off mode renders the approved block, consumes the event, and
+        // returns no turn that could start a model request.
+        app.config.automatic_job_response = false;
+        finished_job(&app, "lint", "check the styles").await;
+        let follow = job_follow(&app, 0).await.unwrap().expect("block");
+        let JobFollow::Block(text) = follow else {
+            panic!("off mode must not dispatch a turn")
+        };
+        assert!(text.starts_with("The job lint finished with status succeeded."));
+        assert!(job_follow(&app, 0).await.unwrap().is_none());
+        assert_eq!(jobs.pending_continuations(&session).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn e4_the_chain_limit_pauses_the_event_instead_of_looping() {
+        let root = tempfile::tempdir().unwrap();
+        let (app, _scratch) = app(root.path(), true).await;
+        finished_job(&app, "build", "bounded chain").await;
+        let follow = job_follow(&app, spore_harness::jobs::MAX_CHAIN_TURNS)
+            .await
+            .unwrap()
+            .expect("limit");
+        assert!(matches!(follow, JobFollow::Limit(1)));
+        let jobs = app.job_handle().unwrap();
+        let session = app.session_id().to_owned();
+        assert_eq!(jobs.pending_continuations(&session).await.unwrap(), 0);
+        // The record stays readable after the pause.
+        assert_eq!(jobs.list(&session).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn e7_off_mode_renders_the_approved_block_and_consumes_the_event() {
+        let root = tempfile::tempdir().unwrap();
+        let (app, _scratch) = app(root.path(), false).await;
+        finished_job(&app, "build", "inspect the log").await;
+        let follow = job_follow(&app, 0).await.unwrap().expect("block");
+        let JobFollow::Block(text) = follow else {
+            panic!("expected an off-mode block")
+        };
+        assert!(text.starts_with("The job build finished with status succeeded."));
+        assert!(text.contains("- Job objective: inspect the log"));
+        assert!(text.contains("Next steps: Acknowledge the job and ask to analyze the result"));
+        // The event was consumed with the block, so enabling later is quiet.
+        assert!(job_follow(&app, 0).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn e1_same_objective_completions_coalesce_into_one_bounded_turn() {
+        let root = tempfile::tempdir().unwrap();
+        let (app, _scratch) = app(root.path(), true).await;
+        for id in ["one", "two", "three", "four"] {
+            finished_job(&app, id, "shared objective").await;
+        }
+        let follow = job_follow(&app, 0).await.unwrap().expect("batch");
+        let JobFollow::Turn { prompt, events } = follow else {
+            panic!("expected a batch turn")
+        };
+        assert_eq!(events.len(), spore_harness::jobs::MAX_BATCH_EVENTS);
+        assert!(prompt.starts_with("3 jobs finished for the same objective."));
+        for id in ["one", "two", "three"] {
+            assert!(prompt.contains(&format!("Job {id} finished")), "{id}");
+        }
+        assert!(
+            !prompt.contains("Job four finished"),
+            "the batch stays bounded"
+        );
+        assert!(prompt.len() <= spore_harness::jobs::MAX_BATCH_BYTES);
+        // The fourth completion waits for the next turn.
+        let jobs = app.job_handle().unwrap();
+        let session = app.session_id().to_owned();
+        assert_eq!(jobs.pending_continuations(&session).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn e2_a_different_objective_never_joins_the_batch() {
+        let root = tempfile::tempdir().unwrap();
+        let (app, _scratch) = app(root.path(), true).await;
+        finished_job(&app, "first", "objective one").await;
+        finished_job(&app, "second", "objective two").await;
+        let follow = job_follow(&app, 0).await.unwrap().expect("first batch");
+        let JobFollow::Turn { prompt, events } = follow else {
+            panic!("expected a turn")
+        };
+        assert_eq!(events.len(), 1);
+        assert!(prompt.contains("- Objective: objective one"));
+        assert!(!prompt.contains("objective two"));
+        // The other objective keeps its own event.
+        let next = job_follow(&app, 1).await.unwrap().expect("second batch");
+        let JobFollow::Turn { prompt, events } = next else {
+            panic!("expected the second turn")
+        };
+        assert_eq!(events.len(), 1);
+        assert!(prompt.contains("- Objective: objective two"));
+    }
+
+    #[tokio::test]
+    async fn e3_a_job_started_by_a_continuation_keeps_the_chain_counter() {
+        let root = tempfile::tempdir().unwrap();
+        let (app, _scratch) = app(root.path(), true).await;
+        finished_job(&app, "first", "chain objective").await;
+        assert!(matches!(
+            job_follow(&app, 0).await.unwrap(),
+            Some(JobFollow::Turn { .. })
+        ));
+        // The turn started by that dispatch runs at chain 1. A job it starts
+        // completes at the same counter, so it still continues.
+        finished_job(&app, "second", "chain objective").await;
+        assert!(matches!(
+            job_follow(&app, 1).await.unwrap(),
+            Some(JobFollow::Turn { .. })
+        ));
+        // At the limit the same event pauses instead.
+        finished_job(&app, "third", "chain objective").await;
+        assert!(matches!(
+            job_follow(&app, spore_harness::jobs::MAX_CHAIN_TURNS)
+                .await
+                .unwrap(),
+            Some(JobFollow::Limit(1))
+        ));
+    }
+
+    #[tokio::test]
+    async fn e4_an_exit_zero_job_never_completes_the_objective() {
+        let root = tempfile::tempdir().unwrap();
+        let (app, _scratch) = app(root.path(), true).await;
+        let goals = spore_harness::goals::Goals::for_session(
+            app.config.state_dir.clone(),
+            app.session_id(),
+        )
+        .unwrap();
+        assert!(goals.load().unwrap().is_none());
+        finished_job(&app, "build", "measured objective").await;
+        let follow = job_follow(&app, 0).await.unwrap().expect("turn");
+        let JobFollow::Turn { prompt, .. } = follow else {
+            panic!("expected a turn")
+        };
+        assert!(prompt.contains("status succeeded"));
+        // The harness reports the result; only the model or the user settles a goal.
+        assert!(goals.load().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn e5_terminal_states_stay_distinct_with_one_event_each() {
+        let root = tempfile::tempdir().unwrap();
+        let (app, _scratch) = app(root.path(), true).await;
+        let jobs = app.job_handle().unwrap();
+        let session = app.session_id().to_owned();
+        jobs.start_with_intent(
+            &session,
+            "bad",
+            "exit 3",
+            5_000,
+            Some(intent("failing objective")),
+        )
+        .await
+        .unwrap();
+        jobs.wait(
+            &session,
+            "bad",
+            5_000,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let follow = job_follow(&app, 0).await.unwrap().expect("turn");
+        let JobFollow::Turn { prompt, events } = follow else {
+            panic!("expected a turn")
+        };
+        assert_eq!(events.len(), 1, "one generation, one event");
+        assert!(prompt.contains("finished with status failed"), "{prompt}");
+        assert_eq!(
+            job_status_word(spore_protocol::JobStatus::Cancelled),
+            "cancelled"
+        );
+        assert_eq!(
+            job_status_word(spore_protocol::JobStatus::Interrupted),
+            "interrupted"
+        );
+        assert_eq!(jobs.pending_continuations(&session).await.unwrap(), 0);
+    }
+
+    #[test]
+    fn e6_the_setting_defaults_on_and_accepts_an_explicit_false() {
+        assert!(Config::default().automatic_job_response);
+        let saved: Config =
+            serde_json::from_value(json!({"automatic_job_response":false})).unwrap();
+        assert!(!saved.automatic_job_response);
+        let update = spore_protocol::settings::Update {
+            revision: 1,
+            changes: std::collections::BTreeMap::from([(
+                "automatic_job_response".to_string(),
+                json!("yes"),
+            )]),
+        };
+        assert!(update.validate().is_err());
+        let valid = spore_protocol::settings::Update {
+            revision: 1,
+            changes: std::collections::BTreeMap::from([(
+                "automatic_job_response".to_string(),
+                json!(false),
+            )]),
+        };
+        valid.validate().unwrap();
     }
 }

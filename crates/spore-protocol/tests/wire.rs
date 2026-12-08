@@ -316,6 +316,7 @@ fn job_entries_and_agent_activity_round_trip_on_the_wire() {
         command: "cargo test".into(),
         started_at: 10,
         finished_at: 12,
+        follow_up: "pending".into(),
     };
     assert_eq!(
         serde_json::from_value::<JobEntry>(serde_json::to_value(&entry).unwrap()).unwrap(),

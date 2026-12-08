@@ -496,6 +496,7 @@ fn spaces_open_all_finite_command_argument_lists() {
         ("/delegate ", vec!["on", "off", "status"]),
         ("/adhd ", vec!["on", "off", "status"]),
         ("/storage ", vec!["clean"]),
+        ("/session ", vec!["delete", "trash"]),
         ("/send-queue ", vec!["always"]),
         ("/send-steer ", vec!["always"]),
         (

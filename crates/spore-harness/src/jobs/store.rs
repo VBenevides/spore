@@ -1,4 +1,4 @@
-use super::{Record, Status, invalid, valid_id};
+use super::{Delivery, Record, Status, invalid, valid_id};
 use std::{
     collections::BTreeSet,
     fs::{self, File, OpenOptions, TryLockError},
@@ -196,6 +196,15 @@ impl Store {
                 record.finished_at = super::unix_seconds();
                 record.error =
                     Some("server stopped before a durable outcome; job was not replayed".into());
+                if record.delivery == Delivery::Pending {
+                    record.event = super::event_id(&record.session_id, &record.id, record.sequence);
+                }
+                self.save(record)?;
+            } else if record.delivery == Delivery::Claimed {
+                // A claim is not an acknowledgment. The process stopped before
+                // the follow-up ran, so the one logical event is deliverable
+                // again.
+                record.delivery = Delivery::Pending;
                 self.save(record)?;
             }
         }

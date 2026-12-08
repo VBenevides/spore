@@ -74,6 +74,10 @@ Set a bound to `0` to disable it. Favorite pages do not protect their session. O
 
 The independent image-age and image-size cleanup described above still applies. Disabling session retention does not disable that image cleanup.
 
+`/session delete` soft-deletes the current session using a private `trash/<session>.json` tombstone and switches to a fresh session. The journal and session-owned payloads stay in place, excluded from normal retention and image pruning while in trash. `/session trash` lists restorable sessions from the current project; selecting one removes its tombstone and refreshes journal idle retention without switching sessions. Deleted sessions cannot be explicitly or automatically resumed until restored. The restore window ends exactly seven days after deletion. The next startup or `/storage clean` pass permanently removes expired journals (including shadowed legacy copies), images, saved jobs, and scratch, even if normal session retention is disabled. Locked journals are deferred until a later pass.
+
+Storage cleanup does not parse an idle journal. It takes the writer lock and reads the first line to check the workspace. Pruning streams the journal once and rewrites only a journal that has an output over the limit. A pruned text keeps its original size in a notice, so a later pass does not cut it again. See [memory use](memory.md).
+
 Implementation: [storage policy](../crates/spore-harness/src/storage.rs) and [journal maintenance](../crates/spore-harness/src/sessions.rs).
 
 ## Privacy and validation

@@ -36,7 +36,7 @@ The agent calls the context pass `recover` once:
 - A matching prepared summary is consumed instead of generating a second one. Otherwise one synchronous summary request runs.
 - If no older interaction exists, recovery returns no request and the turn ends with a typed recovery error.
 
-The agent records recovery summary usage as source `compaction` and emits it as a usage event. Recovery usage is billed context and is never hidden. The checkpoint is committed through the same helper as normal compaction before the retry. The agent then applies the non-durable model view, caps the retry output reservation, validates local output and image limits, persists a `Continue the interrupted work` user message, and retries the completion exactly once.
+The agent records recovery summary usage as source `compaction` and emits it as a usage event. Recovery usage is billed context and is never hidden. The checkpoint is committed through the same helper as normal compaction before the retry. The agent then applies the non-durable model view, caps the retry output reservation, validates local output and image limits, persists a `Continue the interrupted work` continuation (durable user-role context that opens no page), and retries the completion exactly once.
 
 The retry is the only retry. A second context-limit reply becomes `AgentError::ContextLimit`, which contains no provider text. A missing older interaction, an invalid or failed summary, or a recovered request that fails local output or image validation also ends the turn with a typed `AgentError::ContextRecovery` reason. None of these cases starts another summary or completion attempt.
 

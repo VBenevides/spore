@@ -500,31 +500,112 @@ async fn complete_shell_file_reads_record_a_receipt() {
 }
 
 #[tokio::test]
-async fn truncated_shell_file_reads_are_denied_with_exact_read_calls() {
+async fn truncated_shell_file_reads_keep_success_output_and_exact_read_calls() {
     let tool = builtins()
         .into_iter()
         .find(|tool| tool.definition().name == "bash")
         .unwrap();
-    let environment =
-        FakeEnvironment::with_outputs(vec![output("", 0, false), output("", 0, true)]);
-    let error = tool
-        .execute(
-            json!({"command":"cat file"}),
-            &environment,
-            CancellationToken::new(),
-        )
-        .await
-        .expect_err("a truncated shell read is denied")
-        .to_string();
-    assert!(
-        error.contains("shell file reads do not create edit receipts"),
-        "{error}"
-    );
-    assert!(
-        error.contains("read \"file\" offset=1 limit=2000"),
-        "{error}"
-    );
-    environment.assert_finished().unwrap();
+    for (command, expected) in [
+        (
+            "cat file",
+            vec![json!({"path":"file","offset":1,"limit":2000})],
+        ),
+        (
+            "cd /app && sed -n '700,750p' lib/ansible/module_utils/basic.py && echo '---' && sed -n '2005,2050p' lib/ansible/module_utils/basic.py",
+            vec![
+                json!({"path":"/app/lib/ansible/module_utils/basic.py","offset":700,"limit":51}),
+                json!({"path":"/app/lib/ansible/module_utils/basic.py","offset":2005,"limit":46}),
+            ],
+        ),
+    ] {
+        for (stdout, stderr, truncated) in [
+            (
+                "VISIBLE-SHELL-OUTPUT".into(),
+                "Full output: /private/raw-capture (private directory)".into(),
+                true,
+            ),
+            (
+                format!("{}VISIBLE-SHELL-OUTPUT", "x".repeat(48_001)),
+                "Full output: /private/raw-capture (private directory)".into(),
+                false,
+            ),
+            (
+                "VISIBLE-SHELL-OUTPUT".into(),
+                format!(
+                    "{}Full output: /private/raw-capture (private directory)",
+                    "x".repeat(12_001)
+                ),
+                false,
+            ),
+        ] {
+            let mut outputs = vec![output("", 0, false); expected.len()];
+            outputs.push(shell_output(&stdout, &stderr, 0, truncated));
+            let environment = FakeEnvironment::with_outputs(outputs);
+            let text = tool
+                .execute(
+                    json!({"command":command}),
+                    &environment,
+                    CancellationToken::new(),
+                )
+                .await
+                .expect("a successful truncated read remains successful");
+            for expected in [
+                "status: ok",
+                "exit_code: 0",
+                "truncated: true",
+                "VISIBLE-SHELL-OUTPUT",
+                "Full output: /private/raw-capture",
+                "no edit receipts were recorded",
+                "preserve offset and limit",
+            ] {
+                assert!(text.contains(expected), "missing {expected}: {text}");
+            }
+            assert!(!text.contains("execution denied"));
+            assert!(!text.contains("note: recorded edit receipt"));
+            let arguments: Vec<serde_json::Value> = text
+                .lines()
+                .filter(|line| line.starts_with("  {"))
+                .map(|line| serde_json::from_str(line.trim()).expect("valid read arguments"))
+                .collect();
+            assert_eq!(arguments, expected);
+            assert_eq!(
+                environment.operations().len(),
+                expected.len() + 1,
+                "truncated output must not trigger receipt reads"
+            );
+            environment.assert_finished().unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn failed_shell_file_reads_remain_errors_without_recording_receipts() {
+    let tool = builtins()
+        .into_iter()
+        .find(|tool| tool.definition().name == "bash")
+        .unwrap();
+    for truncated in [false, true] {
+        let environment = FakeEnvironment::with_outputs(vec![
+            output("", 0, false),
+            shell_output("partial output", "read failed", 2, truncated),
+        ]);
+        let error = tool
+            .execute(
+                json!({"command":"cat file"}),
+                &environment,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("nonzero exits must remain tool errors")
+            .to_string();
+        assert!(error.contains("status: failed"), "{error}");
+        assert!(error.contains("exit_code: 2"), "{error}");
+        assert!(error.contains("partial output"), "{error}");
+        assert!(error.contains("read failed"), "{error}");
+        assert!(!error.contains("recorded edit receipt"), "{error}");
+        assert_eq!(environment.operations().len(), 2);
+        environment.assert_finished().unwrap();
+    }
 }
 
 #[tokio::test]

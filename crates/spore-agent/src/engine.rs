@@ -290,7 +290,7 @@ pub fn checkpoint_transition(
             .filter(|(_, record)| {
                 matches!(
                     record["type"].as_str(),
-                    Some("message" | "tool_outcome" | "tool_reconciliation")
+                    Some("message" | "tool_outcome" | "tool_reconciliation" | "continuation")
                 )
             })
             .map(|(i, _)| i + 1)
@@ -332,6 +332,15 @@ pub fn checkpoint_transition(
         return Err(AgentError::Stopped(
             "context transition must preserve user instructions and an exact complete suffix"
                 .into(),
+        ));
+    }
+    // The legacy boundary below maps retained user messages to journal prompts
+    // one for one. A continuation is a user-role context line that is not a
+    // prompt, so this boundary cannot describe it; refuse instead of writing a
+    // checkpoint that shifts or drops context.
+    if records.iter().any(crate::continuation::is_continuation) {
+        return Err(AgentError::Stopped(
+            "context transition must retain a complete message suffix".into(),
         ));
     }
     let prompts = records
@@ -1361,6 +1370,9 @@ impl Agent {
         }
         let Some(recovered) = recovered.map_err(|error| match error {
             ModelError::Cancelled => AgentError::Stopped("cancelled".into()),
+            error if error.is_context_limit() => AgentError::ContextRecovery {
+                reason: "summary input still exceeds the model context limit after bounded recovery",
+            },
             _ => AgentError::ContextRecovery {
                 reason: "forced summary could not be produced",
             },
@@ -1475,9 +1487,12 @@ impl Agent {
                 )
                 .await?;
                 let mut retry = self.recover_context(prepared, turn, events, cancel).await?;
+                // The continuation is context, not a prompt. Saving it as a user
+                // message would open a page while this turn's terminal timing is
+                // still unwritten, and every later page read would fail.
                 let continuation = Message::user(RECOVERY_CONTINUATION_PROMPT);
                 turn.store
-                    .append(json!({"type":"message","message":continuation.clone()}))?;
+                    .append(crate::continuation::record(RECOVERY_CONTINUATION_PROMPT))?;
                 turn.history.push(continuation.clone());
                 retry.messages.push(continuation);
                 let info = self.provider.model();
@@ -2093,8 +2108,14 @@ impl Agent {
         emit(events, AgentEvent::Started).await?;
         let mut user = Message::user(turn.prompt);
         user.images = std::mem::take(&mut *self.images.lock().expect("image lock"));
+        // The resume list orders sessions by the moment a prompt was accepted.
+        // Resuming a session never writes this record.
+        let accepted = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or(0);
         turn.store
-            .append(json!({"type":"message", "message":user}))?;
+            .append(json!({"type":"message", "at":accepted, "message":user}))?;
         turn.history.push(user);
         let current_prompt_id = turn.store.records().len() as u64;
         emit(events, prompt_saved(turn.store.records())).await?;
@@ -2482,6 +2503,66 @@ mod tests {
                 preserved_users: None,
             }
         );
+    }
+
+    #[test]
+    fn a_continuation_can_start_the_retained_suffix() {
+        let history = vec![
+            Message::assistant_text("old answer"),
+            Message::user("Continue the interrupted work"),
+            Message::assistant_text("more work"),
+        ];
+        let records = vec![
+            json!({"type":"session"}),
+            json!({"type":"message","message":{"role":"assistant","text":"old answer"}}),
+            crate::continuation::record("Continue the interrupted work"),
+            json!({"type":"message","message":{"role":"assistant","text":"more work"}}),
+        ];
+        let next = vec![
+            Message::assistant_text("summary"),
+            Message::user("Continue the interrupted work"),
+            Message::assistant_text("more work"),
+        ];
+        let transition = checkpoint_transition(&records, &history, &next)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            transition,
+            ContextCheckpoint {
+                through: 0,
+                active_from: 3,
+                summary: "summary".into(),
+                preserved_users: Some(Vec::new()),
+            }
+        );
+    }
+
+    #[test]
+    fn a_continuation_refuses_the_legacy_prompt_only_boundary() {
+        let history = vec![
+            Message::user("old task"),
+            Message::assistant_text("old answer"),
+            Message::user("current task"),
+            Message::user("Continue the interrupted work"),
+        ];
+        let records = vec![
+            json!({"type":"session"}),
+            json!({"type":"message","message":{"role":"user","text":"old task"}}),
+            json!({"type":"message","message":{"role":"assistant","text":"old answer"}}),
+            json!({"type":"message","message":{"role":"user","text":"current task"}}),
+            crate::continuation::record("Continue the interrupted work"),
+        ];
+        let next = vec![
+            Message::assistant_text("summary"),
+            Message::user("current task"),
+            Message::user("Continue the interrupted work"),
+        ];
+        let error = checkpoint_transition(&records, &history, &next).unwrap_err();
+        assert!(matches!(
+            error,
+            AgentError::Stopped(message)
+                if message == "context transition must retain a complete message suffix"
+        ));
     }
 
     #[test]

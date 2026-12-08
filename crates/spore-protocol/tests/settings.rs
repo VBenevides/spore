@@ -421,6 +421,8 @@ fn every_config_key_is_either_live_or_restarted() {
         "compact_summary_tokens",
         "compact_parallel_prepare",
         "compact_background",
+        // Evaluated again before every follow-up dispatch, so no restart is needed.
+        "automatic_job_response",
         // A restart cannot resume this session name in the new state directory.
         "state_dir",
         // Storage bounds reach the running process, so `/storage clean` uses them.

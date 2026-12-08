@@ -467,6 +467,24 @@ async fn supervise_inner(
             err.push_str(&format!("\n{error}"));
             code
         }
+        Err(ExecutionError::Failed(reason)) if reason == "command deadline exceeded" => {
+            // Cleanup above has killed the process group and reaped its child.
+            // Preserve evidence of partial side effects; never replay a command.
+            let path = logs.keep();
+            fn tail(text: &str) -> &str {
+                let mut start = text.len().saturating_sub(8192);
+                while !text.is_char_boundary(start) {
+                    start += 1;
+                }
+                &text[start..]
+            }
+            return Err(ExecutionError::Failed(format!(
+                "command deadline exceeded; process group terminated; command was not retried\nFull output: {} (private directory; retained until removed)\nPartial stdout (last 8192 bytes):\n{}\nPartial stderr (last 8192 bytes):\n{}\nInspect partial results before deciding whether to rerun. Use managed jobs for potentially long checks.",
+                path.display(),
+                tail(&out),
+                tail(&err),
+            )));
+        }
         Err(error) => return Err(error),
     };
     if (out_cut || err_cut) && !job {

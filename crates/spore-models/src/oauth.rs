@@ -254,6 +254,7 @@ fn optional_org_id(value: &Value, previous: Option<&Credential>) -> Option<Strin
     })
 }
 
+#[derive(Clone)]
 pub struct SubscriptionProvider {
     pub kind: Kind,
     pub model_id: String,
@@ -262,6 +263,7 @@ pub struct SubscriptionProvider {
     retries: usize,
     reasoning: Option<crate::ReasoningEffort>,
     rotation: bool,
+    disable_reasoning: bool,
     cache_routing: std::sync::Arc<std::sync::OnceLock<String>>,
     #[cfg(test)]
     token_endpoint: Option<String>,
@@ -282,6 +284,7 @@ impl SubscriptionProvider {
             retries: 0,
             reasoning: None,
             rotation: false,
+            disable_reasoning: false,
             cache_routing: Default::default(),
             #[cfg(test)]
             token_endpoint: None,
@@ -306,6 +309,12 @@ impl SubscriptionProvider {
         .with_reasoning(reasoning)?;
         self.reasoning = reasoning;
         Ok(self)
+    }
+    /// Run every request on this provider without model reasoning. Compaction
+    /// summaries use it so a thinking budget cannot consume the summary.
+    pub fn without_reasoning(mut self) -> Self {
+        self.disable_reasoning = true;
+        self
     }
     pub fn with_retries(mut self, retries: usize) -> Result<Self, ModelError> {
         if retries > 2 {
@@ -393,6 +402,12 @@ impl SubscriptionProvider {
 }
 #[async_trait]
 impl Provider for SubscriptionProvider {
+    fn without_reasoning(&self) -> Option<std::sync::Arc<dyn Provider>> {
+        Some(std::sync::Arc::new(Self {
+            disable_reasoning: true,
+            ..self.clone()
+        }))
+    }
     fn model(&self) -> ModelInfo {
         let limits = crate::catalog::limits(self.kind, &self.model_id);
         ModelInfo {
@@ -477,7 +492,7 @@ impl SubscriptionProvider {
                 "expected subscription credentials".into(),
             ));
         };
-        HttpProvider::new(
+        let provider = HttpProvider::new(
             self.kind,
             &self.model_id,
             access,
@@ -486,10 +501,13 @@ impl SubscriptionProvider {
         )?
         .with_org_id(org_id)
         .with_cache_routing(self.cache_routing.clone())
-        .with_retries(self.retries)?
-        .with_reasoning(self.reasoning)?
-        .stream(request, events, cancel)
-        .await
+        .with_retries(self.retries)?;
+        let provider = if self.disable_reasoning {
+            provider.without_reasoning()
+        } else {
+            provider.with_reasoning(self.reasoning)?
+        };
+        provider.stream(request, events, cancel).await
     }
 }
 

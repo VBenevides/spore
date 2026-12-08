@@ -84,6 +84,9 @@ impl AppError {
 /// Bounded directory and prefix scans shared by session listing and auto-resume.
 const SESSION_SCAN_LIMIT: usize = 10_000;
 const SESSION_LIST_PREFIX_BYTES: u64 = 64 * 1024;
+/// Tail window for the newest accepted prompt. Activity lives at the end of a
+/// long journal, so a prefix scan alone reports every old session as unknown.
+const SESSION_LIST_TAIL_BYTES: u64 = 64 * 1024;
 const AUTO_RESUME_CANDIDATES: usize = 20;
 const AUTO_RESUME_PREFIX_BYTES: u64 = 4 * 1024 * 1024;
 /// Detached replies are display-only, so their durable bound matches `pages`.
@@ -140,6 +143,13 @@ fn is_message(record: &Value) -> bool {
 /// failing the whole listing; the walk stays bounded. A valid canonical journal
 /// shadows a same-identity legacy file.
 pub(crate) fn session_candidates(state_dir: &Path) -> Vec<SessionCandidate> {
+    all_session_candidates(state_dir)
+        .into_iter()
+        .filter(|candidate| !crate::trash::contains(state_dir, &candidate.id))
+        .collect()
+}
+
+pub(crate) fn all_session_candidates(state_dir: &Path) -> Vec<SessionCandidate> {
     let mut candidates = Vec::new();
     let mut seen = HashSet::new();
     for directory in crate::state::session_directories(state_dir) {
@@ -187,7 +197,7 @@ pub(crate) fn session_candidates(state_dir: &Path) -> Vec<SessionCandidate> {
     candidates
 }
 
-fn read_session_prefix(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+fn open_session_readonly(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -207,8 +217,35 @@ fn read_session_prefix(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
             return Err(io::Error::other("session permissions must be owner-only"));
         }
     }
+    Ok(file)
+}
+
+fn read_session_prefix(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    open_session_readonly(path)?
+        .take(limit)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Bounded read of the last bytes of a journal. A partial first line is
+/// dropped, so every returned line is a complete record.
+fn read_session_tail(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = open_session_readonly(path)?;
+    let length = file.metadata()?.len();
+    let start = length.saturating_sub(limit);
+    file.seek(SeekFrom::Start(start))?;
     let mut bytes = Vec::new();
     file.take(limit).read_to_end(&mut bytes)?;
+    if start > 0 {
+        match bytes.iter().position(|byte| *byte == b'\n') {
+            Some(index) => {
+                bytes.drain(..=index);
+            }
+            None => bytes.clear(),
+        }
+    }
     Ok(bytes)
 }
 
@@ -236,7 +273,7 @@ fn auto_resume_session(config: &Config) -> Option<(String, Session)> {
         {
             continue;
         }
-        let Ok(session) = Session::open(&candidate.path) else {
+        let Ok(session) = Session::open_active(&candidate.path) else {
             continue;
         };
         // Automatic startup resume still skips a session with an unfinished
@@ -270,6 +307,9 @@ pub struct Application {
     session_id: String,
     auto_resumed: bool,
     history: Vec<Message>,
+    /// Resident bytes this process gained while it loaded the active journal and
+    /// its derived history. Measured once per open or switch.
+    records_rss_bytes: u64,
     modules: Modules,
     jobs: Option<crate::jobs::Manager>,
     workers: Option<Arc<crate::workers::Workers>>,
@@ -939,11 +979,16 @@ impl Application {
                 if !valid_id(id) {
                     return Err(AppError::Config("invalid session identifier".into()));
                 }
+                if crate::trash::contains(&config.state_dir, id) {
+                    return Err(AppError::Config(
+                        "session is in trash; restore it with /session trash".into(),
+                    ));
+                }
                 let path = crate::state::session_path(&config.state_dir, id);
                 if !path.is_file() {
                     return Err(AppError::Config("session does not exist".into()));
                 }
-                Ok((id.to_owned(), Session::open(&path)?, false))
+                Ok((id.to_owned(), Session::open_active(&path)?, false))
             }
             None if config.auto_resume && config.script.is_none() => {
                 match auto_resume_session(config) {
@@ -1102,6 +1147,7 @@ impl Application {
         mark("Model route selection");
         // The session is reserved before the backend starts so the execution
         // profile can name the scratch directory that the session owns.
+        let resident_before = crate::memory::rss_bytes(std::process::id()).unwrap_or(0);
         let (id, mut session, auto_resumed) = Self::open_session(&config, resume)?;
         mark("Session open");
         let default_mode = config.mode;
@@ -1120,6 +1166,9 @@ impl Application {
         }
         mark("Provider setup");
         let history = session.history()?;
+        let records_rss_bytes = crate::memory::rss_bytes(std::process::id())
+            .unwrap_or(0)
+            .saturating_sub(resident_before);
         mark("History load");
         let jobs = if Self::has_tool(&config, "jobs") {
             Some(crate::jobs::Manager::open(
@@ -1212,7 +1261,7 @@ impl Application {
         skills.sort_by(|left, right| left.name.cmp(&right.name));
         let project_snapshot = crate::prompt::project_snapshot(&config.workspace);
         mark("Workspace context");
-        Ok(Self {
+        let open = Self {
             project_snapshot,
             startup_steps,
             read_only_host: config.read_only_host(),
@@ -1229,6 +1278,7 @@ impl Application {
             session_id: id,
             auto_resumed,
             history,
+            records_rss_bytes,
             modules,
             jobs,
             workers,
@@ -1249,7 +1299,11 @@ impl Application {
             primary_endpoint,
             fallback_used,
             fallback_routes,
-        })
+        };
+        // Startup holds every skill, module, and journal copy at once. The live
+        // set is smaller, so return the peak pages before the first turn.
+        crate::memory::release_free_memory();
+        Ok(open)
     }
 
     /// Open an application that must never attach to a session another agent
@@ -1306,6 +1360,27 @@ impl Application {
     }
     pub fn display_records(&self) -> &[Value] {
         self.session.records()
+    }
+    /// Reader for the archived records that `display_records` holds as stubs.
+    pub fn display_archive(&self) -> Option<crate::sessions::ArchiveReader> {
+        self.session.archive().cloned()
+    }
+    /// Bounded memory report of the active session. Read-only.
+    pub fn memory_report(&self) -> Result<Value, AppError> {
+        let journal = self
+            .config
+            .sessions_dir()
+            .join(format!("{}.jsonl", self.session_id()));
+        let records = self.session.records();
+        let pages = crate::pages::page_bounds(records).len();
+        let mut report = crate::memory::report(self.session_id(), &journal, records, pages);
+        report["records_rss_bytes"] = json!(self.records_rss_bytes);
+        // The peak never falls, so the report can show the worst moment as well
+        // as the current size.
+        if let Some(peak) = crate::memory::peak_rss_bytes(std::process::id()) {
+            report["peak_rss_bytes"] = json!(peak);
+        }
+        Ok(report)
     }
     /// A writer for the session journal that stays usable while a turn owns
     /// this application. It stops working after the session changes.
@@ -1373,13 +1448,16 @@ impl Application {
         page: u64,
         label: Option<&str>,
     ) -> Result<Value, AppError> {
+        // A stub never reaches a branch: the fork copies the original records.
+        let records = self.session.full_records()?;
         let fork = crate::branching::fork_records(
             &self.config.state_dir,
             &self.session_id,
-            self.session.records(),
+            &records,
             page,
             label,
         )?;
+        drop(records);
         self.switch_session(Some(&fork.session)).await?;
         let mut snapshot = self.snapshot();
         snapshot["branch"] = json!({
@@ -1890,7 +1968,7 @@ impl Application {
             (active_model.context_tokens > 0).then_some(active_model.context_tokens as u64);
         let compact_limit = self.context.compaction_limit();
         let context_used = last_context_size(self.session.records());
-        let history_bytes = serde_json::to_vec(&self.history).map_or(0, |bytes| bytes.len());
+        let history_bytes = crate::memory::serialized_len(&self.history);
         let pages = crate::pages::index(self.session.records());
         let inspection_tools = if self.read_only_host {
             json!(["read", "inspect"])
@@ -2672,11 +2750,33 @@ impl Application {
         Ok(())
     }
 
+    /// Soft-delete only the owned session, then move to a fresh session.
+    pub async fn delete_session(&mut self) -> Result<(), AppError> {
+        if self.read_only_host {
+            return Err(AppError::Config(
+                "read-only host inspection does not allow session deletion".into(),
+            ));
+        }
+        let deleted = self.session_id.clone();
+        crate::trash::mark(&self.config.state_dir, &deleted)?;
+        if let Err(error) = self.switch_session(None).await {
+            crate::trash::unmark(&self.config.state_dir, &deleted)?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub async fn switch_session(&mut self, id: Option<&str>) -> Result<(), AppError> {
+        let resident_before = crate::memory::rss_bytes(std::process::id());
         let (selected, mut session) = match id {
             Some(id) => {
                 if !valid_id(id) {
                     return Err(AppError::Config("invalid session identifier".into()));
+                }
+                if crate::trash::contains(&self.config.state_dir, id) {
+                    return Err(AppError::Config(
+                        "session is in trash; restore it with /session trash".into(),
+                    ));
                 }
                 if id == self.session_id {
                     return Ok(());
@@ -2685,7 +2785,7 @@ impl Application {
                 if !path.is_file() {
                     return Err(AppError::Config("session does not exist".into()));
                 }
-                (id.to_owned(), Session::open(&path)?)
+                (id.to_owned(), Session::open_active(&path)?)
             }
             None => names::create(&self.config.sessions_dir())?,
         };
@@ -2698,6 +2798,11 @@ impl Application {
             ));
         }
         let history = session.history()?;
+        let records_rss_bytes = resident_before.map_or(0, |before| {
+            crate::memory::rss_bytes(std::process::id())
+                .map(|now| now.saturating_sub(before))
+                .unwrap_or(0)
+        });
         // Validate the destination route before changing the active session.
         let mut base = self.config.clone();
         base.mode = self.default_mode;
@@ -2718,6 +2823,10 @@ impl Application {
         self.session = session;
         self.session_id = selected;
         self.history = history;
+        self.records_rss_bytes = records_rss_bytes;
+        // The replaced session and its history are gone. Return that heap now,
+        // because one journal can hold a large part of the resident set.
+        crate::memory::release_free_memory();
         self.model = provider.model();
         if let Some(pool) = &self.delegation {
             pool.set_provider(provider.clone());

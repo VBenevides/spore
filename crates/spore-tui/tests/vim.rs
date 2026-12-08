@@ -771,3 +771,71 @@ fn escape_leaves_edit_modes_before_host_cancellation() {
     assert_eq!(vim.mode, Mode::Normal);
     assert!(!esc(&mut vim, &mut editor));
 }
+
+#[test]
+fn a_vim_history_recall_leaves_the_completion_closed_until_the_user_types() {
+    use spore_tui::completion::Completion;
+    let mut editor = Editor::default();
+    editor.load_history(vec!["older prompt".to_owned(), "/goal".to_owned()]);
+    let mut vim = Vim::default();
+    let mut completion = Completion::default();
+    // The host mirrors main: compare the text and close the menu on a recall.
+    assert!(arrow(&mut vim, &mut editor, KeyCode::Up));
+    assert_eq!(editor.text(), "/goal");
+    assert!(
+        vim.take_history_recall(),
+        "the client dismisses only on a recall"
+    );
+    completion.dismiss(&editor);
+    completion.refresh_with_workspace(&editor, true, &[], None);
+    assert!(
+        !completion.is_open(),
+        "a recalled command must not open the menu"
+    );
+    // Typing one character reopens it, because the text changed again.
+    vim.mode = Mode::Insert;
+    vim.key(
+        KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+        &mut editor,
+    );
+    completion.refresh_with_workspace(&editor, true, &[], None);
+    assert!(completion.is_open(), "typing opens the menu");
+}
+
+#[test]
+fn typing_a_slash_in_vim_insert_mode_is_not_a_history_recall() {
+    use spore_tui::completion::Completion;
+    let mut editor = Editor::default();
+    let mut vim = Vim::default();
+    let mut completion = Completion::default();
+    vim.key(
+        KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE),
+        &mut editor,
+    );
+    for character in "/goal".chars() {
+        vim.key(
+            KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),
+            &mut editor,
+        );
+        assert!(
+            !vim.take_history_recall(),
+            "typing must not count as a recall"
+        );
+        completion.refresh_with_workspace(&editor, true, &[], None);
+    }
+    assert_eq!(editor.text(), "/goal");
+    assert!(completion.is_open(), "typing a command opens the menu");
+}
+
+#[test]
+fn a_second_key_clears_the_recall_flag() {
+    let mut editor = Editor::default();
+    editor.load_history(vec!["older".to_owned()]);
+    let mut vim = Vim::default();
+    assert!(arrow(&mut vim, &mut editor, KeyCode::Up));
+    assert!(vim.take_history_recall());
+    assert!(
+        !vim.take_history_recall(),
+        "the flag is consumed once, so a later keystroke is not a recall"
+    );
+}

@@ -9,6 +9,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 /// Resolve API keys at request time so an unauthenticated client can open /login.
+#[derive(Clone)]
 pub(super) struct ApiKeyProvider {
     config: Config,
     model: ModelInfo,
@@ -18,6 +19,9 @@ pub(super) struct ApiKeyProvider {
     /// reasoning level between turns.
     plan: Option<ReasoningPlan>,
     limits: Option<(usize, usize)>,
+    /// Compaction summaries set this so a thinking budget cannot consume the
+    /// summary output.
+    disable_reasoning: bool,
 }
 impl ApiKeyProvider {
     pub fn new(config: Config) -> Result<Self, ModelError> {
@@ -53,6 +57,7 @@ impl ApiKeyProvider {
             supports_images,
             plan,
             limits,
+            disable_reasoning: false,
         })
     }
 }
@@ -132,6 +137,12 @@ impl ApiKeyProvider {
 }
 #[async_trait]
 impl Provider for ApiKeyProvider {
+    fn without_reasoning(&self) -> Option<std::sync::Arc<dyn Provider>> {
+        Some(std::sync::Arc::new(Self {
+            disable_reasoning: true,
+            ..self.clone()
+        }))
+    }
     fn model(&self) -> ModelInfo {
         self.model.clone()
     }
@@ -244,10 +255,12 @@ impl ApiKeyProvider {
         if let Some(plan) = &self.plan {
             provider = provider.with_reasoning_plan(Some(plan.clone()));
         }
-        provider
-            .with_reasoning(self.config.reasoning_effort)?
-            .stream(request, events, cancel)
-            .await
+        let provider = if self.disable_reasoning {
+            provider.without_reasoning()
+        } else {
+            provider.with_reasoning(self.config.reasoning_effort)?
+        };
+        provider.stream(request, events, cancel).await
     }
 }
 

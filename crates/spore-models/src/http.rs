@@ -324,6 +324,14 @@ impl HttpProvider {
         }
         Ok(self)
     }
+    /// Run this provider without model reasoning, whatever level the route was
+    /// configured with. Compaction summaries use it: a thinking budget can
+    /// consume the summary output and return no text. The user-selectable
+    /// level stays unchanged.
+    pub fn without_reasoning(mut self) -> Self {
+        self.reasoning = Some(crate::ReasoningEffort::None);
+        self
+    }
     pub fn with_retries(mut self, retries: usize) -> Result<Self, ModelError> {
         if retries > 2 {
             return Err(ModelError::Invalid(

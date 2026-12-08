@@ -806,13 +806,19 @@ pub enum Kind {
     Timer,
     Exec,
     Command,
+    /// Host-written job completion block.
+    Job,
 }
 
 impl Kind {
     /// Blocks whose body can be folded independently. User prompts, answers,
-    /// notices, and timers always stay fully visible.
+    /// notices, and timers always stay fully visible. Reasoning folds like a
+    /// tool block, because one turn can stream hundreds of kilobytes of it.
     pub fn collapsible(self) -> bool {
-        matches!(self, Self::Tool | Self::Error | Self::Skill)
+        matches!(
+            self,
+            Self::Tool | Self::Error | Self::Skill | Self::Thinking
+        )
     }
 }
 
@@ -1263,6 +1269,7 @@ fn kind_tag(kind: Kind) -> u8 {
         Kind::Timer => 7,
         Kind::Exec => 8,
         Kind::Command => 9,
+        Kind::Job => 10,
     }
 }
 
@@ -1805,6 +1812,7 @@ fn plain_body_token(kind: Kind, diff_body: bool, body: &str) -> Token {
             Kind::Thinking => Token::Grey,
             Kind::Assistant => Token::TextBright,
             Kind::Command => Token::Bg,
+            Kind::Job => Token::Warning,
             _ => Token::Text,
         }
     }
@@ -1976,6 +1984,7 @@ pub(crate) fn block_background(kind: Kind) -> Token {
         Kind::Timer => Token::TimerBlock,
         Kind::Notice => Token::Surface,
         Kind::Command => Token::Blue,
+        Kind::Job => Token::Warning,
     }
 }
 
@@ -1991,6 +2000,7 @@ fn gutter_token(kind: Kind) -> Token {
         Kind::Timer => Token::Pink,
         Kind::Notice => Token::Muted,
         Kind::Command => Token::Cyan,
+        Kind::Job => Token::Warning,
     }
 }
 

@@ -1,5 +1,5 @@
 use ratatui::layout::Rect;
-use serde_json::json;
+use serde_json::{Value, json};
 use spore_protocol::{Command, Event, EventKind};
 use spore_tui::{
     ClientState, Editor, QueuedPrompt,
@@ -692,7 +692,9 @@ fn resume_picker_shows_workspace_preview_messages_and_current() {
             "path":"~/Projects/app",
             "label":"Fix tests",
             "preview":"Fix tests",
+            "last_message_local":"2026-12-07 18:03:05",
             "messages":7,
+            "pages":3,
             "current":true
         }]}}),
         &mut state,
@@ -701,8 +703,9 @@ fn resume_picker_shows_workspace_preview_messages_and_current() {
         panic!("expected resume picker");
     };
     let label = &picker.items[0].label;
-    assert!(label.contains("/work/app"), "{label}");
+    assert!(label.starts_with("2026-12-07 18:03:05"), "{label}");
     assert!(label.contains("Fix tests"), "{label}");
+    assert!(label.contains("3 pages"), "{label}");
     assert!(label.contains("7 msgs"), "{label}");
     assert!(label.contains("current"), "{label}");
 }
@@ -2308,4 +2311,176 @@ fn approval_policy_profile_requests_the_stored_history_and_summarizes_it() {
     assert!(note.contains("/state/approval-profile.jsonl"), "{note}");
     assert!(note.contains("[off ask] npm test"), "{note}");
     assert!(!state.busy);
+}
+
+/// The formatted memory block of one `/stats` reply.
+fn memory_block(reply: Value) -> String {
+    let mut state = ClientState::default();
+    let mut interaction = Interaction::default();
+    interaction.submit("/stats", &mut state).unwrap().unwrap();
+    interaction.track("stats".into(), Pending::Stats);
+    interaction.receive(&reply, &mut state);
+    state
+        .entries
+        .iter()
+        .rev()
+        .find(|entry| entry.role == "command")
+        .map(|entry| entry.text.clone())
+        .unwrap_or_default()
+}
+
+fn stats_reply(rows: Value) -> Value {
+    let mut reply = json!({"id":"stats","result":{
+        "session_id":"s1",
+        "server":{"pid":11,"rss_kib":400000},
+        "parent":{"pid":22,"rss_kib":102400},
+        "journal_bytes":1024,
+        "records":10,
+        "pages":3
+    }});
+    if let (Some(target), Some(source)) = (reply["result"].as_object_mut(), rows.as_object()) {
+        for (key, value) in source {
+            target.insert(key.clone(), value.clone());
+        }
+    }
+    reply
+}
+
+#[test]
+fn a_missing_peak_line_omits_the_peak_row() {
+    let block = memory_block(stats_reply(json!({"records_rss_bytes":1024})));
+    assert!(!block.contains("peak resident size"), "{block}");
+    let block = memory_block(stats_reply(
+        json!({"records_rss_bytes":1024,"peak_rss_bytes":2048}),
+    ));
+    assert!(block.contains("- peak resident size: 2 KiB"), "{block}");
+}
+
+#[test]
+fn an_older_reply_without_the_peak_field_renders_no_peak_row() {
+    // A server from before this change sends no `peak_rss_bytes` at all.
+    let reply = stats_reply(json!({"records_rss_bytes":1024}));
+    assert!(reply["result"].get("peak_rss_bytes").is_none());
+    let block = memory_block(reply);
+    assert!(!block.contains("peak resident size"), "{block}");
+    assert!(block.contains("Spore memory"), "{block}");
+}
+
+#[test]
+fn a_zero_resident_size_shows_no_share_and_no_division() {
+    let block = memory_block(stats_reply(
+        json!({"rss_bytes":0,"in_memory_bytes":0,"records_rss_bytes":0,"peak_rss_bytes":0}),
+    ));
+    assert!(block.contains("Spore memory"), "{block}");
+    assert!(!block.contains("% of RSS"), "{block}");
+    assert!(!block.contains("NaN"), "{block}");
+}
+
+#[test]
+fn a_share_never_exceeds_one_hundred_percent() {
+    // A load difference can exceed the current size after a shrink. The row must
+    // not print more than the whole.
+    let block = memory_block(stats_reply(
+        json!({"rss_bytes":1024,"records_rss_bytes":4096}),
+    ));
+    let row = block
+        .lines()
+        .find(|line| line.starts_with("- resident growth at load:"))
+        .unwrap_or_else(|| panic!("no load row: {block}"));
+    let share = row
+        .split("% of RSS")
+        .next()
+        .and_then(|head| head.rsplit(' ').next())
+        .unwrap_or("0");
+    let share: f64 = share.parse().unwrap_or(0.0);
+    assert!(share <= 100.0, "{row}");
+}
+
+#[test]
+fn the_stats_reply_is_formatted_with_every_memory_line() {
+    let mut state = ClientState::default();
+    let mut interaction = Interaction::default();
+    let action = interaction.submit("/stats", &mut state).unwrap().unwrap();
+    assert!(matches!(action.command, Command::Stats));
+    assert!(matches!(action.pending, Pending::Stats));
+    interaction.track("stats".into(), Pending::Stats);
+    assert!(
+        matches!(interaction.mode, spore_tui::commands::Mode::Chat),
+        "a fast reply must not replace the conversation with a wait modal"
+    );
+    let reply = json!({"id":"stats","result":{
+        "session_id":"s1",
+        "server":{"pid":11,"rss_kib":401408},
+        "parent":{"pid":22,"rss_kib":102400},
+        "journal_bytes":40894464,
+        "records":27014,
+        "retained_bytes":42991616,
+        "in_memory_bytes":83886080,
+        "records_rss_bytes":88080384,
+        "cache_rss_bytes":88080384,
+        "peak_rss_bytes":480247808,
+        "heap_in_use":104857600,
+        "heap_free":209715200,
+        "messages":5935,
+        "message_bytes":17240000,
+        "reasoning":1802,
+        "reasoning_bytes":1870000,
+        "tool_records":13700,
+        "tool_bytes":16220000,
+        "usage_records":5752,
+        "usage_bytes":940000,
+        "checkpoint_bytes":3800000,
+        "other_records":300,
+        "other_bytes":1250000,
+        "rss_bytes":409104384,
+        "untracked_bytes":366112768,
+        "pages":243
+    }});
+    let snapshot_before = state.snapshot.clone();
+    interaction.receive(&reply, &mut state);
+    assert_eq!(
+        state.snapshot, snapshot_before,
+        "a stats reply must not replace the session snapshot"
+    );
+    let block = state
+        .entries
+        .iter()
+        .rev()
+        .find(|entry| entry.role == "command")
+        .expect("stats block");
+    for expected in [
+        "spore-server: pid 11 · 390.",
+        "spore-tui: pid 22 · 100.0 MB",
+        "journal on disk: 39.0 MB · 27014 records",
+        "parsed records: at least 80.0 MB in memory · 41.0 MB serialized",
+        "  - messages: 16.4 MB",
+        "  - tool output: 15.5 MB",
+        "  - context checkpoints: 3.6 MB",
+        "- runtime, allocator, and free pages: ",
+        "  - live heap: 100.0 MB",
+        "  - free heap kept by the allocator: 200.0 MB",
+        "- resident growth at load: 84.0 MB",
+        "- display cache copy: 84.0 MB",
+        "- peak resident size: ",
+        "pages: 243",
+    ] {
+        assert!(block.text.contains(expected), "{expected}: {}", block.text);
+    }
+    assert_eq!(
+        state.help_scroll,
+        Some(0),
+        "the report must open in the overlay"
+    );
+    assert!(
+        state
+            .overlay_text
+            .as_deref()
+            .is_some_and(|text| text.contains("Spore memory"))
+    );
+    let note = state.notes.back().cloned().unwrap_or_default();
+    assert!(
+        note.starts_with("Memory: server 390 MiB (80.0 MB records)"),
+        "{note}"
+    );
+    assert!(note.contains("39.0 MB / 27014 records"), "{note}");
 }

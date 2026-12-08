@@ -45,8 +45,12 @@ pub fn inspect(records: &[Value]) -> io::Result<Vec<Uncertain>> {
     for (index, record) in records.iter().enumerate() {
         match record["type"].as_str() {
             Some("message" | "tool_outcome") => {
-                let message: Message = serde_json::from_value(record["message"].clone())
-                    .map_err(|_| invalid("invalid message during reconciliation inspection"))?;
+                // An archived stub keeps its role and call identities, so the
+                // inspection reads it through the accessor.
+                let message: Message = crate::sessions::message(record)
+                    .ok()
+                    .flatten()
+                    .ok_or_else(|| invalid("invalid message during reconciliation inspection"))?;
                 if message.role == "user" {
                     // Keep older unresolved calls inspectable and reconcilable even
                     // when a legacy writer saved another prompt after cancellation.

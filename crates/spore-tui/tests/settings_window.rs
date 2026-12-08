@@ -556,3 +556,27 @@ fn ctrl_v_targets_the_settings_window_before_the_composer() {
     // With no active field the text is consumed, not sent to the hidden composer.
     assert!(ui.paste_into_menu("read_only_roots"));
 }
+
+#[test]
+fn jc06_e6_automatic_job_response_lives_in_the_capabilities_other_section() {
+    let mut w = Window::default();
+    w.load(Snapshot {
+        revision: 1,
+        entries: vec![setting("automatic_job_response", GROUPS[2], json!(true))],
+    });
+    // AI Capabilities is tab 2. The key has no dedicated section, so it lands
+    // in Other, which is where the setting was requested.
+    w.group = 2;
+    assert_eq!(w.sections(), ["Other"]);
+    w.select_section("Other");
+    assert_eq!(
+        w.entries()
+            .iter()
+            .map(|entry| entry.key.as_str())
+            .collect::<Vec<_>>(),
+        ["automatic_job_response"]
+    );
+    let text = render(&w, 110, 30);
+    assert!(text.contains("Automatic job response"), "{text}");
+    assert!(text.contains("true"), "{text}");
+}

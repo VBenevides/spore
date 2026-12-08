@@ -1,5 +1,6 @@
 //! Application composition, sessions, and context.
 
+pub mod acks;
 pub mod application;
 pub mod approval_grants;
 pub mod approval_policy;
@@ -22,6 +23,7 @@ pub mod instructions;
 pub mod jobs;
 pub mod lsp;
 pub mod mcp;
+pub mod memory;
 pub mod model_discovery;
 pub mod modules;
 pub mod pages;
@@ -40,6 +42,7 @@ pub mod state;
 pub mod storage;
 pub mod subagents;
 pub mod tasks;
+pub mod trash;
 pub mod usage_history;
 pub mod web;
 pub mod workers;

@@ -240,6 +240,8 @@ pub struct ClientState {
     pub vim_command: Option<String>,
     /// Wrapped help scroll offset while the local help panel is open.
     pub help_scroll: Option<u16>,
+    /// Text shown by the full-screen overlay instead of the help table.
+    pub overlay_text: Option<String>,
     pub help_search: Option<String>,
     pub help_match: Option<String>,
     pub help_match_row: Option<usize>,
@@ -887,6 +889,22 @@ impl ClientState {
     /// Show a command result in the local transcript.
     pub fn command_block(&mut self, text: impl Into<String>) {
         self.command_note(text);
+    }
+    /// Show a host-written block in the transcript. The text is bounded and
+    /// sanitized here, and it never becomes model context.
+    pub fn local_block(&mut self, kind: &str, text: impl Into<String>) {
+        let text = sanitize(&text.into());
+        let role = if kind == "job" { "job" } else { "command" };
+        self.help_scroll = None;
+        self.help_search = None;
+        self.entries.push(Entry {
+            role: role.into(),
+            text,
+            turn: None,
+            tool_id: None,
+            images: Vec::new(),
+        });
+        self.command_note = None;
     }
     pub fn submitted(&mut self, text: &str) {
         self.submitted_with(text, &[]);
@@ -1787,6 +1805,7 @@ impl ClientState {
             EventKind::Notice { message } => {
                 self.note(message);
             }
+            EventKind::LocalBlock { kind, text } => self.local_block(&kind, text),
             EventKind::Usage {
                 input_tokens,
                 output_tokens,
@@ -1889,7 +1908,8 @@ impl ClientState {
                 self.status = "Ready".into();
             } else if result.get("session").is_some() && result.get("accepted").is_none() {
                 // A `/btw` acknowledgement names the side session but is not a
-                // snapshot; replacing the main one would blank the footer.
+                // snapshot; replacing the main one would blank the footer. A
+                // status reply must not use `session` for the same reason.
                 if self.busy {
                     self.snapshot = result.clone();
                     self.track_cache_route();

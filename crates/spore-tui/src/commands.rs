@@ -116,6 +116,7 @@ pub enum CommandKind {
     Branch,
     Rewind,
     Tree,
+    Stats,
     Btw,
     Request,
     Exec,
@@ -172,7 +173,7 @@ pub struct CommandSpec {
     pub aliases: &'static [&'static str],
 }
 
-pub const COMMAND_SPECS: [CommandSpec; 33] = [
+pub const COMMAND_SPECS: [CommandSpec; 34] = [
     CommandSpec {
         kind: CommandKind::New,
         name: "/new",
@@ -320,8 +321,8 @@ pub const COMMAND_SPECS: [CommandSpec; 33] = [
     CommandSpec {
         kind: CommandKind::Session,
         name: "/session",
-        usage: "/session",
-        description: "Show the current session, workspace, and usage",
+        usage: "/session [delete|trash]",
+        description: "Show session info, delete this session, or restore from project trash",
         context: CommandContext::Chat,
         aliases: &["/status"],
     },
@@ -410,6 +411,14 @@ pub const COMMAND_SPECS: [CommandSpec; 33] = [
         name: "/tree",
         usage: "/tree",
         description: "Browse session pages and branches",
+        context: CommandContext::Chat,
+        aliases: &[],
+    },
+    CommandSpec {
+        kind: CommandKind::Stats,
+        name: "/stats",
+        usage: "/stats",
+        description: "Show process and journal memory for this instance",
         context: CommandContext::Chat,
         aliases: &[],
     },
@@ -1353,6 +1362,8 @@ pub struct Interaction {
     pub confirmation: Option<Confirmation>,
     /// Template name fetched by a goal edit request.
     goal_edit_name: Option<String>,
+    /// Stable owner, target, and picker for one confirmed trash request.
+    session_deletion: Option<(String, String, Picker)>,
     pending: Option<(String, Pending)>,
     submitted_command: Option<String>,
     pending_command: Option<(String, String)>,
@@ -1807,6 +1818,10 @@ pub enum Pending {
     },
     NewSession,
     Resume,
+    DeleteSession,
+    DeletePickedSession,
+    RestoreSession,
+    SessionTrash,
     Model,
     Thinking,
     Sessions,
@@ -1839,11 +1854,13 @@ pub enum Pending {
     Branch,
     Rewind,
     Tree,
+    Stats,
     RewindPicker,
     Jobs,
     Agents,
     AgentDetail,
     JobOutput,
+    JobFollowUp,
 }
 pub struct Action {
     pub command: Command,
@@ -2070,6 +2087,30 @@ impl Interaction {
             panel.sync_scroll();
         }
     }
+    /// Pause, resume, or cancel the follow-up of the selected finished job. A
+    /// running job has no completion, so the row yields no action.
+    pub fn selected_follow_up(&mut self, action: &str) -> Option<Action> {
+        if self.pending.is_some() {
+            return None;
+        }
+        let panel = self.ops_panel.as_ref()?;
+        if panel.kind != OpsKind::Jobs {
+            return None;
+        }
+        let OpsRow::Job(job) = panel.selected_row()? else {
+            return None;
+        };
+        if job.status == JobStatus::Running || job.follow_up == "none" {
+            return None;
+        }
+        Some(Action {
+            command: Command::JobFollowUp {
+                action: action.into(),
+                event: job.id.clone(),
+            },
+            pending: Pending::JobFollowUp,
+        })
+    }
     pub fn open_selected_agent(&mut self) -> Option<Action> {
         if self.pending.is_some() {
             return None;
@@ -2223,6 +2264,7 @@ impl Interaction {
         if accept {
             Some(confirmation.action)
         } else {
+            self.session_deletion = None;
             if !matches!(self.mode, Mode::Picker(_)) {
                 self.mode = Mode::Chat;
             }
@@ -2775,6 +2817,7 @@ impl Interaction {
                 | Pending::AccountLogout
                 | Pending::AgentDetail
                 | Pending::JobOutput
+                | Pending::JobFollowUp
                 | Pending::Delegate
                 | Pending::Steer
                 | Pending::Mode
@@ -2782,6 +2825,9 @@ impl Interaction {
                 | Pending::Goal { .. }
                 | Pending::GoalManage
                 | Pending::GoalEdit
+                | Pending::Stats
+                // The reply edits the open picker, so it must not be replaced by a wait modal.
+                | Pending::DeletePickedSession
         ) {
             self.wait("Please wait…");
         }
@@ -3270,6 +3316,45 @@ impl Interaction {
         })
     }
 
+    /// Confirm trashing the selected resume row, never a typed search query.
+    pub fn delete_selected_session(&mut self, state: &ClientState) -> bool {
+        if self.confirmation.is_some() || self.pending.is_some() || self.session_deletion.is_some()
+        {
+            return false;
+        }
+        let Mode::Picker(picker) = &self.mode else {
+            return false;
+        };
+        if picker.kind != PickerKind::Sessions || picker.searching {
+            return false;
+        }
+        let Some(index) = picker.visible().get(picker.selected).copied() else {
+            return false;
+        };
+        let Some(Choice {
+            action: ChoiceAction::Send(Command::Resume { session: target }, _),
+            ..
+        }) = picker.items.get(index)
+        else {
+            return false;
+        };
+        let Some(owner) = session_id(state) else {
+            return false;
+        };
+        self.session_deletion = Some((owner.clone(), target.clone(), picker.clone()));
+        self.confirmation = Some(Confirmation {
+            prompt: format!("Move session '{target}' to trash for 7 days?"),
+            action: Action {
+                command: Command::DeleteSession {
+                    session: owner,
+                    target: Some(target.clone()),
+                },
+                pending: Pending::DeletePickedSession,
+            },
+        });
+        true
+    }
+
     /// Delete the selected custom template after explicit confirmation.
     pub fn delete_selected_goal(&mut self) -> Result<(), &'static str> {
         let (name, builtin) = self
@@ -3405,7 +3490,14 @@ impl Interaction {
         // `/btw` and `/request` are explicit commands: only the first token is
         // recognized, and everything after it stays literal argument text,
         // including other slash tokens and newlines.
-        if starts_with_detached_command(text) {
+        if starts_with_detached_command(text)
+            || (trimmed
+                .split_whitespace()
+                .next()
+                .and_then(command_spec)
+                .is_some_and(|spec| spec.kind == CommandKind::Session)
+                && trimmed.split_whitespace().count() > 1)
+        {
             return self.submit_core(text, state);
         }
         // A leading solo command cannot take a detached command as an argument.
@@ -3465,7 +3557,9 @@ impl Interaction {
             let Some(spec) = directive.split_whitespace().next().and_then(command_spec) else {
                 continue;
             };
-            if requires_solo_prompt(spec.kind) {
+            if requires_solo_prompt(spec.kind)
+                || (spec.kind == CommandKind::Session && directive.split_whitespace().count() > 1)
+            {
                 return Err(format!(
                     "{} must be sent alone; the prompt was retained.",
                     spec.name
@@ -3578,8 +3672,11 @@ impl Interaction {
                 | CommandKind::Profiling
                 | CommandKind::Hotkeys
                 | CommandKind::Session
+                | CommandKind::Stats
                 | CommandKind::Attach => {
-                    let _ = self.submit_core(&directive, state)?;
+                    if let Some(result) = self.submit_core(&directive, state)? {
+                        action = Some(result);
+                    }
                 }
                 CommandKind::SendQueue | CommandKind::SendSteer => {
                     self.send_mode_directive(spec, &directive, &prompt, state)?;
@@ -4139,7 +4236,6 @@ impl Interaction {
                 | CommandKind::Profiling
                 | CommandKind::Help
                 | CommandKind::Hotkeys
-                | CommandKind::Session
                 | CommandKind::Usage
                 | CommandKind::Compact
         ) && words.len() != 1
@@ -4235,11 +4331,22 @@ impl Interaction {
                 ),
                 _ => return Err(format!("Usage: {}", spec.usage)),
             },
-            CommandKind::Session => {
-                let summary = session_summary(state);
-                state.command_note(summary);
-                return Ok(None);
-            }
+            CommandKind::Session => match words.as_slice() {
+                [_] => {
+                    let summary = session_summary(state);
+                    state.command_note(summary);
+                    return Ok(None);
+                }
+                [_, "delete"] => (
+                    Command::DeleteSession {
+                        session: session_id(state).ok_or("Session is not ready.")?,
+                        target: None,
+                    },
+                    Pending::DeleteSession,
+                ),
+                [_, "trash"] => (Command::ListSessionTrash, Pending::SessionTrash),
+                _ => return Err(format!("Usage: {}", spec.usage)),
+            },
             CommandKind::Usage => {
                 self.settings = Some(crate::settings::Window::default());
                 self.settings_tab = Some(crate::settings::TAB_AUTH);
@@ -4509,6 +4616,12 @@ impl Interaction {
                 };
                 (Command::SessionTree { session }, Pending::Tree)
             }
+            CommandKind::Stats => {
+                if words.len() != 1 {
+                    return Err(format!("Usage: {}", spec.usage));
+                }
+                (Command::Stats, Pending::Stats)
+            }
             // Every other kind is handled by an earlier stage.
             _ => unreachable!("command kind handled by an earlier stage"),
         };
@@ -4593,6 +4706,34 @@ impl Interaction {
         let Some((_, pending)) = self.pending.take() else {
             return;
         };
+        if matches!(pending, Pending::DeletePickedSession) {
+            let Some((owner, target, mut picker)) = self.session_deletion.take() else {
+                return;
+            };
+            // The request id and owning session both have to match. A reply
+            // from a previous view cannot replace the current picker.
+            if state.snapshot["session"] != owner {
+                return;
+            }
+            if message.get("error").is_none() && message["result"]["trashed"] == target {
+                picker.items.retain(|choice| {
+                    !matches!(&choice.action,
+                    ChoiceAction::Send(Command::Resume { session }, _) if session == &target)
+                });
+                picker.selected = picker
+                    .selected
+                    .min(picker.visible().len().saturating_sub(1));
+                state.note(format!("Session {target} moved to trash for 7 days."));
+            } else {
+                state.note(
+                    message["error"]["message"]
+                        .as_str()
+                        .unwrap_or("Session deletion was not confirmed."),
+                );
+            }
+            self.mode = Mode::Picker(picker);
+            return;
+        }
         self.mode = Mode::Chat;
         if matches!(pending, Pending::Model | Pending::AccountSelect)
             && message["result"]["deferred"] == true
@@ -4639,6 +4780,7 @@ impl Interaction {
             Pending::Tree | Pending::RewindPicker => self.receive_tree(message, state, pending),
             Pending::Jobs | Pending::Agents => self.receive_operations(message, state, pending),
             Pending::JobOutput => self.receive_job_output(message, state, pending),
+            Pending::JobFollowUp => self.receive_job_follow_up(message, state),
             Pending::AgentDetail => self.receive_agent_detail(message, state, pending),
             _ => self.receive_result(message, state, pending),
         }
@@ -5112,6 +5254,40 @@ impl Interaction {
             self.rebuild_ops(kind, rows, session);
         }
     }
+    /// Apply a follow-up control reply. The selected row keeps its place, and
+    /// the panel reloads so the waiting marker matches the stored state.
+    fn receive_job_follow_up(&mut self, message: &Value, state: &mut ClientState) {
+        if let Some(error) = message.get("error") {
+            state.note(
+                error["message"]
+                    .as_str()
+                    .unwrap_or("Follow-up request failed"),
+            );
+            return;
+        }
+        let delivery = message["result"]["delivery"]
+            .as_str()
+            .unwrap_or("unchanged");
+        state.note(format!("Follow-up {delivery}"));
+        let Some(panel) = self.ops_panel.as_mut() else {
+            return;
+        };
+        if panel.kind != OpsKind::Jobs {
+            return;
+        }
+        let Some(OpsRow::Job(selected)) = panel.selected_row() else {
+            return;
+        };
+        let (session_id, id) = (selected.session_id.clone(), selected.id.clone());
+        for row in &mut panel.rows {
+            if let OpsRow::Job(entry) = row
+                && entry.session_id == session_id
+                && entry.id == id
+            {
+                entry.follow_up = delivery.into();
+            }
+        }
+    }
     fn receive_job_output(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
         if !matches!(pending, Pending::JobOutput) {
             return;
@@ -5142,6 +5318,7 @@ impl Interaction {
                 command: summary.task.clone(),
                 started_at: summary.started_at,
                 finished_at: summary.finished_at,
+                follow_up: "none".into(),
             }),
             (None, Some(panel)) => panel.selected_row().and_then(|row| match row {
                 OpsRow::Job(job) => Some(job.clone()),
@@ -5347,7 +5524,18 @@ impl Interaction {
             | Pending::Jobs
             | Pending::Agents
             | Pending::JobOutput
+            | Pending::JobFollowUp
             | Pending::AgentDetail => {}
+            Pending::Stats => {
+                let report = stats_report(value);
+                state.local_block("command", report.clone());
+                // The transcript can sit on an older page, so the report also
+                // opens in the scrollable overlay. `local_block` clears the
+                // overlay scroll, so open it after the block.
+                state.overlay_text = Some(report);
+                state.help_scroll = Some(0);
+                state.note(stats_summary(value));
+            }
             Pending::Storage => report_storage(state, value),
             Pending::ApiProxy => {
                 if state.proxy_polling {
@@ -5446,19 +5634,27 @@ impl Interaction {
                     branch["page"].as_u64().unwrap_or(0),
                 ));
             }
-            Pending::NewSession | Pending::Resume => {
+            Pending::RestoreSession => {
+                state.command_note(format!(
+                    "Restored session {} to /resume.",
+                    value["restored"].as_str().unwrap_or("")
+                ));
+            }
+            Pending::NewSession | Pending::Resume | Pending::DeleteSession => {
                 self.history_requested = false;
                 state.notes.clear();
-                let label = if matches!(pending, Pending::NewSession) {
-                    "New session"
-                } else {
-                    "Resumed session"
+                let label = match pending {
+                    Pending::NewSession => "New session",
+                    Pending::DeleteSession => "Session moved to trash for 7 days. New session",
+                    _ => "Resumed session",
                 };
                 state.command_note(format!(
                     "{label}: {}",
                     value["session"].as_str().unwrap_or("")
                 ));
             }
+            // Picker deletion replies are handled before the mode is reset.
+            Pending::DeletePickedSession => {}
             Pending::Model => {
                 let provider = value["provider"].as_str();
                 let model = value["model"].as_str();
@@ -5486,7 +5682,9 @@ impl Interaction {
                 );
             }
             Pending::Challenge => self.receive_challenge(message, state, value),
-            Pending::Sessions | Pending::Models => self.receive_menu(state, value, pending),
+            Pending::Sessions | Pending::SessionTrash | Pending::Models => {
+                self.receive_menu(state, value, pending)
+            }
         }
         if show_result
             && let Some(window) = &mut self.settings
@@ -5553,7 +5751,8 @@ impl Interaction {
     }
     /// Build the session or model picker from a menu reply.
     fn receive_menu(&mut self, state: &mut ClientState, value: &Value, pending: Pending) {
-        let sessions = matches!(pending, Pending::Sessions);
+        let trash = matches!(pending, Pending::SessionTrash);
+        let sessions = matches!(pending, Pending::Sessions | Pending::SessionTrash);
         let Some(values) = value[if sessions { "sessions" } else { "models" }].as_array() else {
             state.note("Invalid menu response.");
             return;
@@ -5601,8 +5800,10 @@ impl Interaction {
         }
         self.return_picker = None;
         self.mode = Mode::Picker(Picker {
-            title: if sessions {
-                "Resume session"
+            title: if trash {
+                "Session trash · select to restore · kept for 7 days"
+            } else if sessions {
+                "Resume session · X trash (confirmation required)"
             } else {
                 "Select model · API routes use API billing"
             }
@@ -5746,15 +5947,159 @@ fn challenge_target(value: &Value) -> Result<ChallengeTarget, &'static str> {
 }
 
 /// One row of the session or model picker, or `None` for an unusable entry.
+/// Resident set size of this client process, in KiB.
+pub fn client_rss_kib() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    status.lines().find_map(|line| {
+        line.strip_prefix("VmRSS:")
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|value| value.parse().ok())
+    })
+}
+
+/// Human-readable memory report. Every number comes from the server reply.
+fn stats_report(value: &Value) -> String {
+    fn size(bytes: u64) -> String {
+        if bytes >= 1024 * 1024 * 1024 {
+            format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+        } else if bytes >= 1024 * 1024 {
+            format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+        } else {
+            format!("{} KiB", bytes / 1024)
+        }
+    }
+    let number = |key: &str| value[key].as_u64().unwrap_or(0);
+    // A share of the whole cannot exceed the whole. A load difference can be
+    // larger than the current size after a shrink, so clamp it.
+    let share = |bytes: u64, rss: u64| {
+        if rss == 0 {
+            String::new()
+        } else {
+            let percent = (100.0 * bytes as f64 / rss as f64).min(100.0);
+            format!(" · {percent:.0}% of RSS")
+        }
+    };
+    let rss = number("rss_bytes");
+    let retained = number("retained_bytes");
+    let in_memory = number("in_memory_bytes");
+    let kind = |label: &str, bytes: u64| {
+        if bytes == 0 {
+            String::new()
+        } else {
+            format!("  - {label}: {}{}", size(bytes), share(bytes, rss))
+        }
+    };
+    let mut lines = vec![
+        "Spore memory".to_string(),
+        format!(
+            "- spore-server: pid {} · {}{}",
+            value["server"]["pid"],
+            size(rss),
+            share(retained, rss)
+        ),
+        format!(
+            "- spore-tui: pid {} · {}",
+            value["parent"]["pid"],
+            value["parent"]["rss_kib"]
+                .as_u64()
+                .map(|kib| size(kib * 1024))
+                .unwrap_or_else(|| "unavailable".into())
+        ),
+        format!(
+            "- journal on disk: {} · {} records",
+            size(number("journal_bytes")),
+            number("records")
+        ),
+        format!(
+            "- parsed records: at least {} in memory · {} serialized",
+            size(in_memory),
+            size(retained)
+        ),
+    ];
+    for row in [
+        kind("messages", number("message_bytes")),
+        kind("tool output", number("tool_bytes")),
+        kind("context checkpoints", number("checkpoint_bytes")),
+        kind("reasoning", number("reasoning_bytes")),
+        kind("usage", number("usage_bytes")),
+        kind("other", number("other_bytes")),
+    ] {
+        if !row.is_empty() {
+            lines.push(row);
+        }
+    }
+    // The estimate above is a lower bound. This row is a difference of the
+    // resident size between two moments of the load, so it names that moment.
+    let measured_records = number("records_rss_bytes");
+    let measured_cache = number("cache_rss_bytes");
+    if measured_records > 0 {
+        lines.push(format!(
+            "- resident growth at load: {}{}",
+            size(measured_records),
+            share(measured_records, rss)
+        ));
+    }
+    if measured_cache > 0 {
+        lines.push(format!(
+            "- display cache copy: {}{}",
+            size(measured_cache),
+            share(measured_cache, rss)
+        ));
+    }
+    // The peak never falls, so it explains a high reading that already passed.
+    let peak = number("peak_rss_bytes");
+    if peak > 0 {
+        lines.push(format!("- peak resident size: {}", size(peak)));
+    }
+    let accounted = in_memory
+        .max(measured_records)
+        .saturating_add(measured_cache);
+    let other = rss.saturating_sub(accounted);
+    lines.push(format!(
+        "- runtime, allocator, and free pages: {}{}",
+        size(other),
+        share(other, rss)
+    ));
+    // The allocator counters separate a live heap from pages it keeps for reuse.
+    // A large free half means a trim can return memory, so the reading is not
+    // a live leak.
+    let heap_in_use = number("heap_in_use");
+    let heap_free = number("heap_free");
+    if heap_in_use > 0 {
+        lines.push(format!("  - live heap: {}", size(heap_in_use)));
+    }
+    if heap_free > 0 {
+        lines.push(format!(
+            "  - free heap kept by the allocator: {}",
+            size(heap_free)
+        ));
+    }
+    lines.push(format!("- pages: {}", number("pages")));
+    lines.join("\n")
+}
+
+/// One-line summary for the strip above the composer.
+fn stats_summary(value: &Value) -> String {
+    let number = |key: &str| value[key].as_u64().unwrap_or(0);
+    let mib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
+    format!(
+        "Memory: server {:.0} MiB ({:.1} MB records) · client {} KiB · journal {:.1} MB / {} records · {} pages",
+        mib(number("rss_bytes")),
+        mib(number("in_memory_bytes")),
+        number("client_rss_kib"),
+        mib(number("journal_bytes")),
+        number("records"),
+        number("pages")
+    )
+}
+
 fn menu_choice(item: &Value, sessions: bool, state: &ClientState) -> Option<Choice> {
     let id = item["id"].as_str()?;
     let (label, command, model) = if sessions {
-        let workspace = safe_text(item["workspace"].as_str().unwrap_or(""), 80);
-        let path = safe_text(item["path"].as_str().unwrap_or(""), 80);
-        let location = workspace
-            .or(path)
-            .or_else(|| safe_text(id, 80))
-            .unwrap_or_default();
+        // The timestamp replaces the directory path: the workspace is already
+        // the scope of this list, while activity is what the user sorts by.
+        let when = safe_text(item["last_message_local"].as_str().unwrap_or(""), 80)
+            .unwrap_or_else(|| "unknown · no prompt yet".into());
         let preview = safe_text(item["preview"].as_str().unwrap_or(""), 80);
         let label = safe_text(item["label"].as_str().unwrap_or(""), 80);
         let description = preview
@@ -5762,6 +6107,7 @@ fn menu_choice(item: &Value, sessions: bool, state: &ClientState) -> Option<Choi
             .or_else(|| safe_text(id, 80))
             .unwrap_or_default();
         let messages = item["messages"].as_u64().unwrap_or(0);
+        let pages = item["pages"].as_u64().unwrap_or(0);
         let current = if item["current"] == true {
             " · current"
         } else {
@@ -5769,10 +6115,14 @@ fn menu_choice(item: &Value, sessions: bool, state: &ClientState) -> Option<Choi
         };
         (
             format!(
-                "{location} · {} · {description} · {messages} msgs{current}",
+                "{when} · {} · {description} · {pages} pages · {messages} msgs{current}",
                 safe_text(id, 80).unwrap_or_default()
             ),
-            Command::Resume { session: id.into() },
+            if item["deleted_at"].as_u64().is_some() {
+                Command::RestoreSession { session: id.into() }
+            } else {
+                Command::Resume { session: id.into() }
+            },
             None,
         )
     } else {
@@ -5801,7 +6151,9 @@ fn menu_choice(item: &Value, sessions: bool, state: &ClientState) -> Option<Choi
         model,
         action: ChoiceAction::Send(
             command,
-            if sessions {
+            if sessions && item["deleted_at"].as_u64().is_some() {
+                Pending::RestoreSession
+            } else if sessions {
                 Pending::Resume
             } else {
                 Pending::Model

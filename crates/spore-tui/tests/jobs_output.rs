@@ -13,6 +13,7 @@ fn job(id: &str, status: JobStatus) -> OpsRow {
         command: "make test".into(),
         started_at: 10,
         finished_at: if status == JobStatus::Running { 0 } else { 20 },
+        follow_up: "none".into(),
     })
 }
 
@@ -92,4 +93,50 @@ fn a_running_job_view_refreshes_and_keeps_the_jobs_list_behind_it() {
     assert!(ui.job_refresh_deadline().is_none());
     ui.close_agent_view();
     assert!(ui.ops_panel.is_some());
+}
+
+fn job_with_follow_up(id: &str, follow_up: &str) -> OpsRow {
+    match job(id, JobStatus::Succeeded) {
+        OpsRow::Job(mut entry) => {
+            entry.follow_up = follow_up.into();
+            OpsRow::Job(entry)
+        }
+        other => other,
+    }
+}
+
+#[test]
+fn a_waiting_follow_up_marks_the_job_row() {
+    let line = |follow_up: &str| {
+        spore_tui::task_panel::ops_line_text(
+            &job_with_follow_up("build", follow_up),
+            OpsKind::Jobs,
+            20,
+        )
+    };
+    assert!(line("pending").contains("· waiting"), "{}", line("pending"));
+    assert!(line("paused").contains("· paused"));
+    assert!(!line("none").contains("· waiting"));
+    assert!(!line("acknowledged").contains("waiting"));
+    assert!(!line("acknowledged").contains("paused"));
+}
+
+#[test]
+fn the_jobs_panel_offers_follow_up_controls_only_for_a_finished_job() {
+    let (mut ui, _state) = open(job_with_follow_up("build", "pending"));
+    let action = ui.selected_follow_up("pause").expect("pause action");
+    assert!(matches!(
+        action.command,
+        Command::JobFollowUp { ref action, ref event }
+            if action == "pause" && event == "build"
+    ));
+    let action = ui.selected_follow_up("cancel").expect("cancel action");
+    assert!(matches!(
+        action.command,
+        Command::JobFollowUp { ref action, .. } if action == "cancel"
+    ));
+    let (mut ui, _state) = open(job_with_follow_up("build", "none"));
+    assert!(ui.selected_follow_up("pause").is_none());
+    let (mut ui, _state) = open(job("build", JobStatus::Running));
+    assert!(ui.selected_follow_up("cancel").is_none());
 }

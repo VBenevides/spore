@@ -370,6 +370,10 @@ pub struct Config {
     /// follow-up turn asking the model to continue the interrupted task.
     #[serde(default = "default_true")]
     pub auto_continue_on_quota: bool,
+    /// Continue authorized work after a managed job finishes. The setting
+    /// controls scheduling only: a completion never grants new authority.
+    #[serde(default = "default_true")]
+    pub automatic_job_response: bool,
     pub reasoning_effort: Option<spore_models::ReasoningEffort>,
     /// Stream and journal provider-exposed reasoning text for display and
     /// inspection. It is never added to model context.
@@ -493,6 +497,7 @@ impl Default for Config {
             adhd: false,
             provider_retries: 2,
             provider_rotation: true,
+            automatic_job_response: true,
             auto_continue_on_quota: true,
             reasoning_effort: None,
             reasoning_trace: true,

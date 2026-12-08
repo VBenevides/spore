@@ -115,6 +115,48 @@ fn compaction_report_keeps_timing_and_usage_out_of_the_transcript() {
 }
 
 #[test]
+fn section_progress_updates_do_not_restart_the_compaction_clock() {
+    let mut state = ClientState::default();
+    apply(&mut state, 1, "main", EventKind::TurnStarted);
+    apply(
+        &mut state,
+        2,
+        "main",
+        EventKind::ContextCompaction {
+            active: true,
+            stage: Some("preparing".into()),
+        },
+    );
+    let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    assert!(state.working_status(later).contains("00h 01m 00s"));
+    apply(
+        &mut state,
+        3,
+        "main",
+        EventKind::ContextCompaction {
+            active: true,
+            stage: Some("summarizing section 2 of ~4 · 25% complete".into()),
+        },
+    );
+    let status = state.working_status(later);
+    assert!(status.contains("section 2 of ~4"), "{status}");
+    assert!(
+        status.contains("00h 01m 00s"),
+        "section changes must not reset the clock: {status}"
+    );
+    apply(
+        &mut state,
+        4,
+        "main",
+        EventKind::ContextCompaction {
+            active: false,
+            stage: Some("checkpoint ready".into()),
+        },
+    );
+    assert!(!state.is_compacting());
+}
+
+#[test]
 fn compaction_stage_is_visible_and_cleared() {
     let mut state = ClientState::default();
     apply(&mut state, 1, "main", EventKind::TurnStarted);

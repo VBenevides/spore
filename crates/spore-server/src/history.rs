@@ -2,8 +2,23 @@
 use serde_json::{Value, json};
 
 const PAGE_CHUNK_CHARS: usize = 24_000;
+#[cfg(test)]
 pub fn read(
     records: &[Value],
+    cursor: Option<usize>,
+    direction: i8,
+    offset: usize,
+    tail: bool,
+) -> Result<Value, String> {
+    read_archived(records, None, cursor, direction, offset, tail)
+}
+
+/// Read one page. Archived records may be stubs in `records`. The archive reader
+/// then supplies the original records of the page, and the server frees them
+/// when the reply is built.
+pub fn read_archived(
+    records: &[Value],
+    archive: Option<&spore_harness::sessions::ArchiveReader>,
     cursor: Option<usize>,
     direction: i8,
     offset: usize,
@@ -36,7 +51,19 @@ pub fn read(
                 .map_err(|error| format!("invalid interaction usage metadata: {error}"))?,
         )
     };
-    let page_records = &records[start..end];
+    let original;
+    let page_records: &[Value] = match archive {
+        Some(archive) if start < archive.archived() => {
+            let cut = end.min(archive.archived());
+            let mut page = archive
+                .read(start, cut)
+                .map_err(|error| format!("the archived page could not be read: {error}"))?;
+            page.extend_from_slice(&records[cut..end]);
+            original = page;
+            &original
+        }
+        _ => &records[start..end],
+    };
     let context = PieceContext {
         page_records,
         prompt_id: pages[index].prompt_id,
@@ -230,6 +257,7 @@ fn record_pieces(context: &PieceContext<'_>, position: usize, record: &Value) ->
             text_of("evidence")
         )),
         "steering" => plain(format!("USER STEERING\n{}\n\n", text_of("text"))),
+        "continuation" => plain(format!("CONTINUATION\n{}\n\n", text_of("text"))),
         "interaction_timing" if record["prompt_id"] == context.prompt_id => context
             .elapsed_ms
             .map(|ms| {
@@ -467,7 +495,19 @@ fn unescape_attr(value: &str) -> String {
         .replace("&amp;", "&")
 }
 
+#[cfg(test)]
 pub fn favorite(records: &[Value], prompt_id: Option<u64>, direction: i8) -> Result<Value, String> {
+    favorite_archived(records, None, prompt_id, direction)
+}
+
+/// Move to a favorite page. Archived records may be stubs in `records`, and the
+/// archive reader then supplies the originals of the page it shows.
+pub fn favorite_archived(
+    records: &[Value],
+    archive: Option<&spore_harness::sessions::ArchiveReader>,
+    prompt_id: Option<u64>,
+    direction: i8,
+) -> Result<Value, String> {
     if !matches!(direction, -1 | 1) {
         return Err("favorite direction must be -1 or 1".into());
     }
@@ -498,7 +538,7 @@ pub fn favorite(records: &[Value], prompt_id: Option<u64>, direction: i8) -> Res
             .or_else(|| favorites.last())
     };
     let target = target.ok_or("No favorite pages in this session.")?;
-    let mut result = read(records, Some(target.index), 0, 0, true)?;
+    let mut result = read_archived(records, archive, Some(target.index), 0, 0, true)?;
     if Some(target.index) == from {
         result["notice"] = json!("No other favorite page in this direction.");
     }
@@ -946,5 +986,25 @@ fn reasoning_records_render_as_thinking_blocks_in_history() {
             {"kind":"thinking","text":"consider the repository\n\n"},
             {"kind":"assistant","text":"answer\n\n"},
         ])
+    );
+}
+
+#[test]
+fn a_continuation_renders_inside_its_page_and_never_starts_one() {
+    let records = vec![
+        json!({"type":"message","message":{"role":"user","text":"fix the bug"}}),
+        json!({"type":"continuation","text":"Continue the interrupted work"}),
+        json!({"type":"message","message":{"role":"assistant","text":"fixed"}}),
+        json!({"type":"interaction_timing","prompt_id":1,"elapsed_ms":7_000u64,"status":"completed"}),
+    ];
+    let page = read(&records, None, 0, 0, false).unwrap();
+    assert_eq!(page["total"], 1);
+    assert_eq!(page["prompt_id"], 1);
+    assert_eq!(page["elapsed_ms"], 7_000u64);
+    assert!(
+        page["text"]
+            .as_str()
+            .unwrap()
+            .contains("CONTINUATION\nContinue the interrupted work\n\n")
     );
 }

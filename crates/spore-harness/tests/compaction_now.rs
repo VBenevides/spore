@@ -231,20 +231,22 @@ async fn invalid_summary_leaves_history_and_no_checkpoint() {
     let work = workspace(root.path(), "work");
     let state = state_dir(root.path());
     let script = root.path().join("script.json");
+    // The empty reply is retried once without reasoning; both attempts return
+    // the same invalid reply so the outcome stays a clean failure.
+    let empty = json!({
+        "text": "",
+        "tool_calls": [],
+        "usage": {
+            "input_tokens": 40,
+            "output_tokens": 8,
+            "cache_read_tokens": 1,
+            "cache_write_tokens": 2
+        },
+        "stop_reason": "end_turn"
+    });
     std::fs::write(
         &script,
-        script_with(json!({
-            "text": "",
-            "tool_calls": [],
-            "usage": {
-                "input_tokens": 40,
-                "output_tokens": 8,
-                "cache_read_tokens": 1,
-                "cache_write_tokens": 2
-            },
-            "stop_reason": "end_turn"
-        }))
-        .to_string(),
+        json!([{"reply": empty.clone()}, {"reply": empty}]).to_string(),
     )
     .unwrap();
     write_session(
@@ -277,10 +279,16 @@ async fn invalid_summary_leaves_history_and_no_checkpoint() {
     assert_eq!(messages[2]["text"], "current task");
 
     let compaction_usage = compaction_usage_records(&app);
-    assert_eq!(compaction_usage.len(), 1);
-    assert_eq!(compaction_usage[0]["usage"]["input_tokens"], 40);
-    assert_eq!(compaction_usage[0]["usage"]["output_tokens"], 8);
-    assert_eq!(compaction_usage[0]["usage"]["cache_read_tokens"], 1);
-    assert_eq!(compaction_usage[0]["usage"]["cache_write_tokens"], 2);
+    assert_eq!(
+        compaction_usage.len(),
+        2,
+        "both summary attempts are billed"
+    );
+    for record in &compaction_usage {
+        assert_eq!(record["usage"]["input_tokens"], 40);
+        assert_eq!(record["usage"]["output_tokens"], 8);
+        assert_eq!(record["usage"]["cache_read_tokens"], 1);
+        assert_eq!(record["usage"]["cache_write_tokens"], 2);
+    }
     app.shutdown().await.unwrap();
 }

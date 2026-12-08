@@ -93,7 +93,7 @@ pub const GROUPS: [&str; 6] = [
     "Compaction",
     "API Proxy",
 ];
-pub const RESETTABLE: [&str; 49] = [
+pub const RESETTABLE: [&str; 50] = [
     "interface.composer_mode",
     "interface.composer_line_numbers",
     "pinned_model",
@@ -130,6 +130,7 @@ pub const RESETTABLE: [&str; 49] = [
     "provider_retries",
     "provider_rotation",
     "auto_continue_on_quota",
+    "automatic_job_response",
     "compact_threshold_percent",
     "compact_after_tokens",
     "compact_keep_recent_tokens",
@@ -168,7 +169,7 @@ pub const DEFAULT_MODEL_KEYS: [&str; 7] = [
     "default_models.septenary",
 ];
 
-pub const CONFIG_KEYS: [&str; 57] = [
+pub const CONFIG_KEYS: [&str; 58] = [
     "pinned_model",
     "workspace",
     "backend",
@@ -188,6 +189,7 @@ pub const CONFIG_KEYS: [&str; 57] = [
     "provider_retries",
     "provider_rotation",
     "auto_continue_on_quota",
+    "automatic_job_response",
     "reasoning_effort",
     "compact_reserve_tokens",
     "compact_threshold_percent",
@@ -404,6 +406,7 @@ impl Update {
                     .as_str()
                     .is_some_and(|v| ["strict", "guarded", "permissive", "yolo"].contains(&v)),
                 "delegation_enabled" => value.is_boolean(),
+                "automatic_job_response" => value.is_boolean(),
                 "defer_optional_tools" => value.is_boolean(),
                 "sandbox_network" => value.is_boolean(),
                 "sandbox_read_only_home" => value.is_boolean(),
@@ -671,6 +674,7 @@ pub fn kind(key: &str) -> &'static str {
         | "adhd"
         | "provider_rotation"
         | "auto_continue_on_quota"
+        | "automatic_job_response"
         | "compact_background"
         | "compact_parallel_prepare"
         | "sandbox_network"
@@ -853,6 +857,7 @@ pub fn title(key: &str) -> String {
         "mode" => Some("Tool mode"),
         "permission_mode" => Some("Permission mode"),
         "auto_resume" => Some("Auto-resume session"),
+        "automatic_job_response" => Some("Automatic job response"),
         "compact_reserve_tokens" => Some("Compaction reserve tokens"),
         "compact_threshold_percent" => Some("Compaction threshold percent"),
         "compact_after_tokens" => Some("Compaction after tokens"),
@@ -946,6 +951,7 @@ pub fn default_value(key: &str) -> Value {
         "sandbox_read_only_home" => Value::Bool(false),
         "provider_rotation" => Value::Bool(true),
         "auto_continue_on_quota" => Value::Bool(true),
+        "automatic_job_response" => Value::Bool(true),
         "defer_optional_tools" => Value::Bool(true),
         "interface.composer_mode" => Value::String("default".into()),
         "interface.theme" => Value::String("dark".into()),

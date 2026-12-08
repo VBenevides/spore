@@ -117,6 +117,32 @@ impl EscapeMouseFilter {
     }
 }
 
+/// The character a key press types into a text field. A terminal that reports
+/// the base codepoint plus SHIFT (`a` + Shift) still produces `A`; a terminal
+/// that reports the shifted codepoint or a literal uppercase byte already
+/// carries it. Ctrl and Alt combinations are shortcuts, not text.
+pub fn typed_char(key: &KeyEvent) -> Option<char> {
+    if key.kind == KeyEventKind::Release {
+        return None;
+    }
+    if key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    {
+        return None;
+    }
+    let KeyCode::Char(character) = key.code else {
+        return None;
+    };
+    if key.modifiers.contains(KeyModifiers::SHIFT)
+        && character.is_lowercase()
+        && let Some(upper) = character.to_uppercase().next()
+    {
+        return Some(upper);
+    }
+    Some(character)
+}
+
 fn plain_character(key: &KeyEvent) -> Option<char> {
     if key.kind == KeyEventKind::Release {
         return None;
