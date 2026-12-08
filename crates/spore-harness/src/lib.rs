@@ -22,6 +22,7 @@ pub mod instructions;
 pub mod jobs;
 pub mod lsp;
 pub mod mcp;
+pub mod memory;
 pub mod model_discovery;
 pub mod modules;
 pub mod pages;

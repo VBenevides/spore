@@ -98,6 +98,9 @@ pub enum Command {
         action: String,
         event: String,
     },
+    /// Memory report for this instance: this process, the journal, and the
+    /// retained records.
+    Stats,
     State,
     NewSession,
     Resume {

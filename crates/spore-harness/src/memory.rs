@@ -1,0 +1,166 @@
+//! Bounded memory accounting for `/stats`. Every number comes from this
+//! process or from the journal on disk, so the report never guesses.
+
+use serde_json::{Value, json};
+use std::{
+    io::{self, Write},
+    path::Path,
+};
+
+/// Resident set size of one process, in KiB. A missing or unreadable process
+/// reports nothing instead of a fabricated number.
+pub fn rss_kib(pid: u32) -> Option<u64> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    for line in status.lines() {
+        let Some(rest) = line.strip_prefix("VmRSS:") else {
+            continue;
+        };
+        return rest
+            .split_whitespace()
+            .next()
+            .and_then(|value| value.parse::<u64>().ok());
+    }
+    None
+}
+
+/// Parent process of this one. The TUI spawns the server, so it owns the other
+/// half of the instance.
+pub fn parent_pid() -> Option<u32> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    // The command name can contain spaces, so read the fields after its `)`.
+    let rest = stat.rsplit_once(and_then_close_paren())?.1;
+    rest.split_whitespace().nth(1)?.parse().ok()
+}
+
+fn and_then_close_paren() -> char {
+    ')'
+}
+
+/// Count bytes written through it. Used to size the retained JSON without
+/// building another string for every record.
+struct Counter(u64);
+
+impl Write for Counter {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.0 += buffer.len() as u64;
+        Ok(buffer.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialized_bytes(value: &Value) -> u64 {
+    let mut counter = Counter(0);
+    serde_json::to_writer(&mut counter, value).ok();
+    counter.0
+}
+
+/// Journal, retained records, pages, and this process. The caller adds the
+/// other half of the instance.
+pub fn report(session: &str, journal: &Path, records: &[Value], pages: usize) -> Value {
+    let journal_bytes = std::fs::metadata(journal)
+        .map(|meta| meta.len())
+        .unwrap_or(0);
+    let mut messages = 0u64;
+    let mut message_bytes = 0u64;
+    let mut reasoning = 0u64;
+    let mut reasoning_bytes = 0u64;
+    let mut tool = 0u64;
+    let mut usage = 0u64;
+    let mut other = 0u64;
+    let mut retained = 0u64;
+    for record in records {
+        let entry = if record.get("entry").is_some() {
+            &record["entry"]
+        } else {
+            record
+        };
+        retained = retained.saturating_add(serialized_bytes(record));
+        match entry["type"].as_str().unwrap_or("") {
+            "message" => {
+                messages += 1;
+                message_bytes = message_bytes.saturating_add(
+                    entry["message"]["text"]
+                        .as_str()
+                        .map_or(0, |text| text.len() as u64),
+                );
+            }
+            "reasoning" => {
+                reasoning += 1;
+                reasoning_bytes = reasoning_bytes
+                    .saturating_add(entry["text"].as_str().map_or(0, |text| text.len() as u64));
+            }
+            "tool_intent" | "tool_outcome" => tool += 1,
+            "usage" => usage += 1,
+            _ => other += 1,
+        }
+    }
+    json!({
+        "session": session,
+        "server": {"pid": std::process::id(), "rss_kib": rss_kib(std::process::id())},
+        "parent": {"pid": parent_pid(), "rss_kib": parent_pid().and_then(rss_kib)},
+        "journal_bytes": journal_bytes,
+        "records": records.len(),
+        "retained_bytes": retained,
+        "messages": messages,
+        "message_bytes": message_bytes,
+        "reasoning": reasoning,
+        "reasoning_bytes": reasoning_bytes,
+        "tool_records": tool,
+        "usage_records": usage,
+        "other_records": other,
+        "pages": pages,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(kind: &str, extra: Value) -> Value {
+        let mut entry = json!({"type": kind});
+        if let Value::Object(extra) = extra {
+            for (key, value) in extra {
+                entry[key] = value;
+            }
+        }
+        json!({"version": 1, "entry": entry})
+    }
+
+    #[test]
+    fn the_report_counts_kinds_and_retained_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let journal = directory.path().join("session.jsonl");
+        std::fs::write(&journal, "{}\n").unwrap();
+        let records = vec![
+            record(
+                "message",
+                json!({"message": {"role": "user", "text": "hello"}}),
+            ),
+            record("reasoning", json!({"text": "think"})),
+            record("tool_intent", json!({})),
+            record("tool_outcome", json!({})),
+            record("usage", json!({})),
+            record("model", json!({})),
+        ];
+        let report = report("session", &journal, &records, 3);
+        assert_eq!(report["records"], 6);
+        assert_eq!(report["messages"], 1);
+        assert_eq!(report["message_bytes"], 5);
+        assert_eq!(report["reasoning"], 1);
+        assert_eq!(report["reasoning_bytes"], 5);
+        assert_eq!(report["tool_records"], 2);
+        assert_eq!(report["usage_records"], 1);
+        assert_eq!(report["other_records"], 1);
+        assert_eq!(report["pages"], 3);
+        assert_eq!(report["journal_bytes"], 3);
+        assert!(report["retained_bytes"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn an_unreadable_process_reports_nothing() {
+        assert!(rss_kib(u32::MAX).is_none());
+        assert!(parent_pid().is_some());
+    }
+}

@@ -2312,3 +2312,46 @@ fn approval_policy_profile_requests_the_stored_history_and_summarizes_it() {
     assert!(note.contains("[off ask] npm test"), "{note}");
     assert!(!state.busy);
 }
+
+#[test]
+fn the_stats_reply_is_formatted_with_every_memory_line() {
+    let mut state = ClientState::default();
+    let mut interaction = Interaction::default();
+    let action = interaction.submit("/stats", &mut state).unwrap().unwrap();
+    assert!(matches!(action.command, Command::Stats));
+    assert!(matches!(action.pending, Pending::Stats));
+    interaction.track("stats".into(), Pending::Stats);
+    let reply = json!({"id":"stats","result":{
+        "session":"s1",
+        "server":{"pid":11,"rss_kib":401408},
+        "parent":{"pid":22,"rss_kib":102400},
+        "journal_bytes":40894464,
+        "records":27014,
+        "retained_bytes":268435456,
+        "messages":5817,
+        "message_bytes":8388608,
+        "reasoning":1757,
+        "reasoning_bytes":263000,
+        "tool_records":13495,
+        "usage_records":5640,
+        "other_records":292,
+        "pages":222
+    }});
+    interaction.receive(&reply, &mut state);
+    let block = state
+        .entries
+        .iter()
+        .rev()
+        .find(|entry| entry.role == "command")
+        .expect("stats block");
+    for expected in [
+        "spore-server: 11 · 401408 KiB RSS",
+        "spore-tui: 22 · 102400 KiB RSS",
+        "journal: 39.0 MB · 27014 records",
+        "retained records: 27014 (256.0 MB serialized)",
+        "messages: 5817 (8.0 MB text) · reasoning: 1757 (256.8 KB)",
+        "pages: 222",
+    ] {
+        assert!(block.text.contains(expected), "{expected}: {}", block.text);
+    }
+}

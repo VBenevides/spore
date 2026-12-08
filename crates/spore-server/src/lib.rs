@@ -2809,6 +2809,17 @@ where
                             }
                             continue;
                         }
+                        Command::Stats=>{
+                            let Some(active)=state.application() else {
+                                send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"no active session")).await?;
+                                continue;
+                            };
+                            match active.memory_report() {
+                                Ok(report)=>send(&out_tx,result(&request.id,report)).await?,
+                                Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?,
+                            }
+                            continue;
+                        }
                         Command::JobFollowUp{action,event}=>{
                             let Some(jobs)=job_handle.as_ref() else {
                                 send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"jobs are unavailable for this host")).await?;

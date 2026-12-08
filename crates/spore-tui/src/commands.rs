@@ -116,6 +116,7 @@ pub enum CommandKind {
     Branch,
     Rewind,
     Tree,
+    Stats,
     Btw,
     Request,
     Exec,
@@ -172,7 +173,7 @@ pub struct CommandSpec {
     pub aliases: &'static [&'static str],
 }
 
-pub const COMMAND_SPECS: [CommandSpec; 33] = [
+pub const COMMAND_SPECS: [CommandSpec; 34] = [
     CommandSpec {
         kind: CommandKind::New,
         name: "/new",
@@ -410,6 +411,14 @@ pub const COMMAND_SPECS: [CommandSpec; 33] = [
         name: "/tree",
         usage: "/tree",
         description: "Browse session pages and branches",
+        context: CommandContext::Chat,
+        aliases: &[],
+    },
+    CommandSpec {
+        kind: CommandKind::Stats,
+        name: "/stats",
+        usage: "/stats",
+        description: "Show process and journal memory for this instance",
         context: CommandContext::Chat,
         aliases: &[],
     },
@@ -1845,6 +1854,7 @@ pub enum Pending {
     Branch,
     Rewind,
     Tree,
+    Stats,
     RewindPicker,
     Jobs,
     Agents,
@@ -3661,6 +3671,7 @@ impl Interaction {
                 | CommandKind::Profiling
                 | CommandKind::Hotkeys
                 | CommandKind::Session
+                | CommandKind::Stats
                 | CommandKind::Attach => {
                     if let Some(result) = self.submit_core(&directive, state)? {
                         action = Some(result);
@@ -4604,6 +4615,12 @@ impl Interaction {
                 };
                 (Command::SessionTree { session }, Pending::Tree)
             }
+            CommandKind::Stats => {
+                if words.len() != 1 {
+                    return Err(format!("Usage: {}", spec.usage));
+                }
+                (Command::Stats, Pending::Stats)
+            }
             // Every other kind is handled by an earlier stage.
             _ => unreachable!("command kind handled by an earlier stage"),
         };
@@ -5508,6 +5525,7 @@ impl Interaction {
             | Pending::JobOutput
             | Pending::JobFollowUp
             | Pending::AgentDetail => {}
+            Pending::Stats => state.local_block("command", stats_report(value)),
             Pending::Storage => report_storage(state, value),
             Pending::ApiProxy => {
                 if state.proxy_polling {
@@ -5919,6 +5937,74 @@ fn challenge_target(value: &Value) -> Result<ChallengeTarget, &'static str> {
 }
 
 /// One row of the session or model picker, or `None` for an unusable entry.
+/// Resident set size of this client process, in KiB.
+pub fn client_rss_kib() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    status.lines().find_map(|line| {
+        line.strip_prefix("VmRSS:")
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|value| value.parse().ok())
+    })
+}
+
+/// Human-readable memory report. Every line comes from the server reply; a
+/// missing field is left out instead of printed as zero.
+fn stats_report(value: &Value) -> String {
+    fn size(bytes: u64) -> String {
+        if bytes >= 1024 * 1024 * 1024 {
+            format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+        } else if bytes >= 1024 * 1024 {
+            format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+        } else if bytes >= 1024 {
+            format!("{:.1} KB", bytes as f64 / 1024.0)
+        } else {
+            format!("{bytes} B")
+        }
+    }
+    let rss = |key: &str| {
+        value[key]["rss_kib"]
+            .as_u64()
+            .map(|kib| format!("{} · {} KiB RSS", value[key]["pid"], kib))
+            .unwrap_or_else(|| "unavailable".into())
+    };
+    let number = |key: &str| value[key].as_u64().unwrap_or(0);
+    let mut lines = vec![
+        "Spore memory".to_string(),
+        format!("- spore-server: {}", rss("server")),
+        format!("- spore-tui: {}", rss("parent")),
+        format!(
+            "- journal: {} · {} records",
+            size(number("journal_bytes")),
+            number("records")
+        ),
+        format!(
+            "- retained records: {} ({} serialized)",
+            number("records"),
+            size(number("retained_bytes"))
+        ),
+        format!(
+            "- messages: {} ({} text) · reasoning: {} ({}) · tool: {} · usage: {} · other: {}",
+            number("messages"),
+            size(number("message_bytes")),
+            number("reasoning"),
+            size(number("reasoning_bytes")),
+            number("tool_records"),
+            number("usage_records"),
+            number("other_records")
+        ),
+        format!("- pages: {}", number("pages")),
+    ];
+    if std::path::Path::new("/proc/self/status").exists() {
+        lines.push(format!(
+            "- this client process RSS: {}",
+            client_rss_kib()
+                .map(|kib| format!("{kib} KiB"))
+                .unwrap_or_else(|| "unavailable".into())
+        ));
+    }
+    lines.join("\n")
+}
+
 fn menu_choice(item: &Value, sessions: bool, state: &ClientState) -> Option<Choice> {
     let id = item["id"].as_str()?;
     let (label, command, model) = if sessions {

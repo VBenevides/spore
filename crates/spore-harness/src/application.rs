@@ -1349,6 +1349,21 @@ impl Application {
     pub fn display_records(&self) -> &[Value] {
         self.session.records()
     }
+    /// Bounded memory report of the active session. Read-only.
+    pub fn memory_report(&self) -> Result<Value, AppError> {
+        let journal = self
+            .config
+            .sessions_dir()
+            .join(format!("{}.jsonl", self.session_id()));
+        let records = self.session.records();
+        let pages = crate::pages::page_bounds(records).len();
+        Ok(crate::memory::report(
+            self.session_id(),
+            &journal,
+            records,
+            pages,
+        ))
+    }
     /// A writer for the session journal that stays usable while a turn owns
     /// this application. It stops working after the session changes.
     pub fn journal_handle(&self) -> crate::sessions::JournalHandle {
