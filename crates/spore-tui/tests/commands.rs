@@ -2331,15 +2331,21 @@ fn the_stats_reply_is_formatted_with_every_memory_line() {
         "parent":{"pid":22,"rss_kib":102400},
         "journal_bytes":40894464,
         "records":27014,
-        "retained_bytes":268435456,
-        "messages":5817,
-        "message_bytes":8388608,
-        "reasoning":1757,
-        "reasoning_bytes":263000,
-        "tool_records":13495,
-        "usage_records":5640,
-        "other_records":292,
-        "pages":222
+        "retained_bytes":42991616,
+        "messages":5935,
+        "message_bytes":17240000,
+        "reasoning":1802,
+        "reasoning_bytes":1870000,
+        "tool_records":13700,
+        "tool_bytes":16220000,
+        "usage_records":5752,
+        "usage_bytes":940000,
+        "checkpoint_bytes":3800000,
+        "other_records":300,
+        "other_bytes":1250000,
+        "rss_bytes":409104384,
+        "untracked_bytes":366112768,
+        "pages":243
     }});
     let snapshot_before = state.snapshot.clone();
     interaction.receive(&reply, &mut state);
@@ -2354,16 +2360,22 @@ fn the_stats_reply_is_formatted_with_every_memory_line() {
         .find(|entry| entry.role == "command")
         .expect("stats block");
     for expected in [
-        "spore-server: 11 · 401408 KiB RSS",
-        "spore-tui: 22 · 102400 KiB RSS",
-        "journal: 39.0 MB · 27014 records",
-        "retained records: 27014 (256.0 MB serialized)",
-        "messages: 5817 (8.0 MB text) · reasoning: 1757 (256.8 KB)",
-        "pages: 222",
+        "spore-server: pid 11 · 390.",
+        "spore-tui: pid 22 · 100.0 MB",
+        "journal on disk: 39.0 MB · 27014 records",
+        "parsed records kept in memory: 41.0 MB",
+        "  - messages: 16.4 MB",
+        "  - tool output: 15.5 MB",
+        "  - context checkpoints: 3.6 MB",
+        "- runtime and allocator: 349.",
+        "pages: 243",
     ] {
         assert!(block.text.contains(expected), "{expected}: {}", block.text);
     }
     let note = state.notes.back().cloned().unwrap_or_default();
-    assert!(note.starts_with("Memory: server 401408 KiB"), "{note}");
+    assert!(
+        note.starts_with("Memory: server 390 MiB (41.0 MB records)"),
+        "{note}"
+    );
     assert!(note.contains("39.0 MB / 27014 records"), "{note}");
 }

@@ -5953,76 +5953,93 @@ pub fn client_rss_kib() -> Option<u64> {
     })
 }
 
-/// One-line summary for the strip above the composer.
-fn stats_summary(value: &Value) -> String {
-    let rss = |key: &str| value[key]["rss_kib"].as_u64().unwrap_or(0);
-    let number = |key: &str| value[key].as_u64().unwrap_or(0);
-    format!(
-        "Memory: server {} KiB · client {} KiB · journal {:.1} MB / {} records · {} pages",
-        rss("server"),
-        client_rss_kib().unwrap_or(0),
-        number("journal_bytes") as f64 / (1024.0 * 1024.0),
-        number("records"),
-        number("pages")
-    )
-}
-
-/// Human-readable memory report. Every line comes from the server reply; a
-/// missing field is left out instead of printed as zero.
+/// Human-readable memory report. Every number comes from the server reply.
 fn stats_report(value: &Value) -> String {
     fn size(bytes: u64) -> String {
         if bytes >= 1024 * 1024 * 1024 {
             format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
         } else if bytes >= 1024 * 1024 {
             format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
-        } else if bytes >= 1024 {
-            format!("{:.1} KB", bytes as f64 / 1024.0)
         } else {
-            format!("{bytes} B")
+            format!("{} KiB", bytes / 1024)
         }
     }
-    let rss = |key: &str| {
-        value[key]["rss_kib"]
-            .as_u64()
-            .map(|kib| format!("{} · {} KiB RSS", value[key]["pid"], kib))
-            .unwrap_or_else(|| "unavailable".into())
-    };
     let number = |key: &str| value[key].as_u64().unwrap_or(0);
+    let share = |bytes: u64, rss: u64| {
+        if rss == 0 {
+            String::new()
+        } else {
+            format!(" · {:.0}% of RSS", 100.0 * bytes as f64 / rss as f64)
+        }
+    };
+    let rss = number("rss_bytes");
+    let retained = number("retained_bytes");
+    let kind = |label: &str, bytes: u64| {
+        if bytes == 0 {
+            String::new()
+        } else {
+            format!("  - {label}: {}{}", size(bytes), share(bytes, rss))
+        }
+    };
     let mut lines = vec![
         "Spore memory".to_string(),
-        format!("- spore-server: {}", rss("server")),
-        format!("- spore-tui: {}", rss("parent")),
         format!(
-            "- journal: {} · {} records",
+            "- spore-server: pid {} · {}{}",
+            value["server"]["pid"],
+            size(rss),
+            share(retained, rss)
+        ),
+        format!(
+            "- spore-tui: pid {} · {}",
+            value["parent"]["pid"],
+            value["parent"]["rss_kib"]
+                .as_u64()
+                .map(|kib| size(kib * 1024))
+                .unwrap_or_else(|| "unavailable".into())
+        ),
+        format!(
+            "- journal on disk: {} · {} records",
             size(number("journal_bytes")),
             number("records")
         ),
-        format!(
-            "- retained records: {} ({} serialized)",
-            number("records"),
-            size(number("retained_bytes"))
-        ),
-        format!(
-            "- messages: {} ({} text) · reasoning: {} ({}) · tool: {} · usage: {} · other: {}",
-            number("messages"),
-            size(number("message_bytes")),
-            number("reasoning"),
-            size(number("reasoning_bytes")),
-            number("tool_records"),
-            number("usage_records"),
-            number("other_records")
-        ),
-        format!("- pages: {}", number("pages")),
+        format!("- parsed records kept in memory: {}", size(retained)),
     ];
-    if std::path::Path::new("/proc/self/status").exists() {
+    for row in [
+        kind("messages", number("message_bytes")),
+        kind("tool output", number("tool_bytes")),
+        kind("context checkpoints", number("checkpoint_bytes")),
+        kind("reasoning", number("reasoning_bytes")),
+        kind("usage", number("usage_bytes")),
+        kind("other", number("other_bytes")),
+    ] {
+        if !row.is_empty() {
+            lines.push(row);
+        }
+    }
+    if number("untracked_bytes") > 0 || rss > 0 {
         lines.push(format!(
-            "- this client process RSS: {}",
-            client_rss_kib()
-                .map(|kib| format!("{kib} KiB"))
-                .unwrap_or_else(|| "unavailable".into())
+            "- runtime and allocator: {}{}",
+            size(number("untracked_bytes")),
+            share(number("untracked_bytes"), rss)
         ));
     }
+    lines.push(format!("- pages: {}", number("pages")));
     lines.join("\n")
+}
+
+/// One-line summary for the strip above the composer.
+fn stats_summary(value: &Value) -> String {
+    let number = |key: &str| value[key].as_u64().unwrap_or(0);
+    let mib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
+    format!(
+        "Memory: server {:.0} MiB ({:.1} MB records) · client {} KiB · journal {:.1} MB / {} records · {} pages",
+        mib(number("rss_bytes")),
+        mib(number("retained_bytes")),
+        number("client_rss_kib"),
+        mib(number("journal_bytes")),
+        number("records"),
+        number("pages")
+    )
 }
 
 fn menu_choice(item: &Value, sessions: bool, state: &ClientState) -> Option<Choice> {

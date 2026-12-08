@@ -67,8 +67,12 @@ pub fn report(session: &str, journal: &Path, records: &[Value], pages: usize) ->
     let mut reasoning = 0u64;
     let mut reasoning_bytes = 0u64;
     let mut tool = 0u64;
+    let mut tool_bytes = 0u64;
     let mut usage = 0u64;
+    let mut usage_bytes = 0u64;
+    let mut checkpoint_bytes = 0u64;
     let mut other = 0u64;
+    let mut other_bytes = 0u64;
     let mut retained = 0u64;
     for record in records {
         let entry = if record.get("entry").is_some() {
@@ -76,26 +80,39 @@ pub fn report(session: &str, journal: &Path, records: &[Value], pages: usize) ->
         } else {
             record
         };
-        retained = retained.saturating_add(serialized_bytes(record));
+        let bytes = serialized_bytes(record);
+        retained = retained.saturating_add(bytes);
         match entry["type"].as_str().unwrap_or("") {
             "message" => {
                 messages += 1;
-                message_bytes = message_bytes.saturating_add(
-                    entry["message"]["text"]
-                        .as_str()
-                        .map_or(0, |text| text.len() as u64),
-                );
+                message_bytes = message_bytes.saturating_add(bytes);
             }
             "reasoning" => {
                 reasoning += 1;
-                reasoning_bytes = reasoning_bytes
-                    .saturating_add(entry["text"].as_str().map_or(0, |text| text.len() as u64));
+                reasoning_bytes = reasoning_bytes.saturating_add(bytes);
             }
-            "tool_intent" | "tool_outcome" => tool += 1,
-            "usage" => usage += 1,
-            _ => other += 1,
+            "tool_intent" | "tool_outcome" => {
+                tool += 1;
+                tool_bytes = tool_bytes.saturating_add(bytes);
+            }
+            "usage" => {
+                usage += 1;
+                usage_bytes = usage_bytes.saturating_add(bytes);
+            }
+            "context_checkpoint" | "context_checkpoint_reset" => {
+                other += 1;
+                checkpoint_bytes = checkpoint_bytes.saturating_add(bytes);
+            }
+            _ => {
+                other += 1;
+                other_bytes = other_bytes.saturating_add(bytes);
+            }
         }
     }
+    let rss = rss_kib(std::process::id()).map(|kib| kib.saturating_mul(1024));
+    // Everything the process holds beyond the parsed records is runtime, the
+    // allocator, and copies made during a request. Report it as one row.
+    let untracked = rss.map(|rss| rss.saturating_sub(retained));
     json!({
         "session_id": session,
         "server": {"pid": std::process::id(), "rss_kib": rss_kib(std::process::id())},
@@ -108,8 +125,14 @@ pub fn report(session: &str, journal: &Path, records: &[Value], pages: usize) ->
         "reasoning": reasoning,
         "reasoning_bytes": reasoning_bytes,
         "tool_records": tool,
+        "tool_bytes": tool_bytes,
         "usage_records": usage,
+        "usage_bytes": usage_bytes,
+        "checkpoint_bytes": checkpoint_bytes,
         "other_records": other,
+        "other_bytes": other_bytes,
+        "rss_bytes": rss,
+        "untracked_bytes": untracked,
         "pages": pages,
     })
 }
@@ -147,9 +170,13 @@ mod tests {
         let report = report("session", &journal, &records, 3);
         assert_eq!(report["records"], 6);
         assert_eq!(report["messages"], 1);
-        assert_eq!(report["message_bytes"], 5);
+        assert!(report["message_bytes"].as_u64().unwrap() > 5);
         assert_eq!(report["reasoning"], 1);
-        assert_eq!(report["reasoning_bytes"], 5);
+        assert!(report["reasoning_bytes"].as_u64().unwrap() > 5);
+        assert!(report["tool_bytes"].as_u64().unwrap() > 0);
+        assert!(report["usage_bytes"].as_u64().unwrap() > 0);
+        assert!(report["other_bytes"].as_u64().unwrap() > 0);
+        assert!(report["untracked_bytes"].as_u64().is_some());
         assert_eq!(report["tool_records"], 2);
         assert_eq!(report["usage_records"], 1);
         assert_eq!(report["other_records"], 1);
