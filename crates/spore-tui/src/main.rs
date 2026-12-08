@@ -1318,6 +1318,7 @@ async fn run_interactive(
                         if let Some(area) = state.composer_area.get() {
                             vim.set_composer_width(usize::from(area.width));
                         }
+                        let before_key = editor.text();
                         let handled = vim.key_with_cancel(*key, &mut editor, &mut cancel);
                         state.vim_mode.set(vim.mode);
                         state.vim_command = vim.command_line().map(str::to_owned);
@@ -1334,7 +1335,11 @@ async fn run_interactive(
                         };
                         crossterm::execute!(io::stdout(), shape)?;
                         if handled {
-                            if key.code == KeyCode::Esc { completion.dismiss(&editor); }
+                            // A Vim key can recall history. Recalled text must
+                            // not reopen the command menu on its own.
+                            if key.code == KeyCode::Esc || editor.text() != before_key {
+                                completion.dismiss(&editor);
+                            }
                             cancel.reset();
                             state.cancel_prompt = false;
                             redraw.input_changed();
@@ -1860,6 +1865,9 @@ async fn run_interactive(
                                         editor.insert(character);
                                     }
                                     state.note("Recalled queued message for editing. Send it when ready.");
+                                    // A recalled message must not open the
+                                    // command menu before the user types.
+                                    completion.dismiss(&editor);
                                     redraw.changed();
                                 }
                             }

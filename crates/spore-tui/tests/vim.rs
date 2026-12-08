@@ -771,3 +771,31 @@ fn escape_leaves_edit_modes_before_host_cancellation() {
     assert_eq!(vim.mode, Mode::Normal);
     assert!(!esc(&mut vim, &mut editor));
 }
+
+#[test]
+fn a_vim_history_recall_leaves_the_completion_closed_until_the_user_types() {
+    use spore_tui::completion::Completion;
+    let mut editor = Editor::default();
+    editor.load_history(vec!["older prompt".to_owned(), "/goal".to_owned()]);
+    let mut vim = Vim::default();
+    let mut completion = Completion::default();
+    // The host mirrors main: compare the text and close the menu on a recall.
+    let before = editor.text();
+    assert!(arrow(&mut vim, &mut editor, KeyCode::Up));
+    assert_eq!(editor.text(), "/goal");
+    assert_ne!(editor.text(), before);
+    completion.dismiss(&editor);
+    completion.refresh_with_workspace(&editor, true, &[], None);
+    assert!(
+        !completion.is_open(),
+        "a recalled command must not open the menu"
+    );
+    // Typing one character reopens it, because the text changed again.
+    vim.mode = Mode::Insert;
+    vim.key(
+        KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+        &mut editor,
+    );
+    completion.refresh_with_workspace(&editor, true, &[], None);
+    assert!(completion.is_open(), "typing opens the menu");
+}
