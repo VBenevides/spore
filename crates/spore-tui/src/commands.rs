@@ -5526,7 +5526,12 @@ impl Interaction {
             | Pending::JobOutput
             | Pending::JobFollowUp
             | Pending::AgentDetail => {}
-            Pending::Stats => state.local_block("command", stats_report(value)),
+            Pending::Stats => {
+                state.local_block("command", stats_report(value));
+                // A short summary stays above the composer, so the report is
+                // visible even when the transcript is on an older page.
+                state.note(stats_summary(value));
+            }
             Pending::Storage => report_storage(state, value),
             Pending::ApiProxy => {
                 if state.proxy_polling {
@@ -5946,6 +5951,20 @@ pub fn client_rss_kib() -> Option<u64> {
             .and_then(|rest| rest.split_whitespace().next())
             .and_then(|value| value.parse().ok())
     })
+}
+
+/// One-line summary for the strip above the composer.
+fn stats_summary(value: &Value) -> String {
+    let rss = |key: &str| value[key]["rss_kib"].as_u64().unwrap_or(0);
+    let number = |key: &str| value[key].as_u64().unwrap_or(0);
+    format!(
+        "Memory: server {} KiB · client {} KiB · journal {:.1} MB / {} records · {} pages",
+        rss("server"),
+        client_rss_kib().unwrap_or(0),
+        number("journal_bytes") as f64 / (1024.0 * 1024.0),
+        number("records"),
+        number("pages")
+    )
 }
 
 /// Human-readable memory report. Every line comes from the server reply; a

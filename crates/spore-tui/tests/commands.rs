@@ -2363,4 +2363,7 @@ fn the_stats_reply_is_formatted_with_every_memory_line() {
     ] {
         assert!(block.text.contains(expected), "{expected}: {}", block.text);
     }
+    let note = state.notes.back().cloned().unwrap_or_default();
+    assert!(note.starts_with("Memory: server 401408 KiB"), "{note}");
+    assert!(note.contains("39.0 MB / 27014 records"), "{note}");
 }
