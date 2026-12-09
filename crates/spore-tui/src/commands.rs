@@ -1441,6 +1441,8 @@ pub struct Interaction {
     pub permissions: Option<permissions::State>,
     /// Tab the settings row asked for, applied when the lists arrive.
     pub permission_start: Option<usize>,
+    /// Click areas of the permission tab bar, registered by the current draw.
+    pub permission_tab_hits: RefCell<Vec<(ratatui::layout::Rect, usize)>>,
 }
 #[derive(Default)]
 pub enum Mode {
@@ -1881,6 +1883,18 @@ pub struct Confirmation {
     pub action: Action,
 }
 impl Interaction {
+    /// The permission tab under a screen position, when the last draw placed one
+    /// there.
+    pub fn permission_tab_at(&self, column: u16, row: u16) -> Option<usize> {
+        self.permission_tab_hits
+            .borrow()
+            .iter()
+            .find_map(|(rect, index)| {
+                (column >= rect.x && column < rect.x.saturating_add(rect.width) && row == rect.y)
+                    .then_some(*index)
+            })
+    }
+
     /// One key inside the permissions menu. Returns a command to send when the
     /// key saves a change.
     pub fn permission_key(&mut self, key: crossterm::event::KeyEvent) -> Option<Action> {

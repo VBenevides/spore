@@ -178,8 +178,10 @@ The settings page edits the lists. Settings → AI Capabilities → **File/Direc
 Permissions** holds one row per list: Blocked paths, Read-only paths, Allowed
 exceptions, and Extra writable roots. Each row opens the menu on its list.
 
-The menu shows one tab per list at the top. `Tab` and `Shift+Tab` switch the
-list, and a click on a tab name switches it too. `Up` and `Down` move inside the
+The menu shows one tab per list on a fixed line at the top. The line does not
+scroll with the rows. The open list is marked with brackets and a highlight.
+`Tab` and `Shift+Tab` switch the list, and a click on a tab name switches it
+too. `Up` and `Down` move inside the
 open list and stop at its first or last row, so an arrow key never changes the
 list. `A` adds a row, `E` edits the selected row, `D` deletes it, `R` resets
 every list to the built-in defaults, and `Esc` closes the prompt first and then

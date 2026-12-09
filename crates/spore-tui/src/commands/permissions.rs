@@ -179,6 +179,11 @@ impl State {
         })
     }
 
+    /// Index of the open list, for the tab bar.
+    pub fn list_index(&self) -> usize {
+        self.list
+    }
+
     pub fn current_list(&self) -> List {
         List::ALL[self.list.min(List::ALL.len() - 1)]
     }
@@ -241,8 +246,6 @@ impl State {
         let mut rows = Vec::new();
         let list = self.current_list();
         let index = list.index();
-        // The tab bar is the first line, so a click can pick a tab.
-        rows.push((self.tab_line(), None));
         if let Some(reason) = self.restriction(list) {
             rows.push((format!("  not used here: {reason}"), None));
         }
@@ -535,11 +538,7 @@ impl State {
     /// A heading index keeps the previous row, so the cursor never rests on a
     /// heading.
     pub fn select_display_index(&mut self, index: usize) {
-        let offset = if self.restriction(self.current_list()).is_some() {
-            2
-        } else {
-            1
-        };
+        let offset = usize::from(self.restriction(self.current_list()).is_some());
         if index < offset {
             return;
         }
@@ -549,14 +548,10 @@ impl State {
         }
     }
 
-    /// The display index of the selected row. Index 0 is the tab bar, so the
-    /// picker cursor never rests on it.
+    /// The display index of the selected row. The tab bar has a fixed line of
+    /// its own, so the list starts at zero.
     pub fn selected_display_index(&self) -> usize {
-        let offset = if self.restriction(self.current_list()).is_some() {
-            2
-        } else {
-            1
-        };
+        let offset = usize::from(self.restriction(self.current_list()).is_some());
         offset + self.row.min(self.rows[self.list].len().saturating_sub(1))
     }
 

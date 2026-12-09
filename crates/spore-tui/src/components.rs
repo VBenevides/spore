@@ -745,6 +745,75 @@ fn draw_model_picker(frame: &mut Frame, area: Rect, picker: &Picker, theme: Them
     );
 }
 
+/// Draw the permission menu: a fixed tab bar on its own line, then the rows of
+/// the open list. The bar never scrolls, and each tab name is a click target.
+fn draw_permissions_menu(
+    frame: &mut Frame,
+    interaction: &Interaction,
+    rows: &[Rect],
+    picker: &Picker,
+    theme: Theme,
+) -> (String, &'static str) {
+    let area = rows[0];
+    interaction.permission_tab_hits.borrow_mut().clear();
+    let Some(menu) = &interaction.permissions else {
+        return draw_picker_body(frame, rows, picker, theme);
+    };
+    let input = format!("Search: {}", sanitize(&picker.filter));
+    if area.height == 0 || area.width == 0 {
+        return (input, picker_hint(picker.kind, area.width));
+    }
+    let mut spans = Vec::new();
+    let mut column = area.x;
+    for (index, list) in crate::commands::permissions::List::ALL.iter().enumerate() {
+        let label = if index == menu.list_index() {
+            format!("[{}]", list.tab())
+        } else {
+            format!(" {} ", list.tab())
+        };
+        let width = label.chars().count() as u16;
+        if column >= area.x.saturating_add(area.width) {
+            break;
+        }
+        let visible = width.min(area.x.saturating_add(area.width) - column);
+        interaction
+            .permission_tab_hits
+            .borrow_mut()
+            .push((Rect::new(column, area.y, visible, 1), index));
+        let style = if index == menu.list_index() {
+            theme.selected()
+        } else {
+            theme.style(Token::Muted)
+        };
+        spans.push(Span::styled(sanitize(&label), style));
+        column = column.saturating_add(width);
+        if index + 1 < crate::commands::permissions::List::ALL.len()
+            && column < area.x.saturating_add(area.width)
+        {
+            spans.push(Span::styled("│", theme.style(Token::Muted)));
+            column = column.saturating_add(1);
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)),
+        Rect { height: 1, ..area },
+    );
+    let list_area = Rect {
+        y: area.y.saturating_add(1),
+        height: area.height.saturating_sub(1),
+        ..area
+    };
+    frame.render_widget(
+        Paragraph::new(crate::components::picker_rows(
+            picker,
+            usize::from(list_area.height),
+            theme,
+        )),
+        list_area,
+    );
+    (input, picker_hint(picker.kind, rows[3].width))
+}
+
 /// Draw the rows of a picker and return its input line and key hint.
 fn draw_picker_body(
     frame: &mut Frame,
@@ -814,7 +883,7 @@ fn picker_hint(kind: PickerKind, width: u16) -> &'static str {
             "Enter select · Space expand · a save current · e edit · d delete · Esc back"
         }
         PickerKind::Permissions => {
-            "↑/↓ move · Tab section · a add · e edit · d delete · r reset · Esc back"
+            "Tab/click switch list · ↑/↓ move · a add · e edit · d delete · r reset · Esc back"
         }
         PickerKind::Models if width >= 73 => {
             "←/→ providers · ↑↓ models · Enter select · / search · a add · Esc back"
@@ -863,6 +932,9 @@ fn draw_mode_body(
     theme: Theme,
 ) -> (String, &'static str) {
     match &interaction.mode {
+        Mode::Picker(p) if p.kind == PickerKind::Permissions => {
+            draw_permissions_menu(frame, interaction, rows, p, theme)
+        }
         Mode::Picker(p) => draw_picker_body(frame, rows, p, theme),
         Mode::Waiting(message) => {
             frame.render_widget(

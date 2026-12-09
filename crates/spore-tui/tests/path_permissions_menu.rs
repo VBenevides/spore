@@ -28,9 +28,8 @@ fn e1_the_menu_shows_the_four_sections_with_their_rows() {
     assert_eq!(menu.rows[List::DenyRead.index()].len(), 2);
     assert_eq!(menu.current_list(), List::DenyRead);
     assert_eq!(menu.current_row(), Some("~/.ssh/**"));
-    let display = menu.display_rows();
-    // The first line is the tab bar, and it names every list.
-    let tabs = &display[0].0;
+    // The tab bar is a fixed line of its own, and it names every list.
+    let tabs = menu.tab_line();
     for list in List::ALL {
         assert!(tabs.contains(list.tab()), "{list:?} missing from {tabs}");
     }
@@ -38,6 +37,10 @@ fn e1_the_menu_shows_the_four_sections_with_their_rows() {
         tabs.contains("[Blocked]"),
         "the active tab is marked: {tabs}"
     );
+    // The scrolling rows hold the list entries only.
+    let display = menu.display_rows();
+    assert!(display.iter().all(|(label, _)| !label.contains("Blocked")));
+    assert_eq!(display[0].0.trim(), "~/.ssh/**");
 }
 
 #[test]
@@ -259,12 +262,8 @@ fn the_settings_row_opens_the_menu_from_the_reply() {
         _ => panic!("the picker is open"),
     };
     assert!(picker.title.contains("File and Directory Permissions"));
-    // The first row is the tab bar and it names the active tab.
-    assert!(
-        picker.items[0].label.contains("[Blocked]"),
-        "{:?}",
-        picker.items[0].label
-    );
+    // The tab bar is a fixed line above the rows, so items hold rows only.
+    assert!(menu.tab_line().contains("[Blocked]"), "{}", menu.tab_line());
     assert!(
         picker
             .items
@@ -432,18 +431,12 @@ fn the_settings_row_opens_the_tab_it_names() {
         ui.receive(&reply, &mut spore_tui::ClientState::default());
         let menu = ui.permissions.as_ref().expect("the menu is open");
         assert_eq!(menu.current_list(), tab, "{row}");
-        let picker = match &ui.mode {
-            spore_tui::commands::Mode::Picker(picker) => picker,
-            _ => panic!("the picker is open"),
-        };
-        assert!(
-            picker.items[0].label.contains(marker),
-            "{row}: {:?}",
-            picker.items[0].label
-        );
-        // The cursor never rests on the tab bar.
-        assert_ne!(picker.selected, 0, "{row}");
         let _ = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            menu.tab_line().contains(marker),
+            "{row}: {}",
+            menu.tab_line()
+        );
     }
 }
 
@@ -455,9 +448,9 @@ fn a_click_on_a_tab_name_switches_the_list_and_rows_keep_the_selection() {
     menu.set_tab(List::AllowExceptions);
     assert_eq!(menu.current_row(), Some("**/.env.example"));
     // The selection index accounts for the tab bar.
-    assert_eq!(menu.selected_display_index(), 1);
-    assert_eq!(menu.display_rows()[0].0, menu.tab_line());
+    assert_eq!(menu.selected_display_index(), 0);
+    assert!(menu.display_rows()[0].0.contains("**/.env.example"));
     menu.down();
     assert_eq!(menu.current_row(), Some("**/.env.example"), "the only row");
-    assert_eq!(menu.selected_display_index(), 1);
+    assert_eq!(menu.selected_display_index(), 0);
 }

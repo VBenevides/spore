@@ -2100,6 +2100,18 @@ async fn run_interactive(
                         };
                         if repaint { redraw.changed(); }
                     } else if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                        && let Some(index) =
+                            interaction.permission_tab_at(mouse.column, mouse.row)
+                    {
+                        // A click on the fixed tab bar switches the list.
+                        if let Some(menu) = &mut interaction.permissions {
+                            menu.set_tab(
+                                spore_tui::commands::permissions::List::ALL[index],
+                            );
+                            interaction.refresh_permission_picker();
+                        }
+                        redraw.changed();
+                    } else if mouse.kind == MouseEventKind::Down(MouseButton::Left)
                         && let Some(action) = interaction.login_action_at(mouse.column, mouse.row)
                     {
                         apply_login_action(action, &interaction, &mut state).await?;
@@ -2117,25 +2129,14 @@ async fn run_interactive(
                                     mouse.row,
                                 ) {
                                     if picker.kind == PickerKind::Permissions {
-                                        // Row 0 is the tab bar: a click on a
-                                        // name switches the list.
-                                        if index == 0 {
-                                            if let Some(menu) = &mut interaction.permissions
-                                                && let Some(list) =
-                                                    menu.tab_at_column(mouse.column as usize)
-                                            {
-                                                menu.set_tab(list);
-                                                interaction.refresh_permission_picker();
-                                            }
-                                        } else {
-                                            if let Some(menu) = &mut interaction.permissions {
-                                                menu.select_display_index(index);
-                                            }
-                                            picker.selected = index;
+                                        // A row click updates the menu as well
+                                        // as the cursor, so keys act on what
+                                        // the click selected.
+                                        if let Some(menu) = &mut interaction.permissions {
+                                            menu.select_display_index(index);
                                         }
-                                    } else {
-                                        picker.selected = index;
                                     }
+                                    picker.selected = index;
                                     redraw.changed();
                                 }
                             }
