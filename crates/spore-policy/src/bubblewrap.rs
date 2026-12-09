@@ -24,6 +24,8 @@ pub struct BubblewrapEnvironment {
     profile: ExecutionProfile,
     worker: PathBuf,
     masks: Vec<(PathBuf, bool)>,
+    /// Write-denied paths that mount read-only: `(host_path, sandbox_target)`.
+    read_only_masks: Vec<(PathBuf, PathBuf)>,
     output: PathBuf,
     lifetime: CancellationToken,
     lsp: tokio::sync::Semaphore,
@@ -94,6 +96,36 @@ fn scan(
     count: &mut usize,
     limit: usize,
 ) -> Result<(), ExecutionError> {
+    scan_with_names(root, target, masks, &[], count, limit)
+}
+
+/// A deny name pattern, derived from a rule that starts with `**/`. Such a rule
+/// names no directory, so the walk masks an entry by its own name.
+fn deny_name_patterns(paths: &crate::deny_paths::DenyPaths) -> Vec<globset::GlobMatcher> {
+    paths
+        .deny_read
+        .iter()
+        .filter_map(|rule| rule.strip_prefix("**/"))
+        .filter(|name| !name.contains('/'))
+        .filter_map(|name| {
+            globset::GlobBuilder::new(name)
+                .literal_separator(true)
+                .build()
+                .ok()
+                .map(|glob| glob.compile_matcher())
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_with_names(
+    root: &Path,
+    target: &Path,
+    masks: &mut Vec<(PathBuf, bool)>,
+    names: &[globset::GlobMatcher],
+    count: &mut usize,
+    limit: usize,
+) -> Result<(), ExecutionError> {
     for entry in fs::read_dir(root)? {
         *count += 1;
         if *count > limit {
@@ -104,13 +136,110 @@ fn scan(
         let entry = entry?;
         let kind = entry.file_type()?;
         let destination = target.join(entry.file_name());
-        if protected(&entry.file_name().to_string_lossy()) {
+        let file_name = entry.file_name();
+        let file_name = file_name.to_string_lossy();
+        if protected(&file_name)
+            || names
+                .iter()
+                .any(|pattern| pattern.is_match(file_name.as_ref()))
+        {
             masks.push((destination, kind.is_dir()));
         } else if kind.is_dir() {
-            scan(&entry.path(), &destination, masks, count, limit)?;
+            scan_with_names(&entry.path(), &destination, masks, names, count, limit)?;
         }
     }
     Ok(())
+}
+
+/// How many hard-denial masks one sandbox accepts. Each mask becomes two
+/// `bwrap` arguments, so the list stays bounded and a larger list fails with a
+/// named error instead of a truncated confinement.
+pub const MAX_DENY_MASKS: usize = 256;
+
+/// The literal part of a deny pattern, below the first glob character. A rule
+/// such as `~/.ssh/**` gives `~/.ssh`, so the mask names the path directly
+/// instead of walking a whole tree. A rule that starts with `**` has no base;
+/// the existing name scan covers the usual secret names such as `.env`.
+fn literal_base(rule: &str, home: &Path) -> Option<PathBuf> {
+    let expanded = match rule.strip_prefix("~/") {
+        Some(rest) => home.join(rest),
+        None if rule.starts_with('/') => PathBuf::from(rule),
+        None => return None,
+    };
+    let text = expanded.to_string_lossy();
+    let cut = text.find(['*', '?', '[', '{']).unwrap_or(text.len());
+    let base = text[..cut].trim_end_matches('/');
+    if base.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(base))
+}
+
+/// Mask the deny paths that exist inside one mounted root. `root` is the host
+/// directory and `sandbox` its path inside the sandbox.
+fn deny_masks(
+    deny: &crate::deny_paths::DenyMatcher,
+    paths: &crate::deny_paths::DenyPaths,
+    home: &Path,
+    root: &Path,
+    sandbox: &Path,
+    empty_masks: &mut Vec<(PathBuf, bool)>,
+    read_only_masks: &mut Vec<(PathBuf, PathBuf)>,
+) -> Result<(), ExecutionError> {
+    use crate::deny_paths::Access;
+    let mut host = Vec::new();
+    for rule in &paths.deny_read {
+        if let Some(base) = literal_base(rule, home)
+            && base.exists()
+        {
+            host.push(base);
+        }
+    }
+    let mut writable = Vec::new();
+    for rule in &paths.deny_write {
+        if let Some(base) = literal_base(rule, home)
+            && base.exists()
+            && !host.contains(&base)
+        {
+            writable.push(base);
+        }
+    }
+    for path in host {
+        let Some(target) = sandbox_target(&path, root, sandbox) else {
+            continue;
+        };
+        if empty_masks.len() + read_only_masks.len() >= MAX_DENY_MASKS {
+            return Err(ExecutionError::Denied(format!(
+                "deny-path masks exceed {MAX_DENY_MASKS} entries; narrow a deny pattern"
+            )));
+        }
+        let is_dir = path.is_dir();
+        empty_masks.push((target, is_dir));
+    }
+    for path in writable {
+        let Some(target) = sandbox_target(&path, root, sandbox) else {
+            continue;
+        };
+        if empty_masks.len() + read_only_masks.len() >= MAX_DENY_MASKS {
+            return Err(ExecutionError::Denied(format!(
+                "deny-path masks exceed {MAX_DENY_MASKS} entries; narrow a deny pattern"
+            )));
+        }
+        // A write-denied path stays readable and loses the write bit.
+        read_only_masks.push((path.clone(), target));
+    }
+    let _ = deny;
+    let _ = Access::Read;
+    Ok(())
+}
+
+/// The sandbox path for a host path inside a mounted root.
+fn sandbox_target(path: &Path, root: &Path, sandbox: &Path) -> Option<PathBuf> {
+    let relative = path.strip_prefix(root).ok()?;
+    if relative.as_os_str().is_empty() {
+        return None;
+    }
+    Some(sandbox.join(relative))
 }
 
 #[async_trait]
@@ -154,8 +283,12 @@ impl BubblewrapBackend {
                 "read-only home is available only with the bubblewrap backend".into(),
             ));
         }
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
+        // The profile home is the directory that `~/` patterns name, so the
+        // mount and the deny lists always describe the same directory.
+        let home = profile
+            .deny_home
+            .clone()
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
             .ok_or_else(|| ExecutionError::Denied("HOME is not set".into()))?
             .canonicalize()?;
         if home == Path::new("/") || !home.is_dir() {
@@ -187,10 +320,12 @@ impl BubblewrapBackend {
         let worker = self.worker.canonicalize()?;
         let mut masks = vec![];
         let mut count = 0;
-        scan(
+        let deny_names = deny_name_patterns(&profile.deny_paths);
+        scan_with_names(
             &profile.workspace,
             Path::new("/workspace"),
             &mut masks,
+            &deny_names,
             &mut count,
             self.scan_limit,
         )?;
@@ -200,15 +335,72 @@ impl BubblewrapBackend {
                     "read-only root must be a directory".into(),
                 ));
             }
-            scan(
+            scan_with_names(
                 root,
                 &PathBuf::from(format!("/references/{index}")),
                 &mut masks,
+                &deny_names,
                 &mut count,
                 self.scan_limit,
             )?;
         }
         let home = self.read_only_home(&profile, &mut masks)?;
+        // A name rule such as `**/*.pem` masks each matching entry. The count is
+        // bounded, so a huge tree fails with a named error, not a truncated mask.
+        let denied_by_name = masks
+            .iter()
+            .filter(|(path, _)| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| deny_names.iter().any(|pattern| pattern.is_match(name)))
+            })
+            .count();
+        if denied_by_name > MAX_DENY_MASKS {
+            return Err(ExecutionError::Denied(format!(
+                "deny-path masks exceed {MAX_DENY_MASKS} entries; narrow a deny pattern"
+            )));
+        }
+        // PERM-04: the hard denial lists become empty mounts, so no program
+        // inside the sandbox can read a denied path, whatever the language.
+        let mut read_only_masks = vec![];
+        if let Some(deny) = profile.deny_matcher() {
+            let home_for_rules = profile
+                .deny_home
+                .clone()
+                .or_else(|| home.clone())
+                .unwrap_or_else(|| PathBuf::from("/"));
+            deny_masks(
+                &deny,
+                &profile.deny_paths,
+                &home_for_rules,
+                &profile.workspace,
+                Path::new("/workspace"),
+                &mut masks,
+                &mut read_only_masks,
+            )?;
+            for (index, root) in profile.read_only_roots.iter().enumerate() {
+                deny_masks(
+                    &deny,
+                    &profile.deny_paths,
+                    &home_for_rules,
+                    root,
+                    &PathBuf::from(format!("/references/{index}")),
+                    &mut masks,
+                    &mut read_only_masks,
+                )?;
+            }
+            if let Some(home) = &home {
+                deny_masks(
+                    &deny,
+                    &profile.deny_paths,
+                    &home_for_rules,
+                    home,
+                    Path::new("/home/agent"),
+                    &mut masks,
+                    &mut read_only_masks,
+                )?;
+            }
+        }
         let toolchains = if self.container.is_none() {
             crate::toolchains::Toolchains::discover(&profile.workspace, &profile.read_only_roots)?
         } else {
@@ -271,6 +463,7 @@ impl BubblewrapBackend {
             home,
             toolchains,
             toolchain_masks,
+            read_only_masks,
         })
     }
 }
@@ -313,6 +506,7 @@ impl BubblewrapEnvironment {
             &self.profile,
             &self.output,
             &self.masks,
+            &self.read_only_masks,
             empty,
             &self.system,
             &self.resolver,
@@ -679,10 +873,12 @@ fn resolver_paths() -> Vec<(PathBuf, PathBuf)> {
     paths
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sandbox_mounts(
     profile: &ExecutionProfile,
     output: &Path,
     masks: &[(PathBuf, bool)],
+    read_only_masks: &[(PathBuf, PathBuf)],
     empty: &Path,
     system: &[(PathBuf, Option<PathBuf>)],
     resolver: &[(PathBuf, PathBuf)],
@@ -771,6 +967,10 @@ fn sandbox_mounts(
             })
             .arg(path);
     }
+    // A write-denied path keeps its bytes and loses the write bit.
+    for (host, target) in read_only_masks {
+        command.arg("--ro-bind").arg(host).arg(target);
+    }
     Ok(command)
 }
 
@@ -821,6 +1021,7 @@ mod tests {
             &sandbox_mounts(
                 &profile,
                 output.path(),
+                &[],
                 &[],
                 empty.path(),
                 &[],
@@ -896,7 +1097,17 @@ mod tests {
             ..Default::default()
         };
         let arguments = arguments(
-            &sandbox_mounts(&profile, output.path(), &[], empty.path(), &[], &[], None).unwrap(),
+            &sandbox_mounts(
+                &profile,
+                output.path(),
+                &[],
+                &[],
+                empty.path(),
+                &[],
+                &[],
+                None,
+            )
+            .unwrap(),
         );
         let host = workspace.path().to_string_lossy().into_owned();
         assert!(
@@ -1031,6 +1242,7 @@ mod tests {
                 &profile,
                 output.path(),
                 &masks,
+                &[],
                 empty.path(),
                 &[],
                 &[],

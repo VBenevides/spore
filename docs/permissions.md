@@ -191,8 +191,14 @@ a program argument. A dynamic argument keeps a literal tail, so
 The guard cannot stop a path that a program builds at run time, such as
 `python3 -c "open(os.path.join(home,'.ssh','id_rsa'))"`. A glob that hides the
 whole denied name, such as `~/.s*/*`, is not expanded. In `off` mode these
-commands run. The `bubblewrap` backend closes this gap with a mask of the
-secret paths.
+commands run.
+
+The `bubblewrap` backend closes this gap. It mounts each denied path over an
+empty file or an empty directory, for the workspace, the extra roots, and
+`/home/agent`. A `deny_write` path mounts read-only, so a read still works. A
+denied path that does not exist adds no mount. The mask list is built when the
+environment starts, so a file that a command creates later is visible until the
+next environment starts. A list above 256 masks fails with a named error.
 
 Delegated children inherit the parent guard. Children have no approval UI, so
 their asks fail closed. The sandbox and ASK/ACT capability rules still apply.
