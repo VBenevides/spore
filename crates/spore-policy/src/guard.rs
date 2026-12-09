@@ -521,6 +521,8 @@ impl CompiledRule {
 /// Compiled guard. Construction validates the policy and builds matchers.
 /// Prefix of a denial that no approval mode and no approval reply can lower.
 const HARD_DENIAL: &str = "path is permanently denied";
+/// Appended to a shell denial, so the caller sees the text-only limit.
+const SHELL_LIMIT: &str = "the guard reads command text, not behavior, so a program that builds the path at run time is not checked";
 
 pub struct Guard {
     policy: GuardPolicy,
@@ -669,6 +671,9 @@ impl Guard {
         let mut collected = Collected::default();
         let decision = match self.collect(command, 0, &mut collected) {
             Ok(()) => self.evaluate(collected),
+            Err(reason) if reason.starts_with(HARD_DENIAL) => {
+                GuardDecision::Deny(format!("{reason}; {SHELL_LIMIT}"))
+            }
             Err(reason) => GuardDecision::Deny(reason),
         };
         self.apply_approval_policy(mode, decision)
@@ -731,10 +736,35 @@ impl Guard {
     /// hard list counts, so `off` still allows every other command.
     fn hard_command_denial(&self, command: &str) -> Option<String> {
         let mut collected = Collected::default();
-        match self.collect(command, 0, &mut collected) {
-            Err(reason) if reason.starts_with(HARD_DENIAL) => Some(reason),
-            _ => None,
+        if let Err(reason) = self.collect(command, 0, &mut collected) {
+            return reason
+                .starts_with(HARD_DENIAL)
+                .then(|| format!("{reason}; {SHELL_LIMIT}"));
         }
+        self.hard_dynamic_denial(command)
+    }
+
+    /// A denial for a path that stays as text although a dynamic part hides it,
+    /// such as `"$HOME/.ssh/id_rsa"` or `$(echo ~/.ssh/id_rsa)`. The guard cannot
+    /// expand the variable, so it checks the literal text that stays.
+    fn hard_dynamic_denial(&self, command: &str) -> Option<String> {
+        for raw in command.split_whitespace() {
+            let stripped = strip_dynamic(raw);
+            let token = stripped
+                .trim_matches(|c: char| matches!(c, '"' | '\'' | ';' | '(' | ')' | '`'));
+            // Only a path-like token is worth a check. A plain word such as
+            // `ssh-notes` stays a word and never matches a path rule.
+            if token.len() < 3 || !(token.contains('/') || token.starts_with('~')) {
+                continue;
+            }
+            if token.contains('*') {
+                continue;
+            }
+            if let Some(reason) = self.hard_path_denial(token, Access::Write) {
+                return Some(format!("{reason}; {SHELL_LIMIT}"));
+            }
+        }
+        None
     }
 
     /// A denial from the hard list for one path text, or `None`. The path is
@@ -1944,6 +1974,61 @@ fn is_file_descriptor(value: &str) -> bool {
             .is_some_and(|rest| rest.chars().all(|character| character.is_ascii_digit()))
 }
 
+/// Remove the dynamic segments of one shell argument, kept as text. A command
+/// substitution becomes empty, and a variable becomes empty, so the literal
+/// path that stays is visible to the deny matcher.
+fn strip_dynamic(token: &str) -> String {
+    let mut out = String::with_capacity(token.len());
+    let mut chars = token.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '$' => match chars.peek() {
+                Some('{') => {
+                    chars.next();
+                    for inner in chars.by_ref() {
+                        if inner == '}' {
+                            break;
+                        }
+                    }
+                }
+                Some('(') => {
+                    chars.next();
+                    let mut depth = 1;
+                    for inner in chars.by_ref() {
+                        match inner {
+                            '(' => depth += 1,
+                            ')' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {
+                    while chars
+                        .peek()
+                        .is_some_and(|next| next.is_ascii_alphanumeric() || *next == '_')
+                    {
+                        chars.next();
+                    }
+                }
+            },
+            '`' => {
+                for inner in chars.by_ref() {
+                    if inner == '`' {
+                        break;
+                    }
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 fn home_directory() -> Result<PathBuf, String> {
     std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -3132,5 +3217,221 @@ mod hard_denial_tests {
                 "{command}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod shell_denial_tests {
+    //! PERM-03: the shell guard denies a command that names a denied path.
+    //! The guard reads command text, not behavior. E6 and E7 record the limits.
+    use super::*;
+
+    const MODES: [ApprovalPolicyMode; 3] = [
+        ApprovalPolicyMode::Off,
+        ApprovalPolicyMode::Lax,
+        ApprovalPolicyMode::Strict,
+    ];
+
+    struct Setup {
+        guard: Guard,
+        home: tempfile::TempDir,
+    }
+
+    fn setup() -> Setup {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        for directory in [".ssh", ".spore/auth", ".aws"] {
+            std::fs::create_dir_all(home.path().join(directory)).unwrap();
+        }
+        std::fs::write(home.path().join(".ssh/id_rsa"), "PRIVATE-KEY-CONTENT").unwrap();
+        std::fs::write(home.path().join(".aws/credentials"), "aws secret").unwrap();
+        let policy = GuardPolicy {
+            workspace: workspace.path().to_path_buf(),
+            home: Some(home.path().to_path_buf()),
+            read_only_roots: vec![home.path().to_path_buf()],
+            deny_paths: crate::deny_paths::DenyPaths::default(),
+            ..GuardPolicy::default()
+        };
+        Setup {
+            guard: Guard::new(policy).unwrap(),
+            home,
+        }
+    }
+
+    fn deny(setup: &Setup, command: &str, mode: ApprovalPolicyMode) -> String {
+        setup.guard.set_approval_policy(mode);
+        match setup.guard.check_command(command) {
+            GuardDecision::Deny(reason) => {
+                assert!(reason.starts_with(HARD_DENIAL), "{command}: {reason}");
+                reason
+            }
+            other => panic!("{command} in {mode:?}: expected deny, got {other:?}"),
+        }
+    }
+
+    fn decision(setup: &Setup, command: &str, mode: ApprovalPolicyMode) -> GuardDecision {
+        setup.guard.set_approval_policy(mode);
+        setup.guard.check_command(command)
+    }
+
+    #[test]
+    fn e1_cat_of_a_denied_key_is_denied_in_every_mode() {
+        let s = setup();
+        let key = s.home.path().join(".ssh/id_rsa");
+        let command = format!("cat {}", key.display());
+        for mode in MODES {
+            let reason = deny(&s, &command, mode);
+            assert!(reason.contains("deny_read rule"), "{reason}");
+            assert!(reason.contains("id_rsa"), "{reason}");
+        }
+    }
+
+    #[test]
+    fn e2_a_dynamic_argument_with_a_literal_denied_prefix_is_denied() {
+        let s = setup();
+        for command in [
+            "cat \"$HOME/.ssh/id_rsa\"",
+            "cat $(echo ~/.ssh/id_rsa)",
+            "cat ${HOME}/.ssh/id_rsa",
+        ] {
+            for mode in MODES {
+                let decision = decision(&s, command, mode);
+                assert!(
+                    !matches!(decision, GuardDecision::Allow),
+                    "{command} in {mode:?}: {decision:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn e3_a_pipeline_is_denied() {
+        let s = setup();
+        let command = format!("cat {}/.ssh/id_rsa | base64", s.home.path().display());
+        for mode in MODES {
+            deny(&s, &command, mode);
+        }
+    }
+
+    #[test]
+    fn e4_a_redirect_into_the_auth_directory_is_denied_as_a_write() {
+        let s = setup();
+        let command = format!("echo x > {}/.spore/auth/x", s.home.path().display());
+        for mode in MODES {
+            let reason = deny(&s, &command, mode);
+            assert!(
+                reason.contains("auth") || reason.contains("deny_"),
+                "{reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn e5_one_level_of_bash_c_and_sh_c_is_denied() {
+        let s = setup();
+        let inner = format!("cat {}/.ssh/id_rsa", s.home.path().display());
+        for command in [format!("bash -c '{inner}'"), format!("sh -c '{inner}'")] {
+            for mode in MODES {
+                deny(&s, &command, mode);
+            }
+        }
+    }
+
+    #[test]
+    fn e6_a_literal_path_inside_a_program_is_denied_and_a_built_path_is_the_limit() {
+        let s = setup();
+        // A literal path in the program text is visible, so the guard denies it.
+        let literal = format!(
+            "python3 -c \"open('{}/.ssh/id_rsa').read()\"",
+            s.home.path().display()
+        );
+        for mode in MODES {
+            deny(&s, &literal, mode);
+        }
+        // LIMIT: a path built at run time is not visible in the text, so the
+        // `none` backend allows it. The sandbox backend closes this (PERM-04).
+        let built = format!(
+            "python3 -c \"import os; open(os.path.join('{}/.ssh','id_rsa')).read()\"",
+            s.home.path().display()
+        );
+        let decision = decision(&s, &built, ApprovalPolicyMode::Off);
+        assert!(
+            matches!(decision, GuardDecision::Allow),
+            "the recorded limit changed; update the docs: {decision:?}"
+        );
+    }
+
+    #[test]
+    fn e7_a_glob_is_denied_when_its_literal_tail_names_the_denied_file() {
+        let s = setup();
+        // `**/id_rsa*` matches the literal text, so the glob is denied. The
+        // guard never expands the glob. A glob that hides the whole name, such
+        // as `~/.s*/*`, keeps only the directory prefix check.
+        let hidden_name = format!("cat {}/.s*/id_rsa", s.home.path().display());
+        for mode in MODES {
+            deny(&s, &hidden_name, mode);
+        }
+        let hidden_all = format!("cat {}/.s*/*", s.home.path().display());
+        for mode in MODES {
+            let decision = decision(&s, &hidden_all, mode);
+            assert!(
+                !matches!(&decision, GuardDecision::Deny(reason) if reason.starts_with(HARD_DENIAL)),
+                "{mode:?}: a glob with no literal denied tail is not hard-denied: {decision:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn e8_a_denied_directory_is_denied_and_a_spore_directory_is_allowed() {
+        let s = setup();
+        let ssh = format!("ls {}/.ssh", s.home.path().display());
+        for mode in MODES {
+            deny(&s, &ssh, mode);
+        }
+        let spore = format!("ls {}/.spore", s.home.path().display());
+        for mode in MODES {
+            let decision = decision(&s, &spore, mode);
+            assert!(
+                !matches!(decision, GuardDecision::Deny(_)),
+                "{mode:?}: {decision:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn e9_a_git_command_inside_a_denied_directory_is_denied() {
+        let s = setup();
+        let key = format!("{}/.ssh/id_rsa", s.home.path().display());
+        for command in [
+            format!("git -C {}/.ssh status", s.home.path().display()),
+            format!("git diff --no-index {key} {key}"),
+        ] {
+            for mode in MODES {
+                deny(&s, &command, mode);
+            }
+        }
+    }
+
+    #[test]
+    fn e10_a_word_that_only_contains_ssh_is_allowed() {
+        let s = setup();
+        for command in ["echo ssh-notes", "echo .ssh", "node --version"] {
+            let decision = decision(&s, command, ApprovalPolicyMode::Off);
+            assert!(
+                matches!(decision, GuardDecision::Allow),
+                "{command}: {decision:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_denial_text_states_the_text_limit() {
+        let s = setup();
+        let reason = deny(
+            &s,
+            &format!("cat {}/.ssh/id_rsa", s.home.path().display()),
+            ApprovalPolicyMode::Strict,
+        );
+        assert!(reason.contains("text"), "{reason}");
     }
 }
