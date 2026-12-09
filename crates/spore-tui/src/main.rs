@@ -1852,7 +1852,12 @@ async fn run_interactive(
                         KeyCode::Char('d') if alt=>editor.kill_word_right(),
                         KeyCode::Char('u') if control=>editor.kill_to_line_start(),
                         KeyCode::Char('k') if control=>editor.kill_to_line_end(),
-                        KeyCode::Char('y') if control=>editor.yank(),
+                        KeyCode::Char('y') if control=>{
+                            match composer_copy_selection(&editor) {
+                                Some(text) => {copy_transcript_text(&mut state, &text).await;}
+                                None => editor.yank(),
+                            }
+                        },
                         KeyCode::Char('z') if control && shift=>{editor.redo();},
                         KeyCode::Char('Z') if control=>{editor.redo();},
                         KeyCode::Char('z') if control=>{editor.undo();},
@@ -2305,6 +2310,13 @@ async fn run_interactive(
     }
 }
 
+/// Ctrl+Y copies the composer selection to the system clipboard. With no
+/// selection it keeps the readline role and yanks the kill buffer, so a text
+/// removed by Ctrl+W, Ctrl+U, or Ctrl+K is never lost.
+fn composer_copy_selection(editor: &Editor) -> Option<String> {
+    editor.selected_text().filter(|text| !text.is_empty())
+}
+
 fn copy_shortcut(key: KeyEvent) -> bool {
     key.modifiers.contains(KeyModifiers::CONTROL)
         && !key.modifiers.contains(KeyModifiers::ALT)
@@ -2514,6 +2526,33 @@ fn selection_text(buffer: &ratatui::buffer::Buffer, start: (u16, u16), end: (u16
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ctrl_y_copies_a_selection_and_yanks_without_one() {
+        let mut editor = Editor::default();
+        for character in "copy this text".chars() {
+            editor.insert(character);
+        }
+        assert_eq!(
+            composer_copy_selection(&editor),
+            None,
+            "no selection keeps the readline yank"
+        );
+
+        editor.select_all();
+        assert_eq!(
+            composer_copy_selection(&editor).as_deref(),
+            Some("copy this text"),
+            "a selection goes to the clipboard"
+        );
+
+        editor.left();
+        assert_eq!(
+            composer_copy_selection(&editor),
+            None,
+            "a collapsed selection copies nothing"
+        );
+    }
 
     #[test]
     fn an_empty_session_history_is_seeded_from_the_open_chat() {

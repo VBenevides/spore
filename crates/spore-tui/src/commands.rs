@@ -1006,7 +1006,7 @@ pub const HOTKEYS: [HotkeySpec; 34] = [
     HotkeySpec {
         context: "Composer",
         keys: "Ctrl+Y",
-        action: "yank the kill buffer at the cursor",
+        action: "copy the selection to the clipboard, or yank the kill buffer when nothing is selected",
     },
     HotkeySpec {
         context: "Chat",
