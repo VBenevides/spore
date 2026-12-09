@@ -233,3 +233,85 @@ fn permissions_row_opens_the_file_and_directory_permissions_menu() {
         Effect::Permissions
     ));
 }
+
+#[test]
+fn the_permissions_row_is_visible_in_the_ai_capabilities_tab() {
+    // A realistic snapshot: the tab holds many rows, so ordering and sections
+    // must keep the action row reachable.
+    let rows = [
+        ("tools", "Tools", "list"),
+        ("modules", "Tools", "list"),
+        ("backend", "Sandbox", "text"),
+        ("sandbox_network", "Sandbox", "boolean"),
+        ("read_only_roots", "Sandbox", "list"),
+        ("writable_roots", "Sandbox", "list"),
+        ("permissions.manage", "Other", "action"),
+        ("goals.manage", "Other", "action"),
+    ];
+    let entries = rows
+        .iter()
+        .enumerate()
+        .map(|(index, (key, _, kind))| {
+            serde_json::from_value::<spore_protocol::settings::Setting>(serde_json::json!({
+                "key": key,
+                "group": "AI Capabilities",
+                "value": "x",
+                "saved": null,
+                "source": "default",
+                "scope": "user default",
+                "application": "applied by an automatic restart",
+                "restriction": null,
+                "choices": [],
+                "kind": kind,
+                "description": "described",
+                "default": "x",
+                "max_length": 4096,
+                "order": 900 + index,
+            }))
+            .unwrap()
+        })
+        .collect();
+    let mut window = Window {
+        snapshot: Some(spore_protocol::settings::Snapshot {
+            revision: 0,
+            entries,
+        }),
+        ..Default::default()
+    };
+    window.open_group(2);
+    let keys: Vec<&str> = window
+        .entries()
+        .iter()
+        .map(|entry| entry.key.as_str())
+        .collect();
+    assert!(
+        keys.contains(&"permissions.manage"),
+        "the row is listed in the tab: {keys:?}"
+    );
+    let sections = window.sections();
+    assert!(
+        sections.contains(&"Menus"),
+        "the action rows have their own section: {sections:?}"
+    );
+    // Enter on the row opens the menu. The cursor index is per section.
+    window.select_section("Menus");
+    let in_section = window
+        .entries()
+        .iter()
+        .filter(|entry| entry.key == "permissions.manage" || entry.key == "goals.manage")
+        .count();
+    assert_eq!(in_section, 2, "both action rows share the section");
+    let index = window
+        .entries()
+        .iter()
+        .position(|entry| entry.key == "permissions.manage")
+        .unwrap();
+    window.selected = index;
+    assert!(
+        matches!(
+            window.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Effect::Permissions
+        ),
+        "Enter on the permissions row opens the menu"
+    );
+}

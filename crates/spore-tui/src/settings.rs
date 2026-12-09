@@ -280,6 +280,7 @@ fn section(key: &str) -> &'static str {
         "workspace" | "state_dir" => "Workspace",
         "auto_resume" | "profile" => "Startup",
         "tools" | "modules" | "defer_optional_tools" | "web_network" => "Tools",
+        "permissions.manage" | "goals.manage" => "Menus",
         "backend"
         | "container_image"
         | "sandbox_network"

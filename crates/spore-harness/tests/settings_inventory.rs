@@ -418,3 +418,33 @@ fn e15_the_permissions_row_opens_a_menu_and_needs_a_restart() {
         entry.description
     );
 }
+
+#[test]
+fn the_settings_client_receives_the_permissions_row() {
+    // The TUI reads the store snapshot, not the bare inventory, so the row must
+    // survive that path too.
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let workspace = root.path().join("work");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let config = Config {
+        state_dir: state.clone(),
+        workspace,
+        ..Default::default()
+    };
+    let store = spore_harness::settings_store::Store::new(state.join("settings.json"));
+    let snapshot = store.snapshot(&config).unwrap();
+    let entry = snapshot
+        .entries
+        .iter()
+        .find(|entry| entry.key == "permissions.manage")
+        .expect("the store snapshot carries the row");
+    assert_eq!(entry.group, "AI Capabilities");
+    assert_eq!(entry.kind, "action");
+}
