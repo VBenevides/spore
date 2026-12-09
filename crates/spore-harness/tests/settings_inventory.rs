@@ -151,6 +151,9 @@ fn every_entry_carries_typed_metadata_and_a_specific_description() {
         if matches!(entry.kind.as_str(), "text" | "list" | "enum" | "number") {
             assert!(entry.max_length > 0, "{} needs a bound", entry.key);
         }
+        if entry.kind == "action" {
+            continue;
+        }
         if entry.restriction.is_none()
             && !spore_protocol::settings::DEFAULT_MODEL_KEYS.contains(&entry.key.as_str())
             && !matches!(
@@ -391,4 +394,27 @@ fn web_network_is_editable_and_on_by_default() {
     assert_eq!(entry.value, true);
     assert!(entry.restriction.is_none(), "{:?}", entry.restriction);
     assert!(entry.description.contains("web_search"));
+}
+
+#[test]
+fn e15_the_permissions_row_opens_a_menu_and_needs_a_restart() {
+    let snapshot = spore_harness::settings::inventory(&Config::default());
+    let entry = snapshot
+        .entries
+        .iter()
+        .find(|entry| entry.key == "permissions.manage")
+        .expect("the action row is listed");
+    assert_eq!(entry.kind, "action");
+    assert_eq!(entry.group, "AI Capabilities");
+    assert!(
+        entry.application.contains("restart"),
+        "{}",
+        entry.application
+    );
+    assert!(entry.restriction.is_none());
+    assert!(
+        entry.description.contains("writable") || entry.description.contains("blocked"),
+        "{}",
+        entry.description
+    );
 }

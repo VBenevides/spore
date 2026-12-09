@@ -158,6 +158,35 @@ fn confirmation_text(key: &str) -> Option<String> {
     }
 }
 
+/// The File and Directory Permissions action row. It opens a menu, so it is not
+/// a configuration field.
+fn push_path_permissions(config: &Config, entries: &mut Vec<Setting>) {
+    let rows = crate::path_permissions::current(&config.state_dir);
+    entries.push(Setting {
+        key: "permissions.manage".into(),
+        group: spore_protocol::settings::GROUPS[2].into(),
+        value: Value::String(format!(
+            "{} blocked, {} read-only, {} exception(s), {} writable root(s)",
+            rows.deny_read.len(),
+            rows.deny_write.len(),
+            rows.allow_exceptions.len(),
+            rows.writable_roots.len()
+        )),
+        saved: None,
+        source: "default".into(),
+        scope: "user default".into(),
+        application: "applied by an automatic restart".into(),
+        restriction: None,
+        choices: vec![],
+        confirmation: None,
+        kind: "action".into(),
+        description: "Open the navigable list of blocked paths, read-only paths, allowed exceptions, and extra writable project roots. A add, E edit, D delete, Esc back.".into(),
+        default: Value::Null,
+        max_length: 0,
+        order: 905,
+    });
+}
+
 fn config_entry(config: &Config, values: &Value, key: &str) -> Setting {
     let editable = EDITABLE_KEYS.contains(&key);
     let value = display_value(config, values, key);
@@ -461,6 +490,7 @@ pub fn inventory(config: &Config) -> Snapshot {
     push_proxy(config, &mut entries);
     push_skills(config, &mut entries);
     push_interface(&mut entries);
+    push_path_permissions(config, &mut entries);
     Snapshot {
         revision: 0,
         entries,
