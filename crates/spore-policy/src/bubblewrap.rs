@@ -832,6 +832,7 @@ impl ExecutionEnvironment for BubblewrapEnvironment {
             // allows a write there with the same rule the guard used.
             writable_roots: worker_roots,
             download_dir: self.profile.download_dir.clone(),
+            limits: crate::limits::Limits::default(),
         };
         let request = WorkerRequest {
             profile: worker_profile,
@@ -879,8 +880,15 @@ impl ExecutionEnvironment for BubblewrapEnvironment {
                 )
                 .await?
         } else {
-            crate::process::supervise(command, timeout, cancel, self.lifetime.clone(), 1_048_576)
-                .await?
+            crate::process::supervise_limited(
+                command,
+                timeout,
+                cancel,
+                self.lifetime.clone(),
+                1_048_576,
+                self.profile.limits.clone(),
+            )
+            .await?
         };
         if output.exit_code != 0 {
             return Err(ExecutionError::Failed(format!(

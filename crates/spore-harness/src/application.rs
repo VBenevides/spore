@@ -785,6 +785,12 @@ fn execution_profile(config: &Config, session: Option<&str>) -> ExecutionProfile
         scratch: session.map(|id| crate::state::shell_dir(&config.state_dir).join(id)),
         network: config.sandbox_network,
         quota: config.quota,
+        // Two simple settings: a core count and a memory bound. Zero means no
+        // limit. A value this host cannot enforce refuses the command.
+        limits: spore_policy::limits::Limits::from_settings(
+            config.sandbox_cpu_cores,
+            config.sandbox_memory_mb,
+        ),
         writable_roots: config.writable_roots(),
         // The sandbox mounts the download folder read-only, so the guard asks
         // before an interpreter runs a file from it.

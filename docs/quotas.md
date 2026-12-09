@@ -28,6 +28,32 @@ Bounds are `max_processes` 1 through 16, `memory_bytes` 16 MiB through 16 GiB, `
 }
 ```
 
+## Simple sandbox limits
+
+Two settings give the common case without the quota object. They live in
+Settings > Sandbox > Isolation and apply to every shell command of the session.
+
+| Setting | Meaning |
+| --- | --- |
+| `sandbox_cpu_cores` (Maximum CPU cores) | Cores one shell command may use. Zero keeps every core this process may use |
+| `sandbox_memory_mb` (Maximum memory in MiB) | Memory one shell command may use. Zero means no limit |
+
+The core limit is a CPU affinity mask, so the command cannot spread over more
+cores than the limit. It applies to the `none` and `bubblewrap` backends alike.
+The memory limit is a cgroup v2 `memory.max` on a per-command cgroup named
+`spore-<pid>-<n>`; swap stays off when the host exposes `memory.swap.max`. When
+the command ends, Spore asks the kernel to kill whatever stayed in the cgroup
+and removes it.
+
+A host without a writable delegated cgroup refuses the command with a message
+that names the limit. The core limit has no such prerequisite, so it works on
+any Linux host.
+
+The two settings differ from the `quota` object in scope. A limit applies to
+each command, not to the whole environment, and it needs no container backend.
+The `quota` object still owns `max_processes`, and the container backends keep
+their own memory, CPU, and temporary-storage flags.
+
 ## Enforcement by backend
 
 | Backend | `max_processes` | `memory_bytes` | `cpu_millis` | `tmp_bytes` |

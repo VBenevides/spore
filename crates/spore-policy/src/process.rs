@@ -1,3 +1,4 @@
+use crate::limits::Limits;
 use crate::{ExecutionError, ExecutionOutput, ExecutionProfile};
 use std::{
     path::{Path, PathBuf},
@@ -344,13 +345,36 @@ pub(crate) async fn supervise(
     lifetime: CancellationToken,
     visible_limit: usize,
 ) -> Result<ExecutionOutput, ExecutionError> {
+    supervise_limited(
+        command,
+        timeout_ms,
+        cancel,
+        lifetime,
+        visible_limit,
+        Limits::default(),
+    )
+    .await
+}
+
+/// Run one command under the session CPU and memory limits.
+pub(crate) async fn supervise_limited(
+    command: Command,
+    timeout_ms: u64,
+    cancel: CancellationToken,
+    lifetime: CancellationToken,
+    visible_limit: usize,
+    limits: Limits,
+) -> Result<ExecutionOutput, ExecutionError> {
     supervise_inner(
         command,
         timeout_ms,
         cancel,
         lifetime,
         visible_limit,
-        Supervision::default(),
+        Supervision {
+            limits,
+            ..Default::default()
+        },
     )
     .await
 }
@@ -364,6 +388,8 @@ struct Supervision {
     head_tail: bool,
     /// Also write each stream to `<live>.stdout` and `<live>.stderr`.
     live: Option<PathBuf>,
+    /// Per-operation CPU and memory limits. Empty runs unconstrained.
+    limits: Limits,
 }
 
 async fn supervise_inner(
@@ -378,6 +404,7 @@ async fn supervise_inner(
         job,
         head_tail,
         live,
+        limits,
     } = options;
     // Managed jobs may run for a day; synchronous shells stop at one hour.
     let ceiling = if job {
@@ -397,6 +424,9 @@ async fn supervise_inner(
         .kill_on_drop(true);
     #[cfg(unix)]
     command.process_group(0);
+    // A limit that this host cannot enforce stops the command before it starts.
+    let cgroup = limits.prepare()?;
+    limits.apply(command.as_std_mut(), cgroup.as_ref())?;
     let logs = private_directory("spore-output-")?;
     let stop = CancellationToken::new();
     let mut child = command.spawn()?;
@@ -584,6 +614,7 @@ pub(crate) async fn shell_mode(
             job,
             head_tail: true,
             live,
+            limits: profile.limits.clone(),
         },
     )
     .await

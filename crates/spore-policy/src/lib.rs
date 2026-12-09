@@ -19,6 +19,7 @@ pub mod fake;
 pub mod guard;
 mod inline_script;
 pub mod inspection;
+pub mod limits;
 mod lsp;
 mod mcp;
 pub mod permission;
@@ -114,6 +115,9 @@ pub struct ExecutionProfile {
     /// Host-side admission limits. The worker receives this value but cannot relax it.
     #[serde(default)]
     pub quota: quota::QuotaRequest,
+    /// Per-operation CPU and memory limits. An empty value runs unconstrained.
+    #[serde(default)]
+    pub limits: limits::Limits,
     /// Permit a feature that needs a sandbox to run without one. Default false.
     #[serde(default)]
     pub allow_unsandboxed: bool,

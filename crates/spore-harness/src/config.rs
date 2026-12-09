@@ -409,6 +409,12 @@ pub struct Config {
     /// workspace remains the only writable project mount.
     #[serde(default)]
     pub sandbox_read_only_home: bool,
+    /// Maximum CPU cores for one shell command. Zero keeps every allowed core.
+    #[serde(default)]
+    pub sandbox_cpu_cores: u16,
+    /// Maximum memory for one shell command, in mebibytes. Zero means no limit.
+    #[serde(default)]
+    pub sandbox_memory_mb: u64,
     /// Let the agent read the AWS shared credentials and config files.
     #[serde(default)]
     pub credentials_aws: bool,
@@ -528,6 +534,8 @@ impl Default for Config {
             web_network: true,
             sandbox_network: true,
             sandbox_read_only_home: false,
+            sandbox_cpu_cores: 0,
+            sandbox_memory_mb: 0,
             credentials_aws: false,
             credentials_gcloud: false,
             credentials_kubernetes: false,
@@ -913,12 +921,19 @@ impl Config {
         self.validate_shell()?;
         self.validate_routes()?;
         self.validate_limits()?;
+        self.validate_sandbox_limits()?;
         self.validate_checks()?;
         self.validate_delegation()?;
         self.validate_backend()?;
         self.validate_tools()?;
         self.git.validate()?;
         self.validate_identity()
+    }
+    /// The sandbox core and memory bounds are checked before any command runs.
+    fn validate_sandbox_limits(&self) -> Result<(), String> {
+        spore_policy::limits::Limits::from_settings(self.sandbox_cpu_cores, self.sandbox_memory_mb)
+            .validate()
+            .map_err(|error| format!("invalid sandbox limit: {error}"))
     }
     fn validate_shell(&self) -> Result<(), String> {
         if self.shell_environment.len() > MAX_SHELL_ENVIRONMENT_ENTRIES {

@@ -321,6 +321,7 @@ fn section(key: &str) -> &'static str {
         | "background_checks"
         | "script"
         | "automatic_job_response" => "Automation",
+        "sandbox_cpu_cores" | "sandbox_memory_mb" => "Isolation",
         "credentials_aws" | "credentials_gcloud" | "credentials_kubernetes" => "Credentials",
         k if k.starts_with("permissions.") => "File Permissions",
         "goals.manage" => "Goal templates",
