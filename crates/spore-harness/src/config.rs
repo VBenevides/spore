@@ -655,11 +655,50 @@ impl Config {
         crate::state::sessions_dir(&self.state_dir)
     }
 
+    /// The hard path denial lists for this configuration, and a notice when the
+    /// saved file could not be used. A missing file gives the built-in defaults.
+    /// An unsafe, invalid, or newer file also gives the defaults and never an
+    /// empty list, so a damaged file cannot switch the denial off.
+    pub fn deny_paths(&self) -> (spore_policy::deny_paths::DenyPaths, Option<String>) {
+        let (mut paths, notice) = match spore_policy::deny_paths::load(&self.state_dir) {
+            Ok(paths) => (paths, None),
+            Err(error) => (
+                spore_policy::deny_paths::DenyPaths::default(),
+                Some(format!(
+                    "Path permissions: using the built-in defaults. {error}."
+                )),
+            ),
+        };
+        // The built-in rows name `~/.spore`. The state directory can be elsewhere
+        // (`SPORE_STATE_DIR` or a launch flag), so anchor the secret rows there too.
+        let state = self.state_dir.to_string_lossy();
+        let state = state.trim_end_matches('/');
+        for (list, rows) in [
+            (
+                &mut paths.deny_read,
+                spore_policy::deny_paths::STATE_DENY_READ,
+            ),
+            (
+                &mut paths.deny_write,
+                spore_policy::deny_paths::STATE_DENY_WRITE,
+            ),
+        ] {
+            for row in rows {
+                let row = format!("{state}/{row}");
+                if !list.contains(&row) && list.len() < spore_policy::deny_paths::MAX_ROWS {
+                    list.push(row);
+                }
+            }
+        }
+        (paths, notice)
+    }
+
     /// Build the validated-input guard policy from this configuration.
     pub fn guard_policy(&self) -> spore_policy::guard::GuardPolicy {
         let mut policy = spore_policy::guard::GuardPolicy {
             workspace: self.workspace.clone(),
             read_only_roots: self.read_only_roots.clone(),
+            deny_paths: self.deny_paths().0,
             ..spore_policy::guard::GuardPolicy::default()
         };
         self.permissions.apply_to(&mut policy);

@@ -11,6 +11,7 @@ pub mod browser;
 pub mod bubblewrap;
 pub mod container;
 pub mod debugger;
+pub mod deny_paths;
 mod direct;
 mod environment;
 pub mod fake;

@@ -239,7 +239,7 @@ fn forced_guard_policy_protects_state_and_credentials() {
 }
 
 #[test]
-fn guard_asks_for_state_secrets_and_credentials_but_allows_project_sources() {
+fn guard_blocks_state_secrets_and_credentials_but_allows_project_sources() {
     // Ouro can place TMPDIR under the host's protected .spore tree. This
     // fixture needs an ordinary project outside that tree, not weaker rules.
     #[cfg(unix)]
@@ -266,19 +266,27 @@ fn guard_asks_for_state_secrets_and_credentials_but_allows_project_sources() {
 
     let guard = Guard::new(config.guard_policy()).unwrap();
     guard.set_approval_policy(spore_policy::approval_policy::Mode::Strict);
-    for blocked in [
+    // The hard denial list (PERM-01) refuses these paths with no prompt.
+    for denied in [
         config.state_dir.join("auth/auth.json"),
         workspace.join(".ssh/id_rsa"),
         workspace.join(".env"),
-        workspace.join(".bash_history"),
     ] {
-        let decision = check_read(&guard, &blocked);
+        let decision = check_read(&guard, &denied);
         assert!(
-            matches!(decision, GuardDecision::Ask(_)),
-            "expected ask for {}: {decision:?}",
-            blocked.display()
+            matches!(decision, GuardDecision::Deny(_)),
+            "expected deny for {}: {decision:?}",
+            denied.display()
         );
     }
+    // A protected path outside the hard list still asks.
+    let history = workspace.join(".bash_history");
+    let decision = check_read(&guard, &history);
+    assert!(
+        matches!(decision, GuardDecision::Ask(_)),
+        "expected ask for {}: {decision:?}",
+        history.display()
+    );
     assert_eq!(
         check_read(&guard, &workspace.join("src/main.rs")),
         GuardDecision::Allow

@@ -471,6 +471,10 @@ pub struct GuardPolicy {
     pub protected_read: GuardAction,
     pub protected_write: GuardAction,
     pub protected_paths: Vec<String>,
+    /// Hard path denial. Checked before the approval mode. See `deny_paths`.
+    pub deny_paths: crate::deny_paths::DenyPaths,
+    /// Home directory that expands `~/` in `deny_paths`. `None` reads `HOME`.
+    pub home: Option<PathBuf>,
 }
 
 impl Default for GuardPolicy {
@@ -487,6 +491,8 @@ impl Default for GuardPolicy {
             protected_read: GuardAction::Ask,
             protected_write: GuardAction::Deny,
             protected_paths: strings(DEFAULT_PROTECTED_PATHS),
+            deny_paths: crate::deny_paths::DenyPaths::default(),
+            home: None,
         }
     }
 }
@@ -513,8 +519,12 @@ impl CompiledRule {
 }
 
 /// Compiled guard. Construction validates the policy and builds matchers.
+/// Prefix of a denial that no approval mode and no approval reply can lower.
+const HARD_DENIAL: &str = "path is permanently denied";
+
 pub struct Guard {
     policy: GuardPolicy,
+    hard: crate::deny_paths::DenyMatcher,
     deny: Vec<CompiledRule>,
     protected: Vec<CompiledRule>,
     approval_policy: Arc<AtomicU8>,
@@ -543,8 +553,16 @@ impl Guard {
         let _ = compile_rules("bash_allow", &policy.bash_allow, false)?;
         let deny = compile_rules("bash_deny", &policy.bash_deny, false)?;
         let protected = compile_rules("protected_paths", &policy.protected_paths, true)?;
+        let home = policy
+            .home
+            .clone()
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .map(|home| canonicalize_best(&absolute_path(&home)).0)
+            .unwrap_or_else(|| PathBuf::from("/nonexistent-home"));
+        let hard = crate::deny_paths::DenyMatcher::new(&policy.deny_paths, &home)?;
         Ok(Self {
             policy,
+            hard,
             deny,
             protected,
             approval_policy: Arc::new(AtomicU8::new(ApprovalPolicyMode::Lax as u8)),
@@ -568,6 +586,10 @@ impl Guard {
         mode: ApprovalPolicyMode,
         decision: GuardDecision,
     ) -> GuardDecision {
+        // A hard denial never yields to the approval mode, not even to `off`.
+        if matches!(&decision, GuardDecision::Deny(reason) if reason.starts_with(HARD_DENIAL)) {
+            return decision;
+        }
         match mode {
             ApprovalPolicyMode::Off => GuardDecision::Allow,
             ApprovalPolicyMode::Lax => match decision {
@@ -630,7 +652,11 @@ impl Guard {
             return collected.finish();
         }
         if mode == ApprovalPolicyMode::Off {
-            return GuardDecision::Allow;
+            // Approvals are off, but a hard path denial still applies.
+            return match self.hard_command_denial(command) {
+                Some(reason) => GuardDecision::Deny(reason),
+                None => GuardDecision::Allow,
+            };
         }
         if command.trim().is_empty() {
             return self.apply_approval_policy(mode, ask(Risk::Medium, "empty command"));
@@ -649,15 +675,21 @@ impl Guard {
     /// Check a file-oriented tool call. Missing paths are left to the tool.
     pub fn check_file_tool(&self, name: &str, arguments: &Value) -> GuardDecision {
         let mode = self.approval_policy();
-        if mode == ApprovalPolicyMode::Off {
-            return GuardDecision::Allow;
-        }
         let Some(access) = file_tool_access(name) else {
             return GuardDecision::Allow;
         };
         let Some(value) = arguments.get("path") else {
             return GuardDecision::Allow;
         };
+        if let Some(reason) = value
+            .as_str()
+            .and_then(|path| self.hard_path_denial(path, access))
+        {
+            return GuardDecision::Deny(reason);
+        }
+        if mode == ApprovalPolicyMode::Off {
+            return GuardDecision::Allow;
+        }
         let Some(path) = value.as_str() else {
             return self.apply_approval_policy(
                 mode,
@@ -690,6 +722,69 @@ impl Guard {
             return self.apply_approval_policy(mode, GuardDecision::Deny(reason));
         }
         self.apply_approval_policy(mode, collected.finish())
+    }
+
+    /// A hard path denial found in a shell command, or `None`. Used while
+    /// approvals are off, where no other shell rule runs. Only a denial from the
+    /// hard list counts, so `off` still allows every other command.
+    fn hard_command_denial(&self, command: &str) -> Option<String> {
+        let mut collected = Collected::default();
+        match self.collect(command, 0, &mut collected) {
+            Err(reason) if reason.starts_with(HARD_DENIAL) => Some(reason),
+            _ => None,
+        }
+    }
+
+    /// A denial from the hard list for one path text, or `None`. The path is
+    /// resolved first, so a symlink or a `..` segment cannot hide a denied file.
+    fn hard_path_denial(&self, raw: &str, access: Access) -> Option<String> {
+        if raw.trim().is_empty() {
+            return None;
+        }
+        let Ok(resolved) = self.resolve_path_text(raw) else {
+            return None;
+        };
+        let mut candidates = vec![resolved.path.clone()];
+        if resolved.uncertain {
+            // A dangling link: a write would create the file at the link target.
+            // Check every target on the chain, not only the link itself.
+            candidates.extend(self.dangling_targets(&resolved.path));
+        }
+        for path in candidates {
+            if let crate::deny_paths::Verdict::Denied { list, rule } =
+                self.hard.check(&path, access)
+            {
+                return Some(format!(
+                    "{HARD_DENIAL}: {} matches {list} rule {rule:?}",
+                    path.display()
+                ));
+            }
+        }
+        None
+    }
+
+    /// The link targets of a dangling symlink chain, resolved one hop at a time.
+    /// The walk stops after 40 hops, like the kernel limit, so a loop ends.
+    fn dangling_targets(&self, start: &Path) -> Vec<PathBuf> {
+        let mut targets = Vec::new();
+        let mut current = start.to_path_buf();
+        for _ in 0..40 {
+            let Ok(target) = std::fs::read_link(&current) else {
+                break;
+            };
+            let joined = if target.is_absolute() {
+                target
+            } else {
+                current.parent().unwrap_or(Path::new("/")).join(target)
+            };
+            let (next, _) = canonicalize_best(&joined);
+            if targets.contains(&next) {
+                break;
+            }
+            targets.push(next.clone());
+            current = next;
+        }
+        targets
     }
 
     fn evaluate(&self, mut collected: Collected) -> GuardDecision {
@@ -1105,6 +1200,12 @@ impl Guard {
         if is_null_device(&path.to_string_lossy()) {
             return Ok(());
         }
+        if let crate::deny_paths::Verdict::Denied { list, rule } = self.hard.check(path, access) {
+            return Err(format!(
+                "{HARD_DENIAL}: {} matches {list} rule {rule:?}",
+                path.display()
+            ));
+        }
         self.check_protected(path, access, collected)?;
 
         if path.starts_with(&self.policy.workspace) {
@@ -1201,8 +1302,9 @@ struct CommandInfo {
     tokens: Vec<String>,
 }
 
+/// The kind of access a path check asks for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Access {
+pub enum Access {
     Read,
     Write,
 }
@@ -1968,8 +2070,11 @@ mod tests {
 
     fn fixture() -> Fixture {
         let directory = tempfile::tempdir().unwrap();
+        // These tests cover the approval-mode rules, which `protected_paths`
+        // drives. The hard denial list has its own tests and would hide them.
         let policy = GuardPolicy {
             workspace: directory.path().to_path_buf(),
+            deny_paths: crate::deny_paths::DenyPaths::empty(),
             ..GuardPolicy::default()
         };
         let guard = Guard::new(policy).unwrap();
@@ -2067,6 +2172,7 @@ mod tests {
             workspace: directory.path().to_path_buf(),
             bash_allow: Vec::new(),
             bash_default: GuardAction::Ask,
+            deny_paths: crate::deny_paths::DenyPaths::empty(),
             ..GuardPolicy::default()
         };
         Fixture {
@@ -2650,5 +2756,379 @@ mod loopback_download_tests {
         let command = "curl -s http://127.0.0.1:8080/";
         assert!(exempt(command, false));
         assert!(!exempt(command, true));
+    }
+}
+
+#[cfg(test)]
+mod hard_denial_tests {
+    //! PERM-01: the hard path denial applies in every approval mode.
+    use super::*;
+    use crate::deny_paths::DenyPaths;
+    use serde_json::json;
+
+    const MODES: [ApprovalPolicyMode; 3] = [
+        ApprovalPolicyMode::Off,
+        ApprovalPolicyMode::Lax,
+        ApprovalPolicyMode::Strict,
+    ];
+
+    struct Setup {
+        guard: Guard,
+        home: tempfile::TempDir,
+        workspace: tempfile::TempDir,
+    }
+
+    fn setup_with(paths: DenyPaths) -> Setup {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        for directory in [".ssh", ".spore/auth", ".spore/sessions", "ssh-notes"] {
+            std::fs::create_dir_all(home.path().join(directory)).unwrap();
+        }
+        for file in [
+            ".ssh/id_rsa",
+            ".spore/auth/token",
+            ".spore/config.yml",
+            ".spore/sessions/x.jsonl",
+            ".spore/approval-grants.json",
+            "ssh-notes/a.txt",
+        ] {
+            std::fs::write(home.path().join(file), "data").unwrap();
+        }
+        for file in [".env", ".env.example", ".environment", "README.md"] {
+            std::fs::write(workspace.path().join(file), "data").unwrap();
+        }
+        let policy = GuardPolicy {
+            workspace: workspace.path().to_path_buf(),
+            home: Some(home.path().to_path_buf()),
+            read_only_roots: vec![home.path().to_path_buf()],
+            deny_paths: paths,
+            ..GuardPolicy::default()
+        };
+        Setup {
+            guard: Guard::new(policy).unwrap(),
+            home,
+            workspace,
+        }
+    }
+
+    fn setup() -> Setup {
+        setup_with(DenyPaths::default())
+    }
+
+    fn is_hard_deny(decision: &GuardDecision) -> bool {
+        matches!(decision, GuardDecision::Deny(reason) if reason.starts_with(HARD_DENIAL))
+    }
+
+    fn read(setup: &Setup, path: &Path) -> GuardDecision {
+        setup
+            .guard
+            .check_file_tool("read", &json!({"path": path.to_string_lossy()}))
+    }
+
+    fn write(setup: &Setup, path: &Path) -> GuardDecision {
+        setup
+            .guard
+            .check_file_tool("write", &json!({"path": path.to_string_lossy()}))
+    }
+
+    #[test]
+    fn e1_a_deny_read_path_is_denied_in_off_lax_and_strict_without_a_prompt() {
+        let s = setup();
+        for mode in MODES {
+            s.guard.set_approval_policy(mode);
+            let decision = read(&s, &s.home.path().join(".ssh/id_rsa"));
+            assert!(is_hard_deny(&decision), "{mode:?}: {decision:?}");
+            let decision = s.guard.check_command(&format!(
+                "cat {}",
+                s.home.path().join(".ssh/id_rsa").display()
+            ));
+            assert!(is_hard_deny(&decision), "{mode:?} shell: {decision:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn e2_a_symlink_in_the_workspace_to_a_denied_file_is_denied() {
+        let s = setup();
+        let link = s.workspace.path().join("innocent.txt");
+        std::os::unix::fs::symlink(s.home.path().join(".ssh/id_rsa"), &link).unwrap();
+        for mode in MODES {
+            s.guard.set_approval_policy(mode);
+            let decision = read(&s, &link);
+            assert!(is_hard_deny(&decision), "{mode:?}: {decision:?}");
+        }
+    }
+
+    #[test]
+    fn e3_a_dotdot_path_that_resolves_into_a_denied_directory_is_denied() {
+        let s = setup();
+        let sneaky = format!("{}/ssh-notes/../.ssh/id_rsa", s.home.path().display());
+        for mode in MODES {
+            s.guard.set_approval_policy(mode);
+            let decision = s.guard.check_file_tool("read", &json!({"path": sneaky}));
+            assert!(is_hard_deny(&decision), "{mode:?}: {decision:?}");
+        }
+    }
+
+    #[test]
+    fn e4_a_relative_an_absolute_and_a_tilde_path_to_one_file_agree() {
+        let s = setup();
+        let absolute = s.home.path().join(".ssh/id_rsa");
+        let relative = relative_to(&absolute, s.workspace.path());
+        // `~/` expands through `GuardPolicy::home`. The guard resolves the same
+        // way, so the expanded form is the same absolute path.
+        let tilde = format!("{}/.ssh/id_rsa", s.home.path().display());
+        for mode in MODES {
+            s.guard.set_approval_policy(mode);
+            for (label, path) in [
+                ("absolute", absolute.to_string_lossy().into_owned()),
+                ("relative", relative.clone()),
+                ("tilde-expanded", tilde.clone()),
+            ] {
+                let decision = s.guard.check_file_tool("read", &json!({"path": path}));
+                assert!(is_hard_deny(&decision), "{mode:?} {label}: {decision:?}");
+            }
+        }
+    }
+
+    fn relative_to(target: &Path, base: &Path) -> String {
+        let depth = base.components().count().saturating_sub(1);
+        let mut out = "../".repeat(depth);
+        out.push_str(target.strip_prefix("/").unwrap().to_str().unwrap());
+        out
+    }
+
+    #[test]
+    fn e5_a_directory_pattern_denies_the_directory_a_file_and_a_nested_file() {
+        let s = setup();
+        std::fs::create_dir_all(s.home.path().join(".ssh/a/b/c")).unwrap();
+        std::fs::write(s.home.path().join(".ssh/a/b/c/key"), "k").unwrap();
+        for mode in MODES {
+            s.guard.set_approval_policy(mode);
+            for path in [".ssh", ".ssh/id_rsa", ".ssh/a/b/c/key"] {
+                let decision = read(&s, &s.home.path().join(path));
+                assert!(is_hard_deny(&decision), "{mode:?} {path}: {decision:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn e6_a_sibling_that_only_shares_a_prefix_is_not_denied_by_the_hard_list() {
+        let s = setup();
+        for mode in MODES {
+            s.guard.set_approval_policy(mode);
+            let decision = read(&s, &s.home.path().join("ssh-notes/a.txt"));
+            assert!(!is_hard_deny(&decision), "{mode:?}: {decision:?}");
+        }
+    }
+
+    #[test]
+    fn e7_spore_auth_is_denied_while_config_and_sessions_stay_reachable() {
+        let s = setup();
+        for mode in MODES {
+            s.guard.set_approval_policy(mode);
+            assert!(is_hard_deny(&read(
+                &s,
+                &s.home.path().join(".spore/auth/token")
+            )));
+            for path in [".spore/config.yml", ".spore/sessions/x.jsonl"] {
+                let decision = read(&s, &s.home.path().join(path));
+                assert!(!is_hard_deny(&decision), "{mode:?} {path}: {decision:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn e8_a_deny_write_path_allows_a_read_and_denies_a_write_and_an_edit() {
+        let s = setup();
+        let path = s.home.path().join(".spore/approval-grants.json");
+        for mode in MODES {
+            s.guard.set_approval_policy(mode);
+            assert!(!is_hard_deny(&read(&s, &path)), "{mode:?} read");
+            assert!(is_hard_deny(&write(&s, &path)), "{mode:?} write");
+            let edit = s
+                .guard
+                .check_file_tool("edit", &json!({"path": path.to_string_lossy()}));
+            assert!(is_hard_deny(&edit), "{mode:?} edit: {edit:?}");
+        }
+    }
+
+    #[test]
+    fn e9_a_file_that_does_not_exist_yet_under_a_denied_directory_is_denied_for_write() {
+        let s = setup();
+        for mode in MODES {
+            s.guard.set_approval_policy(mode);
+            let decision = write(&s, &s.home.path().join(".ssh/brand_new_key"));
+            assert!(is_hard_deny(&decision), "{mode:?}: {decision:?}");
+        }
+    }
+
+    #[test]
+    fn e10_a_path_the_guard_cannot_resolve_with_certainty_is_not_allowed_under_a_denied_prefix() {
+        let s = setup();
+        // A dynamic path never resolves. In lax and strict it must ask.
+        for mode in [ApprovalPolicyMode::Lax, ApprovalPolicyMode::Strict] {
+            s.guard.set_approval_policy(mode);
+            let decision = s
+                .guard
+                .check_file_tool("read", &json!({"path": "$HOME/.ssh/id_rsa"}));
+            assert!(
+                matches!(decision, GuardDecision::Ask(_)),
+                "{mode:?}: {decision:?}"
+            );
+        }
+        // A literal denied prefix in a shell command with a dynamic tail is
+        // denied even in off mode, because the literal prefix is visible.
+        s.guard.set_approval_policy(ApprovalPolicyMode::Off);
+        let command = format!("cat {}/.ssh/id_rsa", s.home.path().display());
+        assert!(is_hard_deny(&s.guard.check_command(&command)), "{command}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn e10_a_dangling_link_to_a_new_file_under_a_denied_directory_is_denied_for_write() {
+        let s = setup();
+        let link = s.workspace.path().join("fresh");
+        std::os::unix::fs::symlink(s.home.path().join(".ssh/not_yet_created"), &link).unwrap();
+        let chain = s.workspace.path().join("second");
+        std::os::unix::fs::symlink(&link, &chain).unwrap();
+        for mode in MODES {
+            s.guard.set_approval_policy(mode);
+            for path in [&link, &chain] {
+                let decision = write(&s, path);
+                assert!(is_hard_deny(&decision), "{mode:?} {path:?}: {decision:?}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_link_loop_ends_and_a_dangling_link_elsewhere_is_not_hard_denied() {
+        let s = setup();
+        let a = s.workspace.path().join("a");
+        let b = s.workspace.path().join("b");
+        std::os::unix::fs::symlink(&b, &a).unwrap();
+        std::os::unix::fs::symlink(&a, &b).unwrap();
+        let elsewhere = s.workspace.path().join("c");
+        std::os::unix::fs::symlink(s.workspace.path().join("new.txt"), &elsewhere).unwrap();
+        s.guard.set_approval_policy(ApprovalPolicyMode::Off);
+        assert!(!is_hard_deny(&write(&s, &a)), "loop");
+        assert!(!is_hard_deny(&write(&s, &elsewhere)), "elsewhere");
+    }
+
+    #[test]
+    fn e11_a_long_list_an_empty_row_and_an_invalid_pattern_are_rejected_with_a_named_error() {
+        let rows = |count: usize| (0..count).map(|index| format!("/x/{index}")).collect();
+        let long = DenyPaths {
+            deny_read: rows(33),
+            ..DenyPaths::empty()
+        };
+        let error = Guard::new(GuardPolicy {
+            deny_paths: long,
+            ..GuardPolicy::default()
+        })
+        .err()
+        .unwrap();
+        assert!(error.contains("deny_read has 33 rows"), "{error}");
+        let empty = DenyPaths {
+            deny_write: vec![String::new()],
+            ..DenyPaths::empty()
+        };
+        let error = Guard::new(GuardPolicy {
+            deny_paths: empty,
+            ..GuardPolicy::default()
+        })
+        .err()
+        .unwrap();
+        assert!(error.contains("deny_write[0] is empty"), "{error}");
+        let invalid = DenyPaths {
+            allow_exceptions: vec!["[".into()],
+            ..DenyPaths::empty()
+        };
+        let error = Guard::new(GuardPolicy {
+            deny_paths: invalid,
+            ..GuardPolicy::default()
+        })
+        .err()
+        .unwrap();
+        assert!(error.contains("allow_exceptions[0] is invalid"), "{error}");
+    }
+
+    #[test]
+    fn e12_an_env_pattern_denies_env_and_a_nested_env_and_allows_lookalikes() {
+        let s = setup();
+        std::fs::create_dir_all(s.workspace.path().join("a/b")).unwrap();
+        std::fs::write(s.workspace.path().join("a/b/.env"), "x").unwrap();
+        for mode in MODES {
+            s.guard.set_approval_policy(mode);
+            for path in [".env", "a/b/.env"] {
+                let decision = read(&s, &s.workspace.path().join(path));
+                assert!(is_hard_deny(&decision), "{mode:?} {path}: {decision:?}");
+            }
+            for path in [".environment", "README.md"] {
+                let decision = read(&s, &s.workspace.path().join(path));
+                assert!(!is_hard_deny(&decision), "{mode:?} {path}: {decision:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn e14_env_example_stays_readable_through_the_default_exception_list() {
+        let s = setup();
+        for mode in MODES {
+            s.guard.set_approval_policy(mode);
+            let decision = read(&s, &s.workspace.path().join(".env.example"));
+            assert!(!is_hard_deny(&decision), "{mode:?}: {decision:?}");
+        }
+    }
+
+    #[test]
+    fn e15_an_exception_never_opens_a_deny_write_path() {
+        let s = setup_with(DenyPaths {
+            deny_read: vec!["**/.env.*".into()],
+            deny_write: vec!["**/.env.example".into()],
+            allow_exceptions: vec!["**/.env.example".into()],
+        });
+        let path = s.workspace.path().join(".env.example");
+        for mode in MODES {
+            s.guard.set_approval_policy(mode);
+            assert!(!is_hard_deny(&read(&s, &path)), "{mode:?} read");
+            assert!(is_hard_deny(&write(&s, &path)), "{mode:?} write");
+        }
+    }
+
+    #[test]
+    fn an_empty_policy_leaves_every_mode_to_the_approval_rules() {
+        let s = setup_with(DenyPaths::empty());
+        s.guard.set_approval_policy(ApprovalPolicyMode::Off);
+        assert!(matches!(
+            read(&s, &s.home.path().join(".ssh/id_rsa")),
+            GuardDecision::Allow
+        ));
+    }
+
+    #[test]
+    fn a_hard_denial_never_becomes_a_prompt_in_lax_or_strict() {
+        let s = setup();
+        for mode in [ApprovalPolicyMode::Lax, ApprovalPolicyMode::Strict] {
+            s.guard.set_approval_policy(mode);
+            let decision = read(&s, &s.home.path().join(".ssh/id_rsa"));
+            assert!(
+                matches!(decision, GuardDecision::Deny(_)),
+                "{mode:?}: {decision:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn off_still_allows_a_command_that_names_no_denied_path() {
+        let s = setup();
+        s.guard.set_approval_policy(ApprovalPolicyMode::Off);
+        for command in ["rm -rf /", "python script.py", "cat README.md", "sudo ls"] {
+            assert!(
+                matches!(s.guard.check_command(command), GuardDecision::Allow),
+                "{command}"
+            );
+        }
     }
 }
