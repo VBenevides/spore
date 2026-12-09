@@ -6,7 +6,7 @@ Docker is exercised against a real local daemon. Podman is implemented but remai
 
 A selected sandbox failure stops execution. No automatic downgrade exists. `none` uses host privileges and cannot protect host files or network destinations from allowed shell commands.
 
-A session can override the configured backend. `/sandbox none` and `/sandbox bubblewrap` store the choice in `sessions/<id>/scope.json` beside the journal, and a resumed session keeps it. The running session keeps the backend that created its environment, so the choice binds the next session or resume. `/sandbox default` removes the stored choice.
+A session can override the configured backend. `/sandbox none` and `/sandbox bubblewrap` store the choice in `sessions/<id>/scope.json` beside the journal, and a resumed session keeps it. A change to another backend rebuilds the execution environment immediately: the server closes the current environment and opens the session again with the stored choice, so the transcript survives and the jobs and child processes of the old environment end. Resuming a session with a different stored backend does the same. `/sandbox default` removes the stored choice.
 
 Commands under `none` inherit the launching shell's HOME/TMPDIR and filtered environment by default. `--clean-env` selects a private home and cleared environment; `--shell-env` and `--shell-home` provide explicit overrides. Sandbox backends keep a private home and environment. Bubblewrap discovers supported host toolchains without inheriting host credentials. See [shell environment](shell-environment.md).
 

@@ -5416,11 +5416,20 @@ impl Interaction {
         let running = value["backend"].as_str().unwrap_or("unknown");
         let next = value["next"].as_str().unwrap_or(running);
         let configured = value["configured"].as_str().unwrap_or("unknown");
+        if value["applied"] == true {
+            // The environment was rebuilt, so the transcript is reloaded from
+            // the journal and the footer takes the new isolation value.
+            self.history_requested = false;
+            state.command_note(format!(
+                "Sandbox backend: {running}. Configured default: {configured}."
+            ));
+            return;
+        }
         let text = if running == next {
             format!("Sandbox backend: {running}. Configured default: {configured}.")
         } else {
             format!(
-                "Sandbox backend: {running}. Next session: {next}. Configured default: {configured}. The running session keeps its backend until it ends."
+                "Sandbox backend: {running}. Stored choice: {next}. Configured default: {configured}. The running backend could not be replaced; retry with /sandbox {next}."
             )
         };
         state.command_note(text);

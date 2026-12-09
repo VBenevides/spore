@@ -2905,6 +2905,32 @@ where
                         Command::NewSession|Command::Resume{..}=>{
                             if state.running().is_some(){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"wait for the active turn before switching sessions")).await?;continue;}
                             let id=match &request.command{Command::Resume{session}=>Some(session.as_str()),_=>None};
+                            let (running,wanted,config,worker)={
+                                let Ok(app)=state.idle_mut() else {
+                                    send(&out_tx,spore_protocol::error(Some(&request.id),-32000,LoopState::UNAVAILABLE)).await?;continue;
+                                };
+                                let wanted=match id {
+                                    Some(id)=>spore_harness::session_scope::backend(&app.config.state_dir,id).unwrap_or_else(||app.config.backend.clone()),
+                                    None=>app.config.backend.clone(),
+                                };
+                                (app.environment_backend(),wanted,app.config.clone(),app.worker().to_path_buf())
+                            };
+                            // A session with another stored backend needs a new
+                            // environment, so reopen the application for it.
+                            if wanted!=running {
+                                let previous=match id{Some(id)=>spore_harness::session_scope::backend(&config.state_dir,id),None=>None};
+                                if let Err(error)=reopen_application(&mut state,config,worker,id,previous).await {
+                                    send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error)).await?;continue;
+                                }
+                                if let Some(app)=state.application(){
+                                    snapshot=app.snapshot();
+                                    history_cache.replace_from(app);
+                                }
+                                sequence+=1;
+                                send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::State{snapshot:snapshot.clone().into()}})).await?;
+                                send(&out_tx,result(&request.id,snapshot.clone())).await?;
+                                continue;
+                            }
                             let Ok(app)=state.idle_mut() else {
                                 send(&out_tx,spore_protocol::error(Some(&request.id),-32000,LoopState::UNAVAILABLE)).await?;continue;
                             };
@@ -3196,32 +3222,59 @@ where
                             continue;
                         }
                         Command::SetSandbox{backend,reset}=>{
-                            let Some(app)=state.application_mut() else {
-                                send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"wait for the active turn before using this command")).await?;continue;
-                            };
-                            if reset {
-                                if let Err(error)=app.set_sandbox(None){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?;continue;}
-                                let running=app.environment_backend();
-                                let next=app.effective_backend();
-                                let configured=app.config.backend.clone();
-                                send(&out_tx,result(&request.id,json!({"backend":running,"next":next,"configured":configured,"reset":true,"applies_to":"next session"}))).await?;
+                            if backend.is_none() && !reset {
+                                // A status read is safe during a turn: it uses the
+                                // last snapshot instead of the live application.
+                                let running=snapshot["isolation"]["backend"].as_str().unwrap_or("unknown").to_owned();
+                                let next=snapshot["sandbox_next"].as_str().unwrap_or(&running).to_owned();
+                                let configured=snapshot["sandbox_configured"].as_str().unwrap_or("unknown").to_owned();
+                                send(&out_tx,result(&request.id,json!({"backend":running,"next":next,"configured":configured,"applied":false}))).await?;
                                 continue;
                             }
-                            let Some(raw)=backend else {
-                                let running=app.environment_backend();
-                                let next=app.effective_backend();
-                                let configured=app.config.backend.clone();
-                                send(&out_tx,result(&request.id,json!({"backend":running,"next":next,"configured":configured,"applies_to":"next session"}))).await?;
-                                continue;
-                            };
-                            let Some(name)=spore_harness::session_scope::parse_backend(&raw) else {
-                                send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"invalid sandbox backend")).await?;continue;
-                            };
-                            let running=app.environment_backend();
-                            match app.set_sandbox(Some(name)) {
-                                Ok(next)=>send(&out_tx,result(&request.id,json!({"backend":running,"next":next,"configured":app.config.backend,"applies_to":"next session"}))).await?,
-                                Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?,
+                            if state.running().is_some()||state.compacting.is_some()||state.authenticating.is_some()||state.login_id.is_some(){
+                                send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"finish the active turn, compaction, or login before changing the sandbox backend")).await?;continue;
                             }
+                            let name=match backend.as_deref(){
+                                Some(raw)=>match spore_harness::session_scope::parse_backend(raw){
+                                    Some(name)=>Some(name),
+                                    None=>{send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"invalid sandbox backend")).await?;continue;}
+                                },
+                                None=>None,
+                            };
+                            let prepared=match state.application_mut(){
+                                Some(app)=>{
+                                    let id=app.session_id().to_owned();
+                                    let running=app.environment_backend();
+                                    let configured=app.config.backend.clone();
+                                    let config=app.config.clone();
+                                    let worker=app.worker().to_path_buf();
+                                    let previous=spore_harness::session_scope::backend(&config.state_dir,&id);
+                                    if let Err(error)=app.set_sandbox(name){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?;continue;}
+                                    let next=app.effective_backend();
+                                    (id,running,configured,config,worker,next,previous)
+                                }
+                                None=>{send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"wait for the active turn before using this command")).await?;continue;}
+                            };
+                            let (id,running,configured,config,worker,next,previous)=prepared;
+                            let mut applied=false;
+                            if next!=running {
+                                match reopen_application(&mut state,config,worker,Some(&id),previous).await {
+                                    Ok(())=>applied=true,
+                                    Err(error)=>{
+                                        send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error)).await?;continue;
+                                    }
+                                }
+                            }
+                            if let Some(app)=state.application(){
+                                snapshot=app.snapshot();
+                                history_cache.replace_from(app);
+                            }
+                            if applied {
+                                sequence+=1;
+                                send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::State{snapshot:snapshot.clone().into()}})).await?;
+                            }
+                            let running_after=snapshot["isolation"]["backend"].as_str().unwrap_or("unknown").to_owned();
+                            send(&out_tx,result(&request.id,json!({"backend":running_after,"next":next,"configured":configured,"applied":applied}))).await?;
                             continue;
                         }
                         Command::ApprovalProfile=>{
@@ -4538,6 +4591,40 @@ mod panic_barrier {
         .await;
         assert_eq!((state, result.unwrap()), (8, 8));
         assert!(rx.try_recv().is_err(), "no failure event");
+    }
+}
+
+/// Close the idle application and open a new one.
+///
+/// The journal lock must be released before the open, because a second writer
+/// on the same journal blocks. When the open fails, the previous stored choice
+/// is restored and the server tries once more, so a failed switch never leaves
+/// the session without an application.
+async fn reopen_application(
+    state: &mut LoopState,
+    config: Config,
+    worker: std::path::PathBuf,
+    resume: Option<&str>,
+    previous: Option<String>,
+) -> Result<(), String> {
+    let mut old = state.take_idle().map_err(str::to_owned)?;
+    let _ = old.shutdown().await;
+    drop(old);
+    match Application::open(config.clone(), worker.clone(), resume).await {
+        Ok(application) => {
+            state.set_application(application);
+            Ok(())
+        }
+        Err(error) => {
+            if let Some(id) = resume {
+                let _ =
+                    spore_harness::session_scope::write(&config.state_dir, id, previous.as_deref());
+                if let Ok(application) = Application::open(config, worker, Some(id)).await {
+                    state.set_application(application);
+                }
+            }
+            Err(error.to_string())
+        }
     }
 }
 
