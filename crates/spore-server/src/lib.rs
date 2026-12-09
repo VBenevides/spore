@@ -2778,6 +2778,48 @@ where
                             match goals.replace(&objective,spore_harness::goals::Budget::default(),None){Ok(goal)=>send(&out_tx,result(&request.id,json!(goal))).await?,Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?}
                             continue;
                         }
+                        Command::PermissionList=>{
+                            let paths=spore_harness::path_permissions::current(&state_dir);
+                            let mut value=json!({
+                                "deny_read":paths.deny_read,
+                                "deny_write":paths.deny_write,
+                                "allow_exceptions":paths.allow_exceptions,
+                                "writable_roots":paths.writable_roots,
+                            });
+                            let mut notices=Vec::new();
+                            for list in [
+                                spore_harness::path_permissions::List::DenyRead,
+                                spore_harness::path_permissions::List::AllowExceptions,
+                                spore_harness::path_permissions::List::WritableRoots,
+                            ] {
+                                if let Some(text)=spore_harness::path_permissions::warning(&paths,list){notices.push(text);}
+                            }
+                            if !notices.is_empty(){value["notice"]=json!(notices.join("; "));}
+                            value["file"]=json!(spore_harness::path_permissions::file_path(&state_dir).display().to_string());
+                            value["backend"]=json!(state.application().map(|app|app.config.backend.clone()).unwrap_or_default());
+                            send(&out_tx,result(&request.id,json!({"permissions":value}))).await?;
+                            continue;
+                        }
+                        Command::PermissionEdit{ref list,ref action,index,ref value}=>{
+                            if host_is_read_only(state.application(),&snapshot){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"read-only host inspection does not allow permission writes")).await?;continue;}
+                            let Some(list)=spore_harness::path_permissions::List::parse(list) else {send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"unknown path list")).await?;continue;};
+                            let Some(action)=spore_harness::path_permissions::Action::parse(action) else {send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"unknown path list action")).await?;continue;};
+                            match spore_harness::path_permissions::edit(&state_dir,list,action,index,value.as_deref()){
+                                Ok(paths)=>{
+                                    let mut value=json!({
+                                        "deny_read":paths.deny_read,
+                                        "deny_write":paths.deny_write,
+                                        "allow_exceptions":paths.allow_exceptions,
+                                        "writable_roots":paths.writable_roots,
+                                        "file":spore_harness::path_permissions::file_path(&state_dir).display().to_string(),
+                                    });
+                                    if let Some(text)=spore_harness::path_permissions::warning(&paths,list){value["notice"]=json!(text);}
+                                    send(&out_tx,result(&request.id,json!({"permissions":value}))).await?
+                                }
+                                Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error)).await?,
+                            }
+                            continue;
+                        }
                         Command::GoalList=>{
                             let templates=spore_harness::goals::GoalTemplates::new(state_dir.clone());
                             match templates.list(){Ok(goals)=>send(&out_tx,result(&request.id,json!({"goals":goals}))).await?,Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?}

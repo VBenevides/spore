@@ -813,6 +813,9 @@ fn picker_hint(kind: PickerKind, width: u16) -> &'static str {
         PickerKind::Goals => {
             "Enter select · Space expand · a save current · e edit · d delete · Esc back"
         }
+        PickerKind::Permissions => {
+            "↑/↓ move · Tab section · a add · e edit · d delete · r reset · Esc back"
+        }
         PickerKind::Models if width >= 73 => {
             "←/→ providers · ↑↓ models · Enter select · / search · a add · Esc back"
         }

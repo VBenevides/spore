@@ -68,6 +68,17 @@ pub enum Command {
     },
     GoalClear,
     GoalList,
+    /// Read the four path lists for the settings submenu.
+    PermissionList,
+    /// Add, update, delete, or reset one row of one list.
+    PermissionEdit {
+        list: String,
+        action: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<String>,
+    },
     /// Save the active session goal as a reusable template.
     GoalSave {
         name: String,

@@ -1639,6 +1639,7 @@ async fn run_interactive(
                             },
                             spore_tui::settings::Effect::Usage=>{dispatch(Action{command:Command::Usage,pending:spore_tui::commands::Pending::AuthUsage},&mut state,&mut interaction,connection).await?;},
                             spore_tui::settings::Effect::Goals=>{dispatch(Action{command:Command::GoalList,pending:spore_tui::commands::Pending::GoalManage},&mut state,&mut interaction,connection).await?;},
+                            spore_tui::settings::Effect::Permissions=>{dispatch(Action{command:Command::PermissionList,pending:spore_tui::commands::Pending::PermissionList},&mut state,&mut interaction,connection).await?;},
                             spore_tui::settings::Effect::None=>{},
                         }
                         continue;
@@ -1647,6 +1648,13 @@ async fn run_interactive(
                         if interaction.back(){editor.clear();continue;}
                         connection.send(Command::LoginCancel).await?;
                         interaction.cancel();editor.clear();continue;
+                    }
+                    if matches!(&interaction.mode, Mode::Picker(p) if p.kind == PickerKind::Permissions) {
+                        if let Some(action) = interaction.permission_key(*key) {
+                            dispatch(action, &mut state, &mut interaction, connection).await?;
+                        }
+                        editor.clear();
+                        continue;
                     }
                     if matches!(interaction.mode, Mode::Picker(_)) {
                         match key.code {
@@ -2059,6 +2067,7 @@ async fn run_interactive(
                             }
                             spore_tui::settings::Effect::Usage => dispatch(Action { command: Command::Usage, pending: spore_tui::commands::Pending::AuthUsage }, &mut state, &mut interaction, connection).await?,
                             spore_tui::settings::Effect::Goals => dispatch(Action { command: Command::GoalList, pending: spore_tui::commands::Pending::GoalManage }, &mut state, &mut interaction, connection).await?,
+                            spore_tui::settings::Effect::Permissions => dispatch(Action { command: Command::PermissionList, pending: spore_tui::commands::Pending::PermissionList }, &mut state, &mut interaction, connection).await?,
                             spore_tui::settings::Effect::None => {}
                         }
                         if repaint { redraw.changed(); }

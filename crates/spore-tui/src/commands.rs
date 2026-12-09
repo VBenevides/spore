@@ -17,6 +17,7 @@ use std::{
 
 mod attachments;
 mod login;
+pub mod permissions;
 mod pickers;
 mod session;
 
@@ -1436,6 +1437,8 @@ pub struct Interaction {
     login_hits: RefCell<Vec<LoginHit>>,
     /// Row targets for the jobs/agents overlay.
     ops_hits: RefCell<Vec<OpsHit>>,
+    /// File and Directory Permissions menu state while it is open.
+    pub permissions: Option<permissions::State>,
 }
 #[derive(Default)]
 pub enum Mode {
@@ -1741,6 +1744,7 @@ enum ChoiceAction {
     LoginCategory(LoginCategory),
     DefaultModel(String, Value),
     StartupProfile(crate::profiling::Profile),
+    Permission,
     Goal {
         name: String,
         builtin: bool,
@@ -1847,6 +1851,10 @@ pub enum Pending {
     GoalSave,
     GoalUpdate,
     GoalDelete,
+    /// A path permission list read in flight.
+    PermissionList,
+    /// A path permission list save in flight.
+    Permissions,
     Delegate,
     Steer,
     Mode,
@@ -1871,6 +1879,195 @@ pub struct Confirmation {
     pub action: Action,
 }
 impl Interaction {
+    /// One key inside the permissions menu. Returns a command to send when the
+    /// key saves a change.
+    pub fn permission_key(&mut self, key: crossterm::event::KeyEvent) -> Option<Action> {
+        use crossterm::event::KeyCode;
+        let Some(menu) = &mut self.permissions else {
+            self.mode = Mode::Chat;
+            return None;
+        };
+        let prompt_open = !matches!(menu.prompt, permissions::Prompt::None);
+        match key.code {
+            KeyCode::Esc => {
+                if prompt_open {
+                    menu.cancel_prompt();
+                    self.refresh_permission_picker();
+                } else {
+                    self.permissions = None;
+                    self.mode = Mode::Chat;
+                    return None;
+                }
+                None
+            }
+            KeyCode::Enter => {
+                if let permissions::Prompt::Input(_) = menu.prompt {
+                    menu.submit_input().map(|command| Action {
+                        command,
+                        pending: Pending::Permissions,
+                    })
+                } else if let permissions::Prompt::ConfirmWiden { .. } = menu.prompt {
+                    menu.confirm_widen().map(|command| Action {
+                        command,
+                        pending: Pending::Permissions,
+                    })
+                } else if let permissions::Prompt::ConfirmDelete { .. } = menu.prompt {
+                    menu.confirm_delete().map(|command| Action {
+                        command,
+                        pending: Pending::Permissions,
+                    })
+                } else {
+                    None
+                }
+            }
+            KeyCode::Char('a') if !prompt_open => {
+                menu.begin_add();
+                self.refresh_permission_picker();
+                None
+            }
+            KeyCode::Char('e') if !prompt_open => {
+                menu.begin_edit();
+                self.refresh_permission_picker();
+                None
+            }
+            KeyCode::Char('d') if !prompt_open => {
+                menu.begin_delete();
+                self.refresh_permission_picker();
+                None
+            }
+            KeyCode::Char('r') if !prompt_open => {
+                let command = menu.reset();
+                Some(Action {
+                    command,
+                    pending: Pending::Permissions,
+                })
+            }
+            KeyCode::Tab if prompt_open => {
+                if let permissions::Prompt::Input(_) = menu.prompt {
+                    menu.complete_path();
+                    self.refresh_permission_picker();
+                }
+                None
+            }
+            KeyCode::Tab if !prompt_open => {
+                menu.next_section();
+                self.refresh_permission_picker();
+                None
+            }
+            KeyCode::BackTab if !prompt_open => {
+                menu.previous_section();
+                self.refresh_permission_picker();
+                None
+            }
+            KeyCode::Up if !prompt_open => {
+                menu.up();
+                self.refresh_permission_picker();
+                None
+            }
+            KeyCode::Down if !prompt_open => {
+                menu.down();
+                self.refresh_permission_picker();
+                None
+            }
+            KeyCode::Backspace if prompt_open => {
+                menu.backspace();
+                self.refresh_permission_picker();
+                None
+            }
+            KeyCode::Char(c) if prompt_open && !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                menu.type_char(c);
+                self.refresh_permission_picker();
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Rebuild the picker from the menu state after a local key.
+    fn refresh_permission_picker(&mut self) {
+        let (rows, selected) = match &self.permissions {
+            Some(menu) => (menu.display_rows(), menu.selected_display_index()),
+            None => return,
+        };
+        let Mode::Picker(picker) = &mut self.mode else {
+            return;
+        };
+        picker.items = rows
+            .iter()
+            .map(|(label, _row)| Choice {
+                label: label.clone(),
+                model: None,
+                action: ChoiceAction::Permission,
+            })
+            .collect();
+        picker.selected = selected.min(picker.items.len().saturating_sub(1));
+        picker.title = match self.permissions.as_ref().map(|menu| &menu.prompt) {
+            Some(permissions::Prompt::Input(input)) => match input.index {
+                Some(_) => format!("Edit {}: {}_", input.list.name(), sanitize(&input.text)),
+                None => format!("Add to {}: {}_", input.list.name(), sanitize(&input.text)),
+            },
+            Some(permissions::Prompt::ConfirmDelete { row, .. }) => {
+                format!("Delete {row}? Enter confirms, Esc keeps it")
+            }
+            Some(permissions::Prompt::ConfirmWiden { value, .. }) => {
+                format!("{value} widens access. Enter confirms, Esc keeps it")
+            }
+            _ => "File and Directory Permissions".into(),
+        };
+    }
+
+    /// Show the permission lists in the picker, keeping the menu state.
+    fn open_permissions(&mut self, state: &mut ClientState) {
+        let rows = match &self.permissions {
+            Some(menu) => menu.display_rows(),
+            None => return,
+        };
+        let selected = self
+            .permissions
+            .as_ref()
+            .map(|menu| menu.selected_display_index())
+            .unwrap_or(0);
+        let mut picker = Picker {
+            title: "File and Directory Permissions".into(),
+            items: rows
+                .iter()
+                .map(|(label, _row)| Choice {
+                    label: label.clone(),
+                    model: None,
+                    action: ChoiceAction::Permission,
+                })
+                .collect(),
+            selected,
+            kind: PickerKind::Permissions,
+            filter: String::new(),
+            searching: false,
+            rail: Rail::default(),
+            focus: RailFocus::default(),
+            usage: None,
+            expanded: false,
+        };
+        picker.selected = picker.selected.min(picker.items.len().saturating_sub(1));
+        if let Some(menu) = &self.permissions
+            && let Some(text) = &menu.message
+        {
+            state.command_note(text.clone());
+        }
+        self.mode = Mode::Picker(picker);
+    }
+
+    /// Feedback for one permission save.
+    fn receive_permissions(&mut self, value: &Value, state: &mut ClientState) {
+        let Some(menu) = &mut self.permissions else {
+            return;
+        };
+        let payload = &value["permissions"];
+        if payload.is_object() {
+            menu.apply_result(payload);
+        }
+        menu.message = Some("saved; the change applies on the next restart".into());
+        self.open_permissions(state);
+    }
+
     /// Current behavior for Enter while a turn is active.
     pub fn send_mode(&self) -> SendMode {
         self.send_mode
@@ -3222,6 +3419,11 @@ impl Interaction {
             }
             ChoiceAction::AddModelInput(provider) => {
                 self.mode = Mode::ModelInput { provider };
+                None
+            }
+            // A permission row is acted on with A, E, or D, not with Enter.
+            ChoiceAction::Permission => {
+                self.mode = Mode::Picker(picker);
                 None
             }
             ChoiceAction::LoginCategory(category) => {
@@ -5614,6 +5816,14 @@ impl Interaction {
                 self.goal_completion_requested = false;
                 let name = value["deleted"].as_str().unwrap_or("goal");
                 state.command_note(format!("Goal template deleted: {name}"));
+            }
+            Pending::Permissions => self.receive_permissions(value, state),
+            Pending::PermissionList => {
+                let payload = value["permissions"].clone();
+                let mut menu = permissions::State::from_result(&payload);
+                menu.message = None;
+                self.permissions = Some(menu);
+                self.open_permissions(state);
             }
             Pending::Branch | Pending::Rewind => {
                 self.history_requested = false;

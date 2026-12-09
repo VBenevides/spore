@@ -71,6 +71,7 @@ async fn e2_a_denied_workspace_file_is_masked_and_the_rest_stays_writable() {
         deny_read: vec!["**/notes.txt".into()],
         deny_write: Vec::new(),
         allow_exceptions: Vec::new(),
+        writable_roots: Vec::new(),
     };
     let environment = create(ExecutionProfile {
         deny_paths: config,
@@ -147,6 +148,7 @@ async fn e7_more_than_the_mask_limit_fails_with_a_named_error() {
         deny_read: vec!["**/*.pem".into()],
         deny_write: Vec::new(),
         allow_exceptions: Vec::new(),
+        writable_roots: Vec::new(),
     };
     let error = backend()
         .create(ExecutionProfile {
@@ -190,6 +192,7 @@ async fn e6_a_file_created_after_the_environment_is_not_masked_until_a_new_one_s
         deny_read: vec!["**/late.txt".into()],
         deny_write: Vec::new(),
         allow_exceptions: Vec::new(),
+        writable_roots: Vec::new(),
     };
     let build = async || {
         let backend = backend();

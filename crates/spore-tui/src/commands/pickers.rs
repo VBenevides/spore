@@ -22,6 +22,7 @@ pub enum PickerKind {
     Tree,
     Rewind,
     Goals,
+    Permissions,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RailFocus {

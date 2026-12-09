@@ -3187,6 +3187,7 @@ mod hard_denial_tests {
             deny_read: vec!["**/.env.*".into()],
             deny_write: vec!["**/.env.example".into()],
             allow_exceptions: vec!["**/.env.example".into()],
+            writable_roots: Vec::new(),
         });
         let path = s.workspace.path().join(".env.example");
         for mode in MODES {

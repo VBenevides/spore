@@ -27,6 +27,7 @@ pub mod memory;
 pub mod model_discovery;
 pub mod modules;
 pub mod pages;
+pub mod path_permissions;
 pub mod project_trust;
 pub mod prompt;
 pub mod questions;

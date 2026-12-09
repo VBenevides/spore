@@ -198,3 +198,38 @@ fn a_stale_revision_reloads_and_saves_again_once() {
     );
     assert!(ui.settings_retry_request().is_none());
 }
+
+#[test]
+fn permissions_row_opens_the_file_and_directory_permissions_menu() {
+    let entry: spore_protocol::settings::Setting = serde_json::from_value(serde_json::json!({
+        "key": "permissions.manage",
+        "group": "AI Capabilities",
+        "value": "24 blocked, 5 read-only, 2 exception(s), 0 writable root(s)",
+        "saved": null,
+        "source": "default",
+        "scope": "user default",
+        "application": "applied by an automatic restart",
+        "restriction": null,
+        "choices": [],
+        "kind": "action",
+        "description": "Open the navigable list of blocked paths.",
+        "default": null,
+        "max_length": 0,
+        "order": 905
+    }))
+    .unwrap();
+    let mut window = Window {
+        snapshot: Some(spore_protocol::settings::Snapshot {
+            revision: 0,
+            entries: vec![entry],
+        }),
+        ..Default::default()
+    };
+    window.open_group(2);
+    window.section = 0;
+    window.selected = 0;
+    assert!(matches!(
+        window.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        Effect::Permissions
+    ));
+}

@@ -844,6 +844,7 @@ pub enum Effect {
     Apply(Update),
     Models,
     Goals,
+    Permissions,
     Login,
     Accounts(String),
     Usage,

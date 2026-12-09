@@ -66,13 +66,16 @@ pub const DEFAULT_ALLOW_EXCEPTIONS: &[&str] = &["**/.env.example", "**/.env.samp
 
 pub use crate::guard::Access;
 
-/// The three lists. Serialized form of `path-permissions.json`.
+/// The four lists. Serialized form of `path-permissions.json`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DenyPaths {
     pub deny_read: Vec<String>,
     pub deny_write: Vec<String>,
     pub allow_exceptions: Vec<String>,
+    /// Extra writable project roots. They are stored with the other lists so
+    /// the agent cannot edit any of them through a configuration file.
+    pub writable_roots: Vec<String>,
 }
 
 impl Default for DenyPaths {
@@ -81,6 +84,7 @@ impl Default for DenyPaths {
             deny_read: owned(DEFAULT_DENY_READ),
             deny_write: owned(DEFAULT_DENY_WRITE),
             allow_exceptions: owned(DEFAULT_ALLOW_EXCEPTIONS),
+            writable_roots: Vec::new(),
         }
     }
 }
@@ -96,6 +100,7 @@ impl DenyPaths {
             deny_read: Vec::new(),
             deny_write: Vec::new(),
             allow_exceptions: Vec::new(),
+            writable_roots: Vec::new(),
         }
     }
 
@@ -583,6 +588,7 @@ mod tests {
             deny_read: vec!["**/.env.*".into()],
             deny_write: vec!["**/.env.example".into()],
             allow_exceptions: vec!["**/.env.example".into()],
+            writable_roots: Vec::new(),
         };
         let matcher = DenyMatcher::new(&paths, Path::new("/home/u")).unwrap();
         let path = Path::new("/w/.env.example");

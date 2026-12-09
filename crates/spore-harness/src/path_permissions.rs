@@ -1,0 +1,218 @@
+//! The four path lists behind the Settings submenu.
+//!
+//! One edit arrives as a list name, an action, and an optional row. The module
+//! validates the change and saves the whole file, so a refused row leaves the
+//! previous file intact. Only the settings client calls it; agent tools cannot
+//! reach it, and the file itself is denied to an agent write.
+use spore_policy::deny_paths::{DenyPaths, FILE_NAME, MAX_ROWS, load, save};
+use std::path::Path;
+
+/// One of the four editable lists.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum List {
+    DenyRead,
+    DenyWrite,
+    AllowExceptions,
+    WritableRoots,
+}
+
+impl List {
+    pub fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "deny_read" => Self::DenyRead,
+            "deny_write" => Self::DenyWrite,
+            "allow_exceptions" => Self::AllowExceptions,
+            "writable_roots" => Self::WritableRoots,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::DenyRead => "deny_read",
+            Self::DenyWrite => "deny_write",
+            Self::AllowExceptions => "allow_exceptions",
+            Self::WritableRoots => "writable_roots",
+        }
+    }
+
+    fn rows(self, paths: &mut DenyPaths) -> &mut Vec<String> {
+        match self {
+            Self::DenyRead => &mut paths.deny_read,
+            Self::DenyWrite => &mut paths.deny_write,
+            Self::AllowExceptions => &mut paths.allow_exceptions,
+            Self::WritableRoots => &mut paths.writable_roots,
+        }
+    }
+
+    fn read(self, paths: &DenyPaths) -> &[String] {
+        match self {
+            Self::DenyRead => &paths.deny_read,
+            Self::DenyWrite => &paths.deny_write,
+            Self::AllowExceptions => &paths.allow_exceptions,
+            Self::WritableRoots => &paths.writable_roots,
+        }
+    }
+}
+
+/// The lists as the settings page shows them.
+pub fn current(state_dir: &Path) -> DenyPaths {
+    // A damaged file fails closed to the defaults, never to an empty list.
+    load(state_dir).unwrap_or_default()
+}
+
+/// A notice for a state the user should see. Not an error.
+pub fn warning(paths: &DenyPaths, list: List) -> Option<String> {
+    match list {
+        List::DenyRead if paths.deny_read.is_empty() => {
+            Some("deny_read is empty: no path is permanently denied in any approval mode".into())
+        }
+        List::AllowExceptions => {
+            let useful = paths
+                .allow_exceptions
+                .iter()
+                .any(|row| paths.deny_read.iter().any(|denied| denied == row));
+            (!paths.allow_exceptions.is_empty() && !useful).then(|| {
+                "every exception matches no deny_read row, so no exception has an effect".into()
+            })
+        }
+        _ => None,
+    }
+}
+
+/// What one edit asks for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Action {
+    Add,
+    Update,
+    Delete,
+    Reset,
+}
+
+impl Action {
+    pub fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "add" => Self::Add,
+            "update" => Self::Update,
+            "delete" => Self::Delete,
+            "reset" => Self::Reset,
+            _ => return None,
+        })
+    }
+}
+
+/// Check one new row for the list it belongs to.
+fn validate_row(list: List, row: &str) -> Result<String, String> {
+    let trimmed = row.trim();
+    if trimmed.is_empty() {
+        return Err("the row is empty; type a path or pattern".into());
+    }
+    if trimmed != row {
+        return Err("the row has leading or trailing spaces".into());
+    }
+    if row.len() > spore_policy::deny_paths::MAX_PATTERN_BYTES {
+        return Err(format!(
+            "the row is longer than {} bytes",
+            spore_policy::deny_paths::MAX_PATTERN_BYTES
+        ));
+    }
+    if row.contains('\0') || row.chars().any(char::is_control) {
+        return Err("the row contains a control character".into());
+    }
+    if list == List::WritableRoots {
+        let path = Path::new(row);
+        if !path.is_absolute() {
+            return Err("a writable root must be an absolute path".into());
+        }
+        if !path.is_dir() {
+            return Err(format!(
+                "a writable root must be an existing directory: {row}"
+            ));
+        }
+        let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let refused = [
+            "/", "/etc", "/usr", "/var", "/proc", "/dev", "/boot", "/sys",
+        ];
+        if refused.contains(&resolved.to_str().unwrap_or_default()) {
+            return Err(format!(
+                "this writable root is refused: {}",
+                resolved.display()
+            ));
+        }
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        if home.as_ref().is_some_and(|home| &resolved == home) {
+            return Err("the whole home directory cannot be a writable root".into());
+        }
+        return Ok(row.to_owned());
+    }
+    // The other lists hold glob patterns. The policy validator owns that rule.
+    spore_policy::deny_paths::validate_rows("row", &[row.to_owned()])?;
+    Ok(row.to_owned())
+}
+
+/// Apply one edit and return the new lists. An error leaves the file untouched.
+pub fn edit(
+    state_dir: &Path,
+    list: List,
+    action: Action,
+    index: Option<usize>,
+    value: Option<&str>,
+) -> Result<DenyPaths, String> {
+    let mut paths = current(state_dir);
+    if action == Action::Reset {
+        paths = DenyPaths::default();
+        save(state_dir, &paths).map_err(|error| format!("the lists were not saved: {error}"))?;
+        return Ok(paths);
+    }
+    let rows = list.rows(&mut paths);
+    match action {
+        Action::Add => {
+            let row = validate_row(list, value.unwrap_or_default())?;
+            if rows.iter().any(|existing| existing == &row) {
+                return Err(format!("this row already exists in {}: {row}", list.name()));
+            }
+            if rows.len() >= MAX_ROWS {
+                return Err(format!(
+                    "{} already has {MAX_ROWS} rows, the maximum",
+                    list.name()
+                ));
+            }
+            rows.push(row);
+        }
+        Action::Update => {
+            let index = index.ok_or_else(|| "no row is selected".to_string())?;
+            let row = validate_row(list, value.unwrap_or_default())?;
+            if rows
+                .iter()
+                .enumerate()
+                .any(|(position, existing)| position != index && existing == &row)
+            {
+                return Err(format!("this row already exists in {}: {row}", list.name()));
+            }
+            let slot = rows
+                .get_mut(index)
+                .ok_or_else(|| "the selected row no longer exists".to_string())?;
+            *slot = row;
+        }
+        Action::Delete => {
+            let index = index.ok_or_else(|| "no row is selected".to_string())?;
+            if index >= rows.len() {
+                return Err("the selected row no longer exists".into());
+            }
+            rows.remove(index);
+        }
+        Action::Reset => {}
+    }
+    save(state_dir, &paths).map_err(|error| format!("the lists were not saved: {error}"))?;
+    Ok(paths)
+}
+
+/// The file the lists live in.
+pub fn file_path(state_dir: &Path) -> std::path::PathBuf {
+    state_dir.join(FILE_NAME)
+}
+
+/// Rows for one list, as plain text for a client.
+pub fn rows(paths: &DenyPaths, list: List) -> Vec<String> {
+    list.read(paths).to_vec()
+}

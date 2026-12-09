@@ -697,12 +697,25 @@ impl Config {
         (paths, notice)
     }
 
+    /// Extra writable roots from the configuration file and from the user list
+    /// in `path-permissions.json`, without duplicates.
+    pub fn writable_roots(&self) -> Vec<PathBuf> {
+        let mut roots = self.writable_roots.clone();
+        for row in &self.deny_paths().0.writable_roots {
+            let path = PathBuf::from(row);
+            if !roots.contains(&path) {
+                roots.push(path);
+            }
+        }
+        roots
+    }
+
     /// Build the validated-input guard policy from this configuration.
     pub fn guard_policy(&self) -> spore_policy::guard::GuardPolicy {
         let mut policy = spore_policy::guard::GuardPolicy {
             workspace: self.workspace.clone(),
             read_only_roots: self.read_only_roots.clone(),
-            writable_roots: self.writable_roots.clone(),
+            writable_roots: self.writable_roots(),
             deny_paths: self.deny_paths().0,
             ..spore_policy::guard::GuardPolicy::default()
         };

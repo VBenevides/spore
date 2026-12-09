@@ -174,7 +174,15 @@ anywhere. The account store and the approval lists under the active state
 directory are denied for writes. `.env.example` and `.env.sample` stay readable
 through `allow_exceptions`.
 
-The settings page edits the lists. The agent cannot edit them.
+The settings page edits the lists. Settings → AI Capabilities → **File and
+Directory Permissions** opens a navigable list with four sections. `Up` and
+`Down` move, `Tab` and `Shift+Tab` change section, `A` adds a row, `E` edits the
+selected row, `D` deletes it, `R` resets every list to the built-in defaults,
+and `Esc` closes the prompt first and then the menu. A change that widens access,
+such as a new writable root or a deleted blocked row, asks for a confirmation
+that names the path. The change applies on the next restart.
+
+The agent cannot edit the lists.
 
 The file tools resolve a path once, check it, and then check the opened
 descriptor again through `/proc/self/fd`. A symlink swapped between the two steps

@@ -328,6 +328,30 @@ impl Store {
             .list()
             .map(|goals| goals.len())
             .unwrap_or(0);
+        let permission_rows = crate::path_permissions::current(&config.state_dir);
+        snapshot.entries.push(spore_protocol::settings::Setting {
+            key: "permissions.manage".into(),
+            group: spore_protocol::settings::GROUPS[2].into(),
+            value: Value::String(format!(
+                "{} blocked, {} read-only, {} exception(s), {} writable root(s)",
+                permission_rows.deny_read.len(),
+                permission_rows.deny_write.len(),
+                permission_rows.allow_exceptions.len(),
+                permission_rows.writable_roots.len()
+            )),
+            saved: None,
+            source: "default".into(),
+            scope: "user default".into(),
+            application: "applied by an automatic restart".into(),
+            restriction: None,
+            choices: vec![],
+            confirmation: None,
+            kind: "action".into(),
+            description: "Open the navigable list of blocked paths, read-only paths, allowed exceptions, and extra writable project roots. A add, E edit, D delete, Esc back.".into(),
+            default: Value::Null,
+            max_length: 0,
+            order: 905,
+        });
         snapshot.entries.push(spore_protocol::settings::Setting {
             key: "goals.manage".into(),
             group: spore_protocol::settings::GROUPS[2].into(),
