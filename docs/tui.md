@@ -82,6 +82,14 @@ While a turn runs, plain Enter queues the text: it is held until the active turn
 
 ## Commands
 
+### Commands during a running turn
+
+A turn that owns the session does not block the whole command set. Three groups apply:
+
+1. **Run at once.** `/settings`, `/storage`, `/model`, `/usage`, `/accounts`, `/jobs`, `/agents`, `/branch`, `/rewind`, `/tree`, `/send-queue`, `/send-steer`, `/profiling`, `/help`, `/hotkeys`, `/fs`, `/clear`, `/attach`, `/session`, `/goal`, `/login`, `/api-proxy`, and `/sandbox status`. These read state or change only their own view. `/branch` and `/rewind` open their picker now, and the server refuses the action until the turn ends.
+2. **Saved now, applied at the end of the turn.** `/mode`, `/approval-policy`, `/adhd`, and `/delegate`. The server stores the value and applies it when the current turn finishes, so the running turn keeps the settings it started with. The result says the change waits for the end of the turn.
+3. **Refused.** `/new`, `/resume`, `/compact`, `/thinking`, `/sandbox` with a backend, and `/session delete`. These need the application, rewrite the history, or rebuild the execution environment. The message is `Cancel or finish the active turn before using a command.`
+
 ### Command results and automatic notices
 
 An explicit command result appears as a blue block in the output, not a centered result modal or a footer acknowledgement. When the TUI captured the invoking command, the first line is `$ /command arguments`, followed by the result:

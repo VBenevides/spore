@@ -64,6 +64,8 @@ pub enum CommandContext {
 }
 
 /// Commands that stay available while a turn is running.
+/// Commands that read state or change only their own view. They run while a
+/// turn owns the session.
 const BUSY_COMMANDS: &[CommandKind] = &[
     CommandKind::Settings,
     CommandKind::Storage,
@@ -78,10 +80,31 @@ const BUSY_COMMANDS: &[CommandKind] = &[
     CommandKind::SendQueue,
     CommandKind::SendSteer,
     CommandKind::Profiling,
+    CommandKind::Help,
+    CommandKind::Hotkeys,
+    CommandKind::Fs,
+    CommandKind::Clear,
+    CommandKind::Attach,
+    CommandKind::Session,
+    CommandKind::Goal,
+    CommandKind::Login,
+    CommandKind::ApiProxy,
+    // The read half of `/sandbox` answers from the snapshot. Its write half is
+    // refused in the command itself, because a rebuild cannot run mid-turn.
+    CommandKind::Sandbox,
+];
+
+/// Settings the server saves now and applies when the current turn ends. The
+/// running turn keeps the values it started with.
+const DEFERRED_COMMANDS: &[CommandKind] = &[
+    CommandKind::Mode,
+    CommandKind::ApprovalPolicy,
+    CommandKind::Adhd,
+    CommandKind::Delegate,
 ];
 
 fn command_allowed_while_busy(kind: CommandKind) -> bool {
-    BUSY_COMMANDS.contains(&kind)
+    BUSY_COMMANDS.contains(&kind) || DEFERRED_COMMANDS.contains(&kind)
 }
 
 /// Dispatch identity for a slash command.
@@ -4570,6 +4593,12 @@ impl Interaction {
                     },
                     Pending::Sandbox,
                 ),
+                [_, _] if state.busy => {
+                    return Err(
+                        "Cancel or finish the active turn before changing the sandbox backend."
+                            .into(),
+                    );
+                }
                 [_, "default"] => (
                     Command::SetSandbox {
                         backend: None,

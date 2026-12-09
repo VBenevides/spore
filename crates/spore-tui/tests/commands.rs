@@ -2526,3 +2526,72 @@ fn sandbox_reports_sets_and_resets_the_session_backend() {
     assert!(ui.submit("/sandbox yolo", &mut state).is_err());
     assert!(ui.submit("/sandbox none extra", &mut state).is_err());
 }
+
+#[test]
+fn a_running_turn_reports_state_and_accepts_deferred_settings() {
+    let mut ui = Interaction::default();
+    let mut state = ClientState::default();
+    state.busy = true;
+
+    // Reads and deferrable settings work while the turn runs.
+    for input in [
+        "/help",
+        "/hotkeys",
+        "/session",
+        "/goal status",
+        "/usage",
+        "/jobs",
+        "/tree",
+        "/storage",
+    ] {
+        assert!(
+            ui.submit(input, &mut state).is_ok(),
+            "{input} runs during a turn"
+        );
+    }
+    assert!(ui.submit("/fs assets", &mut state).is_ok());
+    assert!(ui.submit("/attach assets/plot one.png", &mut state).is_ok());
+    assert!(ui.submit("/clear", &mut state).is_ok());
+    assert!(ui.submit("/sandbox", &mut state).is_ok());
+    assert!(ui.submit("/sandbox status", &mut state).is_ok());
+
+    // A setting is saved now and applied at the end of the turn.
+    for input in [
+        "/mode act",
+        "/adhd",
+        "/approval-policy strict",
+        "/delegate on",
+    ] {
+        assert!(
+            ui.submit(input, &mut state).is_ok(),
+            "{input} is saved for the end of the turn"
+        );
+    }
+    let action = ui.submit("/mode ask", &mut state).unwrap().unwrap();
+    assert!(matches!(&action.command, Command::SetMode { mode } if mode == "ask"));
+}
+
+#[test]
+fn a_running_turn_refuses_commands_that_own_the_session() {
+    let mut ui = Interaction::default();
+    let mut state = ClientState::default();
+    state.busy = true;
+
+    for input in [
+        "/new",
+        "/resume",
+        "/compact",
+        "/thinking medium",
+        "/sandbox bubblewrap",
+        "/sandbox default",
+    ] {
+        let error = match ui.submit(input, &mut state) {
+            Ok(_) => panic!("{input} must be refused during a turn"),
+            Err(error) => error,
+        };
+        assert!(
+            error.contains("Cancel or finish the active turn"),
+            "{input}: {error}"
+        );
+    }
+}
