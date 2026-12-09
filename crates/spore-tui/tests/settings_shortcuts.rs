@@ -202,9 +202,9 @@ fn a_stale_revision_reloads_and_saves_again_once() {
 #[test]
 fn permissions_row_opens_the_file_and_directory_permissions_menu() {
     let entry: spore_protocol::settings::Setting = serde_json::from_value(serde_json::json!({
-        "key": "permissions.manage",
+        "key": "permissions.deny_read",
         "group": "AI Capabilities",
-        "value": "24 blocked, 5 read-only, 2 exception(s), 0 writable root(s)",
+        "value": "25 row(s)",
         "saved": null,
         "source": "default",
         "scope": "user default",
@@ -228,9 +228,10 @@ fn permissions_row_opens_the_file_and_directory_permissions_menu() {
     window.open_group(2);
     window.section = 0;
     window.selected = 0;
+    // The row names the list it opens, so the menu starts on that tab.
     assert!(matches!(
         window.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
-        Effect::Permissions
+        Effect::Permissions(ref list) if list == "deny_read"
     ));
 }
 
@@ -245,7 +246,26 @@ fn the_permissions_row_is_visible_in_the_ai_capabilities_tab() {
         ("sandbox_network", "Sandbox", "boolean"),
         ("read_only_roots", "Sandbox", "list"),
         ("writable_roots", "Sandbox", "list"),
-        ("permissions.manage", "File/Directory Permissions", "action"),
+        (
+            "permissions.deny_read",
+            "File/Directory Permissions",
+            "action",
+        ),
+        (
+            "permissions.deny_write",
+            "File/Directory Permissions",
+            "action",
+        ),
+        (
+            "permissions.allow_exceptions",
+            "File/Directory Permissions",
+            "action",
+        ),
+        (
+            "permissions.writable_roots",
+            "File/Directory Permissions",
+            "action",
+        ),
         ("goals.manage", "Goals", "action"),
     ];
     let entries = rows
@@ -284,10 +304,14 @@ fn the_permissions_row_is_visible_in_the_ai_capabilities_tab() {
         .iter()
         .map(|entry| entry.key.as_str())
         .collect();
-    assert!(
-        keys.contains(&"permissions.manage"),
-        "the row is listed in the tab: {keys:?}"
-    );
+    for key in [
+        "permissions.deny_read",
+        "permissions.deny_write",
+        "permissions.allow_exceptions",
+        "permissions.writable_roots",
+    ] {
+        assert!(keys.contains(&key), "{key} is listed in the tab: {keys:?}");
+    }
     let sections = window.sections();
     assert!(
         sections.contains(&"File/Directory Permissions"),
@@ -302,19 +326,19 @@ fn the_permissions_row_is_visible_in_the_ai_capabilities_tab() {
     let in_section = window
         .entries()
         .iter()
-        .filter(|entry| entry.key == "permissions.manage")
+        .filter(|entry| entry.key.starts_with("permissions."))
         .count();
-    assert_eq!(in_section, 1, "one action row in the section");
+    assert_eq!(in_section, 4, "one action row per list");
     let index = window
         .entries()
         .iter()
-        .position(|entry| entry.key == "permissions.manage")
+        .position(|entry| entry.key == "permissions.deny_read")
         .unwrap();
     window.selected = index;
     assert!(
         matches!(
             window.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
-            Effect::Permissions
+            Effect::Permissions(_)
         ),
         "Enter on the permissions row opens the menu"
     );
@@ -323,7 +347,7 @@ fn the_permissions_row_is_visible_in_the_ai_capabilities_tab() {
 #[test]
 fn the_permissions_row_uses_its_own_name_and_section() {
     let entry: spore_protocol::settings::Setting = serde_json::from_value(serde_json::json!({
-        "key": "permissions.manage",
+        "key": "permissions.deny_read",
         "group": "AI Capabilities",
         "value": "25 blocked, 5 read-only, 2 exception(s), 0 writable root(s)",
         "saved": null,
@@ -348,11 +372,15 @@ fn the_permissions_row_uses_its_own_name_and_section() {
     };
     window.open_group(2);
     let row = window.entries()[0];
-    assert_eq!(row.key, "permissions.manage");
-    // The row is named after the feature, not the raw key.
+    assert_eq!(row.key, "permissions.deny_read");
+    // The row is named after its list, not the raw key.
     assert_eq!(
-        spore_protocol::settings::title("permissions.manage"),
-        "File/Directory Permissions"
+        spore_protocol::settings::title("permissions.deny_read"),
+        "Blocked paths"
+    );
+    assert_eq!(
+        spore_protocol::settings::title("permissions.writable_roots"),
+        "Extra writable roots"
     );
     assert_eq!(
         spore_protocol::settings::title("goals.manage"),

@@ -397,26 +397,34 @@ fn web_network_is_editable_and_on_by_default() {
 }
 
 #[test]
-fn e15_the_permissions_row_opens_a_menu_and_needs_a_restart() {
+fn e15_each_permission_list_has_its_own_row() {
     let snapshot = spore_harness::settings::inventory(&Config::default());
-    let entry = snapshot
-        .entries
-        .iter()
-        .find(|entry| entry.key == "permissions.manage")
-        .expect("the action row is listed");
-    assert_eq!(entry.kind, "action");
-    assert_eq!(entry.group, "AI Capabilities");
-    assert!(
-        entry.application.contains("restart"),
-        "{}",
-        entry.application
-    );
-    assert!(entry.restriction.is_none());
-    assert!(
-        entry.description.contains("writable") || entry.description.contains("blocked"),
-        "{}",
-        entry.description
-    );
+    for (key, label) in [
+        ("permissions.deny_read", "Blocked paths"),
+        ("permissions.deny_write", "Read-only paths"),
+        ("permissions.allow_exceptions", "Allowed exceptions"),
+        ("permissions.writable_roots", "Extra writable roots"),
+    ] {
+        let entry = snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.key == key)
+            .unwrap_or_else(|| panic!("{key} is listed"));
+        assert_eq!(entry.kind, "action", "{key}");
+        assert_eq!(entry.group, "AI Capabilities", "{key}");
+        assert!(entry.application.contains("restart"), "{key}");
+        assert!(entry.restriction.is_none(), "{key}");
+        assert!(
+            entry.description.contains(label),
+            "{key} names its list: {}",
+            entry.description
+        );
+        assert_eq!(
+            spore_protocol::settings::title(key),
+            label,
+            "{key} has a readable title"
+        );
+    }
 }
 
 #[test]
@@ -443,7 +451,7 @@ fn the_settings_client_receives_the_permissions_row() {
     let entry = snapshot
         .entries
         .iter()
-        .find(|entry| entry.key == "permissions.manage")
+        .find(|entry| entry.key == "permissions.deny_read")
         .expect("the store snapshot carries the row");
     assert_eq!(entry.group, "AI Capabilities");
     assert_eq!(entry.kind, "action");

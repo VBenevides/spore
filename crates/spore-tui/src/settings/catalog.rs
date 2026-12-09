@@ -40,8 +40,8 @@ impl Window {
         if entry.key == "goals.manage" {
             return Effect::Goals;
         }
-        if entry.key == "permissions.manage" {
-            return Effect::Permissions;
+        if let Some(list) = entry.key.strip_prefix("permissions.") {
+            return Effect::Permissions(list.to_owned());
         }
         if entry.key.starts_with("auth.") {
             if let Some(provider) = entry

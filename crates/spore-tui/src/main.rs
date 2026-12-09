@@ -1639,7 +1639,7 @@ async fn run_interactive(
                             },
                             spore_tui::settings::Effect::Usage=>{dispatch(Action{command:Command::Usage,pending:spore_tui::commands::Pending::AuthUsage},&mut state,&mut interaction,connection).await?;},
                             spore_tui::settings::Effect::Goals=>{dispatch(Action{command:Command::GoalList,pending:spore_tui::commands::Pending::GoalManage},&mut state,&mut interaction,connection).await?;},
-                            spore_tui::settings::Effect::Permissions=>{dispatch(Action{command:Command::PermissionList,pending:spore_tui::commands::Pending::PermissionList},&mut state,&mut interaction,connection).await?;},
+                            spore_tui::settings::Effect::Permissions(list)=>{interaction.permission_start=spore_tui::commands::permissions::List::ALL.iter().position(|entry|entry.name()==list);dispatch(Action{command:Command::PermissionList,pending:spore_tui::commands::Pending::PermissionList},&mut state,&mut interaction,connection).await?;},
                             spore_tui::settings::Effect::None=>{},
                         }
                         continue;
@@ -2067,7 +2067,10 @@ async fn run_interactive(
                             }
                             spore_tui::settings::Effect::Usage => dispatch(Action { command: Command::Usage, pending: spore_tui::commands::Pending::AuthUsage }, &mut state, &mut interaction, connection).await?,
                             spore_tui::settings::Effect::Goals => dispatch(Action { command: Command::GoalList, pending: spore_tui::commands::Pending::GoalManage }, &mut state, &mut interaction, connection).await?,
-                            spore_tui::settings::Effect::Permissions => dispatch(Action { command: Command::PermissionList, pending: spore_tui::commands::Pending::PermissionList }, &mut state, &mut interaction, connection).await?,
+                            spore_tui::settings::Effect::Permissions(list) => {
+                                interaction.permission_start = spore_tui::commands::permissions::List::ALL.iter().position(|entry| entry.name() == list);
+                                dispatch(Action { command: Command::PermissionList, pending: spore_tui::commands::Pending::PermissionList }, &mut state, &mut interaction, connection).await?;
+                            }
                             spore_tui::settings::Effect::None => {}
                         }
                         if repaint { redraw.changed(); }
@@ -2113,7 +2116,26 @@ async fn run_interactive(
                                     picker.visible().len(),
                                     mouse.row,
                                 ) {
-                                    picker.selected = index;
+                                    if picker.kind == PickerKind::Permissions {
+                                        // Row 0 is the tab bar: a click on a
+                                        // name switches the list.
+                                        if index == 0 {
+                                            if let Some(menu) = &mut interaction.permissions
+                                                && let Some(list) =
+                                                    menu.tab_at_column(mouse.column as usize)
+                                            {
+                                                menu.set_tab(list);
+                                                interaction.refresh_permission_picker();
+                                            }
+                                        } else {
+                                            if let Some(menu) = &mut interaction.permissions {
+                                                menu.select_display_index(index);
+                                            }
+                                            picker.selected = index;
+                                        }
+                                    } else {
+                                        picker.selected = index;
+                                    }
                                     redraw.changed();
                                 }
                             }

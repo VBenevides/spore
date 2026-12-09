@@ -280,7 +280,7 @@ fn section(key: &str) -> &'static str {
         "workspace" | "state_dir" => "Workspace",
         "auto_resume" | "profile" => "Startup",
         "tools" | "modules" | "defer_optional_tools" | "web_network" => "Tools",
-        "permissions.manage" => "File/Directory Permissions",
+        k if k.starts_with("permissions.") => "File/Directory Permissions",
         "goals.manage" => "Goals",
         "backend"
         | "container_image"
@@ -846,7 +846,8 @@ pub enum Effect {
     Apply(Update),
     Models,
     Goals,
-    Permissions,
+    /// Open the permission menu on one list, named by the row.
+    Permissions(String),
     Login,
     Accounts(String),
     Usage,

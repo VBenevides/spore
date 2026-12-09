@@ -1,5 +1,6 @@
 //! Settings metadata and trusted update validation.
 use crate::config::Config;
+use crate::path_permissions::List as spore_harness_list;
 use serde_json::Value;
 use spore_protocol::settings::{self, Setting, Snapshot};
 
@@ -158,33 +159,55 @@ fn confirmation_text(key: &str) -> Option<String> {
     }
 }
 
-/// The File and Directory Permissions action row. It opens a menu, so it is not
-/// a configuration field.
+/// One action row per permission list. Each row names its list and shows how
+/// many rows it holds, so a click opens the tab the user means.
 fn push_path_permissions(config: &Config, entries: &mut Vec<Setting>) {
     let rows = crate::path_permissions::current(&config.state_dir);
-    entries.push(Setting {
-        key: "permissions.manage".into(),
-        group: spore_protocol::settings::GROUPS[2].into(),
-        value: Value::String(format!(
-            "{} blocked, {} read-only, {} exception(s), {} writable root(s)",
+    for (order, (list, name, count)) in [
+        (
+            spore_harness_list::DenyRead,
+            "Blocked paths",
             rows.deny_read.len(),
+        ),
+        (
+            spore_harness_list::DenyWrite,
+            "Read-only paths",
             rows.deny_write.len(),
+        ),
+        (
+            spore_harness_list::AllowExceptions,
+            "Allowed exceptions",
             rows.allow_exceptions.len(),
-            rows.writable_roots.len()
-        )),
-        saved: None,
-        source: "default".into(),
-        scope: "user default".into(),
-        application: "applied by an automatic restart".into(),
-        restriction: None,
-        choices: vec![],
-        confirmation: None,
-        kind: "action".into(),
-        description: "Open the navigable list of blocked paths, read-only paths, allowed exceptions, and extra writable project roots. A add, E edit, D delete, Esc back.".into(),
-        default: Value::Null,
-        max_length: 0,
-        order: 905,
-    });
+        ),
+        (
+            spore_harness_list::WritableRoots,
+            "Extra writable roots",
+            rows.writable_roots.len(),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        entries.push(Setting {
+            key: format!("permissions.{}", list.name()),
+            group: spore_protocol::settings::GROUPS[2].into(),
+            value: Value::String(format!("{count} row(s)")),
+            saved: None,
+            source: "default".into(),
+            scope: "user default".into(),
+            application: "applied by an automatic restart".into(),
+            restriction: None,
+            choices: vec![],
+            confirmation: None,
+            kind: "action".into(),
+            description: format!(
+                "Open the {name} list. A add, E edit, D delete, R reset every list, Esc back."
+            ),
+            default: Value::Null,
+            max_length: 0,
+            order: 905 + order as u32,
+        });
+    }
 }
 
 fn config_entry(config: &Config, values: &Value, key: &str) -> Setting {

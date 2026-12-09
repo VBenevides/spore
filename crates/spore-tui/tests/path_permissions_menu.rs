@@ -29,7 +29,15 @@ fn e1_the_menu_shows_the_four_sections_with_their_rows() {
     assert_eq!(menu.current_list(), List::DenyRead);
     assert_eq!(menu.current_row(), Some("~/.ssh/**"));
     let display = menu.display_rows();
-    assert!(display[0].0.contains("Blocked paths"), "{:?}", display[0].0);
+    // The first line is the tab bar, and it names every list.
+    let tabs = &display[0].0;
+    for list in List::ALL {
+        assert!(tabs.contains(list.tab()), "{list:?} missing from {tabs}");
+    }
+    assert!(
+        tabs.contains("[Blocked]"),
+        "the active tab is marked: {tabs}"
+    );
 }
 
 #[test]
@@ -114,7 +122,7 @@ fn e9_deleting_asks_for_a_confirmation_and_esc_keeps_the_row() {
 }
 
 #[test]
-fn e10_up_and_down_cross_sections_and_stop_at_the_ends() {
+fn e10_up_and_down_stop_at_the_tab_limits_and_never_switch_tabs() {
     let mut menu = menu();
     menu.up();
     assert_eq!(
@@ -122,27 +130,37 @@ fn e10_up_and_down_cross_sections_and_stop_at_the_ends() {
         List::DenyRead,
         "the first row is the top"
     );
+    assert_eq!(menu.current_row(), Some("~/.ssh/**"));
     menu.down();
     assert_eq!(menu.current_row(), Some("**/.env"));
+    // The last row of the tab is the bottom, and the tab does not change.
     menu.down();
-    assert_eq!(
-        menu.current_list(),
-        List::DenyWrite,
-        "the next section follows"
-    );
-    menu.previous_section();
+    assert_eq!(menu.current_row(), Some("**/.env"));
     assert_eq!(menu.current_list(), List::DenyRead);
+    // Tab switches, and the arrows then stay inside the new tab.
     menu.next_section();
     assert_eq!(menu.current_list(), List::DenyWrite);
-    // The last section stays at its last row.
-    let mut last = menu.clone();
-    last.next_section();
-    last.next_section();
-    last.next_section();
-    for _ in 0..10 {
-        last.down();
+    for _ in 0..5 {
+        menu.down();
     }
-    assert_eq!(last.current_list(), List::WritableRoots);
+    assert_eq!(menu.current_list(), List::DenyWrite);
+    menu.previous_section();
+    assert_eq!(menu.current_list(), List::DenyRead);
+}
+
+#[test]
+fn a_tab_can_be_chosen_by_name_or_by_click_column() {
+    let mut menu = menu();
+    let line = menu.tab_line();
+    assert!(line.contains("[Blocked]"), "{line}");
+    // The click column of each tab name resolves to that tab.
+    let column = line.find("Exceptions").expect("the tab is on the line");
+    assert_eq!(menu.tab_at_column(column), Some(List::AllowExceptions));
+    menu.set_tab(List::AllowExceptions);
+    assert_eq!(menu.current_list(), List::AllowExceptions);
+    assert!(menu.tab_line().contains("[Exceptions]"));
+    // A click outside every name keeps the tab.
+    assert_eq!(menu.tab_at_column(line.chars().count() + 20), None);
 }
 
 #[test]
@@ -241,11 +259,18 @@ fn the_settings_row_opens_the_menu_from_the_reply() {
         _ => panic!("the picker is open"),
     };
     assert!(picker.title.contains("File and Directory Permissions"));
+    // The first row is the tab bar and it names the active tab.
+    assert!(
+        picker.items[0].label.contains("[Blocked]"),
+        "{:?}",
+        picker.items[0].label
+    );
     assert!(
         picker
             .items
             .iter()
-            .any(|item| item.label.contains("Blocked paths"))
+            .any(|item| item.label.contains("~/.ssh/**")),
+        "the rows of the active tab are listed"
     );
 }
 
@@ -388,4 +413,51 @@ fn e17_the_writable_section_says_the_none_backend_has_no_mount() {
             .any(|(label, _)| label.contains("not used here")),
         "{display:?}"
     );
+}
+
+#[test]
+fn the_settings_row_opens_the_tab_it_names() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    for (row, tab, marker) in [
+        ("deny_read", List::DenyRead, "[Blocked]"),
+        ("deny_write", List::DenyWrite, "[Read-only]"),
+        ("allow_exceptions", List::AllowExceptions, "[Exceptions]"),
+        ("writable_roots", List::WritableRoots, "[Writable]"),
+    ] {
+        let mut ui = Interaction::default();
+        // The effect carries the list name from the settings row.
+        ui.permission_start = List::ALL.iter().position(|list| list.name() == row);
+        let reply = json!({"id": "permissions", "result": {"permissions": lists()}});
+        ui.track("permissions".into(), Pending::PermissionList);
+        ui.receive(&reply, &mut spore_tui::ClientState::default());
+        let menu = ui.permissions.as_ref().expect("the menu is open");
+        assert_eq!(menu.current_list(), tab, "{row}");
+        let picker = match &ui.mode {
+            spore_tui::commands::Mode::Picker(picker) => picker,
+            _ => panic!("the picker is open"),
+        };
+        assert!(
+            picker.items[0].label.contains(marker),
+            "{row}: {:?}",
+            picker.items[0].label
+        );
+        // The cursor never rests on the tab bar.
+        assert_ne!(picker.selected, 0, "{row}");
+        let _ = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    }
+}
+
+#[test]
+fn a_click_on_a_tab_name_switches_the_list_and_rows_keep_the_selection() {
+    let mut menu = menu();
+    let exceptions = menu.tab_line().find("Exceptions").unwrap();
+    assert_eq!(menu.tab_at_column(exceptions), Some(List::AllowExceptions));
+    menu.set_tab(List::AllowExceptions);
+    assert_eq!(menu.current_row(), Some("**/.env.example"));
+    // The selection index accounts for the tab bar.
+    assert_eq!(menu.selected_display_index(), 1);
+    assert_eq!(menu.display_rows()[0].0, menu.tab_line());
+    menu.down();
+    assert_eq!(menu.current_row(), Some("**/.env.example"), "the only row");
+    assert_eq!(menu.selected_display_index(), 1);
 }

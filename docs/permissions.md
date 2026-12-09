@@ -174,13 +174,18 @@ anywhere. The account store and the approval lists under the active state
 directory are denied for writes. `.env.example` and `.env.sample` stay readable
 through `allow_exceptions`.
 
-The settings page edits the lists. Settings → AI Capabilities → **File and
-Directory Permissions** opens a navigable list with four sections. `Up` and
-`Down` move, `Tab` and `Shift+Tab` change section, `A` adds a row, `E` edits the
-selected row, `D` deletes it, `R` resets every list to the built-in defaults,
-and `Esc` closes the prompt first and then the menu. A change that widens access,
-such as a new writable root or a deleted blocked row, asks for a confirmation
-that names the path. The change applies on the next restart.
+The settings page edits the lists. Settings → AI Capabilities → **File/Directory
+Permissions** holds one row per list: Blocked paths, Read-only paths, Allowed
+exceptions, and Extra writable roots. Each row opens the menu on its list.
+
+The menu shows one tab per list at the top. `Tab` and `Shift+Tab` switch the
+list, and a click on a tab name switches it too. `Up` and `Down` move inside the
+open list and stop at its first or last row, so an arrow key never changes the
+list. `A` adds a row, `E` edits the selected row, `D` deletes it, `R` resets
+every list to the built-in defaults, and `Esc` closes the prompt first and then
+the menu. A change that widens access, such as a new writable root or a deleted
+blocked row, asks for a confirmation that names the path. The change applies on
+the next restart.
 
 The agent cannot edit the lists.
 

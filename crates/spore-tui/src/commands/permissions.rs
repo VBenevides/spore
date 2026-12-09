@@ -42,6 +42,16 @@ impl List {
         }
     }
 
+    /// Short name for the tab bar.
+    pub fn tab(self) -> &'static str {
+        match self {
+            Self::DenyRead => "Blocked",
+            Self::DenyWrite => "Read-only",
+            Self::AllowExceptions => "Exceptions",
+            Self::WritableRoots => "Writable",
+        }
+    }
+
     pub fn index(self) -> usize {
         Self::ALL.iter().position(|list| *list == self).unwrap_or(0)
     }
@@ -181,28 +191,69 @@ impl State {
         self.current_rows().get(self.row).map(String::as_str)
     }
 
+    /// The tab bar, drawn as the first line of the menu. Each tab is separated
+    /// by a bar so the names stay readable, and the active tab is marked.
+    pub fn tab_line(&self) -> String {
+        let mut line = String::new();
+        for list in List::ALL {
+            if !line.is_empty() {
+                line.push_str(" │ ");
+            }
+            if list.index() == self.list {
+                line.push_str(&format!("[{}]", list.tab()));
+            } else {
+                line.push_str(&format!(" {} ", list.tab()));
+            }
+        }
+        line
+    }
+
+    /// The tab under a click column of the tab bar, if any.
+    pub fn tab_at_column(&self, column: usize) -> Option<List> {
+        let line = self.tab_line();
+        let mut start = 0;
+        for list in List::ALL {
+            let label = if list.index() == self.list {
+                format!("[{}]", list.tab())
+            } else {
+                format!(" {} ", list.tab())
+            };
+            let end = start + label.chars().count();
+            if column >= start && column < end {
+                return Some(list);
+            }
+            start = end + " │ ".chars().count();
+            let _ = &line;
+        }
+        None
+    }
+
+    /// Switch to one tab by index.
+    pub fn set_tab(&mut self, list: List) {
+        self.list = list.index();
+        self.row = 0;
+        self.clamp_row();
+    }
+
     /// Rows as `(title, row)` pairs for rendering. An empty list shows a
     /// placeholder so `A` still has a target.
     pub fn display_rows(&self) -> Vec<(String, Option<String>)> {
         let mut rows = Vec::new();
-        for list in List::ALL {
-            let index = list.index();
-            if index != self.list {
-                continue;
-            }
-            rows.push((list.title().to_owned(), None));
-            if let Some(reason) = self.restriction(list) {
-                rows.push((format!("  not used here: {reason}"), None));
-            }
-            if self.rows[index].is_empty() {
-                rows.push((
-                    format!("  (no rows) — press A to add one to {}", list.name()),
-                    None,
-                ));
-            } else {
-                for row in &self.rows[index] {
-                    rows.push((format!("  {row}"), Some(row.clone())));
-                }
+        let list = self.current_list();
+        let index = list.index();
+        // The tab bar is the first line, so a click can pick a tab.
+        rows.push((self.tab_line(), None));
+        if let Some(reason) = self.restriction(list) {
+            rows.push((format!("  not used here: {reason}"), None));
+        }
+        if self.rows[index].is_empty() {
+            rows.push((
+                format!("  (no rows) — press A to add one to {}", list.name()),
+                None,
+            ));
+        } else {
+            for row in &self.rows[index] {
+                rows.push((format!("  {row}"), Some(row.clone())));
             }
         }
         rows
@@ -227,7 +278,7 @@ impl State {
             Prompt::ConfirmDelete { .. } => "Enter delete · Esc keep",
             Prompt::ConfirmWiden { .. } => "Enter confirm · Esc keep",
             Prompt::None => {
-                "Up/Down move · Tab section · A add · E edit · D delete · R reset · Esc back"
+                "Tab/Shift+Tab switch list · click a tab · Up/Down move · A add · E edit · D delete · R reset · Esc back"
             }
         }
     }
@@ -241,24 +292,18 @@ impl State {
         }
     }
 
-    /// Move down one row, then to the next section.
+    /// Move down one row and stop at the last row of the tab. The arrow keys
+    /// never change the tab, so a list boundary is visible.
     pub fn down(&mut self) {
-        if self.row + 1 < self.rows[self.list].len() {
+        let len = self.rows[self.list].len();
+        if len > 0 && self.row + 1 < len {
             self.row += 1;
-        } else if self.list + 1 < List::ALL.len() {
-            self.list += 1;
-            self.row = 0;
         }
     }
 
-    /// Move up one row, then to the previous section.
+    /// Move up one row and stop at the first row of the tab.
     pub fn up(&mut self) {
-        if self.row > 0 {
-            self.row -= 1;
-        } else if self.list > 0 {
-            self.list -= 1;
-            self.row = self.rows[self.list].len().saturating_sub(1);
-        }
+        self.row = self.row.saturating_sub(1);
     }
 
     /// Jump to the next section and keep its header visible.
@@ -490,34 +535,29 @@ impl State {
     /// A heading index keeps the previous row, so the cursor never rests on a
     /// heading.
     pub fn select_display_index(&mut self, index: usize) {
-        let mut cursor = 0;
-        for list in List::ALL {
-            let list_index = list.index();
-            cursor += 1; // heading
-            let rows = self.rows[list_index].len().max(1);
-            if index >= cursor && index < cursor + rows {
-                self.list = list_index;
-                self.row = (index - cursor).min(self.rows[list_index].len().saturating_sub(1));
-                return;
-            }
-            cursor += rows;
+        let offset = if self.restriction(self.current_list()).is_some() {
+            2
+        } else {
+            1
+        };
+        if index < offset {
+            return;
+        }
+        let len = self.rows[self.list].len();
+        if len > 0 {
+            self.row = (index - offset).min(len - 1);
         }
     }
 
-    /// The display index of the selected row, headings included, so the picker
-    /// cursor lands on the row the menu calls selected.
+    /// The display index of the selected row. Index 0 is the tab bar, so the
+    /// picker cursor never rests on it.
     pub fn selected_display_index(&self) -> usize {
-        let mut index = 1; // the section heading
-        for list in List::ALL {
-            if list.index() == self.list {
-                return index
-                    + self
-                        .row
-                        .min(self.rows[list.index()].len().saturating_sub(1));
-            }
-            index += 1 + self.rows[list.index()].len().max(1);
-        }
-        0
+        let offset = if self.restriction(self.current_list()).is_some() {
+            2
+        } else {
+            1
+        };
+        offset + self.row.min(self.rows[self.list].len().saturating_sub(1))
     }
 
     /// The pending marker for the save command.

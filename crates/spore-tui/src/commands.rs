@@ -1439,6 +1439,8 @@ pub struct Interaction {
     ops_hits: RefCell<Vec<OpsHit>>,
     /// File and Directory Permissions menu state while it is open.
     pub permissions: Option<permissions::State>,
+    /// Tab the settings row asked for, applied when the lists arrive.
+    pub permission_start: Option<usize>,
 }
 #[derive(Default)]
 pub enum Mode {
@@ -1984,7 +1986,7 @@ impl Interaction {
     }
 
     /// Rebuild the picker from the menu state after a local key.
-    fn refresh_permission_picker(&mut self) {
+    pub fn refresh_permission_picker(&mut self) {
         let (rows, selected) = match &self.permissions {
             Some(menu) => (menu.display_rows(), menu.selected_display_index()),
             None => return,
@@ -5822,6 +5824,11 @@ impl Interaction {
                 let payload = value["permissions"].clone();
                 let mut menu = permissions::State::from_result(&payload);
                 menu.message = None;
+                if let Some(list) = self.permission_start.take() {
+                    menu.set_tab(
+                        permissions::List::ALL[list.min(permissions::List::ALL.len() - 1)],
+                    );
+                }
                 self.permissions = Some(menu);
                 self.open_permissions(state);
             }
