@@ -2484,3 +2484,45 @@ fn the_stats_reply_is_formatted_with_every_memory_line() {
     );
     assert!(note.contains("39.0 MB / 27014 records"), "{note}");
 }
+
+#[test]
+fn sandbox_reports_sets_and_resets_the_session_backend() {
+    let mut ui = Interaction::default();
+    let mut state = ClientState::default();
+
+    for input in ["/sandbox", "/sandbox status"] {
+        let action = ui.submit(input, &mut state).unwrap().unwrap();
+        assert!(matches!(
+            &action.command,
+            Command::SetSandbox {
+                backend: None,
+                reset: false
+            }
+        ));
+        assert!(matches!(action.pending, Pending::Sandbox));
+    }
+
+    for backend in ["none", "bubblewrap", "docker", "podman"] {
+        let action = ui
+            .submit(&format!("/sandbox {backend}"), &mut state)
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(&action.command, Command::SetSandbox { backend: Some(value), reset: false } if value == backend),
+            "{backend}"
+        );
+        assert!(matches!(action.pending, Pending::Sandbox));
+    }
+
+    let action = ui.submit("/sandbox default", &mut state).unwrap().unwrap();
+    assert!(matches!(
+        &action.command,
+        Command::SetSandbox {
+            backend: None,
+            reset: true
+        }
+    ));
+
+    assert!(ui.submit("/sandbox yolo", &mut state).is_err());
+    assert!(ui.submit("/sandbox none extra", &mut state).is_err());
+}

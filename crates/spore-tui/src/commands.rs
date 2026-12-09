@@ -105,6 +105,7 @@ pub enum CommandKind {
     Hotkeys,
     Mode,
     ApprovalPolicy,
+    Sandbox,
     Session,
     Usage,
     Compact,
@@ -125,7 +126,7 @@ pub enum CommandKind {
 
 impl CommandKind {
     /// Every dispatch path must have at most one advertised command.
-    pub const ALL: [Self; 33] = [
+    pub const ALL: [Self; 34] = [
         Self::New,
         Self::Resume,
         Self::Model,
@@ -144,6 +145,7 @@ impl CommandKind {
         Self::Hotkeys,
         Self::Mode,
         Self::ApprovalPolicy,
+        Self::Sandbox,
         Self::Session,
         Self::Usage,
         Self::Compact,
@@ -174,7 +176,7 @@ pub struct CommandSpec {
     pub aliases: &'static [&'static str],
 }
 
-pub const COMMAND_SPECS: [CommandSpec; 34] = [
+pub const COMMAND_SPECS: [CommandSpec; 35] = [
     CommandSpec {
         kind: CommandKind::New,
         name: "/new",
@@ -316,6 +318,14 @@ pub const COMMAND_SPECS: [CommandSpec; 34] = [
         name: "/approval-policy",
         usage: "/approval-policy [status|off|lax|strict|profile]",
         description: "Show or set the approval policy, or read the command profile",
+        context: CommandContext::Chat,
+        aliases: &[],
+    },
+    CommandSpec {
+        kind: CommandKind::Sandbox,
+        name: "/sandbox",
+        usage: "/sandbox [status|none|bubblewrap|docker|podman|default]",
+        description: "Show or set the sandbox backend of this session",
         context: CommandContext::Chat,
         aliases: &[],
     },
@@ -1811,6 +1821,8 @@ pub enum Pending {
     Turn,
     Exec,
     Settings,
+    /// A `/sandbox` read or write; the result carries the backend names.
+    Sandbox,
     /// An explicit `/storage clean` pass; the result carries its report.
     Storage,
     ApiProxy,
@@ -3912,6 +3924,7 @@ impl Interaction {
                 | CommandKind::Delegate
                 | CommandKind::Mode
                 | CommandKind::ApprovalPolicy
+                | CommandKind::Sandbox
                 | CommandKind::Accounts
                 | CommandKind::Jobs
                 | CommandKind::Agents
@@ -4549,6 +4562,30 @@ impl Interaction {
                 ),
                 _ => return Err(format!("Usage: {}", spec.usage)),
             },
+            CommandKind::Sandbox => match words.as_slice() {
+                [_] | [_, "status"] => (
+                    Command::SetSandbox {
+                        backend: None,
+                        reset: false,
+                    },
+                    Pending::Sandbox,
+                ),
+                [_, "default"] => (
+                    Command::SetSandbox {
+                        backend: None,
+                        reset: true,
+                    },
+                    Pending::Sandbox,
+                ),
+                [_, backend @ ("none" | "bubblewrap" | "docker" | "podman")] => (
+                    Command::SetSandbox {
+                        backend: Some((*backend).into()),
+                        reset: false,
+                    },
+                    Pending::Sandbox,
+                ),
+                _ => return Err(format!("Usage: {}", spec.usage)),
+            },
             CommandKind::Session => match words.as_slice() {
                 [_] => {
                     let summary = session_summary(state);
@@ -4993,6 +5030,7 @@ impl Interaction {
             Pending::Delegate => self.receive_delegate(message, state, pending),
             Pending::Steer => self.receive_steer(message, state, pending),
             Pending::ApprovalPolicy => self.receive_approval_policy(message, state, pending),
+            Pending::Sandbox => self.receive_sandbox(message, state),
             Pending::Thinking => self.receive_thinking(message, state, pending),
             Pending::Mode => self.receive_mode(message, state, pending),
             Pending::Tree | Pending::RewindPicker => self.receive_tree(message, state, pending),
@@ -5361,6 +5399,31 @@ impl Interaction {
                 "Steering request accepted."
             });
         }
+    }
+    /// Report the running backend, the stored choice, and the configured
+    /// default. The running backend keeps its environment, so the stored
+    /// choice binds the next session or resume.
+    fn receive_sandbox(&mut self, message: &Value, state: &mut ClientState) {
+        if let Some(error) = message.get("error") {
+            state.note(
+                error["message"]
+                    .as_str()
+                    .unwrap_or("Sandbox backend change failed"),
+            );
+            return;
+        }
+        let value = &message["result"];
+        let running = value["backend"].as_str().unwrap_or("unknown");
+        let next = value["next"].as_str().unwrap_or(running);
+        let configured = value["configured"].as_str().unwrap_or("unknown");
+        let text = if running == next {
+            format!("Sandbox backend: {running}. Configured default: {configured}.")
+        } else {
+            format!(
+                "Sandbox backend: {running}. Next session: {next}. Configured default: {configured}. The running session keeps its backend until it ends."
+            )
+        };
+        state.command_note(text);
     }
     fn receive_approval_policy(
         &mut self,
@@ -5737,6 +5800,7 @@ impl Interaction {
             | Pending::Mode
             | Pending::Thinking
             | Pending::ApprovalPolicy
+            | Pending::Sandbox
             | Pending::Tree
             | Pending::RewindPicker
             | Pending::Jobs

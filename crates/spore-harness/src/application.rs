@@ -755,11 +755,13 @@ impl Drop for ResetQuotaFallbackOnDrop {
 /// Execution profile shared by every backend. The workspace remains a
 /// writable bind at `/workspace`; `sandbox_network` only changes networking.
 fn execution_profile(config: &Config, session: Option<&str>) -> ExecutionProfile {
-    let inherit = config.backend == "none" && config.inherit_environment;
+    // A stored per-session choice wins over the configured backend.
+    let backend = effective_backend(config, session);
+    let inherit = backend == "none" && config.inherit_environment;
     // Backend none already runs shell commands on the host, so file tools may
     // reach host paths too. Read-only host inspection stays confined.
-    let host_paths = config.backend == "none" && !config.read_only_host();
-    let (mut environment, home) = if config.backend == "none" {
+    let host_paths = backend == "none" && !config.read_only_host();
+    let (mut environment, home) = if backend == "none" {
         (config.shell_environment.clone(), config.shell_home.clone())
     } else {
         // Host shell paths are not mounted into sandbox backends, and each
@@ -775,7 +777,7 @@ fn execution_profile(config: &Config, session: Option<&str>) -> ExecutionProfile
         inherit_environment: inherit,
         host_paths,
         // The visible home is a Bubblewrap mount, so other backends ignore it.
-        read_only_home: config.backend == "bubblewrap" && config.sandbox_read_only_home,
+        read_only_home: backend == "bubblewrap" && config.sandbox_read_only_home,
         environment,
         home,
         // One directory per session owns every temporary directory created for
@@ -791,6 +793,14 @@ fn execution_profile(config: &Config, session: Option<&str>) -> ExecutionProfile
         deny_home: std::env::var_os("HOME").map(PathBuf::from),
         ..Default::default()
     }
+}
+
+/// Backend that runs for one session. A stored per-session choice wins over
+/// `config.backend`, so two sessions can use different sandboxes.
+fn effective_backend(config: &Config, session: Option<&str>) -> String {
+    session
+        .and_then(|id| crate::session_scope::backend(&config.state_dir, id))
+        .unwrap_or_else(|| config.backend.clone())
 }
 
 /// Workspace-relative attachment labels. Absolute host paths, control
@@ -1016,17 +1026,18 @@ impl Application {
     fn build_backend(
         config: &Config,
         worker: PathBuf,
+        backend_name: &str,
     ) -> Result<Box<dyn spore_policy::ExecutionBackend>, AppError> {
-        if !matches!(config.backend.as_str(), "bubblewrap" | "docker" | "podman") {
-            return Ok(select_backend_with_worker(&config.backend, worker)?);
+        if !matches!(backend_name, "bubblewrap" | "docker" | "podman") {
+            return Ok(select_backend_with_worker(backend_name, worker)?);
         }
         let mut backend = spore_policy::bubblewrap::BubblewrapBackend::with_scan_limit(
             worker,
             config.sandbox_scan_limit,
         )?;
-        if config.backend != "bubblewrap" {
+        if backend_name != "bubblewrap" {
             backend = backend.with_container(spore_policy::container::Runtime::new(
-                &config.backend,
+                backend_name,
                 config
                     .container_image
                     .as_deref()
@@ -1157,8 +1168,9 @@ impl Application {
         let (id, mut session, auto_resumed) = Self::open_session(&config, resume)?;
         mark("Session open");
         let default_mode = config.mode;
+        let session_backend = effective_backend(&config, Some(&id));
         let backend: Arc<dyn spore_policy::ExecutionBackend> =
-            Arc::from(Self::build_backend(&config, worker)?);
+            Arc::from(Self::build_backend(&config, worker, &session_backend)?);
         let profile = execution_profile(&config, Some(&id));
         let environment = backend.create(profile.clone()).await?;
         mark("Execution environment");
@@ -1580,6 +1592,21 @@ impl Application {
         self.approval_policy = mode;
         Ok(())
     }
+    /// Backend that created the running environment. The stored choice binds
+    /// the next session, so the two can differ while a turn runs.
+    pub fn environment_backend(&self) -> String {
+        self.environment.isolation().backend
+    }
+    /// Backend that runs for this session.
+    pub fn effective_backend(&self) -> String {
+        effective_backend(&self.config, Some(&self.session_id))
+    }
+    /// Store the backend for the next session or resume. The running backend
+    /// cannot change, because its environment is already created.
+    pub fn set_sandbox(&mut self, backend: Option<&str>) -> Result<String, AppError> {
+        crate::session_scope::write(&self.config.state_dir, &self.session_id, backend)?;
+        Ok(self.effective_backend())
+    }
     /// Toggle ADHD-friendly presentation rules for subsequent turns.
     /// Enable or disable delegated sub-agents for the running session.
     pub async fn set_delegation(&mut self, enabled: bool) -> Result<bool, AppError> {
@@ -1981,7 +2008,7 @@ impl Application {
         } else {
             json!([])
         };
-        let mut snapshot = json!({"page_count":pages.len(),"page":pages.last(),"session":self.session_id,"state_dir":self.config.state_dir,"auto_resumed":self.auto_resumed,"workspace":self.config.workspace,"provider":self.config.selected_provider().map(interaction::route_name),"account":self.active_account_id(),"model":self.config.model.clone(),"reasoning_effort":self.config.reasoning_effort,"raw_history_bytes":history_bytes,"usage":{"input_tokens":input_tokens,"output_tokens":output_tokens,"cache_read_tokens":cache_read_tokens,"cache_write_tokens":cache_write_tokens,"prompt_tokens":prompt_tokens},"quota":null,"resource_quota":self.environment.quota(),"mode":self.config.mode,"permission_mode":self.config.permission_mode.map(PermissionMode::as_str),"approval_policy":self.approval_policy.as_str(),"isolation":self.environment.isolation(),"tools":self.config.effective_tools(),"adhd":self.config.adhd,"skills":skills_metadata(&self.skills),"delegation":{"enabled":self.config.delegation_enabled,"max_agents":self.config.max_agents,"agents":self.delegation.as_ref().map(|pool|pool.status()).unwrap_or_default()},"route_role":self.route_role(),"fallback":self.config.fallback.as_ref().map(|route|format!("{}/{}",interaction::route_name(route.provider),route.model)),"messages":messages,"history_entries":self.history.len(),"snapshot_truncated":truncated,"read_only_host":self.read_only_host,"mode_locked":self.read_only_host,"read_only_reason":self.read_only_reason,"inspection_tools":inspection_tools});
+        let mut snapshot = json!({"page_count":pages.len(),"page":pages.last(),"session":self.session_id,"state_dir":self.config.state_dir,"auto_resumed":self.auto_resumed,"workspace":self.config.workspace,"provider":self.config.selected_provider().map(interaction::route_name),"account":self.active_account_id(),"model":self.config.model.clone(),"reasoning_effort":self.config.reasoning_effort,"raw_history_bytes":history_bytes,"usage":{"input_tokens":input_tokens,"output_tokens":output_tokens,"cache_read_tokens":cache_read_tokens,"cache_write_tokens":cache_write_tokens,"prompt_tokens":prompt_tokens},"quota":null,"resource_quota":self.environment.quota(),"mode":self.config.mode,"permission_mode":self.config.permission_mode.map(PermissionMode::as_str),"approval_policy":self.approval_policy.as_str(),"sandbox_next":self.effective_backend(),"sandbox_configured":self.config.backend,"isolation":self.environment.isolation(),"tools":self.config.effective_tools(),"adhd":self.config.adhd,"skills":skills_metadata(&self.skills),"delegation":{"enabled":self.config.delegation_enabled,"max_agents":self.config.max_agents,"agents":self.delegation.as_ref().map(|pool|pool.status()).unwrap_or_default()},"route_role":self.route_role(),"fallback":self.config.fallback.as_ref().map(|route|format!("{}/{}",interaction::route_name(route.provider),route.model)),"messages":messages,"history_entries":self.history.len(),"snapshot_truncated":truncated,"read_only_host":self.read_only_host,"mode_locked":self.read_only_host,"read_only_reason":self.read_only_reason,"inspection_tools":inspection_tools});
         snapshot["default_models"] = json!(self.config.effective_default_models());
         if let Some(defaults) = &self.config.default_models {
             snapshot["fallback"] = defaults
@@ -2937,6 +2964,35 @@ mod execution_profile_tests {
         assert!(execution_profile(&default_none, None).inherit_environment);
         assert!(execution_profile(&default_none, None).host_paths);
         assert!(profile.host_paths);
+    }
+
+    #[test]
+    fn a_stored_session_backend_wins_over_the_configured_one() {
+        let root = tempfile::tempdir().unwrap();
+        let config = Config {
+            backend: "none".into(),
+            state_dir: root.path().join("state"),
+            sandbox_read_only_home: true,
+            ..Default::default()
+        };
+        // Session A stores the sandbox; session B keeps the configured backend.
+        crate::session_scope::write(&config.state_dir, "A1b2C3d4", Some("bubblewrap")).unwrap();
+        let sandboxed = execution_profile(&config, Some("A1b2C3d4"));
+        assert!(!sandboxed.inherit_environment, "the host is not inherited");
+        assert!(
+            !sandboxed.host_paths,
+            "only the none backend keeps host paths"
+        );
+        assert!(
+            sandboxed.read_only_home,
+            "the visible home follows the backend"
+        );
+        let plain = execution_profile(&config, Some("E5f6G7h8"));
+        assert!(plain.inherit_environment);
+        assert!(plain.host_paths);
+        assert!(!plain.read_only_home);
+        // A session with no stored choice and no session id both use the config.
+        assert!(execution_profile(&config, None).inherit_environment);
     }
 
     #[test]

@@ -3195,6 +3195,35 @@ where
                             send(&out_tx,result(&request.id,json!({"approval_policy":mode.as_str()}))).await?;
                             continue;
                         }
+                        Command::SetSandbox{backend,reset}=>{
+                            let Some(app)=state.application_mut() else {
+                                send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"wait for the active turn before using this command")).await?;continue;
+                            };
+                            if reset {
+                                if let Err(error)=app.set_sandbox(None){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?;continue;}
+                                let running=app.environment_backend();
+                                let next=app.effective_backend();
+                                let configured=app.config.backend.clone();
+                                send(&out_tx,result(&request.id,json!({"backend":running,"next":next,"configured":configured,"reset":true,"applies_to":"next session"}))).await?;
+                                continue;
+                            }
+                            let Some(raw)=backend else {
+                                let running=app.environment_backend();
+                                let next=app.effective_backend();
+                                let configured=app.config.backend.clone();
+                                send(&out_tx,result(&request.id,json!({"backend":running,"next":next,"configured":configured,"applies_to":"next session"}))).await?;
+                                continue;
+                            };
+                            let Some(name)=spore_harness::session_scope::parse_backend(&raw) else {
+                                send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"invalid sandbox backend")).await?;continue;
+                            };
+                            let running=app.environment_backend();
+                            match app.set_sandbox(Some(name)) {
+                                Ok(next)=>send(&out_tx,result(&request.id,json!({"backend":running,"next":next,"configured":app.config.backend,"applies_to":"next session"}))).await?,
+                                Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&error.to_string())).await?,
+                            }
+                            continue;
+                        }
                         Command::ApprovalProfile=>{
                             let profile=spore_policy::approval_profile::Profile::open(&state_dir);
                             send(&out_tx,result(&request.id,json!({"entries":profile.entries(),"path":profile.path().to_string_lossy()}))).await?;
@@ -4542,6 +4571,7 @@ mod command_contract_tests {
             | "set_adhd"
             | "set_mode"
             | "set_approval_policy"
+            | "set_sandbox"
             | "set_delegation"
             | "set_fallback" => DuringTurn::Deferred,
             // These commands own the application or need a decision to run.

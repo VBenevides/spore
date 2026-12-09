@@ -205,6 +205,17 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<String>,
     },
+    /// Set or clear the sandbox backend of the current session. The running
+    /// backend keeps its environment, so the choice binds the next session or
+    /// resume.
+    SetSandbox {
+        /// None reads the current backend.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backend: Option<String>,
+        /// True removes the stored choice, so the configured backend applies.
+        #[serde(default)]
+        reset: bool,
+    },
     /// Read the stored shell-command profile shared by all sessions.
     ApprovalProfile,
     /// Toggle delegated sub-agents. `None` toggles the current state.
@@ -327,6 +338,7 @@ pub const ALL_COMMAND_METHODS: &[&str] = &[
     "set_adhd",
     "set_mode",
     "set_approval_policy",
+    "set_sandbox",
     "set_delegation",
     "set_fallback",
     "select_account",
@@ -673,10 +685,23 @@ fn validate_listing_command(command: &Command) -> Result<(), ProtocolError> {
     }
     Ok(())
 }
+/// Backend names the configuration accepts.
+fn spore_backend_name_is_valid(name: &str) -> bool {
+    matches!(name, "none" | "bubblewrap" | "docker" | "podman")
+}
+
 fn validate_route_command(command: &Command) -> Result<(), ProtocolError> {
     match command {
         Command::SetMode { mode } if !matches!(mode.as_str(), "ask" | "act") => {
             return Err(ProtocolError::Invalid("invalid tool mode".into()));
+        }
+        Command::SetSandbox { backend, reset }
+            if backend
+                .as_deref()
+                .is_some_and(|backend| !spore_backend_name_is_valid(backend))
+                || (*reset && backend.is_some()) =>
+        {
+            return Err(ProtocolError::Invalid("invalid sandbox backend".into()));
         }
         Command::SetFallback { route }
             if route.as_deref().is_some_and(|route| {

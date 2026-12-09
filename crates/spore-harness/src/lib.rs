@@ -37,6 +37,7 @@ pub mod recovery;
 pub mod request;
 pub mod resources;
 pub mod roles;
+pub mod session_scope;
 pub mod sessions;
 pub mod settings;
 pub mod settings_store;
