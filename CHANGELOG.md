@@ -2,6 +2,40 @@
 
 All notable changes to Spore are documented here.
 
+## [0.1.4] - 2026-12-09
+
+This release focuses on sandbox control. It adds hard path denial, opt-in credentials, a per-session backend, and simple CPU and memory limits.
+
+### Features
+
+- Added a **Sandbox** settings tab. Sandbox controls left the AI Capabilities tab, and the file permission lists moved into the new tab as **File Permissions**.
+- Added hard path denial. `deny_read`, `deny_write`, and `allow_exceptions` live in `<state_dir>/path-permissions.json` and apply in every approval mode. The file tools refuse a matching path before they open it, and the shell guard refuses a command that names one. Inside Bubblewrap the same paths are masked with an empty file or directory.
+- Added extra writable project roots. Each root mounts writable at its host path, keeps `.git/hooks`, `.git/config`, and `.spore` read-only, and accepts a typed `~/`.
+- Added a **File Permissions** menu with one tab per list. `Tab` switches lists, `A`, `E`, `D`, and `R` edit them, and the tab line stays fixed while the rows scroll.
+- Added opt-in credential flags in Settings → Sandbox → **Credentials**: `credentials_aws`, `credentials_gcloud`, and `credentials_kubernetes`. Each flag adds narrow exception rows for its key files. No SSH and no GPG flag exists.
+- Added **Maximum CPU cores** (`sandbox_cpu_cores`) and **Maximum memory in MiB** (`sandbox_memory_mb`) in Settings → Sandbox → **Isolation**. The core bound is a CPU affinity mask and needs no prerequisite. The memory bound is a cgroup v2 `memory.max` per command with swap off, and a host without a writable delegated cgroup refuses the command instead of ignoring the limit.
+- Added `/sandbox [status|none|bubblewrap|docker|podman|default]`. The choice is stored beside the session journal, so a resumed session keeps its backend. A change to another backend rebuilds the execution environment at once, and the transcript survives.
+- Split the commands a running turn accepts in three groups. Reads and local commands run at once, `/mode`, `/approval-policy`, `/adhd`, and `/delegate` are saved and applied at the end of the turn, and `/new`, `/resume`, `/compact`, `/thinking`, and a sandbox write stay refused.
+- Allowed a safe download and closed an upload. A download runs in every mode, an upload is denied in `off` and asks in `lax` and `strict`, and the folder mounts read-only with `noexec`.
+- Made `web_network` editable in the settings page and on by default.
+- Mounted the host certificate store inside the sandbox, so TLS tools verify the same chains as the host.
+- Copied the composer selection with Ctrl+Y. Without a selection the same key keeps its yank behavior.
+- Kept the composer history in the open session only, so `Up` no longer returns prompts from another session.
+
+### Bugfixes
+
+- Kept the permission tab line fixed and clickable, stopped the arrow keys at the first and last row, and removed the duplicated section title above the rows.
+- Marked the open permission prompt with the accent color, so the focused tab is visible.
+- Gave the permission and goals rows their own section instead of the generic Menus list.
+- Reached the visible home and the extra roots from a shell, so `~/` names the mounted home and a writable root below it stays writable.
+- Applied a per-session backend change at once rather than only at the next start.
+- Denied `~/.azure/**` in the read defaults.
+
+### Other
+
+- Added a measurement test for the active-tail load, and documented the index tradeoff against a full journal scan.
+- Updated the settings, sandbox, permission, quota, and command documentation for the new controls.
+
 ## [0.1.3] - 2026-12-08
 
 This release focuses on performance. It reduces the memory that the server uses to hold session journals.
