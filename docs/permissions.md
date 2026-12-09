@@ -166,7 +166,8 @@ built-in defaults. An unsafe, invalid, oversized, symlinked, or newer file fails
 closed to the same defaults, never to an empty list.
 
 The defaults deny the usual secret locations: `~/.ssh`, `~/.aws`, `~/.gnupg`,
-`~/.kube`, `~/.docker/config.json`, `~/.config/gcloud`, `~/.config/gh`,
+`~/.kube`, `~/.docker/config.json`, `~/.config/gcloud`, `~/.azure`,
+`~/.config/gh`,
 `~/.config/op`, `~/.password-store`, the Spore account store, `~/.netrc`,
 `~/.git-credentials`, `~/.pypirc`, `~/.npmrc`, the Cargo credentials, and a
 matching `**/.env`, `**/.env.*`, `**/*.pem`, `**/id_rsa*`, or `**/id_ed25519*`

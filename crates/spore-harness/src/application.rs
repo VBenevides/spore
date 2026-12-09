@@ -774,7 +774,7 @@ fn execution_profile(config: &Config, session: Option<&str>) -> ExecutionProfile
         read_only_roots: config.read_only_roots.clone(),
         inherit_environment: inherit,
         host_paths,
-        // Read-only home is a Bubblewrap mount, so other backends ignore it.
+        // The visible home is a Bubblewrap mount, so other backends ignore it.
         read_only_home: config.backend == "bubblewrap" && config.sandbox_read_only_home,
         environment,
         home,

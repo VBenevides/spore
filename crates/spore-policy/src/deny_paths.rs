@@ -21,6 +21,7 @@ pub const DEFAULT_DENY_READ: &[&str] = &[
     "~/.kube/**",
     "~/.docker/config.json",
     "~/.config/gcloud/**",
+    "~/.azure/**",
     "~/.config/gh/**",
     "~/.config/op/**",
     "~/.password-store/**",

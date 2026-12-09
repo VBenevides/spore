@@ -347,6 +347,12 @@ impl BubblewrapBackend {
             )?;
         }
         let noexec = download_noexec(profile.download_dir.as_deref(), noexec_mount_supported())?;
+        // A networked sandbox binds `/etc/ssl` for the trust store. Server
+        // private keys live under `/etc/ssl/private` on some hosts, so that
+        // directory stays masked even though the certificates are readable.
+        if profile.network && Path::new("/etc/ssl/private").is_dir() {
+            masks.push((PathBuf::from("/etc/ssl/private"), true));
+        }
         let home = self.read_only_home(&profile, &mut masks)?;
         // A writable root below the host home is also bound at the sandbox home,
         // so `~/Projects` reaches it. Every mask below is duplicated for these
@@ -995,9 +1001,18 @@ fn resolver_paths() -> Vec<(PathBuf, PathBuf)> {
             paths.push((source, target.to_path_buf()));
         }
     }
-    let ssl = Path::new("/etc/ssl");
-    if let Some(source) = resolved_real_directory(ssl) {
-        paths.push((source, ssl.to_path_buf()));
+    // A certificate bundle is useless without its store. `/etc/ssl/certs` holds
+    // symlinks into `/etc/ca-certificates` on Debian and into
+    // `/usr/share/ca-certificates` elsewhere, so bind both when they exist.
+    for candidate in [
+        "/etc/ssl",
+        "/etc/ca-certificates",
+        "/usr/share/ca-certificates",
+    ] {
+        let path = Path::new(candidate);
+        if let Some(source) = resolved_real_directory(path) {
+            paths.push((source, path.to_path_buf()));
+        }
     }
     paths
 }
@@ -1239,6 +1254,29 @@ mod tests {
         arguments
             .windows(3)
             .any(|window| window[0] == "--ro-bind" && window[1] == source && window[2] == target)
+    }
+
+    #[test]
+    fn the_certificate_store_is_selected_with_the_bundle() {
+        let paths = resolver_paths();
+        // `/etc/ssl` alone leaves every hashed link under `certs/` dangling, so
+        // HTTPS fails inside a networked sandbox.
+        for candidate in ["/etc/ca-certificates", "/usr/share/ca-certificates"] {
+            let path = Path::new(candidate);
+            if !path.is_dir() {
+                continue;
+            }
+            assert!(
+                paths.iter().any(|(_, target)| target == path),
+                "{candidate} is mounted read-only"
+            );
+        }
+        assert!(
+            paths
+                .iter()
+                .any(|(_, target)| target == Path::new("/etc/ssl")),
+            "/etc/ssl stays mounted"
+        );
     }
 
     #[test]
