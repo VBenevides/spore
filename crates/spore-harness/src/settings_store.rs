@@ -305,7 +305,7 @@ impl Store {
             let count = stored + usize::from(from_env);
             snapshot.entries.push(spore_protocol::settings::Setting {
                 key: format!("auth.{route}"),
-                group: spore_protocol::settings::GROUPS[1].into(),
+                group: spore_protocol::settings::GROUP_AUTH.into(),
                 value: Value::String(format!(
                     "{count} account{} configured",
                     if count == 1 { "" } else { "s" }
@@ -330,7 +330,7 @@ impl Store {
             .unwrap_or(0);
         snapshot.entries.push(spore_protocol::settings::Setting {
             key: "goals.manage".into(),
-            group: spore_protocol::settings::GROUPS[2].into(),
+            group: spore_protocol::settings::GROUP_AI.into(),
             value: Value::String(format!("{template_count} templates")),
             saved: None,
             source: "default".into(),

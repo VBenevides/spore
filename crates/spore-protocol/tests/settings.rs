@@ -205,7 +205,7 @@ fn no_default_value_renders_as_json_text() {
 
 #[test]
 fn the_general_tab_owns_storage_workspace_and_startup_keys() {
-    use spore_protocol::settings::{GROUPS, group};
+    use spore_protocol::settings::{GROUP_AI, GROUP_SANDBOX, GROUPS, group};
 
     for key in [
         "session_retention_days",
@@ -217,12 +217,11 @@ fn the_general_tab_owns_storage_workspace_and_startup_keys() {
     ] {
         assert_eq!(group(key), GROUPS[0], "{key}");
     }
-    assert_eq!(
-        group("backend"),
-        GROUPS[2],
-        "the sandbox joins the merged tab"
-    );
-    assert_eq!(GROUPS[2], "AI Capabilities");
+    // The sandbox has its own tab, apart from the tools.
+    assert_eq!(group("backend"), GROUP_SANDBOX, "the sandbox tab");
+    assert_eq!(group("tools"), GROUP_AI, "the tools stay on their tab");
+    assert_eq!(GROUP_SANDBOX, "Sandbox");
+    assert_eq!(GROUP_AI, "AI Capabilities");
 }
 
 #[test]

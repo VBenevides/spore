@@ -190,7 +190,7 @@ fn push_path_permissions(config: &Config, entries: &mut Vec<Setting>) {
     {
         entries.push(Setting {
             key: format!("permissions.{}", list.name()),
-            group: spore_protocol::settings::GROUPS[2].into(),
+            group: spore_protocol::settings::GROUP_AI.into(),
             value: Value::String(format!("{count} row(s)")),
             saved: None,
             source: "default".into(),
@@ -256,7 +256,7 @@ fn push_default_models(config: &Config, entries: &mut Vec<Setting>) {
         let slot = key.strip_prefix("default_models.").expect("slot key");
         entries.push(Setting {
             key: key.into(),
-            group: settings::GROUPS[1].into(),
+            group: settings::GROUP_AUTH.into(),
             value: defaults[slot].clone(),
             saved: None,
             source: "active configuration".into(),
@@ -303,7 +303,7 @@ fn push_proxy(config: &Config, entries: &mut Vec<Setting>) {
         let field = key.strip_prefix("api_proxy.").expect("proxy key");
         entries.push(Setting {
             key: key.into(),
-            group: settings::GROUPS[5].into(),
+            group: settings::GROUP_API_PROXY.into(),
             value: proxy[field].clone(),
             saved: None,
             source: "active configuration".into(),
@@ -368,7 +368,7 @@ fn push_skills(config: &Config, entries: &mut Vec<Setting>) {
                 );
                 entries.push(Setting {
                 key: format!("skills.{}.invocation", skill.name),
-                group: settings::GROUPS[2].into(),
+                group: settings::GROUP_AI.into(),
                 value: Value::String(invocation.into()), saved: None, source: source.into(),
                 scope: "user default".into(), application: "current runtime".into(),
                 restriction: Some("Effective invocation is determined by the running configuration, frontmatter, and file verification. It is not a file-access permission.".into()),
@@ -388,7 +388,7 @@ fn push_skills(config: &Config, entries: &mut Vec<Setting>) {
                 ] {
                     entries.push(Setting {
                 key: format!("skills.{}.{field}", skill.name),
-                group: settings::GROUPS[2].into(),
+                group: settings::GROUP_AI.into(),
                 value: Value::Bool(value), saved: None, source: source.into(),
                 scope: "user default".into(), application: "next trusted launch".into(),
                 restriction: None, choices: vec![], kind: "boolean".into(),
@@ -401,7 +401,7 @@ fn push_skills(config: &Config, entries: &mut Vec<Setting>) {
         }
         Err(error) => entries.push(Setting {
             key: "skills.discovery_error".into(),
-            group: settings::GROUPS[2].into(),
+            group: settings::GROUP_AI.into(),
             value: Value::String(error.to_string()),
             saved: None,
             source: "discovery".into(),
@@ -446,7 +446,7 @@ fn push_git(config: &Config, entries: &mut Vec<Setting>) {
     {
         entries.push(Setting {
             key: key.into(),
-            group: settings::GROUPS[0].into(),
+            group: settings::GROUP_GENERAL.into(),
             value: value.map(Value::String).unwrap_or(Value::Null),
             saved: None,
             source: if overridden {
@@ -483,7 +483,7 @@ fn push_interface(entries: &mut Vec<Setting>) {
         let default = settings::default_value(key);
         entries.push(Setting {
             key: key.into(),
-            group: settings::GROUPS[4].into(),
+            group: settings::GROUP_INTERFACE.into(),
             value: default.clone(),
             saved: None,
             source: "default".into(),

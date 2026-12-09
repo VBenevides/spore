@@ -85,14 +85,25 @@ fn mcp_tool(name: &str) -> bool {
     })
 }
 
-pub const GROUPS: [&str; 6] = [
+/// Settings tabs, in display order. The new `Sandbox` tab owns the execution
+/// backend and its mounts, so a reader does not look for them under the model
+/// capabilities.
+pub const GROUPS: [&str; 7] = [
     "General",
     "Auth & Models",
     "AI Capabilities",
+    "Sandbox",
     "Interface",
     "Compaction",
     "API Proxy",
 ];
+pub const GROUP_GENERAL: &str = GROUPS[0];
+pub const GROUP_AUTH: &str = GROUPS[1];
+pub const GROUP_AI: &str = GROUPS[2];
+pub const GROUP_SANDBOX: &str = GROUPS[3];
+pub const GROUP_INTERFACE: &str = GROUPS[4];
+pub const GROUP_COMPACTION: &str = GROUPS[5];
+pub const GROUP_API_PROXY: &str = GROUPS[6];
 pub const RESETTABLE: [&str; 52] = [
     "interface.composer_mode",
     "interface.composer_line_numbers",
@@ -1045,12 +1056,12 @@ pub struct Snapshot {
 pub fn group(key: &str) -> &'static str {
     match key {
         k if k.starts_with("skills.") => GROUPS[2],
-        k if k.starts_with("api_proxy.") => GROUPS[5],
-        k if STORAGE_KEYS.contains(&k) => GROUPS[0],
-        k if k.starts_with("git.") => GROUPS[0],
-        "workspace" | "state_dir" | "auto_resume" | "profile" => GROUPS[0],
-        "pinned_model" => GROUPS[1],
-        k if DEFAULT_MODEL_KEYS.contains(&k) => GROUPS[1],
+        k if k.starts_with("api_proxy.") => GROUP_API_PROXY,
+        k if STORAGE_KEYS.contains(&k) => GROUP_GENERAL,
+        k if k.starts_with("git.") => GROUP_GENERAL,
+        "workspace" | "state_dir" | "auto_resume" | "profile" => GROUP_GENERAL,
+        "pinned_model" => GROUP_AUTH,
+        k if DEFAULT_MODEL_KEYS.contains(&k) => GROUP_AUTH,
         "provider"
         | "fallback"
         | "provider_retries"
@@ -1059,7 +1070,16 @@ pub fn group(key: &str) -> &'static str {
         | "reasoning_effort"
         | "model"
         | "roles"
-        | "endpoint" => GROUPS[1],
+        | "endpoint" => GROUP_AUTH,
+        "backend"
+        | "container_image"
+        | "sandbox_network"
+        | "sandbox_read_only_home"
+        | "sandbox_scan_limit"
+        | "read_only_roots"
+        | "writable_roots"
+        | "shell_environment"
+        | "shell_home" => GROUP_SANDBOX,
         "mode"
         | "permission_mode"
         | "tools"
@@ -1071,23 +1091,23 @@ pub fn group(key: &str) -> &'static str {
         | "modules"
         | "project_trust"
         | "post_edit_diagnostics"
-        | "background_checks" => GROUPS[2],
+        | "background_checks" => GROUP_AI,
         "compact_reserve_tokens"
         | "compact_threshold_percent"
         | "compact_after_tokens"
         | "compact_keep_recent_tokens"
         | "compact_summary_tokens"
         | "compact_parallel_prepare"
-        | "compact_background" => GROUPS[4],
+        | "compact_background" => GROUP_COMPACTION,
         "adhd"
         | "interface.colors"
         | "interface.theme"
         | "interface.tool_details"
         | "interface.footer_details"
         | "interface.status_preset"
-        | "interface.status_segments" => GROUPS[3],
-        k if k.starts_with("interface.") => GROUPS[3],
-        _ => GROUPS[2],
+        | "interface.status_segments" => GROUP_INTERFACE,
+        k if k.starts_with("interface.") => GROUP_INTERFACE,
+        _ => GROUP_AI,
     }
 }
 

@@ -3,7 +3,9 @@ use std::cell::RefCell;
 use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::{Terminal, backend::TestBackend, layout::Rect};
 use serde_json::{Value, json};
-use spore_protocol::settings::{GROUPS, Setting, Snapshot, THEME_CHOICES, TOOL_CHOICES};
+use spore_protocol::settings::{
+    GROUP_INTERFACE, GROUP_SANDBOX, GROUPS, Setting, Snapshot, THEME_CHOICES, TOOL_CHOICES,
+};
 use spore_tui::settings::{Effect, Focus, Window};
 
 fn setting(key: &str, group: &str, kind: &str, value: Value, options: Vec<Value>) -> Setting {
@@ -79,21 +81,21 @@ fn all_groups() -> Vec<Setting> {
         ),
         setting(
             "backend",
-            GROUPS[3],
+            GROUP_SANDBOX,
             "enum",
             json!("bubblewrap"),
             choices(&["bubblewrap", "none"]),
         ),
         setting(
             "interface.colors",
-            GROUPS[4],
+            GROUP_INTERFACE,
             "boolean",
             json!(true),
             vec![],
         ),
         setting(
             "interface.theme",
-            GROUPS[4],
+            GROUP_INTERFACE,
             "enum",
             json!("dark"),
             choices(&THEME_CHOICES),
@@ -385,12 +387,13 @@ fn scrolled_menus_register_rows_at_their_rendered_positions() {
         .collect::<Vec<_>>();
     let mut window = load_window(vec![setting(
         "backend",
-        GROUPS[3],
+        GROUP_SANDBOX,
         "enum",
         json!("choice-0"),
         many,
     )]);
-    window.group = 0;
+    // The sandbox tab owns the backend key.
+    window.group = spore_tui::settings::TAB_SANDBOX;
     draw(&window);
     let index = entry_index(&window, "backend");
     let rect = hit(&window.field_hits, index);

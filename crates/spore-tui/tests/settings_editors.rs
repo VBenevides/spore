@@ -1,7 +1,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend};
 use serde_json::{Value, json};
-use spore_protocol::settings::{GROUPS, Setting, Snapshot};
+use spore_protocol::settings::{GROUP_COMPACTION, GROUPS, Setting, Snapshot};
 use spore_tui::settings::{Effect, Window};
 
 fn setting(key: &str, kind: &str, value: Value, default: Value, max_length: usize) -> Setting {
@@ -87,7 +87,7 @@ fn open_paths_editor(window: &mut Window) {
 
 fn compaction_window(value: u64) -> Window {
     let mut entry = setting("compact_after_tokens", "number", json!(value), json!(0), 7);
-    entry.group = GROUPS[4].into();
+    entry.group = GROUP_COMPACTION.into();
     let mut window = window(vec![entry]);
     window.group = 2;
     window

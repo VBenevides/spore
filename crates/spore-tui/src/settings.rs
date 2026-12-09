@@ -22,12 +22,23 @@ mod store;
 use editors::draw_editor;
 
 /// Display tabs are independent of the stable protocol groups.
-pub const TAB_LABELS: [&str; 4] = ["General", "Auth & Models", "AI Capabilities", "API Proxy"];
+pub const TAB_LABELS: [&str; 5] = [
+    "General",
+    "Auth & Models",
+    "AI Capabilities",
+    "Sandbox",
+    "API Proxy",
+];
 /// General contains the Interface section and its live preview.
 pub const TAB_INTERFACE: usize = 0;
 /// The merged tab owns provider and usage sections and model shortcuts.
 pub const TAB_AUTH: usize = 1;
 pub const TAB_MODEL: usize = 1;
+/// The capabilities tab owns the tool sections and the Compaction section.
+pub const TAB_CAPABILITIES: usize = 2;
+/// Sandbox owns the execution backend and its mounts.
+pub const TAB_SANDBOX: usize = 3;
+pub const TAB_API_PROXY: usize = 4;
 
 #[derive(Clone)]
 pub struct Preferences {
@@ -255,14 +266,18 @@ fn key_tab(key: &str) -> usize {
     ui_group(spore_protocol::settings::group(key)).unwrap_or(0)
 }
 
-/// Keep protocol groups stable while combining their UI presentation.
+/// Map a settings group onto a tab. Protocol groups stay stable, and only the
+/// presentation merges: Interface joins General, Compaction joins AI
+/// Capabilities, and every other group owns its own tab.
 fn ui_group(group: &str) -> Option<usize> {
-    let index = GROUPS.iter().position(|candidate| *candidate == group)?;
-    Some(match index {
-        3 => 0,
-        4 => 2,
-        5 => 3,
-        other => other,
+    GROUPS.iter().position(|candidate| *candidate == group)?;
+    Some(match group {
+        "General" | "Interface" => TAB_INTERFACE,
+        "Auth & Models" => TAB_AUTH,
+        "AI Capabilities" | "Compaction" => TAB_CAPABILITIES,
+        "Sandbox" => TAB_SANDBOX,
+        "API Proxy" => TAB_API_PROXY,
+        _ => return None,
     })
 }
 
@@ -286,7 +301,8 @@ fn section(key: &str) -> &'static str {
         | "container_image"
         | "sandbox_network"
         | "sandbox_read_only_home"
-        | "read_only_roots" => "Sandbox",
+        | "read_only_roots"
+        | "writable_roots" => "Sandbox",
         "sandbox_scan_limit" | "shell_environment" | "shell_home" => "Sandbox Settings",
         "quota" => "Tool execution limits",
         k if k.starts_with("quota.") => "Tool execution limits",
