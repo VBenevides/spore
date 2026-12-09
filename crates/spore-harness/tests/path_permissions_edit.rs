@@ -144,32 +144,6 @@ fn e5_an_invalid_pattern_or_a_refused_root_is_refused_with_the_load_text() {
     )
     .unwrap_err();
     assert!(error.contains("whole home"), "{error}");
-    // A typed `~/` row is expanded and stored as the absolute path.
-    let project = home.join("spore-tilde-root");
-    std::fs::create_dir_all(&project).unwrap();
-    let paths = edit(
-        dir.path(),
-        List::WritableRoots,
-        Action::Add,
-        None,
-        Some("~/spore-tilde-root"),
-    )
-    .expect("a typed tilde root is accepted");
-    assert_eq!(
-        paths.writable_roots,
-        vec![project.display().to_string()],
-        "the row stores the absolute path"
-    );
-    let error = edit(
-        dir.path(),
-        List::WritableRoots,
-        Action::Add,
-        None,
-        Some("~/spore-missing-root"),
-    )
-    .unwrap_err();
-    assert!(error.contains("existing directory"), "{error}");
-    std::fs::remove_dir_all(&project).unwrap();
 }
 
 #[test]

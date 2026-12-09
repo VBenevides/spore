@@ -53,7 +53,7 @@ fn inventory_covers_every_config_field_and_six_groups() {
             .iter()
             .all(|key| group(key) == GROUP_API_PROXY)
     );
-    assert_eq!(CONFIG_KEYS.len(), 59);
+    assert_eq!(CONFIG_KEYS.len(), 62);
     for key in [
         "compact_reserve_tokens",
         "compact_threshold_percent",

@@ -104,7 +104,7 @@ pub const GROUP_SANDBOX: &str = GROUPS[3];
 pub const GROUP_INTERFACE: &str = GROUPS[4];
 pub const GROUP_COMPACTION: &str = GROUPS[5];
 pub const GROUP_API_PROXY: &str = GROUPS[6];
-pub const RESETTABLE: [&str; 52] = [
+pub const RESETTABLE: [&str; 55] = [
     "interface.composer_mode",
     "interface.composer_line_numbers",
     "pinned_model",
@@ -151,6 +151,9 @@ pub const RESETTABLE: [&str; 52] = [
     "sandbox_network",
     "web_network",
     "sandbox_read_only_home",
+    "credentials_aws",
+    "credentials_gcloud",
+    "credentials_kubernetes",
     "read_only_roots",
     "writable_roots",
     "session_retention_days",
@@ -182,7 +185,7 @@ pub const DEFAULT_MODEL_KEYS: [&str; 7] = [
     "default_models.septenary",
 ];
 
-pub const CONFIG_KEYS: [&str; 59] = [
+pub const CONFIG_KEYS: [&str; 62] = [
     "pinned_model",
     "workspace",
     "backend",
@@ -191,6 +194,9 @@ pub const CONFIG_KEYS: [&str; 59] = [
     "sandbox_scan_limit",
     "sandbox_network",
     "sandbox_read_only_home",
+    "credentials_aws",
+    "credentials_gcloud",
+    "credentials_kubernetes",
     "mode",
     "permission_mode",
     "auto_resume",
@@ -247,7 +253,7 @@ pub const CONFIG_KEYS: [&str; 59] = [
 /// takes effect in a fresh process, so the server restarts itself to apply it.
 /// `state_dir` is deliberately absent: the resumed session name does not exist in
 /// the new directory, so a restart would fail instead of applying the change.
-pub const RESTART_KEYS: [&str; 47] = [
+pub const RESTART_KEYS: [&str; 50] = [
     "git.name",
     "git.email",
     "pinned_model",
@@ -259,6 +265,9 @@ pub const RESTART_KEYS: [&str; 47] = [
     "sandbox_scan_limit",
     "sandbox_network",
     "sandbox_read_only_home",
+    "credentials_aws",
+    "credentials_gcloud",
+    "credentials_kubernetes",
     "permission_mode",
     "auto_resume",
     "profile",
@@ -426,6 +435,9 @@ impl Update {
                 "sandbox_network" => value.is_boolean(),
                 "web_network" => value.is_boolean(),
                 "sandbox_read_only_home" => value.is_boolean(),
+                "credentials_aws" | "credentials_gcloud" | "credentials_kubernetes" => {
+                    value.is_boolean()
+                }
                 "read_only_roots" => valid_read_only_roots(value),
                 "writable_roots" => valid_read_only_roots(value),
                 // Trusted config-file and launch-flag configuration only.
@@ -698,6 +710,9 @@ pub fn kind(key: &str) -> &'static str {
         | "sandbox_network"
         | "web_network"
         | "sandbox_read_only_home"
+        | "credentials_aws"
+        | "credentials_gcloud"
+        | "credentials_kubernetes"
         | "defer_optional_tools" => "boolean",
         "session_retention_days" | "archived_tool_limit_kb" => "number",
         "interface.theme" | "interface.status_preset" | "interface.composer_mode" => "enum",
@@ -738,6 +753,15 @@ pub fn description(key: &str) -> &'static str {
         }
         "sandbox_read_only_home" => {
             "Mount the host HOME read-only at /home/agent so other repositories are readable. The current workspace stays writable at /workspace. Spore state stays readable; the account store and known credential paths are masked. Not available with the none backend."
+        }
+        "credentials_aws" => {
+            "Let the agent read the AWS shared credentials and config files under the home directory. The access key and secret become model context, and any shell command can read them. Turn this off when the work is done."
+        }
+        "credentials_gcloud" => {
+            "Let the agent read the Google Cloud application default credentials under the home directory. The refresh token becomes model context, and any shell command can read it. Turn this off when the work is done."
+        }
+        "credentials_kubernetes" => {
+            "Let the agent read the Kubernetes client configuration under the home directory. The cluster credentials become model context, and any shell command can read them. Turn this off when the work is done."
         }
         "read_only_roots" => {
             "Additional absolute host paths exposed read-only inside the sandbox. They become readable to sandboxed tools; mount only directories that are safe to read."
@@ -884,7 +908,7 @@ pub fn title(key: &str) -> String {
         "backend" => Some("Sandbox backend"),
         "sandbox_network" => Some("Sandbox network"),
         "web_network" => Some("Web network"),
-        "sandbox_read_only_home" => Some("Read-only home"),
+        "sandbox_read_only_home" => Some("Make home visible"),
         "mode" => Some("Tool mode"),
         "permission_mode" => Some("Permission mode"),
         "auto_resume" => Some("Auto-resume session"),
@@ -906,6 +930,9 @@ pub fn title(key: &str) -> String {
         "archived_tool_limit_kb" => Some("Prune archived tools (KB)"),
         "git.name" => Some("Name"),
         "git.email" => Some("Email"),
+        "credentials_aws" => Some("Allow AWS credentials"),
+        "credentials_gcloud" => Some("Allow Google Cloud credentials"),
+        "credentials_kubernetes" => Some("Allow Kubernetes credentials"),
         "read_only_roots" => Some("Read-only mounts"),
         "writable_roots" => Some("Writable project roots"),
         "shell_environment" => Some("Shell environment"),
@@ -983,6 +1010,7 @@ pub fn default_value(key: &str) -> Value {
         "web_network" => Value::Bool(true),
         "delegation_enabled" => Value::Bool(false),
         "sandbox_read_only_home" => Value::Bool(false),
+        "credentials_aws" | "credentials_gcloud" | "credentials_kubernetes" => Value::Bool(false),
         "provider_rotation" => Value::Bool(true),
         "auto_continue_on_quota" => Value::Bool(true),
         "automatic_job_response" => Value::Bool(true),
@@ -1075,6 +1103,9 @@ pub fn group(key: &str) -> &'static str {
         | "container_image"
         | "sandbox_network"
         | "sandbox_read_only_home"
+        | "credentials_aws"
+        | "credentials_gcloud"
+        | "credentials_kubernetes"
         | "sandbox_scan_limit"
         | "read_only_roots"
         | "writable_roots"

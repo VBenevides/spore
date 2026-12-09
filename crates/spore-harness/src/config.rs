@@ -409,6 +409,15 @@ pub struct Config {
     /// workspace remains the only writable project mount.
     #[serde(default)]
     pub sandbox_read_only_home: bool,
+    /// Let the agent read the AWS shared credentials and config files.
+    #[serde(default)]
+    pub credentials_aws: bool,
+    /// Let the agent read the Google Cloud application default credentials.
+    #[serde(default)]
+    pub credentials_gcloud: bool,
+    /// Let the agent read the Kubernetes client configuration.
+    #[serde(default)]
+    pub credentials_kubernetes: bool,
     pub tool_approvals: bool,
     pub resources: Vec<crate::resources::Entry>,
     /// Per-skill availability. Frontmatter can only restrict these preferences.
@@ -519,6 +528,9 @@ impl Default for Config {
             web_network: true,
             sandbox_network: true,
             sandbox_read_only_home: false,
+            credentials_aws: false,
+            credentials_gcloud: false,
+            credentials_kubernetes: false,
             tool_approvals: false,
             resources: vec![],
             skills: BTreeMap::new(),
@@ -554,6 +566,17 @@ impl Default for Config {
         }
     }
 }
+/// Files the AWS credential flag exposes. Narrow on purpose: a session token
+/// under the same tree is not a long-lived key and stays denied.
+const CREDENTIAL_AWS: &[&str] = &["~/.aws/credentials", "~/.aws/config"];
+/// Files the Google Cloud credential flag exposes.
+const CREDENTIAL_GCLOUD: &[&str] = &[
+    "~/.config/gcloud/application_default_credentials.json",
+    "~/.config/gcloud/credentials.db",
+];
+/// Files the Kubernetes credential flag exposes.
+const CREDENTIAL_KUBERNETES: &[&str] = &["~/.kube/config"];
+
 impl Config {
     /// Only explicitly selected host files are loaded. Repository discovery is absent.
     ///
@@ -677,6 +700,25 @@ impl Config {
         // (`SPORE_STATE_DIR` or a launch flag), so anchor the secret rows there too.
         let state = self.state_dir.to_string_lossy();
         let state = state.trim_end_matches('/');
+        // A credential flag adds narrow exception rows. The deny rows stay, so
+        // only the named files become readable.
+        for (enabled, rows) in [
+            (self.credentials_aws, CREDENTIAL_AWS),
+            (self.credentials_gcloud, CREDENTIAL_GCLOUD),
+            (self.credentials_kubernetes, CREDENTIAL_KUBERNETES),
+        ] {
+            if !enabled {
+                continue;
+            }
+            for row in rows {
+                let row = (*row).to_owned();
+                if !paths.allow_exceptions.contains(&row)
+                    && paths.allow_exceptions.len() < spore_policy::deny_paths::MAX_ROWS
+                {
+                    paths.allow_exceptions.push(row);
+                }
+            }
+        }
         for (list, rows) in [
             (
                 &mut paths.deny_read,

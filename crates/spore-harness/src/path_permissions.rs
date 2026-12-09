@@ -103,15 +103,19 @@ impl Action {
 
 /// Expand a leading `~/` to the host home. Every other row is returned as
 /// written, so a pattern keeps its own syntax.
-fn expand_home(row: &str) -> Result<String, String> {
+fn expand_home(row: &str, home: Option<&Path>) -> Result<String, String> {
     let Some(rest) = row.strip_prefix("~/") else {
         return Ok(row.to_owned());
     };
-    let home = std::env::var_os("HOME")
-        .map(std::path::PathBuf::from)
+    let home = home
         .filter(|home| home.is_absolute())
         .ok_or("HOME is not set, so `~/` cannot be expanded")?;
     Ok(home.join(rest).display().to_string())
+}
+
+/// The host home used to expand a typed `~/` row.
+fn host_home() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME").map(std::path::PathBuf::from)
 }
 
 /// Check one new row for the list it belongs to.
@@ -135,7 +139,7 @@ fn validate_row(list: List, row: &str) -> Result<String, String> {
     if list == List::WritableRoots {
         // A typed `~/Projects` is what a user writes. Store the absolute path,
         // so the row and the mount name one directory.
-        let row = expand_home(row)?;
+        let row = expand_home(row, host_home().as_deref())?;
         let path = Path::new(row.as_str());
         if !path.is_absolute() {
             return Err("a writable root must be an absolute path".into());
@@ -231,4 +235,32 @@ pub fn file_path(state_dir: &Path) -> std::path::PathBuf {
 /// Rows for one list, as plain text for a client.
 pub fn rows(paths: &DenyPaths, list: List) -> Vec<String> {
     list.read(paths).to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_typed_tilde_row_expands_to_an_absolute_path() {
+        let home = Path::new("/home/someone");
+        assert_eq!(
+            expand_home("~/Projects", Some(home)).unwrap(),
+            "/home/someone/Projects"
+        );
+        assert_eq!(
+            expand_home("/absolute/path", Some(home)).unwrap(),
+            "/absolute/path",
+            "a row without `~/` is returned as written"
+        );
+        assert!(
+            expand_home("~/Projects", None).is_err(),
+            "an unset HOME refuses the row instead of guessing"
+        );
+        assert_eq!(
+            expand_home("~", Some(home)).unwrap(),
+            "~",
+            "a bare tilde is not a home path"
+        );
+    }
 }

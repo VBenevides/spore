@@ -22,7 +22,7 @@ pub fn authorize(
     update.validate()
 }
 
-const EDITABLE_KEYS: [&str; 32] = [
+const EDITABLE_KEYS: [&str; 35] = [
     "provider",
     "pinned_model",
     "model",
@@ -48,6 +48,9 @@ const EDITABLE_KEYS: [&str; 32] = [
     "sandbox_network",
     "web_network",
     "sandbox_read_only_home",
+    "credentials_aws",
+    "credentials_gcloud",
+    "credentials_kubernetes",
     "read_only_roots",
     "writable_roots",
     "session_retention_days",
@@ -147,7 +150,10 @@ fn confirmation_text(key: &str) -> Option<String> {
             "backend" => Some("Sandbox defaults change on the restart that Apply performs. The none backend has no filesystem or network isolation; Bubblewrap isolates both.".into()),
             "sandbox_network" => Some("Sandbox network shares the host network inside Bubblewrap isolation. It changes on the restart that Apply performs and is separate from web tool network access.".into()),
             "web_network" => Some("Web network lets the web_search and url_context tools send queries and URLs to public servers. It changes on the restart that Apply performs and is separate from sandbox network access. Do not submit secrets.".into()),
-            "sandbox_read_only_home" => Some("Read-only home exposes the host HOME inside the sandbox for inspection but keeps it read-only. The workspace stays writable at /workspace, Spore state stays readable, and the account store plus known credentials are masked. Not available with the none backend.".into()),
+            "credentials_aws" => Some("The agent can read the AWS access key and secret, and any sandboxed command can read them too. The value becomes part of the session journal. This setting changes on the restart that Apply performs.".into()),
+            "credentials_gcloud" => Some("The agent can read the Google Cloud application default credentials, and any sandboxed command can read them too. The refresh token becomes part of the session journal. This setting changes on the restart that Apply performs.".into()),
+            "credentials_kubernetes" => Some("The agent can read the Kubernetes client configuration, and any sandboxed command can read it too. The cluster credentials become part of the session journal. This setting changes on the restart that Apply performs.".into()),
+            "sandbox_read_only_home" => Some("Make home visible shows the real host HOME inside the sandbox as read-only, and `~` names that view. The workspace stays writable at /workspace, Spore state stays readable, and the account store plus known credentials are masked. Not available with the none backend.".into()),
             "read_only_roots" => Some("Read-only paths expose host files to sandboxed tools on the restart that Apply performs. Mount only directories that are safe to read; the paths remain read-only.".into()),
             "writable_roots" => Some("Writable project roots stay writable inside Bubblewrap at their host paths, so one session can work across projects. .git/hooks, .git/config, and .spore inside a root stay read-only, and denied paths stay masked. The none backend ignores the mount and keeps the guard rules.".into()),
             "mode" => Some("Tool mode changes immediately after Apply. ACT permits configured write and execution tools; ASK restricts mutations. Existing policy checks remain active.".into()),
@@ -219,7 +225,7 @@ fn config_entry(config: &Config, values: &Value, key: &str) -> Setting {
         && config.backend != "bubblewrap")
         .then(|| {
             format!(
-                "Not used by the {} backend; sandbox network and read-only home apply only to Bubblewrap",
+                "Not used by the {} backend; sandbox network and the visible home apply only to Bubblewrap",
                 config.backend
             )
         });
