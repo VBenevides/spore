@@ -434,7 +434,10 @@ fn e15_each_permission_list_has_its_own_row() {
             .find(|entry| entry.key == key)
             .unwrap_or_else(|| panic!("{key} is listed"));
         assert_eq!(entry.kind, "action", "{key}");
-        assert_eq!(entry.group, "AI Capabilities", "{key}");
+        assert_eq!(
+            entry.group, GROUP_SANDBOX,
+            "{key} belongs to the sandbox tab"
+        );
         assert!(entry.application.contains("restart"), "{key}");
         assert!(entry.restriction.is_none(), "{key}");
         assert!(
@@ -476,6 +479,6 @@ fn the_settings_client_receives_the_permissions_row() {
         .iter()
         .find(|entry| entry.key == "permissions.deny_read")
         .expect("the store snapshot carries the row");
-    assert_eq!(entry.group, "AI Capabilities");
+    assert_eq!(entry.group, "Sandbox");
     assert_eq!(entry.kind, "action");
 }

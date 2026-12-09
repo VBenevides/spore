@@ -190,7 +190,7 @@ fn push_path_permissions(config: &Config, entries: &mut Vec<Setting>) {
     {
         entries.push(Setting {
             key: format!("permissions.{}", list.name()),
-            group: spore_protocol::settings::GROUP_AI.into(),
+            group: spore_protocol::settings::GROUP_SANDBOX.into(),
             value: Value::String(format!("{count} row(s)")),
             saved: None,
             source: "default".into(),

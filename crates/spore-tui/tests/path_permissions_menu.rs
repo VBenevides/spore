@@ -1,4 +1,4 @@
-//! PERM-07: the File and Directory Permissions menu.
+//! PERM-07: the File Permissions menu.
 use serde_json::json;
 use spore_protocol::Command;
 use spore_tui::commands::permissions::{EditAction, List, Prompt, State};
@@ -261,7 +261,7 @@ fn the_settings_row_opens_the_menu_from_the_reply() {
         spore_tui::commands::Mode::Picker(picker) => picker,
         _ => panic!("the picker is open"),
     };
-    assert!(picker.title.contains("File and Directory Permissions"));
+    assert!(picker.title.contains("File Permissions"));
     // The tab bar is a fixed line above the rows, so items hold rows only.
     assert!(menu.tab_line().contains("[Blocked]"), "{}", menu.tab_line());
     assert!(

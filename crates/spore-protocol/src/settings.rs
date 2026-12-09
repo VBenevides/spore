@@ -1080,6 +1080,8 @@ pub fn group(key: &str) -> &'static str {
         | "writable_roots"
         | "shell_environment"
         | "shell_home" => GROUP_SANDBOX,
+        // The permission lists bound the sandbox view, so they belong to it.
+        k if k.starts_with("permissions.") => GROUP_SANDBOX,
         "mode"
         | "permission_mode"
         | "tools"

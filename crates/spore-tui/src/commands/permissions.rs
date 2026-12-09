@@ -1,4 +1,4 @@
-//! The File and Directory Permissions menu state.
+//! The File Permissions menu state.
 //!
 //! Pure state and key logic: the caller renders the rows and sends the command
 //! that this module returns. No terminal, network, or file access here, so the

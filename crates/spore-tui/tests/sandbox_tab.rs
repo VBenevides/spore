@@ -21,12 +21,11 @@ const SANDBOX_KEYS: [&str; 9] = [
     "shell_home",
 ];
 
-const PERMISSION_KEYS: [&str; 5] = [
+const PERMISSION_KEYS: [&str; 4] = [
     "permissions.deny_read",
     "permissions.deny_write",
     "permissions.allow_exceptions",
     "permissions.writable_roots",
-    "goals.manage",
 ];
 
 fn key(code: KeyCode) -> KeyEvent {
@@ -188,16 +187,36 @@ fn the_ai_capabilities_tab_no_longer_owns_sandbox_keys() {
 }
 
 #[test]
-fn the_permission_rows_stay_with_the_ai_capabilities_tab() {
+fn the_permission_rows_live_on_the_sandbox_tab() {
+    let mut window = window();
+    window.open_group(TAB_SANDBOX);
+    let keys = tab_keys(&mut window);
+    for row in PERMISSION_KEYS {
+        assert!(
+            keys.contains(&row.to_string()),
+            "{row} is visible on the Sandbox tab"
+        );
+    }
+    window.select_section("File Permissions");
+    let text = render(&window, 120, 40);
+    assert!(text.contains("File Permissions"), "the section is named");
+}
+
+#[test]
+fn the_ai_capabilities_tab_hides_the_permission_rows() {
     let mut window = window();
     window.open_group(2);
     let keys = tab_keys(&mut window);
     for row in PERMISSION_KEYS {
         assert!(
-            keys.contains(&row.to_string()),
-            "{row} stays with the tools"
+            !keys.contains(&row.to_string()),
+            "{row} left the AI Capabilities tab"
         );
     }
+    assert!(
+        keys.contains(&"goals.manage".to_string()),
+        "the goal templates stay with the tools"
+    );
 }
 
 #[test]

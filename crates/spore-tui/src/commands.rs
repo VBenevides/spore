@@ -1437,7 +1437,7 @@ pub struct Interaction {
     login_hits: RefCell<Vec<LoginHit>>,
     /// Row targets for the jobs/agents overlay.
     ops_hits: RefCell<Vec<OpsHit>>,
-    /// File and Directory Permissions menu state while it is open.
+    /// File Permissions menu state while it is open.
     pub permissions: Option<permissions::State>,
     /// Tab the settings row asked for, applied when the lists arrive.
     pub permission_start: Option<usize>,
@@ -2028,7 +2028,7 @@ impl Interaction {
             Some(permissions::Prompt::ConfirmWiden { value, .. }) => {
                 format!("{value} widens access. Enter confirms, Esc keeps it")
             }
-            _ => "File and Directory Permissions".into(),
+            _ => "File Permissions".into(),
         };
     }
 
@@ -2044,7 +2044,7 @@ impl Interaction {
             .map(|menu| menu.selected_display_index())
             .unwrap_or(0);
         let mut picker = Picker {
-            title: "File and Directory Permissions".into(),
+            title: "File Permissions".into(),
             items: rows
                 .iter()
                 .map(|(label, _row)| Choice {

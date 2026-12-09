@@ -174,9 +174,9 @@ anywhere. The account store and the approval lists under the active state
 directory are denied for writes. `.env.example` and `.env.sample` stay readable
 through `allow_exceptions`.
 
-The settings page edits the lists. Settings → AI Capabilities → **File/Directory
-Permissions** holds one row per list: Blocked paths, Read-only paths, Allowed
-exceptions, and Extra writable roots. Each row opens the menu on its list.
+The settings page edits the lists. Settings → Sandbox → **File Permissions**
+holds one row per list: Blocked paths, Read-only paths, Allowed exceptions, and
+Extra writable roots. Each row opens the menu on its list.
 
 The menu shows one tab per list on a fixed line at the top. The line does not
 scroll with the rows. The open list is marked with brackets and a highlight.

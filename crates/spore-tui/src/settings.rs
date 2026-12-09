@@ -295,7 +295,7 @@ fn section(key: &str) -> &'static str {
         "workspace" | "state_dir" => "Workspace",
         "auto_resume" | "profile" => "Startup",
         "tools" | "modules" | "defer_optional_tools" | "web_network" => "Tools",
-        k if k.starts_with("permissions.") => "File/Directory Permissions",
+        k if k.starts_with("permissions.") => "File Permissions",
         "goals.manage" => "Goals",
         "backend"
         | "container_image"

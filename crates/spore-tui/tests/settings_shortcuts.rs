@@ -200,10 +200,10 @@ fn a_stale_revision_reloads_and_saves_again_once() {
 }
 
 #[test]
-fn permissions_row_opens_the_file_and_directory_permissions_menu() {
+fn permissions_row_opens_the_file_permissions_menu() {
     let entry: spore_protocol::settings::Setting = serde_json::from_value(serde_json::json!({
         "key": "permissions.deny_read",
-        "group": "AI Capabilities",
+        "group": "Sandbox",
         "value": "25 row(s)",
         "saved": null,
         "source": "default",
@@ -225,7 +225,7 @@ fn permissions_row_opens_the_file_and_directory_permissions_menu() {
         }),
         ..Default::default()
     };
-    window.open_group(2);
+    window.open_group(spore_tui::settings::TAB_SANDBOX);
     window.section = 0;
     window.selected = 0;
     // The row names the list it opens, so the menu starts on that tab.
@@ -236,7 +236,7 @@ fn permissions_row_opens_the_file_and_directory_permissions_menu() {
 }
 
 #[test]
-fn the_permissions_row_is_visible_in_the_ai_capabilities_tab() {
+fn the_permissions_row_is_visible_in_the_sandbox_tab() {
     // A realistic snapshot: the tab holds many rows, so ordering and sections
     // must keep the action row reachable.
     let rows = [
@@ -246,26 +246,10 @@ fn the_permissions_row_is_visible_in_the_ai_capabilities_tab() {
         ("sandbox_network", "Sandbox", "boolean"),
         ("read_only_roots", "Sandbox", "list"),
         ("writable_roots", "Sandbox", "list"),
-        (
-            "permissions.deny_read",
-            "File/Directory Permissions",
-            "action",
-        ),
-        (
-            "permissions.deny_write",
-            "File/Directory Permissions",
-            "action",
-        ),
-        (
-            "permissions.allow_exceptions",
-            "File/Directory Permissions",
-            "action",
-        ),
-        (
-            "permissions.writable_roots",
-            "File/Directory Permissions",
-            "action",
-        ),
+        ("permissions.deny_read", "File Permissions", "action"),
+        ("permissions.deny_write", "File Permissions", "action"),
+        ("permissions.allow_exceptions", "File Permissions", "action"),
+        ("permissions.writable_roots", "File Permissions", "action"),
         ("goals.manage", "Goals", "action"),
     ];
     let entries = rows
@@ -274,7 +258,7 @@ fn the_permissions_row_is_visible_in_the_ai_capabilities_tab() {
         .map(|(index, (key, _, kind))| {
             serde_json::from_value::<spore_protocol::settings::Setting>(serde_json::json!({
                 "key": key,
-                "group": "AI Capabilities",
+                "group": "Sandbox",
                 "value": "x",
                 "saved": null,
                 "source": "default",
@@ -298,7 +282,7 @@ fn the_permissions_row_is_visible_in_the_ai_capabilities_tab() {
         }),
         ..Default::default()
     };
-    window.open_group(2);
+    window.open_group(spore_tui::settings::TAB_SANDBOX);
     let keys: Vec<&str> = window
         .entries()
         .iter()
@@ -314,7 +298,7 @@ fn the_permissions_row_is_visible_in_the_ai_capabilities_tab() {
     }
     let sections = window.sections();
     assert!(
-        sections.contains(&"File/Directory Permissions"),
+        sections.contains(&"File Permissions"),
         "the permissions row has its own section: {sections:?}"
     );
     assert!(
@@ -322,7 +306,7 @@ fn the_permissions_row_is_visible_in_the_ai_capabilities_tab() {
         "goals keeps its own section: {sections:?}"
     );
     // Enter on the row opens the menu. The cursor index is per section.
-    window.select_section("File/Directory Permissions");
+    window.select_section("File Permissions");
     let in_section = window
         .entries()
         .iter()
@@ -348,7 +332,7 @@ fn the_permissions_row_is_visible_in_the_ai_capabilities_tab() {
 fn the_permissions_row_uses_its_own_name_and_section() {
     let entry: spore_protocol::settings::Setting = serde_json::from_value(serde_json::json!({
         "key": "permissions.deny_read",
-        "group": "AI Capabilities",
+        "group": "Sandbox",
         "value": "25 blocked, 5 read-only, 2 exception(s), 0 writable root(s)",
         "saved": null,
         "source": "default",
@@ -370,7 +354,7 @@ fn the_permissions_row_uses_its_own_name_and_section() {
         }),
         ..Default::default()
     };
-    window.open_group(2);
+    window.open_group(spore_tui::settings::TAB_SANDBOX);
     let row = window.entries()[0];
     assert_eq!(row.key, "permissions.deny_read");
     // The row is named after its list, not the raw key.
@@ -387,5 +371,5 @@ fn the_permissions_row_uses_its_own_name_and_section() {
         "Goal templates"
     );
     let sections = window.sections();
-    assert_eq!(sections, vec!["File/Directory Permissions"]);
+    assert_eq!(sections, vec!["File Permissions"]);
 }

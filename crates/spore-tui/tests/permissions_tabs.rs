@@ -130,7 +130,7 @@ fn the_counter_line_does_not_repeat_the_menu_title() {
     // The title appears once, in the panel border.
     let copies = lines
         .iter()
-        .filter(|line| line.matches("File and Directory Permissions").count() > 0)
+        .filter(|line| line.matches("File Permissions").count() > 0)
         .count();
     assert_eq!(copies, 1, "the title is not duplicated: {lines:#?}");
     // The counter keeps its own line under the tab bar.
