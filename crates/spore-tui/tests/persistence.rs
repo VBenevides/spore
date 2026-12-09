@@ -3,7 +3,7 @@ use spore_tui::{
     persistable_composer,
     persistence::{
         FILE_NAME, MAX_FILE_BYTES, MAX_HISTORY, MAX_HISTORY_BYTES, MAX_HISTORY_ENTRY_BYTES,
-        Persistence, StateSearch, workspace_key,
+        Persistence, StateSearch, VERSION, workspace_key,
     },
 };
 use std::{
@@ -58,6 +58,7 @@ fn history_and_draft_round_trip_after_reload() {
     );
 
     persistence.set_workspace(&workspace);
+    assert!(persistence.set_session("SessionAAA"));
     persistence.remember("first prompt");
     persistence.remember("first prompt");
     persistence.remember("second prompt");
@@ -65,9 +66,9 @@ fn history_and_draft_round_trip_after_reload() {
 
     let document: serde_json::Value =
         serde_json::from_str(&file_text(&state.join(FILE_NAME))).unwrap();
-    assert_eq!(document["version"], 1);
+    assert_eq!(document["version"], VERSION);
     assert_eq!(
-        document["history"],
+        document["history"]["SessionAAA"],
         serde_json::json!(["first prompt", "second prompt"])
     );
     assert_eq!(
@@ -76,6 +77,8 @@ fn history_and_draft_round_trip_after_reload() {
     );
 
     let mut reloaded = Persistence::load_at(&state);
+    assert!(reloaded.history().is_empty(), "no session is selected yet");
+    assert!(reloaded.set_session("SessionAAA"));
     assert_eq!(
         reloaded.history(),
         ["first prompt".to_owned(), "second prompt".to_owned()]
@@ -91,6 +94,7 @@ fn a_successful_submission_clears_the_draft_and_remembers_the_prompt() {
     let (_root, state, workspace) = setup();
     let mut persistence = Persistence::load_at(&state);
     persistence.set_workspace(&workspace);
+    persistence.set_session("SessionAAA");
     persistence.save_draft("half-written prompt").unwrap();
 
     persistence.remember("sent prompt");
@@ -98,6 +102,7 @@ fn a_successful_submission_clears_the_draft_and_remembers_the_prompt() {
     assert_eq!(persistence.draft(), None);
 
     let mut reloaded = Persistence::load_at(&state);
+    reloaded.set_session("SessionAAA");
     assert_eq!(reloaded.history(), ["sent prompt".to_owned()]);
     assert_eq!(reloaded.set_workspace(&workspace), None);
     let document: serde_json::Value =
@@ -109,6 +114,7 @@ fn a_successful_submission_clears_the_draft_and_remembers_the_prompt() {
 fn history_is_capped_deduplicated_and_bounded() {
     let (_root, state, _workspace) = setup();
     let mut persistence = Persistence::load_at(&state);
+    persistence.set_session("SessionAAA");
     for index in 0..150 {
         persistence.remember(&format!("entry-{index}"));
     }
@@ -134,7 +140,8 @@ fn history_is_capped_deduplicated_and_bounded() {
     assert!(persistence.history().iter().map(String::len).sum::<usize>() <= MAX_HISTORY_BYTES);
 
     persistence.save().unwrap();
-    let reloaded = Persistence::load_at(&state);
+    let mut reloaded = Persistence::load_at(&state);
+    reloaded.set_session("SessionAAA");
     assert!(reloaded.history().len() <= MAX_HISTORY);
     assert!(reloaded.history().iter().map(String::len).sum::<usize>() <= MAX_HISTORY_BYTES);
     assert!(reloaded.history().windows(2).all(|pair| pair[0] != pair[1]));
@@ -148,20 +155,26 @@ fn corrupt_and_oversized_files_are_ignored_without_panicking() {
     let mut corrupt = Persistence::load_at(&state);
     assert!(corrupt.history().is_empty());
     assert_eq!(corrupt.set_workspace(&workspace), None);
+    corrupt.set_session("SessionAAA");
     corrupt.remember("recovered");
     corrupt.save_draft("new draft").unwrap();
     let document: serde_json::Value = serde_json::from_str(&file_text(&path)).unwrap();
-    assert_eq!(document["version"], 1);
-    assert_eq!(document["history"], serde_json::json!(["recovered"]));
+    assert_eq!(document["version"], VERSION);
+    assert_eq!(
+        document["history"]["SessionAAA"],
+        serde_json::json!(["recovered"])
+    );
 
     write_private(&path, &vec![b'x'; MAX_FILE_BYTES + 1]);
     let mut oversized = Persistence::load_at(&state);
     assert!(oversized.history().is_empty());
     oversized.set_workspace(&workspace);
+    oversized.set_session("SessionAAA");
     oversized.remember("bounded again");
     oversized.save_draft("still writable").unwrap();
     assert!(fs::metadata(&path).unwrap().len() <= MAX_FILE_BYTES as u64);
-    let reloaded = Persistence::load_at(&state);
+    let mut reloaded = Persistence::load_at(&state);
+    reloaded.set_session("SessionAAA");
     assert_eq!(reloaded.history(), ["bounded again".to_owned()]);
 }
 
@@ -170,13 +183,18 @@ fn non_string_history_and_draft_values_are_rejected() {
     let (_root, state, workspace) = setup();
     let path = state.join(FILE_NAME);
     let document = serde_json::json!({
-        "version": 1,
-        "history": ["kept", 7, null, {"text": "hidden"}],
+        "version": VERSION,
+        "history": {
+            "SessionAAA": ["kept", 7, null, {"text": "hidden"}],
+            "bad id": ["dropped"],
+            "SessionBBB": "not a list"
+        },
         "drafts": {"valid-key": "kept draft", "invalid-key": 9}
     });
     write_private(&path, document.to_string().as_bytes());
 
     let mut persistence = Persistence::load_at(&state);
+    persistence.set_session("SessionAAA");
     assert_eq!(persistence.history(), ["kept".to_owned()]);
     assert_eq!(
         persistence.draft(),
@@ -188,7 +206,7 @@ fn non_string_history_and_draft_values_are_rejected() {
 
     persistence.save().unwrap();
     let saved: serde_json::Value = serde_json::from_str(&file_text(&path)).unwrap();
-    assert_eq!(saved["history"], serde_json::json!(["kept"]));
+    assert_eq!(saved["history"]["SessionAAA"], serde_json::json!(["kept"]));
     assert_eq!(saved["drafts"]["valid-key"], "kept draft");
     assert!(saved["drafts"].get("invalid-key").is_none());
 }
@@ -198,12 +216,14 @@ fn control_characters_are_stripped_except_newline_and_tab() {
     let (_root, state, workspace) = setup();
     let mut persistence = Persistence::load_at(&state);
     persistence.set_workspace(&workspace);
+    persistence.set_session("SessionAAA");
     persistence.remember("bell\u{7} escape\u{1b} line\nnext\tcolumn\rend");
     persistence
         .save_draft("tab\tkept\nnewline kept\u{7} removed")
         .unwrap();
 
     let mut reloaded = Persistence::load_at(&state);
+    reloaded.set_session("SessionAAA");
     assert_eq!(
         reloaded.history(),
         ["bell escape line\nnext\tcolumnend".to_owned()]

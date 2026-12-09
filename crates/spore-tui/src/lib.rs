@@ -819,11 +819,16 @@ impl Editor {
         self.reset_edit_history();
     }
     /// Replace input history with bounded, sanitized entries. The newest entry
-    /// remains last and consecutive duplicates collapse.
+    /// remains last and consecutive duplicates collapse. A browsed entry is
+    /// replaced by the stashed draft, so a session change never leaves the text
+    /// of another chat in the composer.
     pub fn load_history(&mut self, entries: Vec<String>) {
+        let browsed = self.selected.take();
+        if browsed.is_some() {
+            let draft = std::mem::take(&mut self.draft);
+            self.set(draft);
+        }
         self.history = crate::persistence::normalize_history(entries);
-        self.selected = None;
-        self.draft.clear();
     }
     /// Restore a persisted workspace draft without recording an undo step.
     pub fn restore_draft(&mut self, text: &str) {

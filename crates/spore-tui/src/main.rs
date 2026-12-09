@@ -7,7 +7,7 @@ use crossterm::event::{
 use ratatui::layout::Rect;
 use spore_protocol::{Command, VERSION};
 use spore_tui::{
-    CancelGuard, ClientState, Editor, QueuedPrompt, QuitAction, QuitGuard,
+    CancelGuard, ClientState, Editor, Entry, QueuedPrompt, QuitAction, QuitGuard,
     commands::{Action, Interaction, LoginAction, LoginShortcut, Mode, PickerKind, tab_completion},
     completion::Completion,
     components::picker_mouse_index,
@@ -658,6 +658,32 @@ async fn send_after_frame(
     Ok(())
 }
 
+/// Keep the composer history on the open session. A resume, a new chat, or a
+/// branch changes the identity, so `Up` must browse that session's prompts only.
+fn sync_history_session(persistence: &mut DraftWriter, editor: &mut Editor, state: &ClientState) {
+    let Some(session) = state.snapshot["session"].as_str() else {
+        return;
+    };
+    if let Some(history) = persistence.select_session(session) {
+        let history = seed_history_from_chat(history, &state.entries);
+        editor.load_history(history);
+    }
+}
+
+/// Fill an empty per-session history from the open chat, so `Up` reaches the
+/// prompts that this build did not store when they were sent. A stored list is
+/// returned unchanged.
+fn seed_history_from_chat(history: Vec<String>, entries: &[Entry]) -> Vec<String> {
+    if !history.is_empty() {
+        return history;
+    }
+    let mut seeded = Vec::new();
+    for entry in entries.iter().filter(|entry| entry.role == "user") {
+        spore_tui::persistence::remember_history(&mut seeded, &entry.text);
+    }
+    seeded
+}
+
 async fn receive_frame(
     value: serde_json::Value,
     state: &mut ClientState,
@@ -1115,6 +1141,7 @@ async fn run_interactive(
                 Some(ServerMessage::Frame(value))=>{
                     redraw.changed();
                     receive_frame(value, &mut state, &mut interaction, &mut editor, startup, connection).await?;
+                    sync_history_session(&mut persistence, &mut editor, &state);
                 }
                 Some(ServerMessage::Diagnostic(text))=>{state.note(text.trim());redraw.changed();},
                 Some(ServerMessage::Closed(text))=>{
@@ -2487,6 +2514,65 @@ fn selection_text(buffer: &ratatui::buffer::Buffer, start: (u16, u16), end: (u16
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_session_history_is_seeded_from_the_open_chat() {
+        let user = |text: &str| Entry {
+            role: "user".into(),
+            text: text.into(),
+            turn: None,
+            tool_id: None,
+            images: Vec::new(),
+        };
+        let mut answer = user("an answer is not a prompt");
+        answer.role = "assistant".into();
+        let entries = vec![user("first prompt"), answer, user("second prompt")];
+
+        assert_eq!(
+            seed_history_from_chat(Vec::new(), &entries),
+            ["first prompt".to_owned(), "second prompt".to_owned()],
+            "Up reaches the prompts of the open chat"
+        );
+        assert_eq!(
+            seed_history_from_chat(vec!["stored prompt".into()], &entries),
+            ["stored prompt".to_owned()],
+            "a stored list is never rewritten from the transcript"
+        );
+        assert!(
+            seed_history_from_chat(Vec::new(), &[]).is_empty(),
+            "an empty chat seeds nothing"
+        );
+    }
+
+    #[test]
+    fn history_follows_the_open_session() {
+        let root = tempfile::tempdir().unwrap();
+        // Seed the file as an earlier run would have left it.
+        let mut seed = spore_tui::persistence::Persistence::load_at(root.path());
+        seed.set_session("SessionAAA");
+        seed.remember("prompt from the first chat");
+        seed.save_draft("").unwrap();
+        // A new run starts with no session selected, like the real startup.
+        let memory = spore_tui::persistence::Persistence::load_at(root.path());
+        let mut persistence = DraftWriter::new(memory).unwrap();
+        let mut editor = Editor::default();
+        let mut state = ClientState::default();
+
+        state.snapshot["session"] = serde_json::json!("SessionAAA");
+        sync_history_session(&mut persistence, &mut editor, &state);
+        editor.previous();
+        assert_eq!(editor.text(), "prompt from the first chat");
+
+        state.snapshot["session"] = serde_json::json!("SessionBBB");
+        sync_history_session(&mut persistence, &mut editor, &state);
+        editor.clear();
+        editor.previous();
+        assert_eq!(
+            editor.text(),
+            "",
+            "Up in another session shows no earlier prompt"
+        );
+    }
 
     #[test]
     fn pasted_image_feedback_is_a_notice_not_command_output() {
