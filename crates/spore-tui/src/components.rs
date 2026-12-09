@@ -276,22 +276,41 @@ pub fn picker_mouse_index(
     (index < visible_len).then_some(index)
 }
 pub fn picker_rows(picker: &Picker, capacity: usize, theme: Theme) -> Vec<Line<'static>> {
+    picker_rows_with(picker, capacity, theme, true)
+}
+
+/// Picker rows. `header` false skips the "n/m | title" line, for a caller that
+/// already draws a title or a tab bar.
+pub fn picker_rows_with(
+    picker: &Picker,
+    capacity: usize,
+    theme: Theme,
+    header: bool,
+) -> Vec<Line<'static>> {
     let visible = picker.visible();
     let selected = picker.selected.min(visible.len().saturating_sub(1));
-    let mut rows = vec![Line::styled(
-        format!(
-            "{}/{} | {}",
-            if visible.is_empty() { 0 } else { selected + 1 },
-            visible.len(),
-            sanitize(&picker.title)
-        ),
-        theme.style(Token::Cyan),
-    )];
+    let mut rows = if header {
+        vec![Line::styled(
+            format!(
+                "{}/{} | {}",
+                if visible.is_empty() { 0 } else { selected + 1 },
+                visible.len(),
+                sanitize(&picker.title)
+            ),
+            theme.style(Token::Cyan),
+        )]
+    } else {
+        Vec::new()
+    };
     if visible.is_empty() {
         rows.push(Line::from("No matching entries"));
         return rows;
     }
-    let count = capacity.saturating_sub(1).max(1);
+    let count = if header {
+        capacity.saturating_sub(1).max(1)
+    } else {
+        capacity.max(1)
+    };
     let start = selected.saturating_sub(count - 1);
     for (index, item) in visible.iter().enumerate().skip(start).take(count) {
         let chosen = index == selected;
@@ -798,19 +817,44 @@ fn draw_permissions_menu(
         Paragraph::new(Line::from(spans)),
         Rect { height: 1, ..area },
     );
-    let list_area = Rect {
-        y: area.y.saturating_add(1),
-        height: area.height.saturating_sub(1),
-        ..area
-    };
-    frame.render_widget(
-        Paragraph::new(crate::components::picker_rows(
-            picker,
-            usize::from(list_area.height),
-            theme,
-        )),
-        list_area,
+    // The counter has its own line, because the panel title already names the
+    // menu and a second copy would duplicate it.
+    let visible = picker.visible();
+    let selected = picker.selected.min(visible.len().saturating_sub(1));
+    let counter = format!(
+        "{}/{}",
+        if visible.is_empty() { 0 } else { selected + 1 },
+        visible.len()
     );
+    if area.height >= 2 {
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::raw(" "),
+                Span::styled(counter, theme.style(Token::Cyan)),
+            ])),
+            Rect {
+                y: area.y.saturating_add(1),
+                height: 1,
+                ..area
+            },
+        );
+    }
+    if area.height >= 3 {
+        let list_area = Rect {
+            y: area.y.saturating_add(2),
+            height: area.height.saturating_sub(2),
+            ..area
+        };
+        frame.render_widget(
+            Paragraph::new(crate::components::picker_rows_with(
+                picker,
+                usize::from(list_area.height),
+                theme,
+                false,
+            )),
+            list_area,
+        );
+    }
     (input, picker_hint(picker.kind, rows[3].width))
 }
 

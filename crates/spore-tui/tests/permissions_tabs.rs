@@ -122,3 +122,25 @@ fn a_tab_click_switches_the_open_list() {
         List::WritableRoots
     );
 }
+
+#[test]
+fn the_counter_line_does_not_repeat_the_menu_title() {
+    let ui = open(3);
+    let lines = render(&ui);
+    // The title appears once, in the panel border.
+    let copies = lines
+        .iter()
+        .filter(|line| line.matches("File and Directory Permissions").count() > 0)
+        .count();
+    assert_eq!(copies, 1, "the title is not duplicated: {lines:#?}");
+    // The counter keeps its own line under the tab bar.
+    let bar = lines
+        .iter()
+        .position(|line| line.contains("Blocked") && line.contains("Read-only"))
+        .expect("the tab bar");
+    let counter = &lines[bar + 1];
+    assert!(
+        counter.contains("1/3"),
+        "the counter follows the bar: {counter:?}"
+    );
+}
