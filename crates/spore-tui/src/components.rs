@@ -8,6 +8,7 @@ use crate::{
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
+    style::Modifier,
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
@@ -234,6 +235,7 @@ pub fn panel(frame: &mut Frame, rect: Rect, title: &str, theme: Theme, border: T
     frame.render_widget(Clear, rect);
     let block = Block::default()
         .title(format!(" {} ", sanitize(title)))
+        .title_style(theme.style(border).add_modifier(Modifier::BOLD))
         .borders(Borders::ALL)
         .style(theme.surface())
         .border_style(theme.style(border));
@@ -799,10 +801,18 @@ fn draw_permissions_menu(
             .permission_tab_hits
             .borrow_mut()
             .push((Rect::new(column, area.y, visible, 1), index));
-        let style = if index == menu.list_index() {
-            theme.selected()
-        } else {
+        // The active list reads as a filled chip while the rows own the keys.
+        // With the prompt open the input owns focus, so the chip drops its fill
+        // and keeps only the accent color.
+        let style = if index != menu.list_index() {
             theme.style(Token::Muted)
+        } else if menu.prompt_open() {
+            theme.accent()
+        } else {
+            theme
+                .style(Token::Bg)
+                .bg(theme.color(Token::Emerald))
+                .add_modifier(Modifier::BOLD)
         };
         spans.push(Span::styled(sanitize(&label), style));
         column = column.saturating_add(width);
@@ -1102,7 +1112,19 @@ pub fn draw(frame: &mut Frame, interaction: &Interaction, editor: &Editor, state
         Mode::Waiting(_) => "Request pending",
         Mode::Chat => unreachable!(),
     };
-    let inner = panel(frame, rect, title, theme, Token::Border);
+    // A permission prompt owns the keys, so its panel border and title carry the
+    // accent color. A grey title reads as inert text and hides the open editor.
+    let prompt_open = matches!(&interaction.mode, Mode::Picker(picker) if picker.kind == PickerKind::Permissions)
+        && interaction
+            .permissions
+            .as_ref()
+            .is_some_and(|menu| menu.prompt_open());
+    let border = if prompt_open {
+        Token::Emerald
+    } else {
+        Token::Border
+    };
+    let inner = panel(frame, rect, title, theme, border);
     if inner.width < 16 || inner.height < 5 {
         frame.render_widget(
             Paragraph::new("Resize terminal. Esc back.").wrap(Wrap { trim: false }),

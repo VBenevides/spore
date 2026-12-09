@@ -184,6 +184,12 @@ impl State {
         self.list
     }
 
+    /// True while an input or confirmation owns the keys, so the tab bar is
+    /// not the focus of the menu.
+    pub fn prompt_open(&self) -> bool {
+        !matches!(self.prompt, Prompt::None)
+    }
+
     pub fn current_list(&self) -> List {
         List::ALL[self.list.min(List::ALL.len() - 1)]
     }

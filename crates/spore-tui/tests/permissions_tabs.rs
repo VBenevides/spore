@@ -28,6 +28,27 @@ fn open(rows: usize) -> Interaction {
     ui
 }
 
+/// Cell styles of the rendered frame, so a test can prove the active tab is a
+/// filled chip and that the fill drops while a prompt owns the keys.
+fn render_styles(ui: &Interaction) -> Vec<(u16, u16, ratatui::style::Style)> {
+    let backend = TestBackend::new(90, 16);
+    let mut terminal = Terminal::new(backend).unwrap();
+    let mut state = ClientState::default();
+    state.preferences.colors = true;
+    let editor = Editor::default();
+    terminal
+        .draw(|frame| spore_tui::components::draw(frame, ui, &editor, &state))
+        .unwrap();
+    let buffer = terminal.backend().buffer().clone();
+    let mut cells = Vec::new();
+    for y in 0..buffer.area.height {
+        for x in 0..buffer.area.width {
+            cells.push((x, y, buffer[(x, y)].style()));
+        }
+    }
+    cells
+}
+
 fn render(ui: &Interaction) -> Vec<String> {
     let backend = TestBackend::new(90, 16);
     let mut terminal = Terminal::new(backend).unwrap();
@@ -120,6 +141,102 @@ fn a_tab_click_switches_the_open_list() {
     assert_eq!(
         ui.permissions.as_ref().unwrap().current_list(),
         List::WritableRoots
+    );
+}
+
+#[test]
+fn the_active_tab_is_a_filled_chip_and_drops_the_fill_while_typing() {
+    use spore_tui::theme::{Theme, Token};
+    let theme = Theme::current(true);
+    let emerald = theme.color(Token::Emerald);
+    if emerald == ratatui::style::Color::Reset {
+        // Color is disabled in this environment, so the cell carries no fill.
+        return;
+    }
+    let ui = open(3);
+    let lines = render(&ui);
+    let bar = lines
+        .iter()
+        .position(|line| line.contains("Blocked") && line.contains("Read-only"))
+        .expect("the tab bar") as u16;
+    let active = &lines[usize::from(bar)];
+    let byte = active
+        .find("[Blocked]")
+        .expect("the active tab carries brackets");
+    let column = active[..byte].chars().count() as u16 + 1;
+    let cell_at = |ui: &Interaction| {
+        render_styles(ui)
+            .into_iter()
+            .find(|(x, y, _)| *x == column && *y == bar)
+            .map(|(_, _, style)| style)
+            .expect("the active tab cell")
+    };
+    let browsing = cell_at(&ui);
+    assert_eq!(
+        browsing.bg,
+        Some(emerald),
+        "the active tab is a filled chip: {browsing:?}"
+    );
+    // An inactive tab keeps the panel surface, which is the fill the active tab
+    // must lose while a prompt owns the keys.
+    let quiet_byte = active.find("Read-only").expect("a second tab");
+    let quiet_column = active[..quiet_byte].chars().count() as u16 + 1;
+    let quiet = render_styles(&ui)
+        .into_iter()
+        .find(|(x, y, _)| *x == quiet_column && *y == bar)
+        .map(|(_, _, style)| style)
+        .expect("the inactive tab cell");
+
+    // A prompt owns the keys, so the chip keeps the accent and loses the fill.
+    let mut ui = open(3);
+    ui.permissions.as_mut().unwrap().begin_add();
+    ui.refresh_permission_picker();
+    let typing = cell_at(&ui);
+    assert_eq!(
+        typing.bg, quiet.bg,
+        "the typing state drops the fill: {typing:?} vs {quiet:?}"
+    );
+    assert_eq!(
+        typing.fg,
+        Some(emerald),
+        "the accent color stays: {typing:?}"
+    );
+}
+
+#[test]
+fn the_prompt_title_and_border_carry_the_accent_color() {
+    use spore_tui::theme::{Theme, Token};
+    let theme = Theme::current(true);
+    let accent = theme.color(Token::Emerald);
+    if accent == ratatui::style::Color::Reset {
+        return;
+    }
+    let mut ui = open(3);
+    {
+        let menu = ui.permissions.as_mut().unwrap();
+        menu.set_tab(List::WritableRoots);
+        menu.begin_add();
+    }
+    ui.refresh_permission_picker();
+    let lines = render(&ui);
+    let title_row = lines
+        .iter()
+        .position(|line| line.contains("Add to writable_roots"))
+        .expect("the panel title names the prompt") as u16;
+    let line = &lines[usize::from(title_row)];
+    let column = line[..line.find("Add to writable_roots").unwrap()]
+        .chars()
+        .count() as u16;
+    let cells = render_styles(&ui);
+    let title = cells
+        .iter()
+        .find(|(x, y, _)| *x == column && *y == title_row)
+        .map(|(_, _, style)| *style)
+        .expect("the title cell");
+    assert_eq!(
+        title.fg,
+        Some(accent),
+        "the open prompt draws its title in the accent color: {title:?}"
     );
 }
 
