@@ -245,8 +245,8 @@ fn the_permissions_row_is_visible_in_the_ai_capabilities_tab() {
         ("sandbox_network", "Sandbox", "boolean"),
         ("read_only_roots", "Sandbox", "list"),
         ("writable_roots", "Sandbox", "list"),
-        ("permissions.manage", "Other", "action"),
-        ("goals.manage", "Other", "action"),
+        ("permissions.manage", "File/Directory Permissions", "action"),
+        ("goals.manage", "Goals", "action"),
     ];
     let entries = rows
         .iter()
@@ -290,17 +290,21 @@ fn the_permissions_row_is_visible_in_the_ai_capabilities_tab() {
     );
     let sections = window.sections();
     assert!(
-        sections.contains(&"Menus"),
-        "the action rows have their own section: {sections:?}"
+        sections.contains(&"File/Directory Permissions"),
+        "the permissions row has its own section: {sections:?}"
+    );
+    assert!(
+        sections.contains(&"Goals"),
+        "goals keeps its own section: {sections:?}"
     );
     // Enter on the row opens the menu. The cursor index is per section.
-    window.select_section("Menus");
+    window.select_section("File/Directory Permissions");
     let in_section = window
         .entries()
         .iter()
-        .filter(|entry| entry.key == "permissions.manage" || entry.key == "goals.manage")
+        .filter(|entry| entry.key == "permissions.manage")
         .count();
-    assert_eq!(in_section, 2, "both action rows share the section");
+    assert_eq!(in_section, 1, "one action row in the section");
     let index = window
         .entries()
         .iter()
@@ -314,4 +318,46 @@ fn the_permissions_row_is_visible_in_the_ai_capabilities_tab() {
         ),
         "Enter on the permissions row opens the menu"
     );
+}
+
+#[test]
+fn the_permissions_row_uses_its_own_name_and_section() {
+    let entry: spore_protocol::settings::Setting = serde_json::from_value(serde_json::json!({
+        "key": "permissions.manage",
+        "group": "AI Capabilities",
+        "value": "25 blocked, 5 read-only, 2 exception(s), 0 writable root(s)",
+        "saved": null,
+        "source": "default",
+        "scope": "user default",
+        "application": "applied by an automatic restart",
+        "restriction": null,
+        "choices": [],
+        "kind": "action",
+        "description": "Open the navigable list.",
+        "default": null,
+        "max_length": 0,
+        "order": 905
+    }))
+    .unwrap();
+    let mut window = Window {
+        snapshot: Some(spore_protocol::settings::Snapshot {
+            revision: 0,
+            entries: vec![entry],
+        }),
+        ..Default::default()
+    };
+    window.open_group(2);
+    let row = window.entries()[0];
+    assert_eq!(row.key, "permissions.manage");
+    // The row is named after the feature, not the raw key.
+    assert_eq!(
+        spore_protocol::settings::title("permissions.manage"),
+        "File/Directory Permissions"
+    );
+    assert_eq!(
+        spore_protocol::settings::title("goals.manage"),
+        "Goal templates"
+    );
+    let sections = window.sections();
+    assert_eq!(sections, vec!["File/Directory Permissions"]);
 }

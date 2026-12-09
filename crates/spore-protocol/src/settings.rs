@@ -856,6 +856,8 @@ pub fn title(key: &str) -> String {
         "api_proxy.reasoning_level" => Some("Reasoning level"),
         "api_proxy.compatibility" => Some("Provider compatibility"),
         "api_proxy.max_body_bytes" => Some("Body limit"),
+        "permissions.manage" => Some("File/Directory Permissions"),
+        "goals.manage" => Some("Goal templates"),
         "provider" => Some("Provider"),
         "model" => Some("Model"),
         "fallback" => Some("Fallback model"),
