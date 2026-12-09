@@ -727,6 +727,15 @@ impl Config {
             ..spore_policy::guard::GuardPolicy::default()
         };
         self.permissions.apply_to(&mut policy);
+        // The read-only home is a mount, so the agent must also be allowed to
+        // read it. A denied path still wins, and a write there is refused.
+        if self.sandbox_read_only_home
+            && self.backend == "bubblewrap"
+            && let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from)
+            && !policy.read_only_roots.contains(&home)
+        {
+            policy.read_only_roots.push(home);
+        }
         if self.backend == "none" && !self.read_only_host {
             policy.outside_read = spore_policy::guard::GuardAction::Allow;
             policy.protected_read = spore_policy::guard::GuardAction::Allow;

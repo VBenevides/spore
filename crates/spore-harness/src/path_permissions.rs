@@ -101,6 +101,19 @@ impl Action {
     }
 }
 
+/// Expand a leading `~/` to the host home. Every other row is returned as
+/// written, so a pattern keeps its own syntax.
+fn expand_home(row: &str) -> Result<String, String> {
+    let Some(rest) = row.strip_prefix("~/") else {
+        return Ok(row.to_owned());
+    };
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .ok_or("HOME is not set, so `~/` cannot be expanded")?;
+    Ok(home.join(rest).display().to_string())
+}
+
 /// Check one new row for the list it belongs to.
 fn validate_row(list: List, row: &str) -> Result<String, String> {
     let trimmed = row.trim();
@@ -120,7 +133,10 @@ fn validate_row(list: List, row: &str) -> Result<String, String> {
         return Err("the row contains a control character".into());
     }
     if list == List::WritableRoots {
-        let path = Path::new(row);
+        // A typed `~/Projects` is what a user writes. Store the absolute path,
+        // so the row and the mount name one directory.
+        let row = expand_home(row)?;
+        let path = Path::new(row.as_str());
         if !path.is_absolute() {
             return Err("a writable root must be an absolute path".into());
         }
@@ -143,7 +159,7 @@ fn validate_row(list: List, row: &str) -> Result<String, String> {
         if home.as_ref().is_some_and(|home| &resolved == home) {
             return Err("the whole home directory cannot be a writable root".into());
         }
-        return Ok(row.to_owned());
+        return Ok(row);
     }
     // The other lists hold glob patterns. The policy validator owns that rule.
     spore_policy::deny_paths::validate_rows("row", &[row.to_owned()])?;

@@ -348,6 +348,10 @@ impl BubblewrapBackend {
         }
         let noexec = download_noexec(profile.download_dir.as_deref(), noexec_mount_supported())?;
         let home = self.read_only_home(&profile, &mut masks)?;
+        // A writable root below the host home is also bound at the sandbox home,
+        // so `~/Projects` reaches it. Every mask below is duplicated for these
+        // targets, so the second mount cannot expose a hidden file.
+        let aliases = home_aliases(&profile, home.is_some());
         // A name rule such as `**/*.pem` masks each matching entry. The count is
         // bounded, so a huge tree fails with a named error, not a truncated mask.
         let denied_by_name = masks
@@ -414,17 +418,33 @@ impl BubblewrapBackend {
                     &mut read_only_masks,
                 )?;
             }
+            for (root, target) in &aliases {
+                deny_masks(
+                    &deny,
+                    &profile.deny_paths,
+                    &home_for_rules,
+                    root,
+                    target,
+                    &mut masks,
+                    &mut read_only_masks,
+                )?;
+            }
         }
         // A writable root keeps its project files writable but never its
         // hooks, its git configuration, or a Spore state directory.
-        for root in &profile.writable_roots {
+        for (root, target) in profile
+            .writable_roots
+            .iter()
+            .map(|root| (root, root))
+            .chain(aliases.iter().map(|(root, target)| (root, target)))
+        {
             for relative in [".git/hooks", ".git/config", ".spore"] {
-                let path = root.join(relative);
-                let Ok(metadata) = path.symlink_metadata() else {
+                let Ok(metadata) = root.join(relative).symlink_metadata() else {
                     continue;
                 };
                 let is_dir = metadata.file_type().is_dir();
-                masks.push((path, is_dir));
+                masks.push((root.join(relative), is_dir));
+                masks.push((target.join(relative), is_dir));
             }
         }
         let toolchains = if self.container.is_none() {
@@ -495,6 +515,32 @@ impl BubblewrapBackend {
     }
 }
 
+/// A writable root below the host home, with the sandbox path that makes it
+/// reachable through `~/`. The sandbox home is `/home/agent` with the read-only
+/// home and `/output/home` without it.
+fn home_aliases(profile: &ExecutionProfile, read_only_home: bool) -> Vec<(PathBuf, PathBuf)> {
+    let Some(home) = profile
+        .deny_home
+        .clone()
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+    else {
+        return Vec::new();
+    };
+    let target_home = if read_only_home {
+        PathBuf::from("/home/agent")
+    } else {
+        PathBuf::from("/output/home")
+    };
+    profile
+        .writable_roots
+        .iter()
+        .filter_map(|root| {
+            let relative = root.strip_prefix(&home).ok()?;
+            Some((root.clone(), target_home.join(relative)))
+        })
+        .collect()
+}
+
 /// Sensitive host-home entries that stay hidden even when the rest of HOME is
 /// mounted read-only for repo inspection. Targets are sandbox paths.
 ///
@@ -555,7 +601,14 @@ impl BubblewrapEnvironment {
         command.args([
             "--setenv",
             "HOME",
-            "/output/home",
+            // `~` must name the home the sandbox really mounted. With the
+            // read-only home that is `/home/agent`; without it the private
+            // writable home under `/output` stays the only home.
+            if self.home.is_some() {
+                "/home/agent"
+            } else {
+                "/output/home"
+            },
             "--setenv",
             "TMPDIR",
             "/output",
@@ -581,6 +634,15 @@ impl BubblewrapEnvironment {
             return Ok(wrapped);
         }
         Ok(command)
+    }
+
+    /// Sandbox path of the home the inner shell names with `~`.
+    fn sandbox_home(&self) -> PathBuf {
+        if self.home.is_some() {
+            PathBuf::from("/home/agent")
+        } else {
+            PathBuf::from("/output/home")
+        }
     }
 
     fn translate(&self, path: &str) -> Result<String, ExecutionError> {
@@ -721,21 +783,37 @@ impl ExecutionEnvironment for BubblewrapEnvironment {
         };
         let mut environment = self.toolchains.environment.clone();
         environment.extend(self.profile.environment.clone());
+        // A sandboxed shell must see the home the sandbox really mounted, so a
+        // `~/` path reaches it. Without the read-only home, the private home
+        // under `/output` stays the only writable one.
+        let worker_home = Some(self.sandbox_home());
+        let mut worker_roots = self.profile.writable_roots.clone();
+        // A root below the host home is also bound at the sandbox home, so the
+        // worker allows a write that names `~/<relative>`.
+        worker_roots.extend(
+            home_aliases(&self.profile, self.home.is_some())
+                .into_iter()
+                .map(|(_, target)| target),
+        );
         let worker_profile = ExecutionProfile {
             allow_unsandboxed: true,
             workspace: "/workspace".into(),
-            read_only_roots: (0..self.profile.read_only_roots.len())
-                .map(|i| PathBuf::from(format!("/references/{i}")))
+            read_only_roots: self
+                .profile
+                .read_only_roots
+                .iter()
+                .cloned()
+                .chain(
+                    (0..self.profile.read_only_roots.len())
+                        .map(|i| PathBuf::from(format!("/references/{i}"))),
+                )
                 .chain([PathBuf::from("/output")])
                 .chain(self.home.as_ref().map(|_| PathBuf::from("/home/agent")))
                 .collect(),
             environment,
             inherit_environment: false,
             host_paths: false,
-            home: self
-                .container
-                .is_none()
-                .then(|| PathBuf::from("/output/home")),
+            home: worker_home,
             read_only_home: false,
             network: false,
             quota: quota::QuotaRequest::default(),
@@ -746,7 +824,7 @@ impl ExecutionEnvironment for BubblewrapEnvironment {
             deny_home: None,
             // Each writable root is bound at its host path, so the worker
             // allows a write there with the same rule the guard used.
-            writable_roots: self.profile.writable_roots.clone(),
+            writable_roots: worker_roots,
             download_dir: self.profile.download_dir.clone(),
         };
         let request = WorkerRequest {
@@ -1036,6 +1114,13 @@ fn sandbox_mounts(
         ])
         .arg(&profile.workspace)
         .arg("/workspace");
+    // A read-only root is reachable by its host path as well as `/references`,
+    // so a shell command that names the project reads it without translation.
+    // These binds come first, so a workspace or writable root below one of them
+    // keeps the wider permission it already has.
+    for root in &profile.read_only_roots {
+        command.arg("--ro-bind").arg(root).arg(root);
+    }
     // Shell commands name the workspace by its host path. Bind it there too.
     if profile.workspace.is_absolute()
         && !["/workspace", "/output", "/references", "/home/agent"]
@@ -1069,6 +1154,9 @@ fn sandbox_mounts(
     // project still works, and so a nested root stays reachable.
     for root in &profile.writable_roots {
         command.arg("--bind").arg(root).arg(root);
+    }
+    for (root, target) in home_aliases(profile, home.is_some()) {
+        command.arg("--bind").arg(root).arg(target);
     }
     for (path, is_dir) in masks {
         command
