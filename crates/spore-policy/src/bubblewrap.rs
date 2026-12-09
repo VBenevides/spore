@@ -400,6 +400,29 @@ impl BubblewrapBackend {
                     &mut read_only_masks,
                 )?;
             }
+            for root in &profile.writable_roots {
+                deny_masks(
+                    &deny,
+                    &profile.deny_paths,
+                    &home_for_rules,
+                    root,
+                    root,
+                    &mut masks,
+                    &mut read_only_masks,
+                )?;
+            }
+        }
+        // A writable root keeps its project files writable but never its
+        // hooks, its git configuration, or a Spore state directory.
+        for root in &profile.writable_roots {
+            for relative in [".git/hooks", ".git/config", ".spore"] {
+                let path = root.join(relative);
+                let Ok(metadata) = path.symlink_metadata() else {
+                    continue;
+                };
+                let is_dir = metadata.file_type().is_dir();
+                masks.push((path, is_dir));
+            }
         }
         let toolchains = if self.container.is_none() {
             crate::toolchains::Toolchains::discover(&profile.workspace, &profile.read_only_roots)?
@@ -697,6 +720,9 @@ impl ExecutionEnvironment for BubblewrapEnvironment {
             // the call before it started. The worker uses the sandbox mounts.
             deny_paths: crate::deny_paths::DenyPaths::empty(),
             deny_home: None,
+            // Each writable root is bound at its host path, so the worker
+            // allows a write there with the same rule the guard used.
+            writable_roots: self.profile.writable_roots.clone(),
         };
         let request = WorkerRequest {
             profile: worker_profile,
@@ -956,6 +982,11 @@ fn sandbox_mounts(
             .arg("--ro-bind")
             .arg(root)
             .arg(format!("/references/{index}"));
+    }
+    // Extra writable roots keep their host path so a command that names the
+    // project still works, and so a nested root stays reachable.
+    for root in &profile.writable_roots {
+        command.arg("--bind").arg(root).arg(root);
     }
     for (path, is_dir) in masks {
         command

@@ -21,7 +21,7 @@ pub fn authorize(
     update.validate()
 }
 
-const EDITABLE_KEYS: [&str; 31] = [
+const EDITABLE_KEYS: [&str; 32] = [
     "provider",
     "pinned_model",
     "model",
@@ -48,6 +48,7 @@ const EDITABLE_KEYS: [&str; 31] = [
     "web_network",
     "sandbox_read_only_home",
     "read_only_roots",
+    "writable_roots",
     "session_retention_days",
     "archived_tool_limit_kb",
     "git.name",
@@ -147,6 +148,7 @@ fn confirmation_text(key: &str) -> Option<String> {
             "web_network" => Some("Web network lets the web_search and url_context tools send queries and URLs to public servers. It changes on the restart that Apply performs and is separate from sandbox network access. Do not submit secrets.".into()),
             "sandbox_read_only_home" => Some("Read-only home exposes the host HOME inside the sandbox for inspection but keeps it read-only. The workspace stays writable at /workspace, Spore state stays readable, and the account store plus known credentials are masked. Not available with the none backend.".into()),
             "read_only_roots" => Some("Read-only paths expose host files to sandboxed tools on the restart that Apply performs. Mount only directories that are safe to read; the paths remain read-only.".into()),
+            "writable_roots" => Some("Writable project roots stay writable inside Bubblewrap at their host paths, so one session can work across projects. .git/hooks, .git/config, and .spore inside a root stay read-only, and denied paths stay masked. The none backend ignores the mount and keeps the guard rules.".into()),
             "mode" => Some("Tool mode changes immediately after Apply. ACT permits configured write and execution tools; ASK restricts mutations. Existing policy checks remain active.".into()),
             "permission_mode" => Some("Permission mode changes the command approval posture on the restart that Apply performs. Strict is hard ASK, guarded applies deterministic guard decisions with one-call approvals, permissive keeps current ACT behavior, and yolo disables approvals. The sandbox backend does not change.".into()),
             "tools" => Some("Enabled tools change on the restart that Apply performs. Write, edit, and bash can change files or execute commands. The active sandbox and policy do not change now.".into()),

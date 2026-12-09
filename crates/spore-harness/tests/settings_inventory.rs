@@ -49,7 +49,7 @@ fn inventory_covers_every_config_field_and_six_groups() {
             .iter()
             .all(|key| group(key) == GROUPS[5])
     );
-    assert_eq!(CONFIG_KEYS.len(), 58);
+    assert_eq!(CONFIG_KEYS.len(), 59);
     for key in [
         "compact_reserve_tokens",
         "compact_threshold_percent",
@@ -118,6 +118,7 @@ fn security_relevant_settings_require_an_explicit_confirmation() {
         "sandbox_network",
         "sandbox_read_only_home",
         "read_only_roots",
+        "writable_roots",
     ] {
         let entry = snapshot.entries.iter().find(|e| e.key == key).unwrap();
         let text = entry.confirmation.as_deref().unwrap_or_default();

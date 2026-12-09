@@ -425,6 +425,9 @@ pub struct Config {
     pub advisor: crate::roles::Advisor,
     pub endpoint: Option<String>,
     pub read_only_roots: Vec<PathBuf>,
+    /// Extra project roots that stay writable inside the sandbox. The guard
+    /// treats them like the workspace; each one gets its own bind mount.
+    pub writable_roots: Vec<PathBuf>,
     pub state_dir: PathBuf,
     /// Age at which an idle session journal is deleted with everything it owns.
     /// 0 keeps every session.
@@ -526,6 +529,7 @@ impl Default for Config {
             advisor: crate::roles::Advisor::default(),
             endpoint: None,
             read_only_roots: vec![],
+            writable_roots: vec![],
             state_dir: crate::state::default_dir(),
             session_retention_days: spore_protocol::settings::DEFAULT_SESSION_RETENTION_DAYS,
             archived_tool_limit_kb: spore_protocol::settings::DEFAULT_ARCHIVED_TOOL_LIMIT_KB,
@@ -698,6 +702,7 @@ impl Config {
         let mut policy = spore_policy::guard::GuardPolicy {
             workspace: self.workspace.clone(),
             read_only_roots: self.read_only_roots.clone(),
+            writable_roots: self.writable_roots.clone(),
             deny_paths: self.deny_paths().0,
             ..spore_policy::guard::GuardPolicy::default()
         };
@@ -1037,6 +1042,81 @@ impl Config {
         }
         Ok(())
     }
+    /// Refuse a writable root that would expose the host or the credentials.
+    /// A refused row is a configuration error, not a silent skip.
+    fn validate_writable_roots(&self) -> Result<(), String> {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        for root in &self.writable_roots {
+            if !root.is_absolute() {
+                return Err(format!(
+                    "writable root must be absolute: {}",
+                    root.display()
+                ));
+            }
+            if root
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+            {
+                return Err(format!(
+                    "writable root cannot contain parent traversal: {}",
+                    root.display()
+                ));
+            }
+            let resolved = match root.canonicalize() {
+                Ok(resolved) => resolved,
+                Err(_) => {
+                    return Err(format!("writable root does not exist: {}", root.display()));
+                }
+            };
+            if !resolved.is_dir() {
+                return Err(format!(
+                    "writable root must be a directory: {}",
+                    root.display()
+                ));
+            }
+            let refused_exact = [
+                PathBuf::from("/"),
+                PathBuf::from("/etc"),
+                PathBuf::from("/usr"),
+                PathBuf::from("/var"),
+                PathBuf::from("/proc"),
+                PathBuf::from("/dev"),
+                PathBuf::from("/boot"),
+                PathBuf::from("/sys"),
+            ];
+            if refused_exact.contains(&resolved) {
+                return Err(format!("writable root is refused: {}", resolved.display()));
+            }
+            let credentials = [self.state_dir.clone(), crate::state::default_dir()];
+            let relative_credentials = [
+                PathBuf::from(".spore"),
+                PathBuf::from(".ssh"),
+                PathBuf::from(".aws"),
+                PathBuf::from(".gnupg"),
+            ];
+            // The risk is a root that contains a credential directory, because
+            // then the agent can write inside it. A project below the state
+            // directory is not a credential exposure by itself.
+            let is_credential = credentials
+                .iter()
+                .any(|base| base.starts_with(&resolved) || base == &resolved)
+                || relative_credentials.iter().any(|relative| {
+                    home.as_ref()
+                        .is_some_and(|home| resolved == home.join(relative))
+                });
+            if is_credential
+                || resolved == Path::new("/")
+                || home.as_ref().is_some_and(|home| &resolved == home)
+            {
+                return Err(format!(
+                    "writable root exposes credentials or the whole home: {}",
+                    resolved.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn validate_identity(&self) -> Result<(), String> {
         if self
             .model
@@ -1045,9 +1125,13 @@ impl Config {
         {
             return Err("invalid model identifier".into());
         }
-        if self.modules.len() > 32 || self.read_only_roots.len() > 32 {
-            return Err("too many modules or read-only roots".into());
+        if self.modules.len() > 32
+            || self.read_only_roots.len() > 32
+            || self.writable_roots.len() > 32
+        {
+            return Err("too many modules, read-only roots, or writable roots".into());
         }
+        self.validate_writable_roots()?;
         Ok(())
     }
     fn validate_tools(&self) -> Result<(), String> {
@@ -1113,6 +1197,13 @@ impl Config {
             .iter()
             .map(|p| p.canonicalize())
             .collect::<Result<_, _>>()?;
+        // A writable root must already exist; a missing row is a launch error,
+        // never a created directory.
+        self.writable_roots = self
+            .writable_roots
+            .iter()
+            .map(|p| p.canonicalize())
+            .collect::<Result<_, _>>()?;
         let absolute = if self.state_dir.is_absolute() {
             self.state_dir.clone()
         } else {
@@ -1149,6 +1240,7 @@ impl Config {
             && !self.read_only_host
             && std::iter::once(&self.workspace)
                 .chain(self.read_only_roots.iter())
+                .chain(self.writable_roots.iter())
                 .any(|root| resolved.starts_with(root))
         {
             return Err(io::Error::other(

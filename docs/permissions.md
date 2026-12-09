@@ -181,6 +181,20 @@ descriptor again through `/proc/self/fd`. A symlink swapped between the two step
 is refused. A hard link inside the workspace to a denied file is not detected,
 because the path is the workspace name.
 
+## Extra writable roots
+
+`writable_roots` lists extra project directories that stay writable, so one
+session can work across projects. Each root is mounted at its host path. The
+list is refused at launch when a row is relative, missing, not a directory, or
+a system or credential location such as `/`, `/etc`, `/usr`, `/var`, `/proc`,
+`/dev`, `$HOME`, `~/.spore`, `~/.ssh`, `~/.aws`, or `~/.gnupg`. A root above 32
+rows is refused. A symlink row is resolved first.
+
+Inside a writable root, `.git/hooks`, `.git/config`, and `.spore` mount
+read-only. The hard denial lists apply inside every root. A write outside every
+root still follows `outside_write`. The `none` backend has no mount and keeps
+the guard rules, so a write there depends on the approval policy.
+
 ## Shell limits
 
 The shell guard reads command text, not behavior. A literal path in the command

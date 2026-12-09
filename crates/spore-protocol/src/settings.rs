@@ -93,7 +93,7 @@ pub const GROUPS: [&str; 6] = [
     "Compaction",
     "API Proxy",
 ];
-pub const RESETTABLE: [&str; 51] = [
+pub const RESETTABLE: [&str; 52] = [
     "interface.composer_mode",
     "interface.composer_line_numbers",
     "pinned_model",
@@ -141,6 +141,7 @@ pub const RESETTABLE: [&str; 51] = [
     "web_network",
     "sandbox_read_only_home",
     "read_only_roots",
+    "writable_roots",
     "session_retention_days",
     "archived_tool_limit_kb",
     "git.name",
@@ -170,7 +171,7 @@ pub const DEFAULT_MODEL_KEYS: [&str; 7] = [
     "default_models.septenary",
 ];
 
-pub const CONFIG_KEYS: [&str; 58] = [
+pub const CONFIG_KEYS: [&str; 59] = [
     "pinned_model",
     "workspace",
     "backend",
@@ -211,6 +212,7 @@ pub const CONFIG_KEYS: [&str; 58] = [
     "roles",
     "endpoint",
     "read_only_roots",
+    "writable_roots",
     "shell_environment",
     "shell_home",
     "state_dir",
@@ -234,7 +236,7 @@ pub const CONFIG_KEYS: [&str; 58] = [
 /// takes effect in a fresh process, so the server restarts itself to apply it.
 /// `state_dir` is deliberately absent: the resumed session name does not exist in
 /// the new directory, so a restart would fail instead of applying the change.
-pub const RESTART_KEYS: [&str; 46] = [
+pub const RESTART_KEYS: [&str; 47] = [
     "git.name",
     "git.email",
     "pinned_model",
@@ -269,6 +271,7 @@ pub const RESTART_KEYS: [&str; 46] = [
     "roles",
     "endpoint",
     "read_only_roots",
+    "writable_roots",
     "shell_environment",
     "shell_home",
     "tools",
@@ -413,6 +416,7 @@ impl Update {
                 "web_network" => value.is_boolean(),
                 "sandbox_read_only_home" => value.is_boolean(),
                 "read_only_roots" => valid_read_only_roots(value),
+                "writable_roots" => valid_read_only_roots(value),
                 // Trusted config-file and launch-flag configuration only.
                 "shell_environment" | "shell_home" => false,
                 "max_agents" => value.as_u64().is_some_and(|v| (1..=8).contains(&v)),
@@ -665,6 +669,7 @@ pub fn kind(key: &str) -> &'static str {
         "modules" => "list",
         "quota" => "quota",
         "read_only_roots" => "list",
+        "writable_roots" => "list",
         "max_agents"
         | "compact_reserve_tokens"
         | "compact_threshold_percent"
@@ -725,6 +730,9 @@ pub fn description(key: &str) -> &'static str {
         }
         "read_only_roots" => {
             "Additional absolute host paths exposed read-only inside the sandbox. They become readable to sandboxed tools; mount only directories that are safe to read."
+        }
+        "writable_roots" => {
+            "Additional absolute host paths that stay writable inside the sandbox, mounted at the same path as on the host. The project files are writable, and .git/hooks, .git/config, and .spore stay read-only. The none backend ignores the mount and keeps the guard rules."
         }
         "shell_environment" => {
             "Explicit allowlisted environment map for child shell commands, including build caches and toolchain paths such as PATH, GOPATH, GOMODCACHE, GOCACHE, GOTMPDIR, and GOROOT. The provider process environment is never inherited, and secret-bearing names are refused. Set only through a trusted configuration file or launch flags."
@@ -883,6 +891,7 @@ pub fn title(key: &str) -> String {
         "git.name" => Some("Name"),
         "git.email" => Some("Email"),
         "read_only_roots" => Some("Read-only paths"),
+        "writable_roots" => Some("Writable project roots"),
         "shell_environment" => Some("Shell environment"),
         "shell_home" => Some("Shell home"),
         "sandbox_scan_limit" => Some("Secret scan limit"),
@@ -919,6 +928,7 @@ pub fn max_length(key: &str) -> usize {
         "interface.theme" | "interface.status_preset" | "interface.composer_mode" => 16,
         "interface.status_segments" => 192,
         "read_only_roots" => 4096,
+        "writable_roots" => 4096,
         "shell_environment" | "shell_home" => 4096,
         // Numeric bounds: 100 is three digits; one million is seven.
         "compact_threshold_percent" => 3,
@@ -991,6 +1001,7 @@ pub fn default_value(key: &str) -> Value {
         ]),
         "modules" => Value::Array(Vec::new()),
         "read_only_roots" => Value::Array(Vec::new()),
+        "writable_roots" => Value::Array(Vec::new()),
         _ => Value::Null,
     }
 }

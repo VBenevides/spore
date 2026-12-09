@@ -462,6 +462,9 @@ pub enum GuardDecision {
 pub struct GuardPolicy {
     pub workspace: PathBuf,
     pub read_only_roots: Vec<PathBuf>,
+    /// Extra roots that stay writable, like the workspace. The sandbox mounts
+    /// each one, and the guard treats a write inside one as a workspace write.
+    pub writable_roots: Vec<PathBuf>,
     pub outside_read: GuardAction,
     pub outside_write: GuardAction,
     pub outside_shell: GuardAction,
@@ -482,6 +485,7 @@ impl Default for GuardPolicy {
         Self {
             workspace: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             read_only_roots: Vec::new(),
+            writable_roots: Vec::new(),
             outside_read: GuardAction::Ask,
             outside_write: GuardAction::Deny,
             outside_shell: GuardAction::Ask,
@@ -750,8 +754,8 @@ impl Guard {
     fn hard_dynamic_denial(&self, command: &str) -> Option<String> {
         for raw in command.split_whitespace() {
             let stripped = strip_dynamic(raw);
-            let token = stripped
-                .trim_matches(|c: char| matches!(c, '"' | '\'' | ';' | '(' | ')' | '`'));
+            let token =
+                stripped.trim_matches(|c: char| matches!(c, '"' | '\'' | ';' | '(' | ')' | '`'));
             // Only a path-like token is worth a check. A plain word such as
             // `ssh-notes` stays a word and never matches a path rule.
             if token.len() < 3 || !(token.contains('/') || token.starts_with('~')) {
@@ -1241,6 +1245,14 @@ impl Guard {
         self.check_protected(path, access, collected)?;
 
         if path.starts_with(&self.policy.workspace) {
+            return Ok(());
+        }
+        if self
+            .policy
+            .writable_roots
+            .iter()
+            .any(|root| path.starts_with(root))
+        {
             return Ok(());
         }
         if self

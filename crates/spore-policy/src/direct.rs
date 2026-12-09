@@ -282,6 +282,14 @@ pub fn resolve_path(
     if profile.host_paths {
         return Ok(resolved);
     }
+    if write
+        && profile
+            .writable_roots
+            .iter()
+            .any(|root| resolved.starts_with(root))
+    {
+        return Ok(resolved);
+    }
     let in_reference = profile
         .read_only_roots
         .iter()
