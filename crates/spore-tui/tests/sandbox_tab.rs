@@ -9,14 +9,15 @@ use spore_protocol::settings::{
 };
 use spore_tui::settings::{Effect, TAB_LABELS, TAB_SANDBOX, Window};
 
-const SANDBOX_KEYS: [&str; 9] = [
+/// The Sandbox tab owns these rows. `writable_roots` is absent on purpose: the
+/// File Permissions list owns it.
+const SANDBOX_KEYS: [&str; 8] = [
     "backend",
     "container_image",
     "sandbox_network",
     "sandbox_read_only_home",
     "sandbox_scan_limit",
     "read_only_roots",
-    "writable_roots",
     "shell_environment",
     "shell_home",
 ];
@@ -159,11 +160,11 @@ fn the_sandbox_tab_owns_every_sandbox_key() {
             "{expected} is visible on the Sandbox tab"
         );
     }
-    window.select_section("Sandbox");
+    window.select_section("Isolation");
     let text = render(&window, 120, 40);
     assert!(text.contains("Sandbox backend"));
     assert!(text.contains("Sandbox network"));
-    assert!(text.contains("Read-only paths"));
+    assert!(text.contains("Read-only mounts"));
     assert!(text.contains("Writable project roots"));
 }
 
@@ -223,7 +224,7 @@ fn the_ai_capabilities_tab_hides_the_permission_rows() {
 fn the_backend_key_opens_its_editor_from_the_sandbox_tab() {
     let mut window = window();
     window.open_group(TAB_SANDBOX);
-    window.select_section("Sandbox");
+    window.select_section("Isolation");
     window.selected = window
         .entries()
         .iter()

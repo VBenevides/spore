@@ -287,6 +287,7 @@ fn section(key: &str) -> &'static str {
         k if spore_protocol::settings::DEFAULT_MODEL_KEYS.contains(&k) => "Default Models",
         k if spore_protocol::settings::STORAGE_KEYS.contains(&k) => STORAGE_SECTION,
         k if k.starts_with("interface.") => "Interface",
+        "adhd" => "Interface",
         k if k.starts_with("git.") => "Git",
         k if k.starts_with("api_proxy.") => "API Proxy",
         k if k.starts_with("auth.") => "Providers",
@@ -294,16 +295,42 @@ fn section(key: &str) -> &'static str {
         k if k.starts_with("compact_") => "Compaction",
         "workspace" | "state_dir" => "Workspace",
         "auto_resume" | "profile" => "Startup",
-        "tools" | "modules" | "defer_optional_tools" | "web_network" => "Tools",
+        "provider" | "model" => "Model",
+        "fallback"
+        | "roles"
+        | "endpoint"
+        | "provider_retries"
+        | "provider_rotation"
+        | "auto_continue_on_quota"
+        | "reasoning_effort" => "Routing",
+        "tools"
+        | "modules"
+        | "defer_optional_tools"
+        | "web_network"
+        | "mode"
+        | "permission_mode" => "Tools",
+        "context_prune" | "stale_tool_chars" | "instruction_files" | "deferred_tools"
+        | "resources" => "Context",
+        "delegation_enabled"
+        | "max_agents"
+        | "prewalk"
+        | "prewalk_into"
+        | "advisor"
+        | "project_trust"
+        | "post_edit_diagnostics"
+        | "background_checks"
+        | "script"
+        | "automatic_job_response" => "Automation",
         k if k.starts_with("permissions.") => "File Permissions",
-        "goals.manage" => "Goals",
+        "goals.manage" => "Goal templates",
         "backend"
         | "container_image"
         | "sandbox_network"
         | "sandbox_read_only_home"
         | "read_only_roots"
-        | "writable_roots" => "Sandbox",
-        "sandbox_scan_limit" | "shell_environment" | "shell_home" => "Sandbox Settings",
+        | "writable_roots" => "Isolation",
+        "sandbox_scan_limit" => "Tool limits",
+        "shell_environment" | "shell_home" => "Shell",
         "quota" => "Tool execution limits",
         k if k.starts_with("quota.") => "Tool execution limits",
         _ => "Other",

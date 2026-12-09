@@ -906,7 +906,7 @@ pub fn title(key: &str) -> String {
         "archived_tool_limit_kb" => Some("Prune archived tools (KB)"),
         "git.name" => Some("Name"),
         "git.email" => Some("Email"),
-        "read_only_roots" => Some("Read-only paths"),
+        "read_only_roots" => Some("Read-only mounts"),
         "writable_roots" => Some("Writable project roots"),
         "shell_environment" => Some("Shell environment"),
         "shell_home" => Some("Shell home"),

@@ -501,11 +501,28 @@ fn push_interface(entries: &mut Vec<Setting>) {
     }
 }
 
+/// Configuration keys the settings page leaves out. A row for one of these
+/// either duplicates an authoritative row or shows a switch that no code reads,
+/// so the page would mislead instead of inform. The configuration file still
+/// accepts all of them.
+pub const HIDDEN_KEYS: [&str; 4] = [
+    // `path-permissions.json` owns writable roots, so the File Permissions row
+    // is the only editor and the two lists cannot disagree.
+    "writable_roots",
+    // Legacy approval switch. Nothing reads it, and `permission_mode` decides.
+    "tool_approvals",
+    // Summary of the seven `default_models.*` rows on the Auth & Models tab.
+    "default_models",
+    // Compatibility override of `context_prune.max_chars`. It wins silently, so
+    // a second read-only row would hide the real control.
+    "stale_tool_chars",
+];
+
 pub fn inventory(config: &Config) -> Snapshot {
     let values = serde_json::to_value(config).expect("serializable configuration");
     let mut entries: Vec<Setting> = settings::CONFIG_KEYS
         .into_iter()
-        .filter(|key| !key.starts_with("git."))
+        .filter(|key| !key.starts_with("git.") && !HIDDEN_KEYS.contains(key))
         .map(|key| config_entry(config, &values, key))
         .collect();
     push_git(config, &mut entries);

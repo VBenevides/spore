@@ -573,7 +573,7 @@ fn path_editor_draws_a_bordered_panel_with_suggestions_and_cursor() {
         .iter()
         .map(|cell| cell.symbol())
         .collect::<String>();
-    assert!(text.contains("Edit Read-only paths"), "{text}");
+    assert!(text.contains("Edit Read-only mounts"), "{text}");
     assert!(text.contains("Value: d"), "{text}");
     assert!(text.contains('▸'), "{text}");
     let active = window.path_suggestion % window.path_suggestions.len();
@@ -590,7 +590,7 @@ fn path_editor_draws_a_bordered_panel_with_suggestions_and_cursor() {
             let row = (0..120u16)
                 .map(|x| buffer[(x, y)].symbol())
                 .collect::<String>();
-            row.contains("Edit Read-only paths")
+            row.contains("Edit Read-only mounts")
         })
         .expect("editor panel title");
     assert_eq!(cursor.y, title_row + 1, "cursor is on the value line");

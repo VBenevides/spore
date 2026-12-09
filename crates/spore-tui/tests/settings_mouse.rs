@@ -142,23 +142,23 @@ fn clicking_a_section_rail_row_selects_that_section() {
             choices(&TOOL_CHOICES),
         ),
         setting(
-            "mode",
+            "compact_threshold_percent",
             GROUPS[2],
-            "enum",
-            json!("ask"),
-            choices(&["ask", "auto"]),
+            "number",
+            json!(80),
+            Vec::new(),
         ),
     ]);
     window.group = 2;
     window.section = 1;
     draw(&window);
-    assert_eq!(window.sections(), vec!["Other", "Tools"]);
+    assert_eq!(window.sections(), vec!["Compaction", "Tools"]);
     let rect = hit(&window.rail_hits, 0);
     assert!(matches!(window.click(rect.x, rect.y), Effect::None));
     assert_eq!(window.section, 0);
     assert_eq!(window.selected, 0);
     assert_eq!(window.focus, Focus::Fields);
-    assert_eq!(window.entries()[0].key, "mode");
+    assert_eq!(window.entries()[0].key, "compact_threshold_percent");
 }
 
 #[test]

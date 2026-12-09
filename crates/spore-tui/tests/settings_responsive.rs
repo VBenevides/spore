@@ -85,7 +85,10 @@ fn focus_toggles_between_sections_and_fields_and_editors_own_letters() {
     assert_eq!(w.focus, Focus::Sections);
     w.key(key(KeyCode::Enter));
     assert_eq!(w.focus, Focus::Fields);
-    w.selected = 1;
+    // The free-text route row lives in `Routing`, which sorts before the model
+    // section, so select it by name instead of by position.
+    w.select_section("Routing");
+    w.selected = 0;
     w.key(key(KeyCode::Enter));
     for c in ['a', 'm', 'l', 'd'] {
         assert!(matches!(w.key(key(KeyCode::Char(c))), Effect::None));

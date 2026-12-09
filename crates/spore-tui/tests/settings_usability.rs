@@ -38,7 +38,7 @@ fn load_window(entries: Vec<Setting>) -> Window {
     window
 }
 #[test]
-fn sandbox_sections_do_not_relabel_unrelated_fallback_keys() {
+fn sandbox_keys_land_in_their_own_sections() {
     let entries = [
         "backend",
         "sandbox_scan_limit",
@@ -50,11 +50,18 @@ fn sandbox_sections_do_not_relabel_unrelated_fallback_keys() {
     .to_vec();
     let mut window = load_window(entries);
     window.open_group(TAB_SANDBOX);
-    assert_eq!(window.sections(), ["Other", "Sandbox", "Sandbox Settings"]);
-    window.select_section("Sandbox Settings");
-    assert_eq!(window.entries().len(), 3);
+    assert_eq!(
+        window.sections(),
+        ["Isolation", "Shell", "Tool limits", "Tools"]
+    );
+    window.select_section("Shell");
+    assert_eq!(window.entries().len(), 2);
     assert!(window.entries().iter().all(|entry| entry.key != "mode"));
-    window.select_section("Other");
+    window.select_section("Tool limits");
+    assert_eq!(window.entries()[0].key, "sandbox_scan_limit");
+    window.select_section("Isolation");
+    assert_eq!(window.entries()[0].key, "backend");
+    window.select_section("Tools");
     assert_eq!(window.entries()[0].key, "mode");
 }
 
@@ -263,26 +270,32 @@ fn section_rail_lists_unique_sections_and_right_pane_filters_to_selection() {
     tools.choices = vec![json!("read")];
     let mut window = load_window(vec![
         tools,
-        setting("mode", GROUPS[2], "enum", json!("ask"), json!("ask")),
+        setting(
+            "compact_threshold_percent",
+            GROUPS[2],
+            "number",
+            json!(80),
+            json!(80),
+        ),
     ]);
     window.group = 2;
-    assert_eq!(window.sections(), vec!["Other", "Tools"]);
+    assert_eq!(window.sections(), vec!["Compaction", "Tools"]);
     window.section = 1;
     assert_eq!(window.entries().len(), 1);
     assert_eq!(window.entries()[0].key, "tools");
     window.selected = 1; // First tool, after the selectable profile field.
     let first = render(&window, 100, 24);
     assert!(first.contains("Tools"));
-    assert!(first.contains("Other"));
+    assert!(first.contains("Compaction"));
     assert!(first.contains("Core tools"));
     assert!(first.contains("read"));
-    assert!(!first.contains("Tool mode"));
+    assert!(!first.contains("Compaction threshold percent"));
 
     window.section = 0;
     assert_eq!(window.entries().len(), 1);
-    assert_eq!(window.entries()[0].key, "mode");
+    assert_eq!(window.entries()[0].key, "compact_threshold_percent");
     let second = render(&window, 100, 24);
-    assert!(second.contains("Tool mode"));
+    assert!(second.contains("Compaction threshold percent"));
     assert!(!second.contains("Core tools"));
 }
 
@@ -324,11 +337,14 @@ fn execution_tab_groups_bubblewrap_controls_and_keeps_typed_editors() {
         ),
     ]);
     window.group = TAB_SANDBOX;
-    assert_eq!(window.sections(), vec!["Sandbox", "Tool execution limits"]);
+    assert_eq!(
+        window.sections(),
+        vec!["Isolation", "Tool execution limits"]
+    );
     window.section = window
         .sections()
         .iter()
-        .position(|name| *name == "Sandbox")
+        .position(|name| *name == "Isolation")
         .unwrap();
     let keys = window
         .entries()
@@ -338,10 +354,10 @@ fn execution_tab_groups_bubblewrap_controls_and_keeps_typed_editors() {
     assert_eq!(keys, ["backend", "sandbox_network", "read_only_roots"]);
 
     let text = render(&window, 120, 32);
-    assert!(text.contains("Sandbox"));
+    assert!(text.contains("Isolation"));
     assert!(text.contains("Sandbox backend"));
     assert!(text.contains("Sandbox network"));
-    assert!(text.contains("Read-only paths"));
+    assert!(text.contains("Read-only mounts"));
 
     select(&mut window, "sandbox_network");
     let Effect::Apply(update) = window.key(key(KeyCode::Enter)) else {
@@ -385,7 +401,13 @@ fn home_end_and_page_keys_move_in_the_focused_pane() {
     let mut window = load_window(vec![
         tools,
         setting("modules", GROUPS[2], "list", json!([]), json!([])),
-        setting("mode", GROUPS[2], "enum", json!("ask"), json!("ask")),
+        setting(
+            "compact_threshold_percent",
+            GROUPS[2],
+            "number",
+            json!(80),
+            json!(80),
+        ),
     ]);
     window.group = 2;
     window.section = 1;
@@ -467,10 +489,13 @@ fn printable_characters_start_search_counts_tab_jump_and_enter_selects() {
     );
     let expected_section = match selected.key.as_str() {
         "tools" => "Tools",
-        "backend" => "Sandbox",
-        "interface.tool_details" => "Interface",
+        "backend" => "Isolation",
+        "interface.tool_details" | "adhd" => "Interface",
         k if k.starts_with("compact_") => "Compaction",
-        _ => "Other",
+        k if k.starts_with("permissions.") => "File Permissions",
+        k if k.starts_with("quota") => "Tool execution limits",
+        k if k.starts_with("compact_") => "Compaction",
+        _ => "Automation",
     };
     assert_eq!(window.active_section().unwrap(), expected_section);
 }

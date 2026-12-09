@@ -123,15 +123,22 @@ fn e10_the_settings_page_lists_the_key_and_says_the_none_backend_ignores_the_mou
         backend: "none".into(),
         ..Default::default()
     });
+    assert!(
+        !snapshot
+            .entries
+            .iter()
+            .any(|entry| entry.key == "writable_roots"),
+        "the config key has no row, because the File Permissions list owns it"
+    );
     let entry = snapshot
         .entries
         .iter()
-        .find(|entry| entry.key == "writable_roots")
-        .expect("writable_roots is listed");
-    assert_eq!(entry.kind, "list");
+        .find(|entry| entry.key == "permissions.writable_roots")
+        .expect("the File Permissions row is listed");
+    assert_eq!(entry.kind, "action");
     assert!(
-        entry.description.contains("none backend ignores the mount"),
-        "{}",
+        entry.description.contains("writable roots"),
+        "the row names the list it opens: {}",
         entry.description
     );
 }

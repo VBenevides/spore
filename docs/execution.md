@@ -182,7 +182,7 @@ A finished job can continue the conversation without an interrupt. The job recor
 
 Completion does not cut into a running turn. The event waits in the session inbox as `pending`. The server dispatches one turn after the current interaction ends. User input wins: an accepted message, an approval, or a question holds the dispatch. A stale objective pauses the event. A cancelled follow-up stays cancelled.
 
-Automatic job response is on by default. Find it under Settings → AI Capabilities → Other. When it is off, the server writes one yellow transcript block and sends no model request. The block shows the status, the objective, the result, and the manual next step. The block is not model context. Re-enabling the setting later stays quiet, because the pending event was consumed.
+Automatic job response is on by default. Find it under Settings → AI Capabilities → Automation. When it is off, the server writes one yellow transcript block and sends no model request. The block shows the status, the objective, the result, and the manual next step. The block is not model context. Re-enabling the setting later stays quiet, because the pending event was consumed.
 
 Limits bound the cost. A session holds at most 64 pending events. One chain runs at most three automatic turns. One turn carries at most three events and 8 KiB of completion text. Completions with the same objective coalesce into one turn. The chain counter resets on an accepted user message. Pause, resume, and cancel act on one event.
 

@@ -97,7 +97,10 @@ fn full_screen_sheet_renders_tab_bar_section_rail_and_value_pane() {
         assert!(text.contains(tab), "tab bar shows {tab}");
     }
     assert!(text.contains("General"), "tab bar shows General");
-    assert!(text.contains("Other"), "section rail shows Other");
+    assert!(
+        text.contains("Model"),
+        "section rail shows the model section"
+    );
     assert!(text.contains("Model"), "right pane shows the Model row");
     assert!(text.contains("gpt-5"), "value is rendered");
     assert!(text.contains("Enter change · Tab sections"));
@@ -558,17 +561,17 @@ fn ctrl_v_targets_the_settings_window_before_the_composer() {
 }
 
 #[test]
-fn jc06_e6_automatic_job_response_lives_in_the_capabilities_other_section() {
+fn jc06_e6_automatic_job_response_lives_in_the_capabilities_automation_section() {
     let mut w = Window::default();
     w.load(Snapshot {
         revision: 1,
         entries: vec![setting("automatic_job_response", GROUPS[2], json!(true))],
     });
-    // AI Capabilities is tab 2. The key has no dedicated section, so it lands
-    // in Other, which is where the setting was requested.
+    // AI Capabilities is tab 2. Automatic job response is automation, so it
+    // sits in that section instead of a catch-all.
     w.group = 2;
-    assert_eq!(w.sections(), ["Other"]);
-    w.select_section("Other");
+    assert_eq!(w.sections(), ["Automation"]);
+    w.select_section("Automation");
     assert_eq!(
         w.entries()
             .iter()

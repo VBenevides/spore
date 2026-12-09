@@ -302,7 +302,7 @@ fn the_permissions_row_is_visible_in_the_sandbox_tab() {
         "the permissions row has its own section: {sections:?}"
     );
     assert!(
-        sections.contains(&"Goals"),
+        sections.contains(&"Goal templates"),
         "goals keeps its own section: {sections:?}"
     );
     // Enter on the row opens the menu. The cursor index is per section.

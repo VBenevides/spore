@@ -330,7 +330,7 @@ fn sandbox_network_and_read_only_roots_are_typed_and_bounded() {
     assert_eq!(kind("sandbox_network"), "boolean");
     assert_eq!(kind("read_only_roots"), "list");
     assert_eq!(title("sandbox_network"), "Sandbox network");
-    assert_eq!(title("read_only_roots"), "Read-only paths");
+    assert_eq!(title("read_only_roots"), "Read-only mounts");
     assert_eq!(max_length("read_only_roots"), 4096);
     assert_eq!(default_value("sandbox_network"), json!(true));
     assert_eq!(default_value("read_only_roots"), json!([]));

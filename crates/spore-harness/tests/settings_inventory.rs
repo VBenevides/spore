@@ -141,7 +141,6 @@ fn security_relevant_settings_require_an_explicit_confirmation() {
         "sandbox_network",
         "sandbox_read_only_home",
         "read_only_roots",
-        "writable_roots",
     ] {
         let entry = snapshot.entries.iter().find(|e| e.key == key).unwrap();
         let text = entry.confirmation.as_deref().unwrap_or_default();
