@@ -697,6 +697,12 @@ impl Config {
         (paths, notice)
     }
 
+    /// The folder that safe downloads write into. The workspace folder wins
+    /// when it already exists, so a project can own its downloads.
+    pub fn download_dir(&self) -> PathBuf {
+        crate::downloads::resolve(&self.workspace, &self.state_dir)
+    }
+
     /// Extra writable roots from the configuration file and from the user list
     /// in `path-permissions.json`, without duplicates.
     pub fn writable_roots(&self) -> Vec<PathBuf> {
@@ -716,6 +722,7 @@ impl Config {
             workspace: self.workspace.clone(),
             read_only_roots: self.read_only_roots.clone(),
             writable_roots: self.writable_roots(),
+            download_dir: Some(self.download_dir()),
             deny_paths: self.deny_paths().0,
             ..spore_policy::guard::GuardPolicy::default()
         };
@@ -1262,6 +1269,16 @@ impl Config {
         }
         crate::state::ensure_layout(&resolved)?;
         self.state_dir = resolved;
+        // The download folder exists before any tool runs, with owner-only
+        // rights, and old downloads leave at launch.
+        let folder = crate::downloads::resolve(&self.workspace, &self.state_dir);
+        if let Err(error) = crate::downloads::prepare(&folder) {
+            return Err(io::Error::other(format!(
+                "download folder {} was not created: {error}",
+                folder.display()
+            )));
+        }
+        let _ = crate::downloads::prune(&folder);
         if self.shell_home.is_some() || self.backend != "none" || !self.inherit_environment {
             let shell_home = self
                 .shell_home

@@ -13,6 +13,7 @@ pub mod container;
 pub mod debugger;
 pub mod deny_paths;
 mod direct;
+pub mod download;
 mod environment;
 pub mod fake;
 pub mod guard;
@@ -125,6 +126,10 @@ pub struct ExecutionProfile {
     /// the process `HOME`.
     #[serde(default)]
     pub deny_home: Option<PathBuf>,
+    /// Folder that safe downloads write into. The sandbox mounts it read-only
+    /// and, when the host allows it, with `noexec`.
+    #[serde(default)]
+    pub download_dir: Option<PathBuf>,
 }
 
 impl ExecutionProfile {

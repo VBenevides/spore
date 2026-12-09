@@ -203,6 +203,37 @@ read-only. The hard denial lists apply inside every root. A write outside every
 root still follows `outside_write`. The `none` backend has no mount and keeps
 the guard rules, so a write there depends on the approval policy.
 
+## Downloads and uploads
+
+A safe download is one `GET` that writes one file into the download folder.
+`curl -L -o .agent-work/downloads/k6.tgz <github url>` runs in every mode.
+
+The guard refuses these in every mode:
+
+- a URL with a query string, a fragment, or user information;
+- an output outside the download folder, or no output at all;
+- a pipe or a substitution that hands the bytes to another command;
+- a redirect (`-L`, `--location`) to a host outside the GitHub list;
+- a wget redirect limit above five for a GitHub host.
+
+An upload asks in `lax` and `strict`, and is refused in `off`. The upload forms
+are `-d`, `--data`, `--data-binary`, `--data-raw`, `--data-urlencode`, `-F`,
+`--form`, `-T`, `--upload-file`, `--json`, `-X POST`, `-X PUT`, `-X DELETE`,
+`wget --post-data`, `wget --post-file`, and `wget --method=POST`. A loopback
+download keeps its older exemption, because it never leaves the machine, except
+when it sends data.
+
+An interpreter that runs a file from the download folder asks in `lax` and
+`strict`, and is refused in `off`. The sandbox mounts the folder read-only and
+remounts it `noexec` before `bwrap` starts, so a direct execution fails. A
+header such as `-H 'Authorization: ...'` is allowed, and a header can carry data
+in principle. That limit stays recorded.
+
+The folder is `.agent-work/downloads` when it exists, and
+`<state_dir>/downloads` otherwise. It is created with owner-only rights and
+pruned after 48 hours. A host that cannot make the `noexec` mount fails closed
+with a named error instead of claiming the protection.
+
 ## Shell limits
 
 The shell guard reads command text, not behavior. A literal path in the command

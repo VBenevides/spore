@@ -784,6 +784,9 @@ fn execution_profile(config: &Config, session: Option<&str>) -> ExecutionProfile
         network: config.sandbox_network,
         quota: config.quota,
         writable_roots: config.writable_roots(),
+        // The sandbox mounts the download folder read-only, so the guard asks
+        // before an interpreter runs a file from it.
+        download_dir: Some(config.download_dir()),
         deny_paths: config.deny_paths().0,
         deny_home: std::env::var_os("HOME").map(PathBuf::from),
         ..Default::default()

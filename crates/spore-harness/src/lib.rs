@@ -16,6 +16,7 @@ pub mod default_models;
 pub mod delegation;
 pub mod diagnostics;
 pub mod discovery;
+pub mod downloads;
 pub mod exec;
 pub mod git_identity;
 pub mod goals;

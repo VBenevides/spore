@@ -26,6 +26,8 @@ pub struct BubblewrapEnvironment {
     masks: Vec<(PathBuf, bool)>,
     /// Write-denied paths that mount read-only: `(host_path, sandbox_target)`.
     read_only_masks: Vec<(PathBuf, PathBuf)>,
+    /// The download folder, remounted `noexec` before `bwrap` starts.
+    noexec: Option<PathBuf>,
     output: PathBuf,
     lifetime: CancellationToken,
     lsp: tokio::sync::Semaphore,
@@ -344,6 +346,7 @@ impl BubblewrapBackend {
                 self.scan_limit,
             )?;
         }
+        let noexec = download_noexec(profile.download_dir.as_deref(), noexec_mount_supported())?;
         let home = self.read_only_home(&profile, &mut masks)?;
         // A name rule such as `**/*.pem` masks each matching entry. The count is
         // bounded, so a huge tree fails with a named error, not a truncated mask.
@@ -487,6 +490,7 @@ impl BubblewrapBackend {
             toolchains,
             toolchain_masks,
             read_only_masks,
+            noexec,
         })
     }
 }
@@ -556,6 +560,26 @@ impl BubblewrapEnvironment {
             "TMPDIR",
             "/output",
         ]);
+        // The download folder stays readable and loses the execute bit. The
+        // remount must happen in a namespace that `bwrap` inherits, so the
+        // wrapper runs first and then replaces itself with `bwrap`.
+        if let Some(folder) = &self.noexec {
+            let mut wrapped = Command::new("unshare");
+            wrapped.env_clear().env("PATH", "/usr/bin:/bin").args([
+                "-Urm",
+                "--propagation",
+                "private",
+                "sh",
+                "-c",
+                "folder=$1; shift; mount --bind \"$folder\" \"$folder\" || exit 99; mount -o remount,bind,noexec \"$folder\" || exit 99; exec \"$@\"",
+                "sh",
+            ]);
+            wrapped.arg(folder).arg("bwrap");
+            for argument in command.as_std().get_args() {
+                wrapped.arg(argument);
+            }
+            return Ok(wrapped);
+        }
         Ok(command)
     }
 
@@ -723,6 +747,7 @@ impl ExecutionEnvironment for BubblewrapEnvironment {
             // Each writable root is bound at its host path, so the worker
             // allows a write there with the same rule the guard used.
             writable_roots: self.profile.writable_roots.clone(),
+            download_dir: self.profile.download_dir.clone(),
         };
         let request = WorkerRequest {
             profile: worker_profile,
@@ -899,6 +924,55 @@ fn resolver_paths() -> Vec<(PathBuf, PathBuf)> {
     paths
 }
 
+/// Decide the `noexec` mount for the download folder. A host that cannot make
+/// the mount fails closed with a named error, so the sandbox never claims a
+/// protection that is absent.
+pub fn download_noexec(
+    folder: Option<&Path>,
+    supported: bool,
+) -> Result<Option<PathBuf>, ExecutionError> {
+    let Some(folder) = folder else {
+        return Ok(None);
+    };
+    if !folder.is_dir() {
+        return Ok(None);
+    }
+    if !supported {
+        return Err(ExecutionError::Denied(format!(
+            "the download folder {} needs a noexec mount and this host does not allow one; disable downloads or allow user namespaces",
+            folder.display()
+        )));
+    }
+    Ok(Some(folder.to_path_buf()))
+}
+
+/// True when this host can remount a bind with `noexec` inside a user and mount
+/// namespace. Probed once per process on a private temporary directory.
+fn noexec_mount_supported() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let Ok(directory) = crate::process::private_directory("spore-noexec-probe-") else {
+            return false;
+        };
+        let path = directory.path().to_path_buf();
+        let status = std::process::Command::new("unshare")
+            .args([
+                "-Urm",
+                "--propagation",
+                "private",
+                "sh",
+                "-c",
+                "mount --bind \"$1\" \"$1\" && mount -o remount,bind,noexec \"$1\"",
+                "sh",
+            ])
+            .arg(&path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        matches!(status, Ok(status) if status.success())
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sandbox_mounts(
     profile: &ExecutionProfile,
@@ -982,6 +1056,14 @@ fn sandbox_mounts(
             .arg("--ro-bind")
             .arg(root)
             .arg(format!("/references/{index}"));
+    }
+    // The download folder is readable and never writable inside the sandbox.
+    if let Some(folder) = &profile.download_dir
+        && folder.is_dir()
+    {
+        let target = sandbox_target(folder, &profile.workspace, Path::new("/workspace"))
+            .unwrap_or_else(|| folder.clone());
+        command.arg("--ro-bind").arg(folder).arg(&target);
     }
     // Extra writable roots keep their host path so a command that names the
     // project still works, and so a nested root stays reachable.
