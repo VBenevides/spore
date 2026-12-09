@@ -218,6 +218,41 @@ impl DenyMatcher {
     }
 }
 
+/// How many compiled matchers the process keeps. Each compiled matcher is
+/// reused across the tool calls that share the same lists and home.
+const COMPILED_CACHE: usize = 4;
+
+static COMPILED: std::sync::Mutex<
+    Vec<(DenyPaths, std::path::PathBuf, std::sync::Arc<DenyMatcher>)>,
+> = std::sync::Mutex::new(Vec::new());
+
+impl DenyPaths {
+    /// A matcher for these lists, compiled once per process for the same lists
+    /// and the same home directory. A file tool calls this on every path, so
+    /// the globs must not be compiled again for each call.
+    pub fn matcher(&self, home: &Path) -> Result<std::sync::Arc<DenyMatcher>, String> {
+        if let Ok(cache) = COMPILED.lock()
+            && let Some((_, _, matcher)) = cache
+                .iter()
+                .find(|(paths, cached_home, _)| paths == self && cached_home == home)
+        {
+            return Ok(std::sync::Arc::clone(matcher));
+        }
+        let matcher = std::sync::Arc::new(DenyMatcher::new(self, home)?);
+        if let Ok(mut cache) = COMPILED.lock() {
+            if cache.len() >= COMPILED_CACHE {
+                cache.remove(0);
+            }
+            cache.push((
+                self.clone(),
+                home.to_path_buf(),
+                std::sync::Arc::clone(&matcher),
+            ));
+        }
+        Ok(matcher)
+    }
+}
+
 fn compile(label: &str, rows: &[String], home: &Path) -> Result<Vec<Rule>, String> {
     rows.iter()
         .enumerate()

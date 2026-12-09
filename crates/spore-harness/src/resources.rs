@@ -196,11 +196,39 @@ fn valid_description(description: &str) -> bool {
 
 pub struct Resources {
     config: Config,
+    /// The hard denial lists for this host, or None when both lists are empty.
+    deny: Option<std::sync::Arc<spore_policy::deny_paths::DenyMatcher>>,
 }
 
 impl Resources {
     pub fn new(config: Config) -> Self {
-        Self { config }
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let deny = home.and_then(|home| match config.deny_paths() {
+            (paths, _) if paths.deny_read.is_empty() => None,
+            (paths, _) => paths.matcher(&home).ok(),
+        });
+        Self { config, deny }
+    }
+
+    /// Refuse a resource file that the hard denial lists close, before any bytes
+    /// are read. The message names the path and the rule, never the content.
+    fn deny_path(&self, path: &Path) -> Result<(), ExecutionError> {
+        let Some(deny) = &self.deny else {
+            return Ok(());
+        };
+        let resolved = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.config.workspace.join(path)
+        };
+        let resolved = resolved.canonicalize().unwrap_or(resolved);
+        match deny.check(&resolved, spore_policy::deny_paths::Access::Read) {
+            spore_policy::deny_paths::Verdict::Allowed => Ok(()),
+            spore_policy::deny_paths::Verdict::Denied { list, rule } => Err(denied(&format!(
+                "path is permanently denied: {} matches {list} rule {rule:?}",
+                resolved.display()
+            ))),
+        }
     }
 
     /// Manual skill discovery for a host command surface. Includes skills whose
@@ -548,6 +576,7 @@ impl Resources {
         discovered: bool,
         trust: SkillTrust,
     ) -> Result<Resolved, ExecutionError> {
+        self.deny_path(path)?;
         let (_, bytes, digest) = match trust {
             SkillTrust::Configured => {
                 approved_bytes(&self.config.workspace, path, &self.config.project_trust)?

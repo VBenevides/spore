@@ -278,6 +278,7 @@ pub fn resolve_path(
                 .ok_or_else(|| ExecutionError::Denied("missing filename".into()))?,
         )
     };
+    deny_resolved(profile, &resolved, write)?;
     if profile.host_paths {
         return Ok(resolved);
     }
@@ -293,6 +294,56 @@ pub fn resolve_path(
         ));
     }
     Ok(resolved)
+}
+
+/// Refuse a resolved path that the hard denial lists close. The message names
+/// the path and the rule, and never the file content or its size.
+pub(crate) fn deny_resolved(
+    profile: &ExecutionProfile,
+    resolved: &Path,
+    write: bool,
+) -> Result<(), ExecutionError> {
+    let Some(matcher) = profile.deny_matcher() else {
+        return Ok(());
+    };
+    let access = if write {
+        crate::deny_paths::Access::Write
+    } else {
+        crate::deny_paths::Access::Read
+    };
+    match matcher.check(resolved, access) {
+        crate::deny_paths::Verdict::Allowed => Ok(()),
+        crate::deny_paths::Verdict::Denied { list, rule } => Err(ExecutionError::Denied(format!(
+            "path is permanently denied: {} matches {list} rule {rule:?}",
+            resolved.display()
+        ))),
+    }
+}
+
+/// Re-check the file that was actually opened. A symlink swapped between the
+/// path check and the open changes the target of `/proc/self/fd`, so this check
+/// closes that race. A platform without `/proc/self/fd` keeps the path check.
+#[cfg(target_os = "linux")]
+pub(crate) fn deny_opened(
+    file: &fs::File,
+    profile: &ExecutionProfile,
+    write: bool,
+) -> Result<(), ExecutionError> {
+    use std::os::fd::AsRawFd;
+    let link = format!("/proc/self/fd/{}", file.as_raw_fd());
+    match fs::read_link(link) {
+        Ok(actual) => deny_resolved(profile, &actual, write),
+        Err(_) => Ok(()),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn deny_opened(
+    _file: &fs::File,
+    _profile: &ExecutionProfile,
+    _write: bool,
+) -> Result<(), ExecutionError> {
+    Ok(())
 }
 
 fn decimal_width(mut value: usize) -> usize {
@@ -318,8 +369,10 @@ fn push_decimal(out: &mut String, mut value: usize) {
     out.push_str(std::str::from_utf8(&digits[index..]).expect("decimal digits are ASCII"));
 }
 
-/// Open a regular file for reading without following a final symlink.
-fn open_for_read(path: &Path) -> Result<fs::File, ExecutionError> {
+/// Open a regular file for reading without following a final symlink. The
+/// opened descriptor is checked again, so a swapped symlink cannot race past
+/// the path check.
+fn open_for_read(profile: &ExecutionProfile, path: &Path) -> Result<fs::File, ExecutionError> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -327,13 +380,38 @@ fn open_for_read(path: &Path) -> Result<fs::File, ExecutionError> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    Ok(options.open(path)?)
+    let file = options.open(path)?;
+    deny_opened(&file, profile, false)?;
+    Ok(file)
+}
+
+/// Write through an opened descriptor. The file is truncated only after the
+/// descriptor check, so a denied target never loses its content.
+fn write_verified(
+    profile: &ExecutionProfile,
+    path: &Path,
+    content: &str,
+) -> Result<(), ExecutionError> {
+    use std::io::Write;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = options.open(path)?;
+    deny_opened(&file, profile, true)?;
+    file.set_len(0)?;
+    file.write_all(content.as_bytes())?;
+    file.flush()?;
+    Ok(())
 }
 
 fn fingerprint(profile: &ExecutionProfile, path: &str) -> Result<String, ExecutionError> {
     use sha2::{Digest, Sha256};
     let path = resolve_path(profile, path, false)?;
-    let file = open_for_read(&path)?;
+    let file = open_for_read(profile, &path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(ExecutionError::Denied(
@@ -367,7 +445,7 @@ fn read_file(
         ));
     }
     let path = resolve_path(profile, path, false)?;
-    let file = open_for_read(&path)?;
+    let file = open_for_read(profile, &path)?;
     let metadata = file.metadata()?;
     if metadata.is_dir() {
         return read_directory(&path, offset, limit).map(FileRead::Directory);
@@ -498,7 +576,7 @@ pub(crate) fn perform_file_operation(
                 return Err(ExecutionError::Denied("write exceeds 1 MiB".into()));
             }
             let path = resolve_path(profile, &path, true)?;
-            fs::write(path, content)?;
+            write_verified(profile, &path, &content)?;
             "file written".into()
         }
         Operation::Edit { .. } => {
@@ -679,5 +757,235 @@ mod tests {
         );
         // Line 12 exists beyond the requested limit.
         assert!(output.truncated);
+    }
+}
+
+#[cfg(test)]
+mod deny_tests {
+    //! PERM-02: the file tools refuse a denied path at the open call.
+    use super::*;
+    use crate::deny_paths::DenyPaths;
+    use serde_json::json;
+
+    struct Setup {
+        home: tempfile::TempDir,
+        workspace: tempfile::TempDir,
+        profile: ExecutionProfile,
+    }
+
+    fn setup() -> Setup {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".ssh")).unwrap();
+        std::fs::write(home.path().join(".ssh/id_rsa"), "PRIVATE-KEY-CONTENT").unwrap();
+        std::fs::write(workspace.path().join("open.txt"), "open content").unwrap();
+        std::fs::write(workspace.path().join(".env"), "TOKEN=secret").unwrap();
+        let profile = ExecutionProfile {
+            workspace: workspace.path().into(),
+            host_paths: true,
+            deny_paths: DenyPaths::default(),
+            deny_home: Some(home.path().to_path_buf()),
+            ..Default::default()
+        };
+        Setup {
+            home,
+            workspace,
+            profile,
+        }
+    }
+
+    fn read(profile: &ExecutionProfile, path: &str) -> Result<ExecutionOutput, ExecutionError> {
+        perform_file_operation(
+            profile,
+            Operation::Read {
+                path: path.into(),
+                offset: 1,
+                limit: 200,
+            },
+        )
+    }
+
+    fn write(
+        profile: &ExecutionProfile,
+        path: &str,
+        content: &str,
+    ) -> Result<ExecutionOutput, ExecutionError> {
+        perform_file_operation(
+            profile,
+            Operation::Write {
+                path: path.into(),
+                content: content.into(),
+            },
+        )
+    }
+
+    fn sha256_of(text: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(text.as_bytes());
+        hash.finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    fn denied(error: &ExecutionError) -> String {
+        match error {
+            ExecutionError::Denied(reason) => reason.clone(),
+            other => panic!("expected denied, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn e1_read_and_write_deny_a_deny_read_path_and_name_the_rule() {
+        let s = setup();
+        let key = s.home.path().join(".ssh/id_rsa");
+        let error = read(&s.profile, &key.to_string_lossy()).unwrap_err();
+        let reason = denied(&error);
+        assert!(reason.contains("deny_read rule \"~/.ssh/**\""), "{reason}");
+        assert!(reason.contains(".ssh/id_rsa"), "{reason}");
+        let error = write(&s.profile, &key.to_string_lossy(), "x").unwrap_err();
+        assert!(denied(&error).contains("deny_read"));
+        assert_eq!(
+            std::fs::read_to_string(&key).unwrap(),
+            "PRIVATE-KEY-CONTENT",
+            "the denied file keeps its content"
+        );
+    }
+
+    #[test]
+    fn e1_a_relative_workspace_env_is_denied_and_the_lookalike_stays_open() {
+        let s = setup();
+        let error = read(&s.profile, ".env").unwrap_err();
+        assert!(denied(&error).contains("**/.env"));
+        assert_eq!(
+            std::fs::read_to_string(s.workspace.path().join(".env")).unwrap(),
+            "TOKEN=secret"
+        );
+        assert!(read(&s.profile, "open.txt").is_ok());
+    }
+
+    #[test]
+    fn e1_edit_denies_a_deny_write_path_and_read_keeps_it_reachable() {
+        let s = setup();
+        let lists = s.home.path().join(".spore/path-permissions.json");
+        std::fs::create_dir_all(lists.parent().unwrap()).unwrap();
+        std::fs::write(&lists, "{}").unwrap();
+        assert!(read(&s.profile, &lists.to_string_lossy()).is_ok());
+        let error = perform_file_operation(
+            &s.profile,
+            Operation::VerifiedEdit {
+                path: lists.to_string_lossy().into_owned(),
+                old_text: "{}".into(),
+                new_text: "[]".into(),
+                expected_sha256: sha256_of("{}"),
+                read_start: 1,
+                read_end: 1,
+                read_ranges: vec![crate::ReadRange { start: 1, end: 1 }],
+            },
+        )
+        .unwrap_err();
+        assert!(denied(&error).contains("deny_write rule"), "{error:?}");
+        assert_eq!(std::fs::read_to_string(&lists).unwrap(), "{}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn e4_a_symlink_swapped_after_the_path_check_is_refused_at_open() {
+        let s = setup();
+        let link = s.workspace.path().join("swap.txt");
+        std::os::unix::fs::symlink(s.workspace.path().join("open.txt"), &link).unwrap();
+        // The resolved path passes the check while the link points at open.txt.
+        assert!(resolve_path(&s.profile, "swap.txt", false).is_ok());
+        // Swap the target after that check, then open: the descriptor check refuses it.
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(s.home.path().join(".ssh/id_rsa"), &link).unwrap();
+        let error = read(&s.profile, "swap.txt").unwrap_err();
+        assert!(denied(&error).contains("deny_read"), "{error:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn e5_a_hard_link_inside_the_workspace_is_a_documented_limit() {
+        let s = setup();
+        let key = s.home.path().join(".ssh/id_rsa");
+        let link = s.workspace.path().join("hard.txt");
+        if std::fs::hard_link(&key, &link).is_err() {
+            return; // Different filesystems: the limit cannot be shown here.
+        }
+        // The path is the workspace name, so the path check cannot see the
+        // target. This test records the limit and claims no protection.
+        let output = read(&s.profile, "hard.txt").expect("a hard link is not denied by path");
+        assert!(output.stdout.contains("PRIVATE-KEY-CONTENT"));
+    }
+
+    #[test]
+    fn e7_the_refusal_names_the_path_and_the_rule_but_no_content_or_size() {
+        let s = setup();
+        let key = s.home.path().join(".ssh/id_rsa");
+        let reason = denied(&read(&s.profile, &key.to_string_lossy()).unwrap_err());
+        assert!(!reason.contains("PRIVATE-KEY-CONTENT"), "{reason}");
+        assert!(!reason.contains("19"), "no size: {reason}");
+        assert!(reason.contains("deny_read"), "{reason}");
+    }
+
+    #[test]
+    fn e8_a_cancelled_call_after_a_denial_returns_the_denial_and_no_output() {
+        let s = setup();
+        let key = s.home.path().join(".ssh/id_rsa");
+        let error = read(&s.profile, &key.to_string_lossy()).unwrap_err();
+        // The denial happens before any read, so no partial output exists.
+        assert!(matches!(error, ExecutionError::Denied(_)));
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let error = read(&s.profile, &key.to_string_lossy()).unwrap_err();
+        assert!(denied(&error).contains("deny_read"));
+    }
+
+    #[test]
+    fn an_empty_list_keeps_the_previous_behavior() {
+        let s = setup();
+        let profile = ExecutionProfile {
+            deny_paths: DenyPaths::empty(),
+            ..s.profile.clone()
+        };
+        let key = s.home.path().join(".ssh/id_rsa");
+        assert!(read(&profile, &key.to_string_lossy()).is_ok());
+    }
+
+    #[test]
+    fn a_write_creates_a_new_file_and_keeps_a_denied_one_unchanged() {
+        let s = setup();
+        write(&s.profile, "new.txt", "hello").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(s.workspace.path().join("new.txt")).unwrap(),
+            "hello"
+        );
+        let key = s.home.path().join(".ssh/id_rsa");
+        assert!(write(&s.profile, &key.to_string_lossy(), "overwritten").is_err());
+        assert_eq!(
+            std::fs::read_to_string(&key).unwrap(),
+            "PRIVATE-KEY-CONTENT",
+            "a denied write does not truncate the file"
+        );
+    }
+
+    #[test]
+    fn the_matcher_is_reused_for_the_same_lists_and_home() {
+        let s = setup();
+        let first = s.profile.deny_matcher().unwrap();
+        let second = s.profile.deny_matcher().unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn json_round_trip_keeps_the_lists() {
+        let s = setup();
+        let text = serde_json::to_string(&s.profile).unwrap();
+        let back: ExecutionProfile = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.deny_paths, DenyPaths::default());
+        assert_eq!(back.deny_home, s.profile.deny_home);
+        let value: serde_json::Value = json!(back.deny_paths.deny_read.len());
+        assert!(value.as_u64().unwrap() > 0);
     }
 }

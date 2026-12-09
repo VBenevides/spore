@@ -567,12 +567,23 @@ impl Search<'_> {
             return Ok(Flow::Next);
         }
         // Reapply the backend path boundary to each entry, not just the requested root.
-        resolve_path(
+        // A hard-denied entry is skipped, so one secret file does not end the walk
+        // and its text never reaches the results.
+        match resolve_path(
             self.profile,
             path.to_str()
                 .ok_or_else(|| ExecutionError::Denied("search path is not UTF-8".into()))?,
             false,
-        )?;
+        ) {
+            Ok(_) => {}
+            Err(ExecutionError::Denied(reason))
+                if reason.starts_with("path is permanently denied") =>
+            {
+                self.results.skipped_files += 1;
+                return Ok(Flow::Next);
+            }
+            Err(error) => return Err(error),
+        }
         if metadata.is_dir() {
             return self.count_children(path);
         }
@@ -990,5 +1001,129 @@ mod tests {
         assert!(preview.contains("café"));
         assert!(preview.starts_with('…'));
         assert!(preview.ends_with('…'));
+    }
+}
+
+#[cfg(test)]
+mod deny_tests {
+    //! PERM-02: a denied file is skipped, so its text never reaches a result.
+    use super::*;
+    use crate::deny_paths::DenyPaths;
+
+    fn profile(root: &Path, home: &Path) -> ExecutionProfile {
+        ExecutionProfile {
+            workspace: root.into(),
+            host_paths: true,
+            deny_paths: DenyPaths::default(),
+            deny_home: Some(home.into()),
+            ..Default::default()
+        }
+    }
+
+    fn search(profile: &ExecutionProfile, path: &str, query: &str) -> serde_json::Value {
+        let output = run_until(
+            profile,
+            Request {
+                path: path.into(),
+                query: query.into(),
+                kind: SearchKind::Text,
+                limit: 50,
+                exclude: Vec::new(),
+                regex: false,
+                case_insensitive: false,
+            },
+            &CancellationToken::new(),
+            &CancellationToken::new(),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+        serde_json::from_str(&output.stdout).unwrap()
+    }
+
+    #[test]
+    fn e2_a_denied_file_inside_the_searched_directory_is_skipped() {
+        let root = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("open.txt"), "needle here\n").unwrap();
+        std::fs::write(root.path().join(".env"), "needle secret\n").unwrap();
+        let value = search(&profile(root.path(), home.path()), ".", "needle");
+        let matches = value["matches"].as_array().unwrap();
+        assert_eq!(matches.len(), 1, "{value}");
+        assert_eq!(matches[0]["path"], "open.txt");
+        assert!(value["skipped_files"].as_u64().unwrap() >= 1);
+    }
+
+    #[test]
+    fn e3_a_walk_over_the_home_never_returns_a_line_from_ssh_or_auth() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".ssh")).unwrap();
+        std::fs::create_dir_all(home.path().join(".spore/auth")).unwrap();
+        std::fs::write(home.path().join(".ssh/id_rsa"), "needle private\n").unwrap();
+        std::fs::write(home.path().join(".spore/auth/auth.json"), "needle token\n").unwrap();
+        std::fs::write(home.path().join(".spore/config.yml"), "needle config\n").unwrap();
+        let value = search(
+            &profile(home.path(), home.path()),
+            &home.path().to_string_lossy(),
+            "needle",
+        );
+        let text = serde_json::to_string(&value).unwrap();
+        assert!(text.contains(".spore/config.yml"), "{text}");
+        assert!(!text.contains("id_rsa"), "{text}");
+        assert!(!text.contains("auth.json"), "{text}");
+        assert!(!text.contains("needle private"), "{text}");
+        assert!(!text.contains("needle token"), "{text}");
+    }
+
+    #[test]
+    fn a_denied_search_root_is_refused_before_the_walk() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".ssh")).unwrap();
+        let error = run_until(
+            &profile(workspace.path(), home.path()),
+            Request {
+                path: home.path().join(".ssh").to_string_lossy().into_owned(),
+                query: "x".into(),
+                kind: SearchKind::Text,
+                limit: 5,
+                exclude: Vec::new(),
+                regex: false,
+                case_insensitive: false,
+            },
+            &CancellationToken::new(),
+            &CancellationToken::new(),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:?}").contains("permanently denied"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_file_listing_does_not_name_a_denied_file() {
+        let root = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("open.txt"), "x").unwrap();
+        std::fs::write(root.path().join(".env"), "x").unwrap();
+        let output = run_until(
+            &profile(root.path(), home.path()),
+            Request {
+                path: ".".into(),
+                query: String::new(),
+                kind: SearchKind::Files,
+                limit: 50,
+                exclude: Vec::new(),
+                regex: false,
+                case_insensitive: false,
+            },
+            &CancellationToken::new(),
+            &CancellationToken::new(),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(output.stdout.contains("open.txt"));
+        assert!(!output.stdout.contains(".env"));
     }
 }

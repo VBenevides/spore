@@ -108,6 +108,7 @@ fn open_verified(
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let mut file = options.open(&resolved)?;
+    crate::direct::deny_opened(&file, profile, true)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.len() > MAX_EDIT_BYTES as u64 {
         return Err(denied("verified edit requires a bounded regular file"));

@@ -499,6 +499,10 @@ impl ExecutionEnvironment for BubblewrapEnvironment {
             network: false,
             quota: quota::QuotaRequest::default(),
             scratch: None,
+            // Host paths do not exist inside the sandbox, and the guard checked
+            // the call before it started. The worker uses the sandbox mounts.
+            deny_paths: crate::deny_paths::DenyPaths::empty(),
+            deny_home: None,
         };
         let request = WorkerRequest {
             profile: worker_profile,

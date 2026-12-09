@@ -524,7 +524,7 @@ const HARD_DENIAL: &str = "path is permanently denied";
 
 pub struct Guard {
     policy: GuardPolicy,
-    hard: crate::deny_paths::DenyMatcher,
+    hard: std::sync::Arc<crate::deny_paths::DenyMatcher>,
     deny: Vec<CompiledRule>,
     protected: Vec<CompiledRule>,
     approval_policy: Arc<AtomicU8>,
@@ -559,7 +559,9 @@ impl Guard {
             .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
             .map(|home| canonicalize_best(&absolute_path(&home)).0)
             .unwrap_or_else(|| PathBuf::from("/nonexistent-home"));
-        let hard = crate::deny_paths::DenyMatcher::new(&policy.deny_paths, &home)?;
+        // One compiled matcher per process: the file tools and the settings
+        // page ask for the same lists and home, so the globs compile once.
+        let hard = policy.deny_paths.matcher(&home)?;
         Ok(Self {
             policy,
             hard,

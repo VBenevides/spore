@@ -1806,3 +1806,148 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod deny_tests {
+    //! PERM-02: the agent-level file tools refuse a denied path at the open call.
+    use crate::builtins;
+    use serde_json::json;
+    use spore_agent::Tool;
+    use spore_policy::ExecutionProfile;
+    use spore_policy::deny_paths::DenyPaths;
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+
+    async fn environment(
+        workspace: &std::path::Path,
+        home: &std::path::Path,
+    ) -> Arc<dyn spore_policy::ExecutionEnvironment> {
+        spore_policy::select_backend("none")
+            .unwrap()
+            .create(ExecutionProfile {
+                workspace: workspace.into(),
+                host_paths: true,
+                deny_paths: DenyPaths::default(),
+                deny_home: Some(home.into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+    }
+
+    fn tool(name: &str) -> Arc<dyn Tool> {
+        builtins()
+            .into_iter()
+            .find(|tool| tool.definition().name == name)
+            .unwrap()
+    }
+
+    async fn call(
+        name: &str,
+        arguments: serde_json::Value,
+        environment: &dyn spore_policy::ExecutionEnvironment,
+    ) -> Result<String, spore_policy::ExecutionError> {
+        tool(name)
+            .execute(arguments, environment, CancellationToken::new())
+            .await
+    }
+
+    #[tokio::test]
+    async fn e1_every_file_tool_refuses_a_denied_read_path() {
+        let workspace = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".ssh")).unwrap();
+        std::fs::write(home.path().join(".ssh/id_rsa"), "PRIVATE-KEY-CONTENT").unwrap();
+        let environment = environment(workspace.path(), home.path()).await;
+        let key = home
+            .path()
+            .join(".ssh/id_rsa")
+            .to_string_lossy()
+            .into_owned();
+        let denied_root = home.path().join(".ssh").to_string_lossy().into_owned();
+        for (name, arguments) in [
+            ("read", json!({"path": key, "offset": 1, "limit": 10})),
+            ("write", json!({"path": key, "content": "x"})),
+            (
+                "edit",
+                json!({"path": key, "old_text": "PRIVATE", "new_text": "x"}),
+            ),
+            ("search", json!({"path": denied_root, "query": "PRIVATE"})),
+            (
+                "ast_search",
+                json!({"path": denied_root, "pattern": "x", "language": "rust"}),
+            ),
+        ] {
+            let result = call(name, arguments, environment.as_ref()).await;
+            match result {
+                Err(spore_policy::ExecutionError::Denied(reason)) => {
+                    assert!(
+                        reason.contains("permanently denied") || reason.contains("denied"),
+                        "{name}: {reason}"
+                    );
+                    assert!(!reason.contains("PRIVATE-KEY-CONTENT"), "{name}: {reason}");
+                }
+                other => panic!("{name}: expected a denial, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn e6_a_denied_read_leaves_no_receipt_for_the_edit_tool() {
+        let workspace = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".ssh")).unwrap();
+        let key = home.path().join(".ssh/id_rsa");
+        std::fs::write(&key, "PRIVATE-KEY-CONTENT").unwrap();
+        let environment = environment(workspace.path(), home.path()).await;
+        let path = key.to_string_lossy().into_owned();
+        let read = call(
+            "read",
+            json!({"path": path, "offset": 1, "limit": 10}),
+            environment.as_ref(),
+        )
+        .await;
+        assert!(read.is_err(), "the read is denied");
+        // No receipt exists, so the edit is refused for the missing read.
+        let edit = call(
+            "edit",
+            json!({"path": path, "old_text": "PRIVATE", "new_text": "x"}),
+            environment.as_ref(),
+        )
+        .await;
+        let error = format!("{:?}", edit.unwrap_err());
+        assert!(error.contains("denied"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(&key).unwrap(),
+            "PRIVATE-KEY-CONTENT"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_normal_read_and_edit_still_work_for_an_allowed_path() {
+        let workspace = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("note.txt"), "alpha beta\n").unwrap();
+        let environment = environment(workspace.path(), home.path()).await;
+        let read = call(
+            "read",
+            json!({"path": "note.txt", "offset": 1, "limit": 10}),
+            environment.as_ref(),
+        )
+        .await
+        .unwrap();
+        assert!(read.contains("alpha beta"), "{read}");
+        let edit = call(
+            "edit",
+            json!({"path": "note.txt", "old_text": "alpha", "new_text": "gamma"}),
+            environment.as_ref(),
+        )
+        .await
+        .unwrap();
+        assert!(edit.contains("file edited"), "{edit}");
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("note.txt")).unwrap(),
+            "gamma beta\n"
+        );
+    }
+}

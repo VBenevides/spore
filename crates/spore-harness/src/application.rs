@@ -783,6 +783,8 @@ fn execution_profile(config: &Config, session: Option<&str>) -> ExecutionProfile
         scratch: session.map(|id| crate::state::shell_dir(&config.state_dir).join(id)),
         network: config.sandbox_network,
         quota: config.quota,
+        deny_paths: config.deny_paths().0,
+        deny_home: std::env::var_os("HOME").map(PathBuf::from),
         ..Default::default()
     }
 }

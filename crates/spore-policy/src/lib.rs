@@ -112,6 +112,31 @@ pub struct ExecutionProfile {
     /// Permit a feature that needs a sandbox to run without one. Default false.
     #[serde(default)]
     pub allow_unsandboxed: bool,
+    /// Paths that stay closed in every approval mode. The file tools check the
+    /// resolved path before they open it, so a symlink does not hide a denied
+    /// file. Empty means no hard denial; the guard still applies its own rules.
+    #[serde(default)]
+    pub deny_paths: deny_paths::DenyPaths,
+    /// Home directory for the `~/` expansion of the deny patterns. None reads
+    /// the process `HOME`.
+    #[serde(default)]
+    pub deny_home: Option<PathBuf>,
+}
+
+impl ExecutionProfile {
+    /// The compiled hard denial lists, or None when both lists are empty. A
+    /// compile error also gives None, because `validate_environment` rejects an
+    /// invalid list before any environment exists.
+    pub fn deny_matcher(&self) -> Option<std::sync::Arc<deny_paths::DenyMatcher>> {
+        if self.deny_paths.deny_read.is_empty() && self.deny_paths.deny_write.is_empty() {
+            return None;
+        }
+        let home = self
+            .deny_home
+            .clone()
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))?;
+        self.deny_paths.matcher(&home).ok()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
