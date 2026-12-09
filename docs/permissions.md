@@ -197,6 +197,26 @@ descriptor again through `/proc/self/fd`. A symlink swapped between the two step
 is refused. A hard link inside the workspace to a denied file is not detected,
 because the path is the workspace name.
 
+## Credential flags
+
+Three boolean settings in Settings → Sandbox → **Credentials** open one family
+of key files on request. Every flag is off by default.
+
+| Setting | Files that become readable |
+|---|---|
+| `credentials_aws` | `~/.aws/credentials` and `~/.aws/config` |
+| `credentials_gcloud` | `~/.config/gcloud/application_default_credentials.json` and `~/.config/gcloud/credentials.db` |
+| `credentials_kubernetes` | `~/.kube/config` |
+
+A flag appends narrow rows to `allow_exceptions` when `Config::deny_paths()`
+builds the lists. The `deny_read` rows stay in place, so only the named files
+open. A cached SSO token, the legacy gcloud database, and the Kubernetes HTTP
+cache stay denied. No SSH and no GPG flag exists.
+
+An enabled flag exposes the value to the agent and to every shell command it
+runs. Turn the flag off when the work is done. A change applies on the restart
+that Apply performs.
+
 ## Extra writable roots
 
 `writable_roots` lists extra project directories that stay writable, so one

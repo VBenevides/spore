@@ -172,6 +172,7 @@ The terminal client provides a full-screen conversation view, colored prompt/too
 | Session | `/new`, `/resume`, `/session`, `/branch`, `/rewind`, `/tree`, `/compact`, `/stats` | Start or resume sessions, show status, fork at a current or earlier page, browse the session tree, compact now, or show the memory of this instance. |
 | Model and auth | `/model`, `/login`, `/accounts`, `/usage` | Select the primary/secondary model, log in, manage accounts, and inspect quota and reset status. |
 | Workflow | `/settings`, `/storage`, `/api-proxy`, `/goal`, `/mode`, `/delegate`, `/adhd`, `/send-queue`, `/send-steer`, `/jobs`, `/agents` | Open settings, switch ASK/ACT, toggle delegation or ADHD output, choose the send mode, or inspect background jobs and delegated agents. |
+| Sandbox | `/sandbox` | Show or set the sandbox backend of this session. `none`, `bubblewrap`, `docker`, and `podman` are accepted, and `default` restores the configured backend. |
 | Context and files | `/attach`, `/fs`, `/clear` | Attach an image, insert a workspace path, or clear the composer without sending. |
 | Detached | `/btw QUESTION`, `/request TEXT` | Ask a side question or generate a feature/bug request document without adding it to later context. |
 | Help | `/help`, `/hotkeys` | Show the full command table or the active keyboard shortcuts. |
@@ -427,7 +428,8 @@ Both Ouro **fast** and **deep** quality gates pass. The Sonar project gate enfor
 ## Limits and security
 
 - Linux is the first supported platform. Native Windows and macOS sandbox backends are not provided.
-- Bubblewrap shares the host kernel and is not a virtual machine. It does not enforce cgroup CPU, memory, or disk quotas; container backends apply per-container limits instead.
+- Bubblewrap shares the host kernel and is not a virtual machine. It enforces no disk quota, and CPU and memory bounds come only from the two sandbox settings below. Container backends keep their own per-container limits.
+- **Maximum CPU cores** and **Maximum memory in MiB** apply to each shell command. The core bound is a CPU affinity mask. The memory bound is a cgroup v2 `memory.max` with swap off, and a host without a writable delegated cgroup refuses the command instead of ignoring the limit. Zero removes either bound. See [docs/quotas.md](docs/quotas.md).
 - Secret masking happens at sandbox creation and is not continuous filename filtering. New secret files and copies under other names can remain readable.
 - `--backend none` provides no filesystem or network isolation against the host user. Use it only when host execution is intended.
 - Docker is tested against a local daemon. Podman is implemented but unverified because Podman is not installed on this host.
