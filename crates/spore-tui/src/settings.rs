@@ -279,7 +279,7 @@ fn section(key: &str) -> &'static str {
         k if k.starts_with("compact_") => "Compaction",
         "workspace" | "state_dir" => "Workspace",
         "auto_resume" | "profile" => "Startup",
-        "tools" | "modules" | "defer_optional_tools" => "Tools",
+        "tools" | "modules" | "defer_optional_tools" | "web_network" => "Tools",
         "backend"
         | "container_image"
         | "sandbox_network"

@@ -377,3 +377,17 @@ fn sandbox_defaults_are_greyed_out_for_other_backends() {
         assert!(entry.restriction.is_none(), "{key} applies to Bubblewrap");
     }
 }
+
+#[test]
+fn web_network_is_editable_and_on_by_default() {
+    let snapshot = spore_harness::settings::inventory(&Config::default());
+    let entry = snapshot
+        .entries
+        .iter()
+        .find(|entry| entry.key == "web_network")
+        .expect("web_network is listed");
+    assert_eq!(entry.kind, "boolean");
+    assert_eq!(entry.value, true);
+    assert!(entry.restriction.is_none(), "{:?}", entry.restriction);
+    assert!(entry.description.contains("web_search"));
+}

@@ -38,13 +38,14 @@ fn sandbox_network_defaults_on_and_round_trips_yaml_both_ways() {
         default.sandbox_network,
         "Bubblewrap shares host networking by default"
     );
-    assert!(!default.web_network, "web network stays separate and off");
+    assert!(default.web_network, "web network is on by default");
 
     let root = tempfile::tempdir().unwrap();
     for (name, sandbox_network) in [("enabled", true), ("disabled", false)] {
         let path = root.path().join(format!("{name}.yml"));
         let config = Config {
             sandbox_network,
+            web_network: false,
             ..Default::default()
         };
         config.save_yaml(&path).unwrap();
@@ -55,7 +56,10 @@ fn sandbox_network_defaults_on_and_round_trips_yaml_both_ways() {
         );
         let loaded = Config::load(&path).unwrap();
         assert_eq!(loaded.sandbox_network, sandbox_network, "{name}");
-        assert!(!loaded.web_network, "{name}");
+        assert!(
+            !loaded.web_network,
+            "{name}: web network stays separate from the sandbox"
+        );
     }
 }
 

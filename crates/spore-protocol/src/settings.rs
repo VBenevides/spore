@@ -93,7 +93,7 @@ pub const GROUPS: [&str; 6] = [
     "Compaction",
     "API Proxy",
 ];
-pub const RESETTABLE: [&str; 50] = [
+pub const RESETTABLE: [&str; 51] = [
     "interface.composer_mode",
     "interface.composer_line_numbers",
     "pinned_model",
@@ -138,6 +138,7 @@ pub const RESETTABLE: [&str; 50] = [
     "compact_parallel_prepare",
     "compact_background",
     "sandbox_network",
+    "web_network",
     "sandbox_read_only_home",
     "read_only_roots",
     "session_retention_days",
@@ -409,6 +410,7 @@ impl Update {
                 "automatic_job_response" => value.is_boolean(),
                 "defer_optional_tools" => value.is_boolean(),
                 "sandbox_network" => value.is_boolean(),
+                "web_network" => value.is_boolean(),
                 "sandbox_read_only_home" => value.is_boolean(),
                 "read_only_roots" => valid_read_only_roots(value),
                 // Trusted config-file and launch-flag configuration only.
@@ -678,6 +680,7 @@ pub fn kind(key: &str) -> &'static str {
         | "compact_background"
         | "compact_parallel_prepare"
         | "sandbox_network"
+        | "web_network"
         | "sandbox_read_only_home"
         | "defer_optional_tools" => "boolean",
         "session_retention_days" | "archived_tool_limit_kb" => "number",
@@ -713,6 +716,9 @@ pub fn description(key: &str) -> &'static str {
         }
         "sandbox_network" => {
             "Bubblewrap shares host networking by default. Disable this to run sandboxed tools without network access. Separate from web_network, which controls web tool access."
+        }
+        "web_network" => {
+            "Server egress for the web_search and url_context tools. Separate from sandbox_network, which controls shell network access. Queries and URLs go to public servers, so do not submit secrets. Applies on the restart that Apply performs."
         }
         "sandbox_read_only_home" => {
             "Mount the host HOME read-only at /home/agent so other repositories are readable. The current workspace stays writable at /workspace. Spore state stays readable; the account store and known credential paths are masked. Not available with the none backend."
@@ -853,6 +859,7 @@ pub fn title(key: &str) -> String {
         "endpoint" => Some("API endpoint"),
         "backend" => Some("Sandbox backend"),
         "sandbox_network" => Some("Sandbox network"),
+        "web_network" => Some("Web network"),
         "sandbox_read_only_home" => Some("Read-only home"),
         "mode" => Some("Tool mode"),
         "permission_mode" => Some("Permission mode"),
@@ -947,6 +954,7 @@ pub fn default_value(key: &str) -> Value {
         | "adhd"
         | "compact_background" => Value::Bool(false),
         "sandbox_network" => Value::Bool(true),
+        "web_network" => Value::Bool(true),
         "delegation_enabled" => Value::Bool(false),
         "sandbox_read_only_home" => Value::Bool(false),
         "provider_rotation" => Value::Bool(true),
@@ -1071,7 +1079,7 @@ pub fn choices(key: &str) -> Vec<Value> {
     if key == "delegation_enabled" {
         return vec![Value::Bool(false), Value::Bool(true)];
     }
-    if key == "sandbox_network" {
+    if key == "sandbox_network" || key == "web_network" {
         return vec![Value::Bool(false), Value::Bool(true)];
     }
     if key == "max_agents" {

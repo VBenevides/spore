@@ -28,6 +28,7 @@ async fn http_transport_requires_egress_exact_trust_and_public_endpoint() {
         workspace: root.path().into(),
         mode: Mode::Act,
         tools: vec!["mcp".into()],
+        web_network: false,
         ..Default::default()
     };
     config.validate().unwrap();

@@ -458,3 +458,28 @@ fn restart_keys_reports_only_the_changed_launch_settings() {
         serde_json::from_value(json!({"revision":1,"changes":{"mode":"plan"}})).unwrap();
     assert!(restart_keys(&quiet.changes).is_empty());
 }
+
+#[test]
+fn web_network_is_an_editable_boolean_that_defaults_on_and_restarts() {
+    use spore_protocol::settings::{RESETTABLE, choices, default_value, kind, title};
+
+    assert_eq!(kind("web_network"), "boolean");
+    assert_eq!(title("web_network"), "Web network");
+    assert_eq!(default_value("web_network"), json!(true));
+    assert_eq!(choices("web_network"), vec![json!(false), json!(true)]);
+    assert!(RESETTABLE.contains(&"web_network"));
+    assert!(CONFIG_KEYS.contains(&"web_network"));
+    assert!(RESTART_KEYS.contains(&"web_network"));
+    for value in [json!(true), json!(false), json!(null)] {
+        let update: Update =
+            serde_json::from_value(json!({"revision":1,"changes":{"web_network":value}})).unwrap();
+        update
+            .validate()
+            .expect("a boolean or a null reset is valid");
+    }
+    for value in [json!("yes"), json!(1)] {
+        let update: Update =
+            serde_json::from_value(json!({"revision":1,"changes":{"web_network":value}})).unwrap();
+        assert!(update.validate().is_err(), "{value}");
+    }
+}

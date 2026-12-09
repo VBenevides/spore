@@ -513,7 +513,7 @@ impl Default for Config {
             instruction_files: vec![],
             deferred_tools: vec![],
             defer_optional_tools: true,
-            web_network: false,
+            web_network: true,
             sandbox_network: true,
             sandbox_read_only_home: false,
             tool_approvals: false,
