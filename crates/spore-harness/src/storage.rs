@@ -499,6 +499,46 @@ mod tests {
     }
 
     #[test]
+    fn sbx_04_e3_a_live_session_keeps_an_old_nested_sandbox_output_directory() {
+        // The sandbox output directory of a session sits one level below the
+        // session scratch root. `delete_shell_scratch` reads only the entries of
+        // `shell/`, so a nested `spore-sandbox-output-*` of a session that still
+        // has its journal is never visited, however old it is. This test
+        // records that behavior. It does not claim it is wanted. SBX-07 changes
+        // the cleanup and must then change this assertion.
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = state_dir(root.path());
+        session(
+            &state_dir,
+            "Live1111",
+            &[json!({"type":"message","message":{"role":"user","text":"hi"}})],
+        );
+        let nested = state::shell_dir(&state_dir)
+            .join("Live1111")
+            .join("spore-sandbox-output-abc");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("big"), vec![0_u8; 4096]).unwrap();
+        // A second, abandoned top-level directory shows what the cleanup removes.
+        let abandoned = state::shell_dir(&state_dir).join("spore-output-old");
+        fs::create_dir_all(&abandoned).unwrap();
+        for path in [&nested, &abandoned] {
+            let modified = SystemTime::now() - Duration::from_secs(30 * 86_400);
+            let directory = fs::File::open(path).unwrap();
+            directory
+                .set_times(fs::FileTimes::new().set_modified(modified))
+                .unwrap();
+        }
+        // The session is a keeper only when the caller names it, or when it is
+        // recent. Name it so the journal stays.
+        let report = clean(&state_dir, &old_policy(), Some("Live1111"));
+        assert!(!abandoned.exists(), "a top-level spore- directory goes");
+        // SBX-07 inverts this: a nested output directory that no live
+        // environment owns must be removed once it is old enough.
+        assert!(nested.join("big").is_file(), "the nested directory stays");
+        assert_eq!(report.shell_entries_deleted, 1);
+    }
+
+    #[test]
     fn a_zero_policy_removes_nothing() {
         let root = tempfile::tempdir().unwrap();
         let state_dir = state_dir(root.path());
