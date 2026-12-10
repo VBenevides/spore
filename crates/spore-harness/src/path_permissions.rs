@@ -227,6 +227,121 @@ pub fn edit(
     Ok(paths)
 }
 
+/// Report overlapping access rules without changing their precedence.
+/// A conflict describes an overlap, not necessarily an entirely unusable root.
+pub fn conflicts(paths: &DenyPaths, home: &Path) -> serde_json::Value {
+    use serde_json::json;
+    use spore_policy::deny_paths::{Access, DenyMatcher, Verdict};
+    let mut result = Vec::new();
+    let literal = |row: &str| -> Option<std::path::PathBuf> {
+        let expanded = expand_home(row, Some(home)).ok()?;
+        let text = expanded.strip_suffix("/**").unwrap_or(&expanded);
+        if text.contains(['*', '?', '[', ']', '{', '}', '\\']) {
+            return None;
+        }
+        let path = Path::new(text);
+        path.is_absolute()
+            .then(|| path.canonicalize().unwrap_or_else(|_| path.to_path_buf()))
+    };
+    for (target_list, targets) in [
+        (List::WritableRoots, &paths.writable_roots),
+        (List::AllowExceptions, &paths.allow_exceptions),
+    ] {
+        for (target_index, target) in targets.iter().enumerate() {
+            for (deny_list, denied) in [
+                (List::DenyRead, &paths.deny_read),
+                (List::DenyWrite, &paths.deny_write),
+            ] {
+                // Read exceptions are intentional. They never override deny_write.
+                if target_list == List::AllowExceptions && deny_list == List::DenyRead {
+                    continue;
+                }
+                for (deny_index, rule) in denied.iter().enumerate() {
+                    let root = literal(target);
+                    let base = literal(rule);
+                    let overlap = match (&root, &base) {
+                        (Some(root), Some(base)) => {
+                            root.starts_with(base) || base.starts_with(root)
+                        }
+                        _ => {
+                            let mut single = DenyPaths {
+                                deny_read: Vec::new(),
+                                deny_write: vec![rule.clone()],
+                                allow_exceptions: Vec::new(),
+                                writable_roots: Vec::new(),
+                            };
+                            // The same matcher owns glob syntax and home expansion.
+                            let forward = root.as_ref().is_some_and(|root| {
+                                DenyMatcher::new(&single, home).is_ok_and(|matcher| {
+                                    matches!(
+                                        matcher.check(root, Access::Write),
+                                        Verdict::Denied { .. }
+                                    )
+                                })
+                            });
+                            single.deny_write = vec![target.clone()];
+                            forward
+                                || base.as_ref().is_some_and(|base| {
+                                    DenyMatcher::new(&single, home).is_ok_and(|matcher| {
+                                        matches!(
+                                            matcher.check(base, Access::Write),
+                                            Verdict::Denied { .. }
+                                        )
+                                    })
+                                })
+                                || target == rule
+                        }
+                    };
+                    // A glob may overlap only below a root, without matching
+                    // the root itself. Do not silently miss that case. Prefixes
+                    // conservatively identify possible intersections without
+                    // enumerating private files or expanding unbounded globs.
+                    let prefix = |row: &str| -> Option<std::path::PathBuf> {
+                        let expanded = expand_home(row, Some(home)).ok()?;
+                        let wildcard = expanded.find(['*', '?', '[', ']', '{', '}', '\\'])?;
+                        let head = &expanded[..wildcard];
+                        let end = head.rfind('/')?;
+                        let path = Path::new(if end == 0 { "/" } else { &head[..end] });
+                        path.is_absolute()
+                            .then(|| path.canonicalize().unwrap_or_else(|_| path.to_path_buf()))
+                    };
+                    let possible = !overlap && {
+                        let left = root.clone().or_else(|| prefix(target));
+                        let right = base.clone().or_else(|| prefix(rule));
+                        match (left, right) {
+                            (Some(left), Some(right)) => {
+                                left.starts_with(&right) || right.starts_with(&left)
+                            }
+                            // Relative globs can match suffixes anywhere below a root.
+                            _ => true,
+                        }
+                    };
+                    if !overlap && !possible {
+                        continue;
+                    }
+                    let partial = root
+                        .as_ref()
+                        .zip(base.as_ref())
+                        .is_none_or(|(root, base)| !root.starts_with(base));
+                    let message = format!(
+                        "{}{}overlap: {} wins over {} ({rule})",
+                        if possible { "possible " } else { "" },
+                        if partial { "partial " } else { "" },
+                        deny_list.name(),
+                        target_list.name()
+                    );
+                    result.push(json!({
+                        "winner_list": deny_list.name(), "winner_index": deny_index,
+                        "shadowed_list": target_list.name(), "shadowed_index": target_index,
+                        "message": message,
+                    }));
+                }
+            }
+        }
+    }
+    json!(result)
+}
+
 /// The file the lists live in.
 pub fn file_path(state_dir: &Path) -> std::path::PathBuf {
     state_dir.join(FILE_NAME)

@@ -814,6 +814,15 @@ fn draw_permissions_menu(
                 .bg(theme.color(Token::Emerald))
                 .add_modifier(Modifier::BOLD)
         };
+        let style = if menu.has_conflict(*list)
+            && theme.color(Token::Error) != ratatui::style::Color::Reset
+        {
+            style
+                .bg(ratatui::style::Color::Red)
+                .fg(ratatui::style::Color::Black)
+        } else {
+            style
+        };
         spans.push(Span::styled(sanitize(&label), style));
         column = column.saturating_add(width);
         if index + 1 < crate::commands::permissions::List::ALL.len()
@@ -855,15 +864,22 @@ fn draw_permissions_menu(
             height: area.height.saturating_sub(2),
             ..area
         };
-        frame.render_widget(
-            Paragraph::new(crate::components::picker_rows_with(
-                picker,
-                usize::from(list_area.height),
-                theme,
-                false,
-            )),
-            list_area,
-        );
+        let capacity = usize::from(list_area.height);
+        let mut lines = crate::components::picker_rows_with(picker, capacity, theme, false);
+        let start = selected.saturating_sub(capacity.max(1) - 1);
+        for (line, item) in lines.iter_mut().zip(visible.iter().skip(start)) {
+            if let Some((winner, _)) = menu.display_conflict(*item)
+                && theme.color(Token::Error) != ratatui::style::Color::Reset
+            {
+                let background = if winner {
+                    ratatui::style::Color::Yellow
+                } else {
+                    ratatui::style::Color::LightRed
+                };
+                line.style = line.style.bg(background).fg(ratatui::style::Color::Black);
+            }
+        }
+        frame.render_widget(Paragraph::new(lines), list_area);
     }
     (input, picker_hint(picker.kind, rows[3].width))
 }

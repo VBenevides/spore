@@ -599,7 +599,7 @@ async fn capture_owned<R: AsyncRead + Unpin>(
     capture(reader, &path, stop, visible_limit, job, head_tail, follow).await
 }
 
-fn live_path(live: &Option<PathBuf>, stream: &str) -> Option<PathBuf> {
+pub(crate) fn live_path(live: &Option<PathBuf>, stream: &str) -> Option<PathBuf> {
     let base = live.as_ref()?;
     let mut name = base.file_name()?.to_os_string();
     name.push(format!(".{stream}"));

@@ -395,7 +395,13 @@ fn deny_masks(
         empty_masks.push((target, is_dir));
     }
     for path in writable {
-        let Some(target) = sandbox_target(&path, root, sandbox) else {
+        // A denial of a parent also covers a mounted child. Bind the child
+        // itself read-only at its alias, not the parent's contents there.
+        let (source, target) = if root.starts_with(&path) {
+            (root.to_path_buf(), sandbox.to_path_buf())
+        } else if let Some(target) = sandbox_target(&path, root, sandbox) {
+            (path.clone(), target)
+        } else {
             continue;
         };
         if empty_masks.len() + read_only_masks.len() >= MAX_DENY_MASKS {
@@ -404,7 +410,7 @@ fn deny_masks(
             )));
         }
         // A write-denied path stays readable and loses the write bit.
-        read_only_masks.push((path.clone(), target));
+        read_only_masks.push((source, target));
     }
     let _ = deny;
     let _ = Access::Read;
@@ -1093,6 +1099,8 @@ impl ExecutionEnvironment for BubblewrapEnvironment {
             // The host measures the scratch. The worker sees no host paths.
             scratch_limit_mb: 0,
         };
+        let capture =
+            crate::job_capture::JobCapture::prepare(&mut operation, self.output.path()).await?;
         let request = WorkerRequest {
             profile: worker_profile,
             operation,
@@ -1123,41 +1131,47 @@ impl ExecutionEnvironment for BubblewrapEnvironment {
             "/spore-worker",
             "--execution-worker",
         ]);
-        let output = if let Some(runtime) = &self.container {
-            runtime
-                .execute(
-                    &self.profile,
-                    &self.worker,
-                    self.output.path(),
-                    &request_path,
-                    &self.masks,
-                    empty.path(),
+        let execution = async {
+            if let Some(runtime) = &self.container {
+                runtime
+                    .execute(
+                        &self.profile,
+                        &self.worker,
+                        self.output.path(),
+                        &request_path,
+                        &self.masks,
+                        empty.path(),
+                        timeout,
+                        self.quota.request,
+                        cancel,
+                        self.lifetime.clone(),
+                    )
+                    .await
+            } else {
+                // A shell command can fill the disk. When a limit is set, a watcher
+                // measures the scratch of this session during the operation and ends
+                // it with a named error when the total passes the limit.
+                let guard =
+                    ScratchGuard::start(self.scratch_limit_bytes, self.scratch_roots(), &cancel);
+                // The outer process outlives the operation timeout by a margin, so
+                // it takes the long ceiling. The worker inside the sandbox checks
+                // the real range of the operation and refuses a value outside it.
+                let supervised = crate::process::supervise_with_ceiling(
+                    command,
                     timeout,
-                    self.quota.request,
-                    cancel,
+                    guard.token(),
                     self.lifetime.clone(),
+                    1_048_576,
+                    self.profile.limits.clone(),
+                    true,
                 )
-                .await?
-        } else {
-            // A shell command can fill the disk. When a limit is set, a watcher
-            // measures the scratch of this session during the operation and ends
-            // it with a named error when the total passes the limit.
-            let guard =
-                ScratchGuard::start(self.scratch_limit_bytes, self.scratch_roots(), &cancel);
-            // The outer process outlives the operation timeout by a margin, so
-            // it takes the long ceiling. The worker inside the sandbox checks
-            // the real range of the operation and refuses a value outside it.
-            let supervised = crate::process::supervise_with_ceiling(
-                command,
-                timeout,
-                guard.token(),
-                self.lifetime.clone(),
-                1_048_576,
-                self.profile.limits.clone(),
-                true,
-            )
-            .await;
-            guard.finish(supervised, &cancel)?
+                .await;
+                guard.finish(supervised, &cancel)
+            }
+        };
+        let output = match capture {
+            Some(capture) => capture.run(execution).await?,
+            None => execution.await?,
         };
         if output.exit_code != 0 {
             return Err(ExecutionError::Failed(format!(
@@ -1485,6 +1499,36 @@ fn sandbox_mounts(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parent_write_denial_covers_workspace_alias_without_remapping_contents() {
+        let parent = tempfile::tempdir().unwrap();
+        let workspace = parent.path().join("project");
+        fs::create_dir(&workspace).unwrap();
+        let mut paths = crate::deny_paths::DenyPaths::empty();
+        paths.deny_write.push(parent.path().display().to_string());
+        let profile = ExecutionProfile {
+            workspace: workspace.clone(),
+            deny_paths: paths.clone(),
+            deny_home: Some(parent.path().to_path_buf()),
+            ..Default::default()
+        };
+        let matcher = profile.deny_matcher().unwrap();
+        let mut masks = Vec::new();
+        let mut read_only = Vec::new();
+        deny_masks(
+            &matcher,
+            &paths,
+            parent.path(),
+            &workspace,
+            Path::new("/workspace"),
+            &mut masks,
+            &mut read_only,
+        )
+        .unwrap();
+        assert_eq!(read_only, vec![(workspace, PathBuf::from("/workspace"))]);
+        assert!(masks.is_empty());
+    }
 
     #[test]
     fn installation_scans_mask_package_manager_credentials() {

@@ -198,6 +198,15 @@ async fn a_save_during_a_turn_reaches_the_next_interaction() {
 
 #[tokio::test]
 async fn a_restart_key_waits_until_the_turn_ends() {
+    restart_after_turn(false).await;
+}
+
+#[tokio::test]
+async fn a_permission_edit_waits_until_the_turn_ends() {
+    restart_after_turn(true).await;
+}
+
+async fn restart_after_turn(permission: bool) {
     let root = tempfile::tempdir().unwrap();
     let app = open(&config(root.path())).await;
     let (client, server) = tokio::io::duplex(65536);
@@ -241,16 +250,27 @@ async fn a_restart_key_waits_until_the_turn_ends() {
     .await;
     assert_eq!(accepted["result"]["accepted"], true, "{accepted}");
 
-    let applied = response(
-        &mut write,
-        &mut lines,
-        "apply",
-        "apply_settings",
-        json!({"revision": revision, "changes": {"adhd": true}}),
-    )
-    .await;
+    let (method, params) = if permission {
+        (
+            "permission_edit",
+            json!({"list":"deny_write", "action":"add", "value":"/new-denied-path"}),
+        )
+    } else {
+        (
+            "apply_settings",
+            json!({"revision": revision, "changes": {"adhd": true}}),
+        )
+    };
+    let applied = response(&mut write, &mut lines, "apply", method, params).await;
     assert!(applied.get("error").is_none(), "{applied}");
-    assert_eq!(applied["result"]["deferred"], true, "{applied}");
+    if permission {
+        assert_eq!(
+            applied["result"]["permissions"]["restart_pending"], true,
+            "{applied}"
+        );
+    } else {
+        assert_eq!(applied["result"]["deferred"], true, "{applied}");
+    }
 
     // Nothing restarts while the turn runs.
     let running = response(&mut write, &mut lines, "running", "state", Value::Null).await;
@@ -273,7 +293,11 @@ async fn a_restart_key_waits_until_the_turn_ends() {
     };
     assert_eq!(
         restarting["params"]["data"]["keys"],
-        json!(["adhd"]),
+        if permission {
+            json!(["permissions.deny_write"])
+        } else {
+            json!(["adhd"])
+        },
         "{restarting}"
     );
     assert_eq!(server.await.unwrap().unwrap(), Some(session));

@@ -48,6 +48,39 @@ The legacy `bash_allow` list still validates for compatibility but is not a
 safety source and does not create prompts. `bash_default` no longer produces
 approval prompts. Hard `bash_deny` patterns become asks under lax/strict.
 
+## Path conflicts and automatic restart
+
+The File Permissions menu marks tabs with conflicting rules in red.
+A yellow row shows the rule that wins an overlap.
+A light-red row shows the rule that loses that overlap.
+Each row also names the controlling rule, so colors are not required.
+A partial overlap does not make the whole writable root unusable.
+
+The check expands `~/` and resolves existing filesystem aliases.
+It reports uncertain glob intersections as `possible partial overlap` without scanning private files.
+These warnings do not change access rules or remove saved paths.
+Read exceptions do not override write denials.
+
+A saved path change schedules an automatic restart of the current Spore server.
+The server preserves the session identity and the client connection.
+It waits for active interactions, side questions, and managed jobs to finish.
+Launch-only settings use the same restart queue.
+Rejected edits and unchanged path lists do not schedule a restart.
+Other running Spore processes keep their existing sandbox until they restart.
+
+## Managed job output
+
+A sandboxed job captures stdout and stderr in a private directory under `/output`.
+The host copies both streams to its job storage while the job runs.
+Only the host opens the persistent destination files.
+The sandbox does not receive their host paths or write access to the state directory.
+The home can remain read-only, including `~/.spore`.
+
+The host limits each copied stream to 8 MiB and retains the original source file handles.
+Replacing a sandbox filename cannot redirect the host to another source file.
+The final copy preserves available output on completion, timeout, or cancellation.
+The private capture directory is removed when the operation ends.
+
 ## Persistent grants
 
 An allow-always reply stores one exact `workspace + tool + scope` grant: the

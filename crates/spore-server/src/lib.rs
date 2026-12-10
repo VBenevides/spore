@@ -2248,8 +2248,23 @@ where
             // A saved settings change that needs a fresh process waits until no
             // turn owns the application. The client keeps its streams across
             // the replacement, so this never interrupts a running interaction.
+            let restart_idle = if pending_restart.is_some()
+                && state.running().is_none()
+                && state.side_running().is_none()
+                && state.login_id.is_none()
+                && state.compacting.is_none()
+                && state.authenticating.is_none()
+            {
+                if let Some(app) = state.application() {
+                    if let Some(jobs) = app.job_handle() {
+                        if let Some(session) = snapshot["session"].as_str() {
+                            jobs.list(session).await.is_ok_and(|jobs| jobs.iter().all(|job| job.status != spore_protocol::JobStatus::Running))
+                        } else { false }
+                    } else { true }
+                } else { false }
+            } else { false };
             if pending_restart.is_some()
-                && state.application().is_some()
+                && restart_idle
                 && let Some(session)=snapshot["session"].as_str().filter(|session|!session.is_empty())
             {
                 let keys=pending_restart.take().unwrap_or_default();
@@ -2269,6 +2284,11 @@ where
                 && state.authenticating.is_none()
                 && state.application().and_then(idle_goal_prompt).is_some();
             tokio::select!{
+                // Jobs can finish while the client sends no requests.
+                _restart_tick=async {
+                    if pending_restart.is_none() { std::future::pending::<()>().await; }
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }=>{ continue; }
                 _goal_tick=async move {
                     if !goal_due { std::future::pending::<()>().await; }
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -2746,13 +2766,9 @@ where
                                             // replacement process, not in this one. The client keeps its
                                             // streams, so it waits for the greeting instead of exiting.
                                             let restarting=spore_protocol::settings::restart_keys(&update.changes);
-                                            if !restarting.is_empty()
-                                                && let Some(session)=snapshot["session"].as_str().filter(|session|!session.is_empty())
-                                            {
-                                                sequence+=1;
-                                                send_flushed(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::Restarting{keys:restarting}})).await?;
-                                                restart=Some(session.to_owned());
-                                                break;
+                                            if !restarting.is_empty() {
+                                                let keys=pending_restart.get_or_insert_with(Vec::new);
+                                                for key in restarting { if !keys.contains(&key) { keys.push(key); } }
                                             }
                                         }
                                         Err(e)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&e.to_string())).await?,
@@ -2840,6 +2856,8 @@ where
                                 if let Some(text)=spore_harness::path_permissions::warning(&paths,list){notices.push(text);}
                             }
                             if !notices.is_empty(){value["notice"]=json!(notices.join("; "));}
+                            let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
+                            value["conflicts"]=spore_harness::path_permissions::conflicts(&paths,&home);
                             value["file"]=json!(spore_harness::path_permissions::file_path(&state_dir).display().to_string());
                             value["backend"]=json!(state.application().map(|app|app.config.backend.clone()).unwrap_or_default());
                             send(&out_tx,result(&request.id,json!({"permissions":value}))).await?;
@@ -2849,8 +2867,16 @@ where
                             if host_is_read_only(state.application(),&snapshot){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"read-only host inspection does not allow permission writes")).await?;continue;}
                             let Some(list)=spore_harness::path_permissions::List::parse(list) else {send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"unknown path list")).await?;continue;};
                             let Some(action)=spore_harness::path_permissions::Action::parse(action) else {send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"unknown path list action")).await?;continue;};
+                            let before = spore_harness::path_permissions::current(&state_dir);
                             match spore_harness::path_permissions::edit(&state_dir,list,action,index,value.as_deref()){
                                 Ok(paths)=>{
+                                    if paths != before {
+                                        let keys = pending_restart.get_or_insert_with(Vec::new);
+                                        let key = format!("permissions.{}",list.name());
+                                        if !keys.contains(&key) { keys.push(key); }
+                                    }
+                                    let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
+                                    let conflicts = spore_harness::path_permissions::conflicts(&paths,&home);
                                     let mut value=json!({
                                         "deny_read":paths.deny_read,
                                         "deny_write":paths.deny_write,
@@ -2858,6 +2884,9 @@ where
                                         "writable_roots":paths.writable_roots,
                                         "file":spore_harness::path_permissions::file_path(&state_dir).display().to_string(),
                                     });
+                                    value["conflicts"]=conflicts;
+                                    value["restart_pending"]=json!(pending_restart.is_some());
+                                    value["backend"]=snapshot["sandbox_configured"].clone();
                                     if let Some(text)=spore_harness::path_permissions::warning(&paths,list){value["notice"]=json!(text);}
                                     send(&out_tx,result(&request.id,json!({"permissions":value}))).await?
                                 }

@@ -2115,7 +2115,14 @@ impl Interaction {
         if payload.is_object() {
             menu.apply_result(payload);
         }
-        menu.message = Some("saved; the change applies on the next restart".into());
+        menu.message = Some(
+            if payload["restart_pending"].as_bool().unwrap_or(false) {
+                "saved; Spore will restart automatically when the interaction and jobs finish"
+            } else {
+                "saved; no restart is pending"
+            }
+            .into(),
+        );
         self.open_permissions(state);
     }
 

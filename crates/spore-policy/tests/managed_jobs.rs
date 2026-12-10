@@ -231,3 +231,59 @@ async fn isolated_managed_jobs_preserve_output_and_cannot_write_host_state() {
     assert!(!target.exists());
     env.shutdown().await.unwrap();
 }
+
+#[cfg(all(unix, feature = "sandbox-tests"))]
+#[tokio::test]
+async fn isolated_live_jobs_keep_host_state_read_only_and_persist_output() {
+    let workspace = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let jobs = home.path().join(".spore/jobs/session/live");
+    std::fs::create_dir_all(&jobs).unwrap();
+    let protected = home.path().join(".spore/control");
+    std::fs::write(&protected, "unchanged").unwrap();
+    let backend = bubblewrap::BubblewrapBackend::new(env!("CARGO_BIN_EXE_spore-worker").into());
+    let env = backend
+        .create(ExecutionProfile {
+            workspace: workspace.path().into(),
+            home: Some(home.path().into()),
+            read_only_home: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let base = jobs.join("build");
+    let output = env.execute(Operation::ManagedShell {
+        live: Some(base.clone()),
+        command: "printf before; printf diagnostic >&2; if printf changed > \"$HOME/.spore/control\" 2>/dev/null; then exit 42; fi; printf after".into(),
+        timeout_ms: 2000,
+    }, CancellationToken::new()).await.unwrap();
+    assert_eq!(output.exit_code, 0, "{output:?}");
+    assert_eq!(output.stdout, "beforeafter");
+    assert_eq!(
+        std::fs::read_to_string(base.with_extension("stdout")).unwrap(),
+        "beforeafter"
+    );
+    assert!(
+        std::fs::read_to_string(base.with_extension("stderr"))
+            .unwrap()
+            .starts_with("diagnostic")
+    );
+    assert_eq!(std::fs::read_to_string(protected).unwrap(), "unchanged");
+    let output = env
+        .execute(
+            Operation::ManagedShell {
+                live: Some(jobs.join("timeout")),
+                command: "printf retained; sleep 10".into(),
+                timeout_ms: 100,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(output.exit_code, 124);
+    assert_eq!(
+        std::fs::read_to_string(jobs.join("timeout.stdout")).unwrap(),
+        "retained"
+    );
+    env.shutdown().await.unwrap();
+}

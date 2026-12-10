@@ -19,6 +19,7 @@ pub mod fake;
 pub mod guard;
 mod inline_script;
 pub mod inspection;
+mod job_capture;
 pub mod limits;
 mod lsp;
 mod mcp;

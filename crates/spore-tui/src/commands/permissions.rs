@@ -124,6 +124,8 @@ pub struct State {
     pub warning: Option<String>,
     /// The active backend, so a section that the backend ignores says so.
     pub backend: String,
+    /// Server-owned conflict evidence, using the host's path semantics.
+    pub conflicts: Vec<Value>,
 }
 
 impl State {
@@ -148,6 +150,11 @@ impl State {
                 rows_of("allow_exceptions"),
                 rows_of("writable_roots"),
             ],
+            conflicts: value
+                .get("conflicts")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
             list: 0,
             row: 0,
             prompt: Prompt::None,
@@ -167,6 +174,36 @@ impl State {
                 .unwrap_or("bubblewrap")
                 .to_owned(),
         }
+    }
+
+    /// A conflicting row and whether its rule wins the overlap.
+    pub fn conflict(&self, list: List, index: usize) -> Option<(bool, &str)> {
+        // A row can win one overlap and lose another. Show the loss first.
+        for winner in [false, true] {
+            let prefix = if winner { "winner" } else { "shadowed" };
+            if let Some(conflict) = self.conflicts.iter().find(|conflict| {
+                conflict[format!("{prefix}_list")] == list.name()
+                    && conflict[format!("{prefix}_index")].as_u64() == Some(index as u64)
+            }) {
+                return Some((
+                    winner,
+                    conflict["message"]
+                        .as_str()
+                        .unwrap_or("conflicting access rules"),
+                ));
+            }
+        }
+        None
+    }
+
+    pub fn has_conflict(&self, list: List) -> bool {
+        (0..self.rows[list.index()].len()).any(|index| self.conflict(list, index).is_some())
+    }
+
+    /// Conflict for one picker row, including the optional restriction heading.
+    pub fn display_conflict(&self, index: usize) -> Option<(bool, &str)> {
+        let offset = usize::from(self.restriction(self.current_list()).is_some());
+        self.conflict(self.current_list(), index.checked_sub(offset)?)
     }
 
     /// Why a section does not apply, or None when it applies.
@@ -261,8 +298,12 @@ impl State {
                 None,
             ));
         } else {
-            for row in &self.rows[index] {
-                rows.push((format!("  {row}"), Some(row.clone())));
+            for (position, row) in self.rows[index].iter().enumerate() {
+                let label = match self.conflict(list, position) {
+                    Some((_, message)) => format!("  {row} — {message}"),
+                    None => format!("  {row}"),
+                };
+                rows.push((label, Some(row.clone())));
             }
         }
         rows
