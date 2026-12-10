@@ -415,6 +415,10 @@ pub struct Config {
     /// Maximum memory for one shell command, in mebibytes. Zero means no limit.
     #[serde(default)]
     pub sandbox_memory_mb: u64,
+    /// Maximum disk space for the private scratch of one session, in mebibytes.
+    /// Zero means no limit. The host measures the size during a command.
+    #[serde(default = "default_sandbox_scratch_mb")]
+    pub sandbox_scratch_mb: u64,
     /// Let the agent read the AWS shared credentials and config files.
     #[serde(default)]
     pub credentials_aws: bool,
@@ -492,6 +496,10 @@ pub struct Config {
     #[serde(skip, default)]
     pub read_only_reason: Option<String>,
 }
+fn default_sandbox_scratch_mb() -> u64 {
+    spore_protocol::settings::DEFAULT_SANDBOX_SCRATCH_MB
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -536,6 +544,7 @@ impl Default for Config {
             sandbox_read_only_home: false,
             sandbox_cpu_cores: 0,
             sandbox_memory_mb: 0,
+            sandbox_scratch_mb: spore_protocol::settings::DEFAULT_SANDBOX_SCRATCH_MB,
             credentials_aws: false,
             credentials_gcloud: false,
             credentials_kubernetes: false,
@@ -931,6 +940,8 @@ impl Config {
     }
     /// The sandbox core and memory bounds are checked before any command runs.
     fn validate_sandbox_limits(&self) -> Result<(), String> {
+        spore_policy::scratch_limit::validate(self.sandbox_scratch_mb)
+            .map_err(|error| format!("invalid sandbox limit: {error}"))?;
         spore_policy::limits::Limits::from_settings(self.sandbox_cpu_cores, self.sandbox_memory_mb)
             .validate()
             .map_err(|error| format!("invalid sandbox limit: {error}"))

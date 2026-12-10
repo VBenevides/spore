@@ -791,6 +791,9 @@ fn execution_profile(config: &Config, session: Option<&str>) -> ExecutionProfile
             config.sandbox_cpu_cores,
             config.sandbox_memory_mb,
         ),
+        // The host measures the scratch of a session and ends a command that
+        // passes this bound. Zero means no limit.
+        scratch_limit_mb: config.sandbox_scratch_mb,
         writable_roots: config.writable_roots(),
         // The sandbox mounts the download folder read-only, so the guard asks
         // before an interpreter runs a file from it.

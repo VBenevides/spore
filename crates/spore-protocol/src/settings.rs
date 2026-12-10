@@ -104,7 +104,7 @@ pub const GROUP_SANDBOX: &str = GROUPS[3];
 pub const GROUP_INTERFACE: &str = GROUPS[4];
 pub const GROUP_COMPACTION: &str = GROUPS[5];
 pub const GROUP_API_PROXY: &str = GROUPS[6];
-pub const RESETTABLE: [&str; 57] = [
+pub const RESETTABLE: [&str; 58] = [
     "interface.composer_mode",
     "interface.composer_line_numbers",
     "pinned_model",
@@ -153,6 +153,7 @@ pub const RESETTABLE: [&str; 57] = [
     "sandbox_read_only_home",
     "sandbox_cpu_cores",
     "sandbox_memory_mb",
+    "sandbox_scratch_mb",
     "credentials_aws",
     "credentials_gcloud",
     "credentials_kubernetes",
@@ -167,6 +168,8 @@ pub const RESETTABLE: [&str; 57] = [
 /// Default age at which an idle session journal becomes eligible for deletion.
 /// Seven days keeps a week of sessions without unbounded growth.
 pub const DEFAULT_SESSION_RETENTION_DAYS: u64 = 7;
+/// Default limit for the scratch of one session: 10 GiB. Zero means no limit.
+pub const DEFAULT_SANDBOX_SCRATCH_MB: u64 = 10_240;
 /// Default cap for one archived tool output. Model context never reads archived
 /// records, so the stored text is display-only.
 pub const DEFAULT_ARCHIVED_TOOL_LIMIT_KB: u64 = 32;
@@ -187,7 +190,7 @@ pub const DEFAULT_MODEL_KEYS: [&str; 7] = [
     "default_models.septenary",
 ];
 
-pub const CONFIG_KEYS: [&str; 64] = [
+pub const CONFIG_KEYS: [&str; 65] = [
     "pinned_model",
     "workspace",
     "backend",
@@ -198,6 +201,7 @@ pub const CONFIG_KEYS: [&str; 64] = [
     "sandbox_read_only_home",
     "sandbox_cpu_cores",
     "sandbox_memory_mb",
+    "sandbox_scratch_mb",
     "credentials_aws",
     "credentials_gcloud",
     "credentials_kubernetes",
@@ -257,7 +261,7 @@ pub const CONFIG_KEYS: [&str; 64] = [
 /// takes effect in a fresh process, so the server restarts itself to apply it.
 /// `state_dir` is deliberately absent: the resumed session name does not exist in
 /// the new directory, so a restart would fail instead of applying the change.
-pub const RESTART_KEYS: [&str; 52] = [
+pub const RESTART_KEYS: [&str; 53] = [
     "git.name",
     "git.email",
     "pinned_model",
@@ -271,6 +275,7 @@ pub const RESTART_KEYS: [&str; 52] = [
     "sandbox_read_only_home",
     "sandbox_cpu_cores",
     "sandbox_memory_mb",
+    "sandbox_scratch_mb",
     "credentials_aws",
     "credentials_gcloud",
     "credentials_kubernetes",
@@ -445,6 +450,9 @@ impl Update {
                 "sandbox_memory_mb" => value
                     .as_u64()
                     .is_some_and(|v| v == 0 || (64..=1_048_576).contains(&v)),
+                "sandbox_scratch_mb" => value
+                    .as_u64()
+                    .is_some_and(|v| v == 0 || (64..=16_777_216).contains(&v)),
                 "credentials_aws" | "credentials_gcloud" | "credentials_kubernetes" => {
                     value.is_boolean()
                 }
@@ -725,7 +733,7 @@ pub fn kind(key: &str) -> &'static str {
         | "credentials_kubernetes"
         | "defer_optional_tools" => "boolean",
         "session_retention_days" | "archived_tool_limit_kb" => "number",
-        "sandbox_cpu_cores" | "sandbox_memory_mb" => "number",
+        "sandbox_cpu_cores" | "sandbox_memory_mb" | "sandbox_scratch_mb" => "number",
         "interface.theme" | "interface.status_preset" | "interface.composer_mode" => "enum",
         "interface.status_segments" => "list",
         "shell_environment" | "shell_home" => "read-only",
@@ -767,6 +775,9 @@ pub fn description(key: &str) -> &'static str {
         }
         "sandbox_cpu_cores" => {
             "Maximum CPU cores one shell command may use. Zero keeps every core this process may use. The limit is a CPU affinity mask, so a build cannot spread over all cores."
+        }
+        "sandbox_scratch_mb" => {
+            "Maximum disk space for the private scratch of one session, in mebibytes. Zero means no limit. The host measures the allocated size every two seconds while a command runs and ends the command with a named error when the total passes the limit. A fast writer can pass the limit before the next check. A file that a process deleted and still holds open is not counted. The scratch is the private /tmp and the output directory of the sandbox. Project files and build directories inside the project are not counted."
         }
         "sandbox_memory_mb" => {
             "Maximum memory one shell command may use, in mebibytes. Zero means no limit. The limit uses a cgroup v2 memory bound, so the kernel stops the work instead of the host running out of memory. A host without a delegated cgroup refuses the command instead of ignoring the limit."
@@ -949,6 +960,7 @@ pub fn title(key: &str) -> String {
         "git.email" => Some("Email"),
         "sandbox_cpu_cores" => Some("Maximum CPU cores"),
         "sandbox_memory_mb" => Some("Maximum memory (MiB)"),
+        "sandbox_scratch_mb" => Some("Maximum scratch disk (MiB)"),
         "credentials_aws" => Some("Allow AWS credentials"),
         "credentials_gcloud" => Some("Allow Google Cloud credentials"),
         "credentials_kubernetes" => Some("Allow Kubernetes credentials"),
@@ -998,6 +1010,7 @@ pub fn max_length(key: &str) -> usize {
         "session_retention_days" => 3,
         "sandbox_cpu_cores" => 3,
         "sandbox_memory_mb" => 7,
+        "sandbox_scratch_mb" => 8,
         "archived_tool_limit_kb" => 4,
         "git.name" => 256,
         "git.email" => 254,
@@ -1032,6 +1045,7 @@ pub fn default_value(key: &str) -> Value {
         "delegation_enabled" => Value::Bool(false),
         "sandbox_read_only_home" => Value::Bool(false),
         "sandbox_cpu_cores" | "sandbox_memory_mb" => Value::from(0),
+        "sandbox_scratch_mb" => Value::from(DEFAULT_SANDBOX_SCRATCH_MB),
         "credentials_aws" | "credentials_gcloud" | "credentials_kubernetes" => Value::Bool(false),
         "provider_rotation" => Value::Bool(true),
         "auto_continue_on_quota" => Value::Bool(true),

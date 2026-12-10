@@ -22,7 +22,7 @@ pub fn authorize(
     update.validate()
 }
 
-const EDITABLE_KEYS: [&str; 37] = [
+const EDITABLE_KEYS: [&str; 38] = [
     "provider",
     "pinned_model",
     "model",
@@ -50,6 +50,7 @@ const EDITABLE_KEYS: [&str; 37] = [
     "sandbox_read_only_home",
     "sandbox_cpu_cores",
     "sandbox_memory_mb",
+    "sandbox_scratch_mb",
     "credentials_aws",
     "credentials_gcloud",
     "credentials_kubernetes",
@@ -153,6 +154,7 @@ fn confirmation_text(key: &str) -> Option<String> {
             "sandbox_network" => Some("Sandbox network shares the host network inside Bubblewrap isolation. It changes on the restart that Apply performs and is separate from web tool network access.".into()),
             "web_network" => Some("Web network lets the web_search and url_context tools send queries and URLs to public servers. It changes on the restart that Apply performs and is separate from sandbox network access. Do not submit secrets.".into()),
             "sandbox_cpu_cores" => Some("A shell command may use at most this many cores. Zero keeps every core. The limit applies to each command and changes on the restart that Apply performs.".into()),
+            "sandbox_scratch_mb" => Some("The private scratch of one session may use at most this much disk space. Zero removes the limit. The host measures the size every two seconds while a command runs, so a fast writer can pass the limit before the next check. A command over the limit ends with a named error. This setting changes on the restart that Apply performs.".into()),
             "sandbox_memory_mb" => Some("A shell command may use at most this much memory. Zero removes the limit. The kernel stops a command over the bound, and a host without a delegated cgroup refuses the command. This setting changes on the restart that Apply performs.".into()),
             "credentials_aws" => Some("The agent can read the AWS access key and secret, and any sandboxed command can read them too. The value becomes part of the session journal. This setting changes on the restart that Apply performs.".into()),
             "credentials_gcloud" => Some("The agent can read the Google Cloud application default credentials, and any sandboxed command can read them too. The refresh token becomes part of the session journal. This setting changes on the restart that Apply performs.".into()),

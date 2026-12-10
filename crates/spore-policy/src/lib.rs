@@ -26,6 +26,7 @@ pub mod permission;
 pub mod private_tmp;
 mod process;
 pub mod quota;
+pub mod scratch_limit;
 pub mod scratch_owner;
 mod search;
 pub mod session;
@@ -120,6 +121,11 @@ pub struct ExecutionProfile {
     /// Per-operation CPU and memory limits. An empty value runs unconstrained.
     #[serde(default)]
     pub limits: limits::Limits,
+    /// Limit for the scratch of one session, in mebibytes. Zero means no limit.
+    /// The host measures the allocated size during an operation, so a fast
+    /// writer can pass the limit before the next check.
+    #[serde(default)]
+    pub scratch_limit_mb: u64,
     /// Permit a feature that needs a sandbox to run without one. Default false.
     #[serde(default)]
     pub allow_unsandboxed: bool,

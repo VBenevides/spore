@@ -20,6 +20,78 @@ pub struct BubblewrapBackend {
 }
 pub const DEFAULT_SCAN_LIMIT: usize = 1_000_000;
 pub const MAX_SCAN_LIMIT: usize = 1_000_000;
+/// Runs the disk watcher for one operation. With no limit it does nothing and
+/// passes the caller token through unchanged.
+struct ScratchGuard {
+    token: CancellationToken,
+    done: CancellationToken,
+    watcher: Option<tokio::task::JoinHandle<()>>,
+    found: std::sync::Arc<std::sync::Mutex<Option<crate::scratch_limit::Exceeded>>>,
+    directory: Option<PathBuf>,
+}
+
+impl ScratchGuard {
+    fn start(limit: Option<u64>, roots: Vec<PathBuf>, cancel: &CancellationToken) -> Self {
+        let found = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let done = CancellationToken::new();
+        let Some(limit) = limit else {
+            return Self {
+                token: cancel.clone(),
+                done,
+                watcher: None,
+                found,
+                directory: None,
+            };
+        };
+        // The child token ends with the caller token, and the watcher can also
+        // end it alone. The caller token itself stays untouched.
+        let token = cancel.child_token();
+        let directory = roots.last().cloned();
+        let watcher = tokio::spawn(crate::scratch_limit::watch(
+            roots,
+            limit,
+            crate::scratch_limit::CHECK_INTERVAL,
+            done.clone(),
+            token.clone(),
+            found.clone(),
+        ));
+        Self {
+            token,
+            done,
+            watcher: Some(watcher),
+            found,
+            directory,
+        }
+    }
+
+    fn token(&self) -> CancellationToken {
+        self.token.clone()
+    }
+
+    /// End the watcher and turn a cancel that the watcher caused into the named
+    /// error. A cancel that the caller caused stays a plain cancel.
+    fn finish<T>(
+        self,
+        result: Result<T, ExecutionError>,
+        caller: &CancellationToken,
+    ) -> Result<T, ExecutionError> {
+        self.done.cancel();
+        if let Some(watcher) = &self.watcher {
+            watcher.abort();
+        }
+        if caller.is_cancelled() {
+            return result;
+        }
+        let exceeded = self.found.lock().ok().and_then(|mut slot| slot.take());
+        match (exceeded, &self.directory) {
+            (Some(exceeded), Some(directory)) => {
+                Err(ExecutionError::Failed(exceeded.message(directory)))
+            }
+            _ => result,
+        }
+    }
+}
+
 /// The private `/tmp` of one session on the host. The directory belongs to the
 /// session and outlives one environment, so a sandbox switch keeps the files
 /// that a build wrote there. The storage cleanup removes it after the session
@@ -128,6 +200,8 @@ pub struct BubblewrapEnvironment {
     /// The private `/tmp` of this session on the host. `None` keeps the old
     /// in-memory `--tmpfs /tmp`, for a profile with no session scratch root.
     session_tmp: Option<SessionTmp>,
+    /// Limit for the scratch of this session, in bytes. `None` means no limit.
+    scratch_limit_bytes: Option<u64>,
     lifetime: CancellationToken,
     lsp: tokio::sync::Semaphore,
     container: Option<crate::container::Runtime>,
@@ -578,6 +652,8 @@ impl BubblewrapBackend {
         } else {
             None
         };
+        crate::scratch_limit::validate(profile.scratch_limit_mb).map_err(ExecutionError::Denied)?;
+        let profile_scratch_mb = profile.scratch_limit_mb;
         let backend = self
             .container
             .as_ref()
@@ -606,6 +682,7 @@ impl BubblewrapBackend {
             masks,
             output,
             session_tmp,
+            scratch_limit_bytes: crate::scratch_limit::from_setting(profile_scratch_mb),
             lifetime: CancellationToken::new(),
             lsp: tokio::sync::Semaphore::new(1),
             container: self.container.clone(),
@@ -681,6 +758,16 @@ fn home_masks(home: &Path) -> Vec<(PathBuf, bool)> {
     masks
 }
 impl BubblewrapEnvironment {
+    /// The host directories that the scratch limit counts: the output tree of
+    /// this environment, and the private `/tmp` of the session when it has one.
+    fn scratch_roots(&self) -> Vec<PathBuf> {
+        let mut roots = vec![self.output.path().to_path_buf()];
+        if let Some(tmp) = &self.session_tmp {
+            roots.push(tmp.path.clone());
+        }
+        roots
+    }
+
     fn sandbox_command(&self, empty: &Path) -> Result<Command, ExecutionError> {
         let mut command = sandbox_mounts(
             &self.profile,
@@ -944,6 +1031,8 @@ impl ExecutionEnvironment for BubblewrapEnvironment {
             writable_roots: worker_roots,
             download_dir: self.profile.download_dir.clone(),
             limits: crate::limits::Limits::default(),
+            // The host measures the scratch. The worker sees no host paths.
+            scratch_limit_mb: 0,
         };
         let request = WorkerRequest {
             profile: worker_profile,
@@ -991,15 +1080,21 @@ impl ExecutionEnvironment for BubblewrapEnvironment {
                 )
                 .await?
         } else {
-            crate::process::supervise_limited(
+            // A shell command can fill the disk. When a limit is set, a watcher
+            // measures the scratch of this session during the operation and ends
+            // it with a named error when the total passes the limit.
+            let guard =
+                ScratchGuard::start(self.scratch_limit_bytes, self.scratch_roots(), &cancel);
+            let supervised = crate::process::supervise_limited(
                 command,
                 timeout,
-                cancel,
+                guard.token(),
                 self.lifetime.clone(),
                 1_048_576,
                 self.profile.limits.clone(),
             )
-            .await?
+            .await;
+            guard.finish(supervised, &cancel)?
         };
         if output.exit_code != 0 {
             return Err(ExecutionError::Failed(format!(
