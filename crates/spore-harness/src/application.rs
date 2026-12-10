@@ -365,7 +365,8 @@ pub(crate) fn usage_values(record: &Value) -> Option<(u64, u64, u64, u64)> {
 pub(crate) fn regular_usage(record: &Value) -> bool {
     record.get("source").and_then(Value::as_str).is_none()
 }
-fn usage_totals(records: &[Value]) -> (u64, u64, u64, u64) {
+#[cfg(test)]
+pub(crate) fn usage_totals(records: &[Value]) -> (u64, u64, u64, u64) {
     records
         .iter()
         .filter(|record| regular_usage(record))
@@ -381,6 +382,7 @@ fn usage_totals(records: &[Value]) -> (u64, u64, u64, u64) {
 }
 /// A checkpoint invalidates the previous request's measurement. Its local
 /// estimate applies until the next regular provider request reports usage.
+#[cfg(test)]
 pub(crate) fn last_context_size(records: &[Value]) -> Option<(u64, bool)> {
     for record in records.iter().rev() {
         if record["type"] == "context_checkpoint_reset" {
@@ -1070,7 +1072,7 @@ impl Application {
     }
 
     fn initialize_session(config: Config, session: &mut Session) -> Result<Config, AppError> {
-        if !session.records().is_empty() {
+        if session.record_count() != 0 {
             let mut config = interaction::session_config(&config, session.records())?;
             config.resolve_reasoning();
             return Ok(config);
@@ -1464,8 +1466,13 @@ impl Application {
         if update.session != self.session_id {
             return Err(AppError::Config("stale favorite session identity".into()));
         }
-        let page =
-            crate::pages::set_favorite(&mut self.session, update.prompt_id, update.favorite)?;
+        let archive = self.session.archive().cloned();
+        let page = crate::pages::set_favorite_with_archive(
+            &mut self.session,
+            archive.as_ref(),
+            update.prompt_id,
+            update.favorite,
+        )?;
         Ok(json!({"session_id":self.session_id,"page":page}))
     }
     /// Fork the current journal through one completed page and switch to the
@@ -2001,7 +2008,7 @@ impl Application {
         let truncated = chosen.len() < end;
         let messages = self.snapshot_messages(chosen);
         let (input_tokens, output_tokens, cache_read_tokens, cache_write_tokens) =
-            usage_totals(self.session.records());
+            self.session.usage_totals();
         let prompt_tokens = input_tokens
             .saturating_add(cache_read_tokens)
             .saturating_add(cache_write_tokens);
@@ -2009,9 +2016,10 @@ impl Application {
         let context_limit =
             (active_model.context_tokens > 0).then_some(active_model.context_tokens as u64);
         let compact_limit = self.context.compaction_limit();
-        let context_used = last_context_size(self.session.records());
+        let context_used = self.session.last_context_size();
         let history_bytes = crate::memory::serialized_len(&self.history);
-        let pages = crate::pages::index(self.session.records());
+        let pages =
+            crate::pages::index_with_archive(self.session.records(), self.session.archive());
         let inspection_tools = if self.read_only_host {
             json!(["read", "inspect"])
         } else {
@@ -2208,7 +2216,7 @@ impl Application {
     }
 
     pub fn next_turn_id(&self) -> String {
-        format!("{}-{}", self.session_id, self.session.records().len())
+        format!("{}-{}", self.session_id, self.session.record_count())
     }
     /// Load attachment paths with the workspace read policy. Returns the accepted count.
     /// Load attachments through the session cache. The file state decides freshness.
@@ -2321,7 +2329,7 @@ impl Application {
     }
 
     fn record_turn_usage(&self, before: (u64, u64, u64, u64)) {
-        let after = usage_totals(self.session.records());
+        let after = self.session.usage_totals();
         let input = after.0.saturating_sub(before.0);
         let output = after.1.saturating_sub(before.1);
         if input == 0 && output == 0 {
@@ -2454,7 +2462,7 @@ impl Application {
                 })
                 .await;
         }
-        let before = usage_totals(self.session.records());
+        let before = self.session.usage_totals();
         let notice_events = events.clone();
         let prepared_history = self.history.clone();
         let mut retried = false;
@@ -2507,6 +2515,17 @@ impl Application {
         }
         if result.is_ok() {
             self.promote_quota_fallback(&notice_events).await;
+        }
+        // The turn no longer borrows journal records. Release bodies covered by
+        // a new checkpoint before a long-lived session becomes idle again.
+        if let Err(error) = self.session.archive_idle() {
+            let _ = notice_events
+                .send(AgentEvent::Notice {
+                    message: format!(
+                        "Idle archive update failed; original records retained: {error}"
+                    ),
+                })
+                .await;
         }
         Ok(result?)
     }
@@ -2582,7 +2601,8 @@ impl Application {
             self.session
                 .append(json!({"type":"btw_message","prompt":prompt,"reply":reply.text}))?;
             // The last detached page is the thread this exchange just extended.
-            let pages = crate::pages::index(self.session.records());
+            let pages =
+                crate::pages::index_with_archive(self.session.records(), self.session.archive());
             let page = pages
                 .iter()
                 .rev()
@@ -2831,7 +2851,7 @@ impl Application {
             }
             None => names::create(&self.config.sessions_dir())?,
         };
-        if session.records().is_empty() {
+        if session.record_count() == 0 {
             session.append(json!({"type":"session","workspace":self.config.workspace,"page_context_version":1}))?;
         }
         if session.records()[0]["workspace"] != json!(self.config.workspace) {

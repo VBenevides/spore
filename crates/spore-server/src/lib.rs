@@ -557,6 +557,7 @@ struct HistoryCache {
 }
 
 impl HistoryCache {
+    #[cfg(test)]
     fn new(records: &[Value]) -> Self {
         Self {
             len: records.len(),
@@ -565,7 +566,14 @@ impl HistoryCache {
     }
 
     fn from_app(app: &Application) -> Self {
-        Self::new(app.display_records())
+        let archive = app.display_archive();
+        Self {
+            len: app.display_records().len(),
+            pages: spore_harness::pages::index_with_archive(
+                app.display_records(),
+                archive.as_ref(),
+            ),
+        }
     }
 
     /// Mirror the application's journal.
@@ -660,10 +668,11 @@ fn favorite_during_turn(
     update: &FavoriteUpdate,
 ) -> Result<Value, String> {
     let journal = journal.ok_or("session unavailable")?;
-    let (records, _) =
+    let (records, archive) =
         confirmed_records(state_dir, &update.session, cache).map_err(|error| error.to_string())?;
-    spore_harness::pages::validate_metadata(&records).map_err(|error| error.to_string())?;
-    let mut page = spore_harness::pages::index(&records)
+    spore_harness::pages::validate_metadata_with_archive(&records, archive.as_ref())
+        .map_err(|error| error.to_string())?;
+    let mut page = spore_harness::pages::index_with_archive(&records, archive.as_ref())
         .into_iter()
         .find(|page| page.prompt_id == update.prompt_id)
         .ok_or("prompt identity does not exist")?;

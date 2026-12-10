@@ -106,24 +106,13 @@ fn small(entry: &Value, keys: &[&str]) -> Map<String, Value> {
     kept
 }
 
-/// Replace one archived record with its stub. Roles, identities, tool call
-/// pairing, user text, usage, and every small control record stay as they are.
-/// A stub keeps the role and the tool call identities flat, because validation
-/// and recovery read pairing and nothing else. One map with short entries costs
-/// far less than a nested message object for every archived record.
+/// Replace an archived message body with compact kind, role, and call metadata.
+/// The original text stays on disk. Usage and small control records remain
+/// available to their metadata readers.
 pub(super) fn stub(entry: Value) -> Value {
     let kind = entry["type"].as_str().unwrap_or("").to_owned();
     let mut kept = match kind.as_str() {
-        "message" if entry["message"]["role"] != "user" => {
-            let mut kept = small(&entry, &["type"]);
-            pairing(&mut kept, &entry["message"]);
-            kept
-        }
-        "tool_outcome" => {
-            let mut kept = small(&entry, &["type", "id"]);
-            pairing(&mut kept, &entry["message"]);
-            kept
-        }
+        "message" | "tool_outcome" => return packed_message(entry),
         "reasoning" => small(&entry, &["type"]),
         // An older checkpoint only has to pass validation. Its record rejects
         // unknown fields, so it takes no marker.
@@ -140,33 +129,60 @@ pub(super) fn stub(entry: Value) -> Value {
     Value::Object(kept)
 }
 
-/// The message fields that pairing reads: the role, the call an outcome answers,
-/// and the calls a request announces.
-fn pairing(kept: &mut Map<String, Value>, message: &Value) {
-    if let Some(role) = message["role"].as_str() {
-        kept.insert("role".into(), Value::String(role.into()));
+/// Compact in-memory enum: tag, entry kind, role, optional outcome identity,
+/// optional request identities. No text or provider payload stays here.
+fn packed_message(entry: Value) -> Value {
+    if entry["type"] == "tool_outcome" && !entry["id"].is_string() {
+        // Preserve the original invalid shape so normal validation rejects it.
+        return entry;
     }
-    if let Some(call) = message["tool_call_id"].as_str() {
-        kept.insert("call".into(), Value::String(call.into()));
-    }
-    if let Some(calls) = message["tool_calls"]
+    let message = &entry["message"];
+    let role = match message["role"].as_str() {
+        Some("user") => 0,
+        Some("assistant") => 1,
+        Some("tool") => 2,
+        Some("system") => 3,
+        // Unknown roles keep their original data rather than inventing a role.
+        _ => return entry,
+    };
+    let mut fields = vec![
+        Value::from(spore_agent::journal::ARCHIVED_TAG),
+        Value::from(u8::from(entry["type"] == "tool_outcome")),
+        Value::from(role),
+    ];
+    let calls = message["tool_calls"]
         .as_array()
-        .filter(|calls| !calls.is_empty())
-    {
-        let ids = calls
-            .iter()
-            .filter_map(|call| call["id"].as_str())
-            .map(|id| Value::String(id.into()))
-            .collect();
-        kept.insert("calls".into(), Value::Array(ids));
+        .filter(|calls| !calls.is_empty());
+    if message["tool_call_id"].is_string() || calls.is_some() {
+        fields.push(message["tool_call_id"].clone());
     }
+    if let Some(calls) = calls {
+        fields.push(Value::Array(
+            calls
+                .iter()
+                .filter_map(|call| call["id"].as_str().map(|id| Value::String(id.into())))
+                .collect(),
+        ));
+    }
+    // A legacy outcome can name a different record identity than its message.
+    // Retain both: pending-call inspection used both before compact storage.
+    if entry["type"] == "tool_outcome" && entry["id"] != message["tool_call_id"] {
+        while fields.len() < 5 {
+            fields.push(Value::Null);
+        }
+        fields.push(entry["id"].clone());
+    }
+    Value::Array(fields)
 }
 
 /// The message of a record. A stub keeps only the role and the tool call
 /// identities, so a caller that needs pairing reads it here. `None` means the
 /// record carries no message.
 pub fn message(record: &Value) -> io::Result<Option<Message>> {
-    if !matches!(record["type"].as_str(), Some("message" | "tool_outcome")) {
+    if !matches!(
+        spore_agent::journal::kind(record),
+        Some("message" | "tool_outcome")
+    ) {
         return Ok(None);
     }
     if let Some(stored) = record.get("message") {
@@ -177,7 +193,9 @@ pub fn message(record: &Value) -> io::Result<Option<Message>> {
     if !is_stub(record) {
         return Err(io::Error::other("message record has no message"));
     }
-    let calls = record["calls"]
+    let packed = spore_agent::journal::is_archived(record);
+    let calls = if packed { &record[4] } else { &record["calls"] };
+    let calls = calls
         .as_array()
         .map(|calls| {
             calls
@@ -192,10 +210,14 @@ pub fn message(record: &Value) -> io::Result<Option<Message>> {
         })
         .unwrap_or_default();
     Ok(Some(Message {
-        role: record["role"].as_str().unwrap_or_default().into(),
+        role: spore_agent::journal::role(record)
+            .unwrap_or_default()
+            .into(),
         text: String::new(),
         tool_calls: calls,
-        tool_call_id: record["call"].as_str().map(str::to_owned),
+        tool_call_id: if packed { &record[3] } else { &record["call"] }
+            .as_str()
+            .map(str::to_owned),
         is_error: false,
         images: Vec::new(),
         provider_data: None,
@@ -204,7 +226,7 @@ pub fn message(record: &Value) -> io::Result<Option<Message>> {
 
 /// True for a record that [`stub`] replaced.
 pub fn is_stub(entry: &Value) -> bool {
-    entry.get(STUB_KEY) == Some(&Value::Bool(true))
+    spore_agent::journal::is_archived(entry) || entry.get(STUB_KEY) == Some(&Value::Bool(true))
 }
 
 pub(super) struct Lite {
@@ -242,6 +264,7 @@ pub(super) fn parse(read: &mut impl BufRead, plan: &Plan) -> io::Result<Lite> {
                 "unsupported version or corrupt session chain",
             ));
         }
+        super::ensure_durable_entry(&record.entry)?;
         offsets.push(durable);
         records.push(if records.len() < plan.boundary {
             // A stub drops the text, so check the full message first. A record
@@ -338,6 +361,7 @@ impl ArchiveReader {
             if record.version != 1 || record.id != index + 1 {
                 return Err(io::Error::other("archived record does not match its place"));
             }
+            super::ensure_durable_entry(&record.entry)?;
             records.push(record.entry);
         }
         Ok(records)

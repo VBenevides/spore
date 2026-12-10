@@ -2,6 +2,7 @@
 
 pub mod continuation;
 mod engine;
+pub mod journal;
 pub mod steering;
 pub use engine::{
     Agent, AgentError, AgentEvent, ContextCheckpoint, Turn, checkpoint_transition,
@@ -105,6 +106,11 @@ pub trait FeatureModule: Send + Sync {
 
 pub trait SessionStore: Send {
     fn records(&self) -> &[Value];
+    /// Total journal records, including archived entries. Callers that need
+    /// only an identity or boundary must not request archived record bodies.
+    fn record_count(&self) -> usize {
+        self.records().len()
+    }
     fn append(&mut self, record: Value) -> Result<(), std::io::Error>;
 }
 

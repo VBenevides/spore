@@ -1,4 +1,5 @@
 mod archive;
+mod summary;
 
 pub use archive::{ArchiveReader, STUB_KEY, is_stub, message};
 
@@ -22,6 +23,15 @@ struct Record {
     id: usize,
     parent: Option<usize>,
     entry: Value,
+}
+
+fn ensure_durable_entry(entry: &Value) -> io::Result<()> {
+    if is_stub(entry) {
+        return Err(io::Error::other(
+            "archived metadata is not a durable journal entry",
+        ));
+    }
+    Ok(())
 }
 
 /// Parse one journal line at a time. The reader owns a bounded buffer, so a
@@ -52,6 +62,7 @@ fn parse_records(read: &mut impl BufRead) -> io::Result<(Vec<Value>, u64, bool)>
                 "unsupported version or corrupt session chain",
             ));
         }
+        ensure_durable_entry(&record.entry)?;
         records.push(record.entry);
         durable += read_bytes as u64;
     }
@@ -97,24 +108,20 @@ fn load_lite(path: &Path, file: &mut File, wanted: bool) -> io::Result<Option<Lo
         archive::parse(&mut read, &plan)
     };
     // Any doubt falls back to the full load, which reports a real error itself.
-    let usable = match &parsed {
-        Ok(lite) => {
-            lite.records.len() > plan.boundary
-                && crate::pages::validate_metadata(&lite.records).is_ok()
-                && crate::pages::archived_end(&lite.records).is_ok_and(|end| end == plan.boundary)
-        }
-        Err(_) => false,
-    };
     let Ok(mut lite) = parsed else {
         file.seek(SeekFrom::Start(0))?;
         return Ok(None);
     };
+    lite.offsets.truncate(plan.boundary + 1);
+    let archive = ArchiveReader::new(Arc::new(reader), &lite.offsets);
+    let usable = lite.records.len() > plan.boundary
+        && crate::pages::validate_metadata_with_archive(&lite.records, Some(&archive)).is_ok()
+        && crate::pages::archived_end_with_archive(&lite.records, Some(&archive))
+            .is_ok_and(|end| end == plan.boundary);
     if !usable {
         file.seek(SeekFrom::Start(0))?;
         return Ok(None);
     }
-    lite.offsets.truncate(plan.boundary + 1);
-    let archive = ArchiveReader::new(Arc::new(reader), &lite.offsets);
     Ok(Some((
         lite.records,
         lite.durable,
@@ -182,11 +189,14 @@ pub fn read_live_lite(
             };
             if let Ok(mut lite) = parsed
                 && lite.records.len() > plan.boundary
-                && crate::pages::archived_end(&lite.records).is_ok_and(|end| end == plan.boundary)
             {
                 lite.offsets.truncate(plan.boundary + 1);
-                let archive = ArchiveReader::new(Arc::new(file), &lite.offsets);
-                return Ok((lite.records, Some(archive)));
+                let archive = ArchiveReader::new(Arc::new(file.try_clone()?), &lite.offsets);
+                if crate::pages::archived_end_with_archive(&lite.records, Some(&archive))
+                    .is_ok_and(|end| end == plan.boundary)
+                {
+                    return Ok((lite.records, Some(archive)));
+                }
             }
             file.seek(SeekFrom::Start(0))?;
         }
@@ -209,6 +219,7 @@ struct Writer {
 
 impl Writer {
     fn write(&mut self, entry: &Value) -> io::Result<()> {
+        ensure_durable_entry(entry)?;
         if self.poisoned {
             return Err(io::Error::other(
                 "session write previously failed; reopen before continuing",
@@ -281,6 +292,7 @@ impl JournalHandle {
 pub struct Session {
     shared: Arc<Mutex<Writer>>,
     records: Vec<Value>,
+    summary: summary::Summary,
     session: String,
     images: PathBuf,
     /// Present when archived records were loaded as stubs. It reads their
@@ -438,6 +450,7 @@ impl Session {
                 poisoned: false,
                 external: Vec::new(),
             })),
+            summary: summary::Summary::from_records(&records),
             records,
             session,
             images,
@@ -449,9 +462,80 @@ impl Session {
         Ok(opened)
     }
 
+    /// Conversation usage totals without scanning archived records.
+    pub fn usage_totals(&self) -> (u64, u64, u64, u64) {
+        self.summary.usage_totals()
+    }
+
+    /// Latest context measurement or checkpoint estimate, maintained on append.
+    pub fn last_context_size(&self) -> Option<(u64, bool)> {
+        self.summary.last_context_size()
+    }
+
     /// Reader for the archived records, when this session loaded them as stubs.
     pub fn archive(&self) -> Option<&ArchiveReader> {
         self.archive.as_ref()
+    }
+
+    /// Release newly archived message bodies at an idle boundary. The writer
+    /// lock pins the file and excludes external appends during the streamed pass.
+    /// The journal bytes and absolute record positions never change.
+    pub fn archive_idle(&mut self) -> io::Result<bool> {
+        let mut writer = lock_writer(&self.shared)?;
+        for record in &writer.external {
+            self.summary.observe(record);
+        }
+        self.records.append(&mut writer.external);
+        // Without a new checkpoint, no disk pass is needed.
+        let boundary = self
+            .records
+            .iter()
+            .rev()
+            .take_while(|record| record["type"] != "context_checkpoint_reset")
+            .find(|record| record["type"] == "context_checkpoint")
+            .and_then(|record| record["active_from"].as_u64())
+            .and_then(|from| usize::try_from(from).ok())
+            .and_then(|from| from.checked_sub(1));
+        let previous = self.archive.as_ref().map_or(0, ArchiveReader::archived);
+        if boundary.is_none_or(|boundary| boundary <= previous) {
+            return Ok(false);
+        }
+        let reader = || {
+            BufReader::with_capacity(
+                64 * 1024,
+                archive::At {
+                    file: &writer.file,
+                    position: 0,
+                },
+            )
+        };
+        let Some(plan) = archive::scan(&mut reader()) else {
+            return Ok(false);
+        };
+        if self
+            .archive
+            .as_ref()
+            .is_some_and(|archive| archive.archived() >= plan.boundary)
+        {
+            return Ok(false);
+        }
+        let mut lite = archive::parse(&mut reader(), &plan)?;
+        if !lite.complete || lite.records.len() != self.records.len() {
+            return Err(io::Error::other(
+                "journal changed during idle archive update",
+            ));
+        }
+        lite.offsets.truncate(plan.boundary + 1);
+        let archive = ArchiveReader::new(Arc::new(writer.file.try_clone()?), &lite.offsets);
+        crate::pages::validate_metadata_with_archive(&lite.records, Some(&archive))?;
+        if crate::pages::archived_end_with_archive(&lite.records, Some(&archive))? != plan.boundary
+        {
+            return Err(io::Error::other("invalid idle archive boundary"));
+        }
+        self.summary = summary::Summary::from_records(&lite.records);
+        self.records = lite.records;
+        self.archive = Some(archive);
+        Ok(true)
     }
 
     /// Every record in full. A session with stubs reads the archived part back
@@ -471,7 +555,7 @@ impl Session {
     /// original message. A new user interaction makes continuation explicit.
     pub fn recover_context_checkpoint(&mut self) -> io::Result<bool> {
         self.sync_external();
-        if !crate::pages::needs_checkpoint_reset(&self.records)? {
+        if !crate::pages::needs_checkpoint_reset(&self.records, self.archive.as_ref())? {
             return Ok(false);
         }
         // A reset sends the whole journal back into the model context, so the
@@ -502,11 +586,15 @@ impl Session {
     /// the file again.
     pub fn sync_external(&mut self) {
         if let Ok(mut writer) = lock_writer(&self.shared) {
+            for record in &writer.external {
+                self.summary.observe(record);
+            }
             self.records.append(&mut writer.external);
         }
     }
     pub fn history(&self) -> io::Result<Vec<Message>> {
-        let mut messages = crate::pages::restore(&self.records)?;
+        let mut messages =
+            crate::pages::restore_with_archive(&self.records, self.archive.as_ref())?;
         if !self.pending_calls()?.is_empty() {
             messages = close_interrupted_calls(messages);
         }
@@ -548,6 +636,20 @@ impl Session {
     fn pending_calls(&self) -> io::Result<HashSet<String>> {
         let mut pending = HashSet::new();
         for record in &self.records {
+            if spore_agent::journal::is_archived(record) {
+                if let Some(id) = record.get(5).and_then(Value::as_str) {
+                    pending.remove(id);
+                }
+                let message = archive::message(record)?
+                    .ok_or_else(|| io::Error::other("invalid archived message"))?;
+                for call in message.tool_calls {
+                    pending.insert(call.id);
+                }
+                if let Some(id) = message.tool_call_id {
+                    pending.remove(&id);
+                }
+                continue;
+            }
             if record["type"] == "tool_intent" {
                 let id = record["id"]
                     .as_str()
@@ -665,6 +767,9 @@ impl SessionStore for Session {
     fn records(&self) -> &[Value] {
         &self.records
     }
+    fn record_count(&self) -> usize {
+        self.records.len()
+    }
     fn append(&mut self, entry: Value) -> io::Result<()> {
         if is_stub(&entry) {
             return Err(io::Error::other("an archived stub is never written"));
@@ -674,8 +779,12 @@ impl SessionStore for Session {
         let mut writer = lock_writer(&self.shared)?;
         // Records a handle wrote come first in the file, so merge them before
         // this record takes the next id.
+        for record in &writer.external {
+            self.summary.observe(record);
+        }
         self.records.append(&mut writer.external);
         writer.write(&entry)?;
+        self.summary.observe(&entry);
         self.records.push(entry);
         Ok(())
     }
@@ -801,10 +910,13 @@ impl IdleJournal {
         if !self.needs_prune(&plan, limit)? {
             return Ok((0, 0));
         }
-        let lite = archive::parse(&mut self.reader(), &plan)?;
+        let mut lite = archive::parse(&mut self.reader(), &plan)?;
+        lite.offsets.truncate(plan.boundary + 1);
+        let archive = ArchiveReader::new(Arc::new(self.file.try_clone()?), &lite.offsets);
         let valid = lite.records.len() > plan.boundary
-            && crate::pages::validate_metadata(&lite.records).is_ok()
-            && crate::pages::archived_end(&lite.records).is_ok_and(|end| end == plan.boundary);
+            && crate::pages::validate_metadata_with_archive(&lite.records, Some(&archive)).is_ok()
+            && crate::pages::archived_end_with_archive(&lite.records, Some(&archive))
+                .is_ok_and(|end| end == plan.boundary);
         drop(lite);
         if !valid {
             return Err(io::Error::other(

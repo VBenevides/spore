@@ -2,7 +2,10 @@
 use crate::application::{last_prompt_tokens, regular_usage, usage_values};
 use serde::Deserialize;
 use serde_json::Value;
-use spore_agent::SessionStore;
+use spore_agent::{
+    SessionStore,
+    journal::{kind, role},
+};
 use spore_models::{ImagePart, Message};
 use spore_protocol::{Page, timer::TimerTokens};
 use std::{
@@ -20,7 +23,7 @@ struct FavoriteRecord {
 }
 /// A normal user message or a detached side conversation starts a display page.
 pub fn is_page_start(record: &Value) -> Option<bool> {
-    if record["type"] == "message" && record["message"]["role"] == "user" {
+    if kind(record) == Some("message") && role(record) == Some("user") {
         Some(false)
     } else if record["type"] == "btw_message" {
         Some(true)
@@ -107,8 +110,18 @@ pub fn set_favorite(
     prompt_id: u64,
     favorite: bool,
 ) -> io::Result<Page> {
-    validate_metadata(store.records())?;
-    let mut page = index(store.records())
+    set_favorite_with_archive(store, None, prompt_id, favorite)
+}
+
+/// Save a favorite after exact validation of archived user messages.
+pub fn set_favorite_with_archive(
+    store: &mut dyn SessionStore,
+    archive: Option<&crate::sessions::ArchiveReader>,
+    prompt_id: u64,
+    favorite: bool,
+) -> io::Result<Page> {
+    validate_metadata_with_archive(store.records(), archive)?;
+    let mut page = index_with_archive(store.records(), archive)
         .into_iter()
         .find(|p| p.prompt_id == prompt_id)
         .ok_or_else(|| io::Error::other("prompt identity does not exist"))?;
@@ -140,7 +153,7 @@ fn timings(records: &[Value]) -> io::Result<BTreeMap<u64, u64>> {
     let mut started = HashSet::new();
     let mut timings = BTreeMap::new();
     for (i, r) in records.iter().enumerate() {
-        if r["type"] == "message" && r["message"]["role"] == "user" {
+        if kind(r) == Some("message") && role(r) == Some("user") {
             started.insert((i + 1) as u64);
         }
         if r["type"] != "interaction_timing" {
@@ -226,7 +239,10 @@ fn images_are_journal_subset(preserved: &[ImagePart], journal: &[ImagePart]) -> 
         .iter()
         .all(|image| journal.by_ref().any(|candidate| candidate == image))
 }
-fn checkpoint(records: &[Value]) -> io::Result<Option<Checkpoint>> {
+fn checkpoint_with_archive(
+    records: &[Value],
+    archive: Option<&crate::sessions::ArchiveReader>,
+) -> io::Result<Option<Checkpoint>> {
     let mut latest: Option<Checkpoint> = None;
     let mut reset = None;
     for (position, record) in records.iter().enumerate() {
@@ -241,7 +257,7 @@ fn checkpoint(records: &[Value]) -> io::Result<Option<Checkpoint>> {
     }
     let mut prompts = Vec::new();
     for (position, record) in records.iter().enumerate() {
-        if record["type"] == "message" && record["message"]["role"] == "user" {
+        if kind(record) == Some("message") && role(record) == Some("user") {
             prompts.push((position + 1) as u64);
         }
         if record["type"] != "context_checkpoint" || reset.is_some_and(|reset| position < reset) {
@@ -272,9 +288,9 @@ fn checkpoint(records: &[Value]) -> io::Result<Option<Checkpoint>> {
             }
             // The retained suffix may begin with a continuation, which reaches
             // the model as a user message without opening a page.
-            let retained_role = match records[start]["type"].as_str() {
+            let retained_role = match kind(&records[start]) {
                 Some("continuation") => Some("user"),
-                Some("message") => records[start]["message"]["role"].as_str(),
+                Some("message") => role(&records[start]),
                 _ => None,
             };
             if prompts
@@ -298,9 +314,21 @@ fn checkpoint(records: &[Value]) -> io::Result<Option<Checkpoint>> {
             for (index, record) in records[..position].iter().enumerate() {
                 if index >= previous_start
                     && index < start
-                    && record["type"] == "message"
-                    && record["message"]["role"] == "user"
+                    && kind(record) == Some("message")
+                    && role(record) == Some("user")
                 {
+                    // Archived user text is read only for the exact checkpoint
+                    // comparison. Never substitute an empty message or a digest.
+                    let original;
+                    let record = if crate::sessions::is_stub(record) {
+                        let archive = archive.ok_or_else(|| {
+                            io::Error::other("archived user validation requires the journal reader")
+                        })?;
+                        original = archive.read(index, index + 1)?;
+                        original.first().ok_or_else(invalid)?
+                    } else {
+                        record
+                    };
                     expected
                         .push(Message::deserialize(&record["message"]).map_err(io::Error::other)?);
                 }
@@ -330,7 +358,7 @@ fn checkpoint(records: &[Value]) -> io::Result<Option<Checkpoint>> {
                 }
                 let message = if spore_agent::continuation::is_continuation(record) {
                     Some(spore_agent::continuation::message(record)?)
-                } else if matches!(record["type"].as_str(), Some("message" | "tool_outcome")) {
+                } else if matches!(kind(record), Some("message" | "tool_outcome")) {
                     // An archived stub carries only its role and its call
                     // identities, so the pairing check reads it through the
                     // accessor instead of deserializing an empty message.
@@ -388,7 +416,17 @@ fn checkpoint(records: &[Value]) -> io::Result<Option<Checkpoint>> {
 }
 /// Validate display records before a trusted read or mutation. Conversation text is not parsed here.
 pub fn validate_metadata(records: &[Value]) -> io::Result<()> {
-    validated_checkpoint(records).map(|_| ())
+    validate_metadata_with_archive(records, None)
+}
+
+/// Validate metadata and compare archived user messages with their original
+/// journal records. A missing reader fails closed when a user record is a stub.
+pub fn validate_metadata_with_archive(
+    records: &[Value],
+    archive: Option<&crate::sessions::ArchiveReader>,
+) -> io::Result<()> {
+    validate_non_checkpoint(records)?;
+    checkpoint_with_archive(records, archive).map(|_| ())
 }
 
 fn validate_non_checkpoint(records: &[Value]) -> io::Result<()> {
@@ -402,16 +440,21 @@ fn validate_non_checkpoint(records: &[Value]) -> io::Result<()> {
     Ok(())
 }
 
-fn validated_checkpoint(records: &[Value]) -> io::Result<Option<Checkpoint>> {
-    validate_non_checkpoint(records)?;
-    checkpoint(records)
-}
-
 /// Check whether only the compacted checkpoint is unusable. Validate the full
 /// original history before permitting a durable reset. Other corruption fails.
-pub(crate) fn needs_checkpoint_reset(records: &[Value]) -> io::Result<bool> {
-    if checkpoint(records).is_ok() {
+pub(crate) fn needs_checkpoint_reset(
+    records: &[Value],
+    archive: Option<&crate::sessions::ArchiveReader>,
+) -> io::Result<bool> {
+    if checkpoint_with_archive(records, archive).is_ok() {
         return Ok(false);
+    }
+    // A reset restores original context. Check the original records, not their
+    // metadata, before allowing the durable reset.
+    if let Some(archive) = archive {
+        let mut full = archive.read(0, archive.archived())?;
+        full.extend_from_slice(&records[archive.archived()..]);
+        return needs_checkpoint_reset(&full, None);
     }
     validate_non_checkpoint(records)?;
     // A malformed recovery marker is not an invalid checkpoint fallback.
@@ -427,7 +470,16 @@ pub(crate) fn needs_checkpoint_reset(records: &[Value]) -> io::Result<bool> {
 }
 /// Reconstruct effective model context without rewriting any saved page.
 pub fn restore(records: &[Value]) -> io::Result<Vec<Message>> {
-    let checkpoint = validated_checkpoint(records)?;
+    restore_with_archive(records, None)
+}
+
+/// Restore active context while validating archived users against the journal.
+pub fn restore_with_archive(
+    records: &[Value],
+    archive: Option<&crate::sessions::ArchiveReader>,
+) -> io::Result<Vec<Message>> {
+    validate_non_checkpoint(records)?;
+    let checkpoint = checkpoint_with_archive(records, archive)?;
     let mut messages = Vec::new();
     if let Some(c) = &checkpoint {
         let mut summary = Message::user(&c.summary);
@@ -463,7 +515,7 @@ pub fn restore(records: &[Value]) -> io::Result<Vec<Message>> {
         }
         if spore_agent::continuation::is_continuation(record) {
             messages.push(spore_agent::continuation::message(record)?);
-        } else if matches!(record["type"].as_str(), Some("message" | "tool_outcome")) {
+        } else if matches!(kind(record), Some("message" | "tool_outcome")) {
             messages.push(Message::deserialize(&record["message"]).map_err(io::Error::other)?);
         }
     }
@@ -474,12 +526,29 @@ pub fn restore(records: &[Value]) -> io::Result<Vec<Message>> {
 /// are covered by the latest context checkpoint and never reach a request, so
 /// they are display-only.
 pub fn archived_end(records: &[Value]) -> io::Result<usize> {
-    Ok(checkpoint(records)?.map_or(0, |checkpoint| checkpoint.active_from.saturating_sub(1)))
+    archived_end_with_archive(records, None)
+}
+
+/// Find the active boundary with exact validation of archived user messages.
+pub fn archived_end_with_archive(
+    records: &[Value],
+    archive: Option<&crate::sessions::ArchiveReader>,
+) -> io::Result<usize> {
+    Ok(checkpoint_with_archive(records, archive)?
+        .map_or(0, |checkpoint| checkpoint.active_from.saturating_sub(1)))
 }
 
 pub fn index(records: &[Value]) -> Vec<Page> {
+    index_with_archive(records, None)
+}
+
+/// Derive page metadata using the reader for archived user validation.
+pub fn index_with_archive(
+    records: &[Value],
+    archive: Option<&crate::sessions::ArchiveReader>,
+) -> Vec<Page> {
     let favorites = favorites(records).unwrap_or_default();
-    let checkpoint = checkpoint(records).ok().flatten();
+    let checkpoint = checkpoint_with_archive(records, archive).ok().flatten();
     let known = checkpoint.is_some()
         || records
             .first()

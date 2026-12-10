@@ -27,9 +27,9 @@ pub fn read_archived(
     if ![-1, 0, 1].contains(&direction) || offset > 32 * 1024 * 1024 {
         return Err("invalid history cursor".into());
     }
-    spore_harness::pages::validate_metadata(records)
+    spore_harness::pages::validate_metadata_with_archive(records, archive)
         .map_err(|error| format!("invalid display metadata: {error}"))?;
-    let pages = spore_harness::pages::index(records);
+    let pages = spore_harness::pages::index_with_archive(records, archive);
     let bounds = spore_harness::pages::page_bounds(records);
     let latest = bounds.len().checked_sub(1).ok_or("no interactions yet")?;
     let index = match direction {
@@ -511,9 +511,9 @@ pub fn favorite_archived(
     if !matches!(direction, -1 | 1) {
         return Err("favorite direction must be -1 or 1".into());
     }
-    spore_harness::pages::validate_metadata(records)
+    spore_harness::pages::validate_metadata_with_archive(records, archive)
         .map_err(|error| format!("invalid display metadata: {error}"))?;
-    let pages = spore_harness::pages::index(records);
+    let pages = spore_harness::pages::index_with_archive(records, archive);
     let from = match prompt_id {
         Some(id) => Some(
             pages

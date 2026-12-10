@@ -284,7 +284,7 @@ pub fn create_page(
     let source =
         crate::sessions::Session::open_complete(&crate::recovery::path(state, source_id)?)?;
     source.require_complete_calls()?;
-    if source.records().len() as u64 != expected_records {
+    if source.record_count() as u64 != expected_records {
         return Err(invalid("source boundary changed; no branch was created"));
     }
     fork_prefix(state, source_id, source.records(), page, label)

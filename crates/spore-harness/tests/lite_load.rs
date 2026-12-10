@@ -124,8 +124,9 @@ fn every_derived_answer_matches_the_full_load() {
     assert!(lite.archive().is_some());
     let lite_records = lite.records().to_vec();
     let lite_history = lite.history().unwrap();
-    let lite_end = pages::archived_end(&lite_records).unwrap();
-    let lite_pages = pages::index(&lite_records);
+    let archive = lite.archive().cloned();
+    let lite_end = pages::archived_end_with_archive(&lite_records, archive.as_ref()).unwrap();
+    let lite_pages = pages::index_with_archive(&lite_records, archive.as_ref());
     drop(lite);
     let full = Session::open(&path).unwrap();
     assert!(full.archive().is_none());
@@ -142,7 +143,7 @@ fn every_derived_answer_matches_the_full_load() {
     assert_eq!(lite_records.len(), full.records().len());
     assert_eq!(lite_records[lite_end..], full.records()[lite_end..]);
     // Validation reads the stubs and still accepts them.
-    pages::validate_metadata(&lite_records).unwrap();
+    pages::validate_metadata_with_archive(&lite_records, archive.as_ref()).unwrap();
     // Timing and token numbers for an archived page match.
     for page in &lite_pages {
         assert_eq!(

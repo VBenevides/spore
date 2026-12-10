@@ -43,7 +43,7 @@ pub fn inspect(records: &[Value]) -> io::Result<Vec<Uncertain>> {
     let mut prompt_id = None;
     let mut pending = BTreeMap::<String, Uncertain>::new();
     for (index, record) in records.iter().enumerate() {
-        match record["type"].as_str() {
+        match spore_agent::journal::kind(record) {
             Some("message" | "tool_outcome") => {
                 // An archived stub keeps its role and call identities, so the
                 // inspection reads it through the accessor.

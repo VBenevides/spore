@@ -30,7 +30,7 @@ pub fn record(text: &str) -> Value {
 /// Whether this journal record is a continuation. A continuation never starts
 /// a page, so it is not a `message` record.
 pub fn is_continuation(record: &Value) -> bool {
-    record["type"] == "continuation"
+    crate::journal::kind(record) == Some("continuation")
 }
 
 /// The user-role message the model received for this record.

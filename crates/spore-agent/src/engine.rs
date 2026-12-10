@@ -289,7 +289,7 @@ pub fn checkpoint_transition(
             .enumerate()
             .filter(|(_, record)| {
                 matches!(
-                    record["type"].as_str(),
+                    crate::journal::kind(record),
                     Some("message" | "tool_outcome" | "tool_reconciliation" | "continuation")
                 )
             })
@@ -316,7 +316,10 @@ pub fn checkpoint_transition(
         let through = records[..active_from as usize - 1]
             .iter()
             .enumerate()
-            .filter(|(_, r)| r["type"] == "message" && r["message"]["role"] == "user")
+            .filter(|(_, r)| {
+                crate::journal::kind(r) == Some("message")
+                    && crate::journal::role(r) == Some("user")
+            })
             .map(|(i, _)| i as u64 + 1)
             .rev()
             .nth(usize::from(suffix[0].role != "user"))
@@ -346,7 +349,9 @@ pub fn checkpoint_transition(
     let prompts = records
         .iter()
         .enumerate()
-        .filter(|(_, r)| r["type"] == "message" && r["message"]["role"] == "user")
+        .filter(|(_, r)| {
+            crate::journal::kind(r) == Some("message") && crate::journal::role(r) == Some("user")
+        })
         .map(|(i, _)| (i + 1) as u64)
         .collect::<Vec<_>>();
     let keep = retained.iter().filter(|m| m.role == "user").count();
@@ -1982,7 +1987,7 @@ impl Agent {
         cancel: CancellationToken,
     ) -> Result<String, AgentError> {
         let started = std::time::Instant::now();
-        let before = turn.store.records().len();
+        let before = turn.store.record_count();
         // Provider and tool code can panic. Release the mailbox on the way out,
         // or the next turn on the kept session refuses to start. Releasing an
         // already finished mailbox is a no-op.
@@ -2029,7 +2034,10 @@ impl Agent {
             .iter()
             .enumerate()
             .skip(before)
-            .find(|(_, r)| r["type"] == "message" && r["message"]["role"] == "user")
+            .find(|(_, r)| {
+                crate::journal::kind(r) == Some("message")
+                    && crate::journal::role(r) == Some("user")
+            })
             .map(|(i, _)| (i + 1) as u64);
         let mut elapsed_ms = None;
         if let Some(prompt_id) = prompt_id {
@@ -2117,7 +2125,7 @@ impl Agent {
         turn.store
             .append(json!({"type":"message", "at":accepted, "message":user}))?;
         turn.history.push(user);
-        let current_prompt_id = turn.store.records().len() as u64;
+        let current_prompt_id = turn.store.record_count() as u64;
         emit(events, prompt_saved(turn.store.records())).await?;
         Ok(current_prompt_id)
     }
@@ -2309,7 +2317,10 @@ fn prompt_saved(records: &[Value]) -> AgentEvent {
         prompt_id: records.len() as u64,
         total: records
             .iter()
-            .filter(|r| r["type"] == "message" && r["message"]["role"] == "user")
+            .filter(|r| {
+                crate::journal::kind(r) == Some("message")
+                    && crate::journal::role(r) == Some("user")
+            })
             .count(),
         archived: paged.then_some(false),
     }
