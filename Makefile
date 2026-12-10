@@ -6,6 +6,13 @@ STATIC ?= 0
 SPORE_HOME ?= $(HOME)/.spore
 SPORE_BIN := $(SPORE_HOME)/bin
 LOCAL_BIN ?= $(HOME)/.local/bin
+include-ouro ?= 1
+
+ifneq ($(include-ouro),0)
+ifneq ($(include-ouro),1)
+$(error include-ouro must be 0 or 1)
+endif
+endif
 
 ifeq ($(PROFILE),release)
 CARGO_PROFILE_FLAG := --release
@@ -61,6 +68,13 @@ install: build
 		cp -R "$$skill/." "$(SPORE_HOME)/skills/$$name/"; \
 	done
 	chmod -R go-rwx "$(SPORE_HOME)/skills"
+	@if [ "$(include-ouro)" = 1 ]; then \
+		if command -v ouro >/dev/null 2>&1; then \
+			$(MAKE) install-ouro-skill; \
+		else \
+			printf 'Ouro is unavailable; skipped ouro-quality skill.\n'; \
+		fi; \
+	fi
 	ln -sfn "$(SPORE_BIN)/spore-tui" "$(LOCAL_BIN)/spore"
 	@printf '\nInstalled Spore:\n'
 	@printf '  binaries: %s\n' "$(SPORE_BIN)"
@@ -72,7 +86,7 @@ install-ouro-skill:
 	@command -v ouro >/dev/null 2>&1 || { echo "ouro is not on PATH; install Ouro first" >&2; exit 1; }
 	install -d -m 700 "$(SPORE_HOME)/skills/ouro-quality"
 	@tmp=$$(mktemp); trap 'rm -f "$$tmp"' EXIT; \
-		ouro skill > "$$tmp"; \
+		ouro skill > "$$tmp" && test -s "$$tmp" || exit 1; \
 		install -m 600 "$$tmp" "$(SPORE_HOME)/skills/ouro-quality/SKILL.md"
 	@printf 'Installed Ouro skill at %s/skills/ouro-quality/SKILL.md\n' "$(SPORE_HOME)"
 

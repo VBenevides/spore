@@ -82,13 +82,17 @@ rustup target add x86_64-unknown-linux-musl
 
 and either `zig` or `x86_64-linux-musl-gcc` on `PATH`. The helper at `scripts/musl-gcc` uses zig when present.
 
-Optionally install the Ouro-owned `ouro-quality` skill:
+By default, `make install` creates or updates the `ouro-quality` skill with `ouro skill` when `ouro` is on `PATH`. If Ouro is unavailable, installation continues without updating that skill. To disable this step, use:
 
 ```bash
-make install-ouro-skill
+make install include-ouro=0
 ```
 
-That target requires `ouro` on `PATH`. Ensure `~/.local/bin` is on `PATH`, then run `spore`.
+GNU Make accepts variable assignments, not a `--include-ouro` option. The `include-ouro` value must be `0` or `1`.
+
+To update only the Ouro-owned skill, use `make install-ouro-skill`. This target requires `ouro` on `PATH`. A failed or empty skill export leaves the existing skill unchanged.
+
+Ensure `~/.local/bin` is on `PATH`, then run `spore`.
 
 ## Quick start
 
