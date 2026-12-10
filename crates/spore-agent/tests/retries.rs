@@ -91,6 +91,171 @@ fn failure() -> Result<Reply, ModelError> {
 }
 
 #[tokio::test]
+async fn credential_contention_and_empty_final_replies_recover_without_ending_the_turn() {
+    for outcomes in [
+        vec![
+            Err(ModelError::CredentialStoreBusy),
+            Err(ModelError::CredentialStoreBusy),
+            success(),
+        ],
+        vec![
+            Ok(Reply::default()),
+            Ok(Reply {
+                text: "  \n".into(),
+                reasoning: "thinking only".into(),
+                ..Default::default()
+            }),
+            success(),
+        ],
+    ] {
+        let (agent, provider) = fixture(outcomes, false);
+        let (tx, mut rx) = mpsc::channel(128);
+        let mut history = vec![];
+        let mut store = Memory::default();
+        let answer = agent
+            .run(
+                Turn {
+                    system: "",
+                    prompt: "work",
+                    history: &mut history,
+                    store: &mut store,
+                },
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(answer, "recovered");
+        assert_eq!(provider.requests.lock().unwrap().len(), 3);
+        assert_eq!(
+            history.len(),
+            2,
+            "failed attempts must not become assistant replies"
+        );
+        let mut notices = 0;
+        let mut terminals = 0;
+        while let Some(event) = rx.recv().await {
+            match event {
+                AgentEvent::Notice { message } if message.starts_with("Retrying request (") => {
+                    notices += 1
+                }
+                AgentEvent::Finished { status, text, .. } => {
+                    assert_eq!(status, "completed");
+                    assert_eq!(text, "recovered");
+                    terminals += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(notices, 2);
+        assert_eq!(terminals, 1);
+    }
+}
+
+#[tokio::test]
+async fn credential_contention_and_empty_replies_stop_only_after_the_configured_retry_budget() {
+    for retries in [0, 2] {
+        for busy in [false, true] {
+            let outcomes = (0..=retries)
+                .map(|_| {
+                    if busy {
+                        Err(ModelError::CredentialStoreBusy)
+                    } else {
+                        Ok(Reply::default())
+                    }
+                })
+                .collect();
+            let (agent, provider) = fixture(outcomes, false);
+            let agent = agent.with_retries(retries).unwrap();
+            let (tx, mut rx) = mpsc::channel(128);
+            let mut store = Memory::default();
+            let error = agent
+                .run(
+                    Turn {
+                        system: "",
+                        prompt: "work",
+                        history: &mut vec![],
+                        store: &mut store,
+                    },
+                    tx,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, spore_agent::AgentError::Model(ModelError::RetryExhausted { attempts, .. }) if attempts == retries + 1)
+            );
+            assert_eq!(provider.requests.lock().unwrap().len(), retries + 1);
+            let mut terminals = 0;
+            while let Some(event) = rx.recv().await {
+                if let AgentEvent::Finished { status, text, .. } = event {
+                    assert_eq!(status, "failed");
+                    assert!(text.contains("attempts"));
+                    terminals += 1;
+                }
+            }
+            assert_eq!(terminals, 1);
+            assert!(
+                !store.0.iter().any(|record| record["type"] == "message"
+                    && record["message"]["role"] == "assistant")
+            );
+            if !busy {
+                assert_eq!(
+                    store
+                        .0
+                        .iter()
+                        .filter(|record| record["type"] == "usage")
+                        .count(),
+                    retries + 1
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn cancellation_interrupts_credential_store_retries() {
+    let (agent, provider) = fixture(vec![Err(ModelError::CredentialStoreBusy)], false);
+    let cancel = CancellationToken::new();
+    let task_cancel = cancel.clone();
+    let (tx, mut rx) = mpsc::channel(32);
+    let task = tokio::spawn(async move {
+        agent
+            .run(
+                Turn {
+                    system: "",
+                    prompt: "work",
+                    history: &mut vec![],
+                    store: &mut Memory::default(),
+                },
+                tx,
+                task_cancel,
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(event) = rx.recv().await {
+            if matches!(
+                event,
+                AgentEvent::RequestActivity {
+                    activity: spore_models::RequestActivity::Retrying
+                }
+            ) {
+                cancel.cancel();
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(task.await.unwrap().is_err());
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    assert!(std::iter::from_fn(|| rx.try_recv().ok()).any(
+        |event| matches!(event, AgentEvent::Finished { status, .. } if status == "cancelled")
+    ));
+}
+
+#[tokio::test]
 async fn recovers_on_the_third_attempt_without_duplicating_history_or_persisting_failed_output() {
     let (agent, provider) = fixture(vec![failure(), failure(), success()], true);
     let (tx, mut rx) = mpsc::channel(128);

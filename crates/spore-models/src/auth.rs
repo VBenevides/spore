@@ -410,18 +410,14 @@ impl CredentialStore {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
                 Err(std::fs::TryLockError::WouldBlock) => {
-                    return Err(ModelError::Invalid(
-                        "credential store is busy; try again".into(),
-                    ));
+                    return Err(ModelError::CredentialStoreBusy);
                 }
                 Err(std::fs::TryLockError::Error(error)) => {
                     return Err(ModelError::Io(error));
                 }
             }
         }
-        Err(ModelError::Invalid(
-            "credential store is busy; try again".into(),
-        ))
+        Err(ModelError::CredentialStoreBusy)
     }
     fn read(&self, path: &Path) -> Result<Option<Store>, ModelError> {
         let mut options = OpenOptions::new();

@@ -56,6 +56,10 @@ pub enum ModelError {
         #[source]
         source: Box<ModelError>,
     },
+    #[error("credential store is busy; retry the request")]
+    CredentialStoreBusy,
+    #[error("provider returned no final answer or tool calls")]
+    EmptyReply,
     #[error("operation cancelled")]
     Cancelled,
     /// A typed pre-stream condition. Only this error permits an account rotation.
@@ -72,12 +76,16 @@ pub enum ModelError {
 impl ModelError {
     /// Only failed provider work is replayed. Local validation, cancellation,
     /// authentication, quota, and context recovery are not generic retries.
+    /// Credential lock contention and empty final replies are transient failures.
     /// An exhausted transport budget must not acquire another nested budget.
     pub fn can_retry(&self) -> bool {
         match self {
-            Self::Provider(_) | Self::Transport { .. } | Self::Io(_) | Self::StreamIdleTimeout => {
-                true
-            }
+            Self::Provider(_)
+            | Self::Transport { .. }
+            | Self::Io(_)
+            | Self::StreamIdleTimeout
+            | Self::CredentialStoreBusy
+            | Self::EmptyReply => true,
             Self::ProviderRejected {
                 status,
                 retry_after,

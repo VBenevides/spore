@@ -489,8 +489,12 @@ async fn continuation_budget_stops_after_two_attempts() {
         )
         .unwrap(),
     );
-    let (result, store, _) = run_agent(provider, vec![], CancellationToken::new()).await;
-    assert_eq!(result.unwrap(), "abc");
+    let (result, store, events) = run_agent(provider, vec![], CancellationToken::new()).await;
+    assert!(matches!(
+        result,
+        Err(spore_agent::AgentError::IncompleteResponse)
+    ));
+    assert!(events.iter().any(|event| matches!(event, AgentEvent::Finished { status, text, .. } if status == "failed" && text.contains("incomplete"))));
     assert_eq!(server.calls(), 3);
     assert_eq!(messages(&store, "assistant"), vec!["abc"]);
     let truncated = truncated_records(&store);
@@ -525,17 +529,26 @@ async fn repeated_or_empty_output_makes_no_progress() {
         .unwrap(),
     );
     let (result, store, _) = run_agent(provider, vec![], CancellationToken::new()).await;
-    assert_eq!(result.unwrap(), "same");
+    assert!(matches!(
+        result,
+        Err(spore_agent::AgentError::IncompleteResponse)
+    ));
     assert_eq!(repeated.calls(), 2);
     assert_eq!(messages(&store, "assistant"), vec!["same"]);
     let truncated = truncated_records(&store);
     assert_eq!(truncated[0]["continuations"], 1);
     assert_eq!(truncated[0]["exhausted"], true);
 
-    let empty = serve(vec![stream(&sse(&[
-        r#"{"choices":[{"delta":{},"finish_reason":"length"}],"usage":{}}"#,
-        "[DONE]",
-    ]))])
+    let empty = serve(
+        (0..3)
+            .map(|_| {
+                stream(&sse(&[
+                    r#"{"choices":[{"delta":{},"finish_reason":"length"}],"usage":{}}"#,
+                    "[DONE]",
+                ]))
+            })
+            .collect(),
+    )
     .await;
     let provider = Arc::new(
         HttpProvider::new(
@@ -548,12 +561,15 @@ async fn repeated_or_empty_output_makes_no_progress() {
         .unwrap(),
     );
     let (result, store, _) = run_agent(provider, vec![], CancellationToken::new()).await;
-    assert_eq!(result.unwrap(), "");
-    assert_eq!(empty.calls(), 1);
-    assert_eq!(messages(&store, "assistant"), vec![""]);
-    let truncated = truncated_records(&store);
-    assert_eq!(truncated[0]["continuations"], 0);
-    assert_eq!(truncated[0]["exhausted"], true);
+    assert!(matches!(
+        result,
+        Err(spore_agent::AgentError::Model(
+            spore_models::ModelError::RetryExhausted { attempts: 3, .. }
+        ))
+    ));
+    assert_eq!(empty.calls(), 3);
+    assert!(messages(&store, "assistant").is_empty());
+    assert!(truncated_records(&store).is_empty());
 }
 
 struct CancelOnFirst {

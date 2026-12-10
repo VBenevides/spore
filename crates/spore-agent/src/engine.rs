@@ -29,6 +29,8 @@ pub enum AgentError {
     Storage(#[from] std::io::Error),
     #[error("agent stopped: {0}")]
     Stopped(String),
+    #[error("response continuation retries failed or made no progress; the answer is incomplete")]
+    IncompleteResponse,
     /// The provider still rejected the context after one forced compaction retry.
     /// This carries no provider-controlled text.
     #[error("model context limit exceeded after one compaction retry")]
@@ -1061,6 +1063,27 @@ impl Agent {
                 },
             )
             .await?;
+            let reason = match &result {
+                Err(AgentError::Model(ModelError::CredentialStoreBusy)) => {
+                    "credential store is busy"
+                }
+                Err(AgentError::Model(ModelError::EmptyReply)) => {
+                    "provider returned an empty final reply"
+                }
+                Err(AgentError::Model(ModelError::StreamIdleTimeout)) => "provider stream is idle",
+                _ => "temporary provider failure",
+            };
+            emit(
+                events,
+                AgentEvent::Notice {
+                    message: format!(
+                        "Retrying request ({}/{}): {reason}",
+                        attempt + 1,
+                        self.retries
+                    ),
+                },
+            )
+            .await?;
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
@@ -1146,7 +1169,20 @@ impl Agent {
                     if matches!(&result, Err(ModelError::Cancelled)) {
                         persist_partial(store, partial, purpose)?;
                     }
-                    return Ok(result?);
+                    let reply = result?;
+                    if reply.text.len() <= MAX_REPLY_BYTES
+                        && reply.tool_calls.is_empty()
+                        && reply.text.trim().is_empty()
+                    {
+                        // An empty success is not evidence of task completion.
+                        // Keep billed usage, but retry before admitting an empty
+                        // assistant message or reporting a successful turn.
+                        store.append(json!({"type":"usage","usage":reply.usage}))?;
+                        emit(events, AgentEvent::Usage(reply.usage.clone())).await?;
+                        if let Some(context) = &self.context { context.observe(&reply.usage); }
+                        return Err(ModelError::EmptyReply.into());
+                    }
+                    return Ok(reply);
                 }
                 Some(event) = rx.recv() => {
                     self.handle_model_event(
@@ -2238,6 +2274,9 @@ impl Agent {
             if reply.tool_calls.is_empty() {
                 if self.steering.pending()? && !reply.truncated {
                     continue;
+                }
+                if exhausted || reply.truncated {
+                    return Err(AgentError::IncompleteResponse);
                 }
                 // A finished interaction is compacted now, so the next one starts
                 // under the limit instead of paying for the summary on its first

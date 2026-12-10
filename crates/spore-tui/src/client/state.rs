@@ -1157,6 +1157,11 @@ impl ClientState {
         prompt_id: Option<u64>,
         elapsed_ms: Option<u64>,
     ) -> Option<(String, String)> {
+        let text = if status == "failed" && text.trim().is_empty() {
+            "Interaction failed without a diagnostic from the server.".to_owned()
+        } else {
+            text
+        };
         if self.detached_turn.as_deref() == Some(turn.as_str()) {
             self.detached_turn = None;
         }

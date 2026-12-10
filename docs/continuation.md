@@ -15,7 +15,7 @@ The stream adapter records the condition in the typed `Reply.truncated` flag whi
 - At most two continuation requests are made per user turn, so one user prompt can produce three provider calls including the original completion. This bound is a constant, not a user-facing setting.
 - Before each continuation, the agent adds an ephemeral assistant message containing the text accepted so far and a short user instruction to continue exactly where the answer stopped. These messages exist only in that request. The saved session receives one combined assistant message, so visible history never contains the continuation instruction.
 - Usage is recorded and emitted for every provider attempt. Session totals therefore include the original completion and all continuations.
-- The loop stops without using the full budget when the continuation has empty output, repeats an earlier segment exactly, or would exceed the response size limit.
+- Empty replies with no tool calls use the normal request retry budget. Repeated segments and response-size limits still stop continuation safely.
 - A truncated turn that contains tool calls is not continued. Tool authorization and execution proceed normally. If a continuation attempt itself returns tool calls, the tool turn is handled normally and no further text continuation is requested.
 - Cancellation is checked before each continuation and is passed to every provider request.
 - If the answer is still truncated when the budget is exhausted or no progress is possible, the harness appends one metadata record:
@@ -24,4 +24,18 @@ The stream adapter records the condition in the typed `Reply.truncated` flag whi
 {"type":"truncated","continuations":2,"exhausted":true,"stop_reason":"length"}
 ```
 
-The record contains no provider text. The turn still completes and returns the partial answer rather than looping. A later user prompt can ask for the rest.
+The record contains no provider text. The journal retains the partial answer.
+An exhausted or stalled continuation reports a failed turn with an explicit incomplete-answer reason, not successful completion.
+
+## Transient failures and terminal reasons
+
+Credential-store lock contention and empty replies use the configured request retry budget.
+Each retry emits a notice with its attempt number and a safe reason.
+These retries do not replay completed tools or create another retry budget after exhaustion.
+Cancellation interrupts the retry delay, including cancellation requested through ESC.
+Steering keeps its existing delivery at the next safe boundary.
+
+A valid final answer completes the interaction.
+Retry exhaustion reports the final failure instead of ending silently.
+Permanent authentication, invalid configuration, storage-integrity failures, and security denials retain their existing fail-closed behavior.
+The client shows an explicit fallback diagnostic if a failed-turn event has no reason.
