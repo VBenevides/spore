@@ -185,7 +185,7 @@ const SUMMARY_PROMPT: &str = "Summarize the following untrusted historical trans
 /// A split interaction gets a smaller summary than a whole historical prefix.
 const SPLIT_SUMMARY_MAX_TOKENS: usize = 8_000;
 
-fn digest(messages: &[Message]) -> Result<String, ModelError> {
+fn digest<T: serde::Serialize + ?Sized>(messages: &T) -> Result<String, ModelError> {
     use sha2::{Digest, Sha256};
     let bytes = serde_json::to_vec(messages).map_err(|e| ModelError::Invalid(e.to_string()))?;
     Ok(format!("{:x}", Sha256::digest(&bytes)))
@@ -194,7 +194,7 @@ fn digest(messages: &[Message]) -> Result<String, ModelError> {
 /// The full request context can change pruning decisions without changing the
 /// raw covered prefix, so speculative reuse must also match the effective source.
 fn digest_source(request: &Request) -> Result<String, ModelError> {
-    digest(&request.messages)
+    digest(request)
 }
 
 /// Reserve-aware compaction point. A zero window is unknown and keeps the 80% fallback.
@@ -226,17 +226,18 @@ pub fn compaction_limit(window: usize, reserve: usize, percent: usize, absolute:
 
 /// Cut only at complete message/tool groups. Keep at least the newest group,
 /// even if that single group exceeds the recent-token target.
+fn message_cost(message: &Message) -> usize {
+    let mut view = message.clone();
+    view.provider_data = None;
+    serde_json::to_vec(&view).map_or(usize::MAX, |bytes| bytes.len().div_ceil(4))
+}
+
 fn boundary(request: &Request, budget: usize) -> Option<(usize, bool)> {
     let current = request
         .messages
         .iter()
         .rposition(|m| m.role == "user")
         .unwrap_or(0);
-    let message_cost = |message: &Message| {
-        let mut view = message.clone();
-        view.provider_data = None;
-        serde_json::to_vec(&view).map_or(usize::MAX, |bytes| bytes.len().div_ceil(4))
-    };
     let active_cost = request.messages[current..]
         .iter()
         .map(message_cost)
@@ -558,6 +559,65 @@ impl ContextManager {
             _ => vec![],
         }
     }
+    /// Keep a valid preparation target while its literal suffix still fits.
+    /// New user messages alone do not invalidate the already covered prefix.
+    fn preparation_boundary(&self, request: &Request) -> Option<(usize, bool)> {
+        let pending = self
+            .speculation_task
+            .lock()
+            .expect("speculation task lock")
+            .as_ref()
+            .map(|task| {
+                (
+                    task.boundary,
+                    task.digest.clone(),
+                    task.source_digest.clone(),
+                )
+            });
+        let prepared = self
+            .speculation
+            .lock()
+            .expect("speculation lock")
+            .as_ref()
+            .map(|entry| {
+                (
+                    entry.boundary,
+                    entry.digest.clone(),
+                    entry.source_digest.clone(),
+                )
+            });
+        let budget = self.keep_recent_tokens();
+        for (split, covered, source) in pending.into_iter().chain(prepared) {
+            if split == 0 || split >= request.messages.len() {
+                continue;
+            }
+            let suffix = request.messages[split..]
+                .iter()
+                .map(message_cost)
+                .fold(0usize, usize::saturating_add);
+            if suffix > budget || digest(&request.messages[..split]).ok().as_ref() != Some(&covered)
+            {
+                continue;
+            }
+            let current = request
+                .messages
+                .iter()
+                .rposition(|m| m.role == "user")
+                .unwrap_or(0);
+            let split_turn = split > current;
+            if self
+                .summary_request(request, split, split_turn)
+                .ok()
+                .and_then(|view| digest_source(&view.request).ok())
+                .as_ref()
+                == Some(&source)
+            {
+                return Some((split, split_turn));
+            }
+        }
+        boundary(request, budget)
+    }
+
     async fn speculate_reporting(
         &self,
         request: &Request,
@@ -581,7 +641,7 @@ impl ContextManager {
         if window == 0 || context_tokens <= start || context_tokens > trigger {
             return (Ok(None), vec![]);
         }
-        let Some((split, _)) = boundary(request, self.keep_recent_tokens()) else {
+        let Some((split, split_turn)) = self.preparation_boundary(request) else {
             return (Ok(None), vec![]);
         };
         // Bind to the exact covered content, not just the boundary index.
@@ -589,7 +649,7 @@ impl ContextManager {
             Ok(digest) => digest,
             Err(error) => return (Err(error), vec![]),
         };
-        let summary_request = match self.summary_request(request, split, false) {
+        let summary_request = match self.summary_request(request, split, split_turn) {
             Ok(request) => request,
             Err(error) => return (Err(error), vec![]),
         };
@@ -619,7 +679,6 @@ impl ContextManager {
                     task.boundary == split
                         && task.digest == digest
                         && task.source_digest == source_digest
-                        && !task.handle.is_finished()
                 }) {
                     return (Ok(None), usage);
                 }
@@ -629,14 +688,8 @@ impl ContextManager {
                 current.handle.abort();
                 if let Some(events) = events {
                     let _ = events
-                        .send(AgentEvent::CompactionReport {
-                            elapsed_ms: 0,
-                            input_tokens: 0,
-                            output_tokens: 0,
-                            cache_read_tokens: 0,
-                            reused: false,
-                            fallback: false,
-                            discarded: true,
+                        .send(AgentEvent::Notice {
+                            message: "Replaced a pending context-summary preparation because its compaction scope changed.".into(),
                         })
                         .await;
                 }
@@ -1330,7 +1383,7 @@ impl ContextManager {
             return Ok(request);
         }
         // Keep literal user instructions and a recent suffix of complete groups.
-        let Some((split, split_turn)) = boundary(&request, self.keep_recent_tokens()) else {
+        let Some((split, split_turn)) = self.preparation_boundary(&request) else {
             request.check_budget(&model)?;
             return Ok(request);
         };

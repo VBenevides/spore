@@ -38,6 +38,154 @@ fn history(tail_chars: usize) -> Request {
     }
 }
 
+/// An append-only interaction must not replace valid prefix preparation.
+#[tokio::test(start_paused = true)]
+async fn new_interactions_keep_pending_and_completed_preparations() {
+    for completed in [false, true] {
+        let mut step = summary_step("stable summary");
+        step.delay_ms = 30_000;
+        let provider = Arc::new(ScriptedProvider::new(vec![step]));
+        let manager = ContextManager::new(provider.clone()).with_compact_reserve_tokens(8_000);
+        let mut request = history(1_000);
+        let (prepared, _) = manager.speculate(&request, CancellationToken::new()).await;
+        assert_eq!(prepared.unwrap(), Some(2));
+        tokio::task::yield_now().await;
+        let mut usage = if completed {
+            manager.wait_speculation().await
+        } else {
+            vec![]
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        for _ in 0..3 {
+            request.messages.push(Message::user("next task"));
+            let (result, attempts) = manager
+                .speculate_with_events(&request, CancellationToken::new(), tx.clone())
+                .await;
+            result.unwrap();
+            usage.extend(attempts);
+        }
+        usage.extend(manager.wait_speculation().await);
+        assert_eq!(usage.len(), 1, "completed={completed}");
+        assert_eq!(usage[0].output_tokens, 20);
+        assert_eq!(provider.requests().len(), 1);
+        while let Ok(event) = rx.try_recv() {
+            assert!(!matches!(
+                event,
+                spore_agent::AgentEvent::Notice { .. }
+                    | spore_agent::AgentEvent::CompactionReport {
+                        discarded: true,
+                        ..
+                    }
+            ));
+        }
+        let transition = manager
+            .apply(above_trigger(request), CancellationToken::new())
+            .await
+            .expect("the original prefix still applies");
+        assert!(transition.messages[0].text.contains("stable summary"));
+        assert_eq!(provider.requests().len(), 1);
+        assert_eq!(
+            transition
+                .messages
+                .iter()
+                .filter(|m| m.text == "next task")
+                .count(),
+            3
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn suffix_growth_beyond_the_retention_budget_replaces_pending_preparation() {
+    let mut step = summary_step("old scope");
+    step.delay_ms = 30_000;
+    let provider = Arc::new(ScriptedProvider::new(vec![step, summary_step("new scope")]));
+    let manager = ContextManager::new(provider.clone())
+        .with_compact_reserve_tokens(8_000)
+        .with_compact_keep_recent_tokens(1_000);
+    let mut request = history(1_000);
+    let (prepared, _) = manager.speculate(&request, CancellationToken::new()).await;
+    assert_eq!(prepared.unwrap(), Some(2));
+    tokio::task::yield_now().await;
+    let mut result = Message::user(filled(4_000));
+    result.role = "assistant".into();
+    request.messages.push(result);
+    request.messages.push(Message::user("next task"));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let (prepared, _) = manager
+        .speculate_with_events(&request, CancellationToken::new(), tx)
+        .await;
+    prepared.unwrap();
+    manager.wait_speculation().await;
+    assert_eq!(provider.requests().len(), 2);
+    assert_eq!(
+        provider.requests()[1].messages.len(),
+        6,
+        "the new target covers five messages"
+    );
+    let mut replacement = false;
+    while let Ok(event) = rx.try_recv() {
+        if let spore_agent::AgentEvent::Notice { message } = event {
+            replacement |= message.contains("pending context-summary preparation");
+        } else {
+            assert!(!matches!(
+                event,
+                spore_agent::AgentEvent::CompactionReport {
+                    discarded: true,
+                    ..
+                }
+            ));
+        }
+    }
+    assert!(
+        replacement,
+        "pending replacement is not a stale completed summary"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn covered_content_and_effective_source_changes_still_invalidate_preparation() {
+    for completed in [false, true] {
+        for change in ["prefix", "system", "carried summary"] {
+            let mut step = summary_step("old summary");
+            step.delay_ms = 30_000;
+            let provider = Arc::new(ScriptedProvider::new(vec![
+                step,
+                summary_step("updated summary"),
+            ]));
+            let manager = ContextManager::new(provider.clone()).with_compact_reserve_tokens(8_000);
+            let mut request = history(1_000);
+            manager
+                .speculate(&request, CancellationToken::new())
+                .await
+                .0
+                .unwrap();
+            tokio::task::yield_now().await;
+            if completed {
+                manager.wait_speculation().await;
+            }
+            match change {
+                "prefix" => request.messages[0].text.push_str(" Preserve backups."),
+                "system" => request.system.push_str(" Updated system instructions."),
+                _ => manager.set_carried_summary("updated history".into()),
+            }
+            let (prepared, _) = manager.speculate(&request, CancellationToken::new()).await;
+            assert_eq!(
+                prepared.unwrap(),
+                Some(2),
+                "{change}, completed={completed}"
+            );
+            manager.wait_speculation().await;
+            let transition = manager
+                .apply(above_trigger(request), CancellationToken::new())
+                .await
+                .unwrap();
+            assert!(transition.messages[0].text.contains("updated summary"));
+            assert_eq!(provider.requests().len(), 2);
+        }
+    }
+}
+
 fn above_trigger(mut request: Request) -> Request {
     // Keep the summary boundary and grow only the current interaction.
     request.messages[3] = Message::tool("two", filled(20_000), false);
