@@ -1110,6 +1110,51 @@ fn at_lists_workspace_files_and_directories() {
 }
 
 #[test]
+fn at_ranks_prefix_then_contiguous_then_scattered_matches() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    touch_dir(&workspace, ".pytest_cache");
+    touch_dir(&workspace, "scripts");
+    touch_dir(&workspace, "docs_scan");
+    touch_dir(&workspace, "Scratch");
+    write_file(&workspace, "opencode.jsonc", "{}");
+    write_file(&workspace, "scale.md", "x");
+    write_file(&workspace, "my_scale.md", "x");
+    let (completion, _) = opened_ws("@sc", &workspace);
+    assert_eq!(
+        labels(&completion),
+        [
+            "Scratch/",
+            "scripts/",
+            "scale.md",
+            "docs_scan/",
+            "my_scale.md",
+            ".pytest_cache/",
+            "opencode.jsonc",
+        ]
+    );
+    let (completion, _) = opened_ws("@SC", &workspace);
+    assert_eq!(labels(&completion)[..2], ["Scratch/", "scripts/"]);
+}
+
+#[test]
+fn at_ranks_inside_a_directory_and_keeps_empty_queries_directory_first() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    touch_dir(&workspace, "src/.pytest_cache");
+    touch_dir(&workspace, "src/scripts");
+    write_file(&workspace, "src/script.rs", "x");
+    write_file(&workspace, "z.txt", "x");
+    let (completion, _) = opened_ws("@src/sc", &workspace);
+    assert_eq!(
+        labels(&completion),
+        ["./scripts/", "./script.rs", "./.pytest_cache/"]
+    );
+    let (completion, _) = opened_ws("@", &workspace);
+    assert_eq!(labels(&completion), ["src/", "z.txt"]);
+}
+
+#[test]
 fn at_filters_by_path_case_insensitively_and_fuzzy() {
     let root = workspace_fixture();
     let workspace = root.path().join("workspace");

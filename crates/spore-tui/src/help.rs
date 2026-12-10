@@ -232,11 +232,12 @@ SLASH COMMANDS
                           Toggle delegated sub-agents for this session.
         /adhd [on|off|status]
                           Toggle ADHD-friendly presentation rules.
-        /send-queue       Make plain Enter hold messages until the turn ends
-                          (default). Queued messages show above the composer;
+        /send-queue       Queue one message. Add always to make Enter queue.
+                          Queued messages show above the composer;
                           Alt+Up recalls the newest for editing. After the first
                           word, write //send-queue to tag one message.
-        /send-steer       Make plain Enter steer the active turn instead.
+        /send-steer       Steer one message (the default send mode).
+                          Add always to restore Enter steering.
                           After the first word, write //send-steer.
         /jobs, /agents    Open the background-job and agent panels.
 

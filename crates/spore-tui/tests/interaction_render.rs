@@ -176,7 +176,7 @@ fn footer_renders_three_rows_and_switches_to_streaming_hints() {
 
     state.busy = true;
     let streaming = render(120, 24, &state, &Editor::default(), &ui);
-    assert!(streaming.contains("Esc cancel · send: queue · Alt+Enter steer · Ctrl+O details"));
+    assert!(streaming.contains("Esc cancel · send: steer · Alt+Enter steer · Ctrl+O details"));
     assert!(!streaming.contains("Enter send"));
 
     state.queued.push_back("queued follow-up".into());

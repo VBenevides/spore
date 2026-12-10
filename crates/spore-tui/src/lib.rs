@@ -282,6 +282,8 @@ pub struct Editor {
     history: Vec<String>,
     selected: Option<usize>,
     draft: String,
+    /// Paste payloads that belong to the stashed draft.
+    draft_pastes: Vec<(String, String)>,
     kill: String,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
@@ -322,6 +324,21 @@ impl Editor {
     pub fn text(&self) -> String {
         self.buffer.iter().collect()
     }
+    /// Replace a completion token without losing payloads behind paste markers.
+    pub(crate) fn replace_range(&mut self, start: usize, end: usize, text: &str) -> usize {
+        let start = start.min(self.buffer.len());
+        let end = end.max(start).min(self.buffer.len());
+        let available = EDIT_CAPACITY.saturating_sub(self.buffer.len() - (end - start));
+        let inserted: Vec<char> = text.chars().take(available).collect();
+        let count = inserted.len();
+        self.record(false);
+        self.buffer.splice(start..end, inserted);
+        self.cursor = start + count;
+        self.anchor = None;
+        self.selected = None;
+        count
+    }
+
     /// The text with every paste marker replaced by the full pasted text.
     pub fn expanded_text(&self) -> String {
         let text = self.text();
@@ -811,8 +828,11 @@ impl Editor {
         self.reset_edit_history();
     }
     fn set(&mut self, text: String) {
+        self.set_with_pastes(text, Vec::new());
+    }
+    fn set_with_pastes(&mut self, text: String, pastes: Vec<(String, String)>) {
         self.changed();
-        self.pastes.clear();
+        self.pastes = pastes;
         self.buffer = text.chars().collect();
         self.cursor = self.buffer.len();
         self.anchor = None;
@@ -826,7 +846,8 @@ impl Editor {
         let browsed = self.selected.take();
         if browsed.is_some() {
             let draft = std::mem::take(&mut self.draft);
-            self.set(draft);
+            let pastes = std::mem::take(&mut self.draft_pastes);
+            self.set_with_pastes(draft, pastes);
         }
         self.history = crate::persistence::normalize_history(entries);
     }
@@ -847,6 +868,7 @@ impl Editor {
         }
         if self.selected.is_none() {
             self.draft = self.text();
+            self.draft_pastes = self.pastes.clone();
         }
         let index = self
             .selected
@@ -862,7 +884,9 @@ impl Editor {
                 self.set(self.history[index + 1].clone());
             } else {
                 self.selected = None;
-                self.set(self.draft.clone());
+                let draft = self.draft.clone();
+                let pastes = self.draft_pastes.clone();
+                self.set_with_pastes(draft, pastes);
             }
         }
     }

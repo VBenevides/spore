@@ -1799,8 +1799,8 @@ async fn run_interactive(
                             let text = editor.expanded_text();
                             let remember = !interaction.masked() && !matches!(interaction.mode,Mode::ModelInput{..});
                             // Alt+Enter steers only while a turn is active; when
-                            // idle it is exactly plain Enter. Plain Enter holds the
-                            // text in the queue until the turn finishes.
+                            // idle it is exactly plain Enter. Plain Enter uses
+                            // the selected send mode, which defaults to steering.
                             let steer = alt && state.busy;
                             let accepted = if steer {
                                 submit_steer(&text, &mut state, &mut interaction, connection).await?

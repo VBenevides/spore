@@ -398,18 +398,7 @@ impl Completion {
                 suffix_start += 1;
             }
         }
-        let inserted = insertion.chars().count();
-        let suffix = chars.len().saturating_sub(suffix_start);
-        let mut updated: Vec<char> = chars[..start].to_vec();
-        updated.extend(insertion.chars());
-        updated.extend_from_slice(&chars[suffix_start..]);
-        editor.clear();
-        for character in updated {
-            editor.insert(character);
-        }
-        for _ in 0..suffix {
-            editor.left();
-        }
+        let inserted = editor.replace_range(start, suffix_start, &insertion);
         debug_assert_eq!(
             editor.before_cursor().chars().count(),
             start.saturating_add(inserted)
@@ -617,11 +606,13 @@ struct PathCandidate {
     label: String,
     insert_path: String,
     dir: bool,
+    /// 0 is a name prefix, 1 a contiguous match, and 2 a scattered match.
+    relevance: u8,
 }
 
 /// List only the immediate children of the directory named by the part of
-/// `query` through its last `/`. Entries are sorted directories first, then
-/// files, both case-insensitively, and capped at 256 rows.
+/// `query` through its last `/`. Entries are sorted by match quality, then
+/// directories first, then files, both case-insensitively, and capped at 256 rows.
 fn scan_files(base: &Path, query: &str, prefix: &str) -> (Vec<CompletionItem>, bool) {
     let (directory_query, leaf_query) = split_directory(query);
     let Some(directory) = directory_in_base(base, directory_query) else {
@@ -687,22 +678,25 @@ fn candidate_for_entry(
     if relative.len() > MAX_PATH_BYTES {
         return None;
     }
-    if !lower_leaf.is_empty() && !path_matches(&name, lower_leaf) {
-        return None;
-    }
+    let relevance = if lower_leaf.is_empty() {
+        0
+    } else {
+        path_relevance(&name, lower_leaf)?
+    };
     let suffix = if is_dir { "/" } else { "" };
     Some(PathCandidate {
         label: format!("{display_prefix}{name}{suffix}"),
         insert_path: format!("{relative}{suffix}"),
         dir: is_dir,
+        relevance,
     })
 }
 
-/// Sort directories before files, then case-insensitively by label.
+/// Sort by match quality, then directories before files, then by label.
 fn compare_candidates(left: &PathCandidate, right: &PathCandidate) -> std::cmp::Ordering {
-    right
-        .dir
-        .cmp(&left.dir)
+    left.relevance
+        .cmp(&right.relevance)
+        .then_with(|| right.dir.cmp(&left.dir))
         .then_with(|| left.label.to_lowercase().cmp(&right.label.to_lowercase()))
         .then_with(|| left.label.cmp(&right.label))
 }
@@ -761,9 +755,15 @@ fn skip_file_name(name: &str) -> bool {
         || EXCLUDED_NAMES.contains(&name)
 }
 
-fn path_matches(label: &str, lower_query: &str) -> bool {
+fn path_relevance(label: &str, lower_query: &str) -> Option<u8> {
     let lower = label.to_lowercase();
-    lower.contains(lower_query) || subsequence_score(&lower, lower_query).is_some()
+    if lower.starts_with(lower_query) {
+        Some(0)
+    } else if lower.contains(lower_query) {
+        Some(1)
+    } else {
+        subsequence_score(&lower, lower_query).map(|_| 2)
+    }
 }
 
 /// Quote paths containing whitespace so the inserted token stays one word.

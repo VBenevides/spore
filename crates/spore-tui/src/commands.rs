@@ -1830,10 +1830,9 @@ pub enum SendMode {
 }
 
 impl Default for SendMode {
-    /// Plain Enter holds the text until the active turn finishes. Steering is
-    /// the explicit choice: Alt+Enter or `/send-steer`.
+    /// Plain Enter steers the active turn. Queueing requires an explicit choice.
     fn default() -> Self {
-        Self::Queue
+        Self::Steer
     }
 }
 

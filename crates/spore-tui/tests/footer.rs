@@ -508,13 +508,13 @@ fn hint_selection_is_adaptive_and_settings_owns_its_own_guidance() {
     state.busy = true;
     assert_eq!(
         footer::hint(&state, &idle, 120),
-        "Esc cancel · send: queue · Alt+Enter steer · Ctrl+O details"
+        "Esc cancel · send: steer · Alt+Enter steer · Ctrl+O details"
     );
     let mut queue = Interaction::default();
-    queue.submit("/send-steer always", &mut state).unwrap();
+    queue.submit("/send-queue always", &mut state).unwrap();
     assert_eq!(
         footer::hint(&state, &queue, 120),
-        "Esc cancel · send: steer · Alt+Enter steer · Ctrl+O details"
+        "Esc cancel · send: queue · Alt+Enter steer · Ctrl+O details"
     );
     state.busy = false;
 
@@ -564,7 +564,7 @@ fn queued_messages_add_the_recall_hint() {
     state.busy = true;
     assert_eq!(
         footer::hint(&state, &ui, 160),
-        "Esc cancel · send: queue · Alt+Enter steer · Alt+Up edit queue · Ctrl+O details"
+        "Esc cancel · send: steer · Alt+Enter steer · Alt+Up edit queue · Ctrl+O details"
     );
     let narrow = footer::hint(&state, &ui, 20);
     assert!(narrow.width() <= 20, "{narrow}");

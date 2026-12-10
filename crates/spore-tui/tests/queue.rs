@@ -73,7 +73,10 @@ fn an_image_queued_with_a_follow_up_reaches_the_next_turn() {
     let mut state = ClientState::default();
     state.busy = true;
 
-    // A prompt sent while the turn is active waits in the queue with its image.
+    // An explicit queued prompt waits with its image while the turn is active.
+    interaction
+        .submit("/send-queue always", &mut state)
+        .unwrap();
     let queued = interaction.submit("look at [Image 1]", &mut state).unwrap();
     assert!(queued.is_none(), "a busy turn queues the prompt");
     assert_eq!(

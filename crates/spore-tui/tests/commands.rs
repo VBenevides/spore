@@ -1958,6 +1958,7 @@ fn quick_commands_keep_the_chat_visible_while_pending() {
 fn alt_enter_steers_once_without_changing_the_send_mode() {
     let mut ui = Interaction::default();
     let mut state = ClientState::default();
+    ui.submit("/send-queue always", &mut state).unwrap();
     state.busy = true;
     state.active_turn = Some("turn-1".into());
     state.snapshot = json!({"session": "session-a"});
@@ -2012,17 +2013,19 @@ fn alt_enter_steers_once_without_changing_the_send_mode() {
 }
 
 #[test]
-fn send_mode_defaults_to_queueing_and_slash_commands_switch_it() {
+fn send_mode_defaults_to_steering_and_slash_commands_switch_it() {
     let mut ui = Interaction::default();
     let mut state = ClientState::default();
     state.busy = true;
     state.active_turn = Some("turn-1".into());
     state.snapshot = json!({"session": "session-a"});
 
+    assert_eq!(ui.send_mode(), SendMode::Steer);
+    ui.submit("/send-queue always", &mut state).unwrap();
     assert_eq!(ui.send_mode(), SendMode::Queue);
     assert!(
         ui.submit("change direction", &mut state).unwrap().is_none(),
-        "default busy Enter must hold the text instead of sending it"
+        "explicit queue mode must hold the text instead of sending it"
     );
     assert_eq!(
         state.queued.back().map(|queued| queued.text.as_str()),

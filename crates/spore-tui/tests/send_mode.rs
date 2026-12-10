@@ -1,4 +1,4 @@
-//! Send-mode behavior: the deferred queue by default and immediate steering.
+//! Send-mode behavior: immediate steering by default and an explicit deferred queue.
 
 use serde_json::json;
 use spore_protocol::Command;
@@ -24,26 +24,19 @@ fn idle_state() -> ClientState {
 }
 
 #[test]
-fn enter_queues_the_message_while_a_turn_runs() {
+fn enter_steers_the_message_while_a_turn_runs() {
     let mut state = busy_state();
     let mut interaction = Interaction::default();
-    assert_eq!(interaction.send_mode(), SendMode::Queue);
+    assert_eq!(interaction.send_mode(), SendMode::Steer);
     let action = interaction
         .submit("run the tests", &mut state)
-        .expect("queueing must be accepted");
-    assert!(action.is_none(), "queue mode must not send a command");
-    assert_eq!(
-        state
-            .queued
-            .iter()
-            .map(|queued| queued.text.as_str())
-            .collect::<Vec<_>>(),
-        ["run the tests"]
-    );
-    assert!(
-        !state.entries.iter().any(|entry| entry.role == "steering"),
-        "queued text must not show up as a steering entry"
-    );
+        .expect("steering must be accepted")
+        .expect("default Enter sends immediately");
+    let Command::Steer(input) = action.command else {
+        panic!("expected steering");
+    };
+    assert_eq!(input.text, "run the tests");
+    assert!(state.queued.is_empty());
 }
 
 #[test]
@@ -91,6 +84,9 @@ fn alt_enter_steers_immediately_while_a_turn_runs() {
 fn queue_mode_holds_the_message_until_the_turn_finishes() {
     let mut state = busy_state();
     let mut interaction = Interaction::default();
+    interaction
+        .submit("/send-queue always", &mut state)
+        .unwrap();
 
     let action = interaction.submit("run the tests", &mut state).unwrap();
     assert!(action.is_none(), "queue mode must not send a command");
@@ -113,10 +109,10 @@ fn queue_mode_holds_the_message_until_the_turn_finishes() {
 }
 
 #[test]
-fn queue_mode_sends_immediately_when_idle() {
+fn default_mode_sends_immediately_when_idle() {
     let mut state = idle_state();
     let mut interaction = Interaction::default();
-    assert_eq!(interaction.send_mode(), SendMode::Queue);
+    assert_eq!(interaction.send_mode(), SendMode::Steer);
     let action = interaction
         .submit("plain prompt", &mut state)
         .unwrap()
@@ -126,7 +122,7 @@ fn queue_mode_sends_immediately_when_idle() {
 }
 
 #[test]
-fn steer_mode_is_opt_in_and_still_sends_while_busy() {
+fn explicit_modes_still_send_or_queue_while_busy() {
     let mut state = busy_state();
     let mut interaction = Interaction::default();
     interaction
