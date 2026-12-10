@@ -45,6 +45,11 @@ pub struct Report {
     pub tools_pruned: usize,
     pub bytes_freed: u64,
     pub errors: usize,
+    /// Abandoned scratch directories removed by `delete_abandoned_scratch`.
+    pub scratch_abandoned: usize,
+    /// Total size of the scratch of sessions that a live process owns. These
+    /// directories are reported and never removed.
+    pub live_scratch_bytes: u64,
 }
 
 impl Report {
@@ -52,8 +57,11 @@ impl Report {
         serde_json::to_value(self).unwrap_or(Value::Null)
     }
 
-    fn changed(&self) -> bool {
-        self.sessions_deleted > 0 || self.shell_entries_deleted > 0 || self.tools_pruned > 0
+    pub fn changed(&self) -> bool {
+        self.sessions_deleted > 0
+            || self.shell_entries_deleted > 0
+            || self.tools_pruned > 0
+            || self.scratch_abandoned > 0
     }
 }
 
@@ -62,6 +70,15 @@ impl Report {
 pub fn clean(state_dir: &Path, policy: &Policy, keep_session: Option<&str>) -> Report {
     let mut report = Report::default();
     crate::trash::purge(state_dir, keep_session, SystemTime::now(), &mut report);
+    // Abandoned scratch has its own short limit. It does not depend on the
+    // session retention, so a setting of zero days still removes dead data.
+    delete_abandoned_scratch(
+        state_dir,
+        keep_session,
+        SystemTime::now(),
+        Duration::from_secs(ABANDONED_SCRATCH_HOURS * 3_600),
+        &mut report,
+    );
     if policy.session_hours > 0 {
         let retention = Duration::from_secs(policy.session_hours.saturating_mul(3_600));
         let Some(age) = SystemTime::now().checked_sub(retention) else {
@@ -115,6 +132,92 @@ fn delete_idle_sessions(
             match remove_owned(&owned) {
                 Ok(bytes) => report.bytes_freed = report.bytes_freed.saturating_add(bytes),
                 Err(_) => report.errors += 1,
+            }
+        }
+    }
+}
+
+/// How long scratch with no live owner stays before the cleanup removes it.
+pub const ABANDONED_SCRATCH_HOURS: u64 = 12;
+
+/// Prefix of the output directory of one sandbox environment.
+const OUTPUT_PREFIX: &str = "spore-sandbox-output-";
+
+/// Remove the scratch that no live process owns, and report the size of the
+/// scratch that one does. The scratch root of a session is
+/// `shell/<session>/`. It holds one `spore-sandbox-output-*` directory for each
+/// environment that the session created. A directory is abandoned when:
+///
+/// 1. a marker names a process that is gone, or
+/// 2. no marker exists and the directory is older than `max_age`.
+///
+/// A directory with a live marker is never removed, however old it is. The
+/// session that the caller owns (`keep_session`) is never removed either, so a
+/// process that has no marker yet stays safe.
+fn delete_abandoned_scratch(
+    state_dir: &Path,
+    keep_session: Option<&str>,
+    now: SystemTime,
+    max_age: Duration,
+    report: &mut Report,
+) {
+    let shell = state::shell_dir(state_dir);
+    let Ok(sessions) = fs::read_dir(&shell) else {
+        return;
+    };
+    for session in sessions.filter_map(Result::ok) {
+        let name = session.file_name().to_string_lossy().into_owned();
+        if !is_session_scratch(&name) {
+            continue;
+        }
+        let root = session.path();
+        let Ok(root_meta) = fs::symlink_metadata(&root) else {
+            continue;
+        };
+        // A link is never followed. The top-level pass removes a stray link.
+        if !root_meta.is_dir() {
+            continue;
+        }
+        let owned_here = Some(name.as_str()) == keep_session;
+        let Ok(children) = fs::read_dir(&root) else {
+            continue;
+        };
+        for child in children.filter_map(Result::ok) {
+            let child_name = child.file_name().to_string_lossy().into_owned();
+            if !child_name.starts_with(OUTPUT_PREFIX) {
+                continue;
+            }
+            let path = child.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                let _ = fs::remove_file(&path);
+                continue;
+            }
+            if !meta.is_dir() {
+                continue;
+            }
+            let owner = spore_policy::scratch_owner::state(&path);
+            if owner == spore_policy::scratch_owner::State::Live || owned_here {
+                report.live_scratch_bytes = report
+                    .live_scratch_bytes
+                    .saturating_add(directory_bytes(&path));
+                continue;
+            }
+            let old_enough = meta
+                .modified()
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age >= max_age);
+            if owner == spore_policy::scratch_owner::State::Unknown && !old_enough {
+                continue;
+            }
+            spore_policy::bubblewrap::remove_output_tree(&path);
+            if path.exists() {
+                report.errors += 1;
+            } else {
+                report.scratch_abandoned += 1;
             }
         }
     }
@@ -249,6 +352,12 @@ pub fn summary(report: &Report) -> String {
     if report.tools_pruned > 0 {
         parts.push(format!("{} archived tool output(s)", report.tools_pruned));
     }
+    if report.scratch_abandoned > 0 {
+        parts.push(format!(
+            "{} abandoned sandbox dir(s)",
+            report.scratch_abandoned
+        ));
+    }
     let mut line = format!(
         "Storage clean: {} freed with {}.",
         bytes(report.bytes_freed),
@@ -261,6 +370,70 @@ pub fn summary(report: &Report) -> String {
         line.push_str(&format!(" {} path(s) failed.", report.errors));
     }
     line
+}
+
+/// How often the server repeats the cleanup while it runs.
+pub const CLEANUP_INTERVAL: Duration = Duration::from_secs(30 * 60);
+
+/// Repeat the cleanup on a timer until `stop` fires. Each pass runs in a
+/// blocking task, so a slow disk never delays a request. A pass that is still
+/// running when the next tick arrives is not started a second time. `current`
+/// names the session this process owns at each tick, because `/resume` changes
+/// it. `report` receives every pass that changed something or found a large
+/// live tree.
+pub async fn run_periodic_cleanup(
+    state_dir: std::path::PathBuf,
+    policy: Policy,
+    current: tokio::sync::watch::Receiver<String>,
+    interval: Duration,
+    stop: tokio_util::sync::CancellationToken,
+    report: impl Fn(&Report) + Send + Sync + 'static,
+) {
+    let report = std::sync::Arc::new(report);
+    let mut timer = tokio::time::interval(interval);
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The first tick is immediate. The startup pass covers that moment.
+    timer.tick().await;
+    let mut running: Option<tokio::task::JoinHandle<()>> = None;
+    loop {
+        tokio::select! {
+            () = stop.cancelled() => break,
+            _ = timer.tick() => {}
+        }
+        if running.as_ref().is_some_and(|task| !task.is_finished()) {
+            continue;
+        }
+        let directory = state_dir.clone();
+        let session = current.borrow().clone();
+        let sink = std::sync::Arc::clone(&report);
+        running = Some(tokio::task::spawn_blocking(move || {
+            let keep = (!session.is_empty()).then_some(session.as_str());
+            let result = clean(&directory, &policy, keep);
+            if result.changed() || live_scratch_notice(&result).is_some() {
+                sink(&result);
+            }
+        }));
+    }
+    // A pass that already started finishes on its own. It only touches data that
+    // no live process owns, so it needs no cancellation.
+    if let Some(task) = running {
+        let _ = task.await;
+    }
+}
+
+/// Live scratch above this size is reported once for each cleanup pass.
+pub const LIVE_SCRATCH_NOTICE_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// One line about the size of the scratch that live sessions own, or `None`
+/// when it is small. The cleanup never removes this data. The line lets the user
+/// see a build that grows inside a long session.
+pub fn live_scratch_notice(report: &Report) -> Option<String> {
+    (report.live_scratch_bytes >= LIVE_SCRATCH_NOTICE_BYTES).then(|| {
+        format!(
+            "Live sandbox data uses {}. It stays until its session ends.",
+            bytes(report.live_scratch_bytes)
+        )
+    })
 }
 
 fn bytes(value: u64) -> String {
@@ -498,14 +671,44 @@ mod tests {
         assert!(shell.join(".cargo/registry").is_file());
     }
 
+    /// Make `shell/<session>/spore-sandbox-output-<tag>` with one file in it and
+    /// an age in hours. The session journal exists only when `journal` is true.
+    fn output_dir(state_dir: &Path, session_id: &str, tag: &str, hours: u64) -> std::path::PathBuf {
+        let path = state::shell_dir(state_dir)
+            .join(session_id)
+            .join(format!("spore-sandbox-output-{tag}"));
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("big"), vec![0_u8; 4096]).unwrap();
+        let modified = SystemTime::now() - Duration::from_secs(hours * 3_600);
+        let directory = fs::File::open(&path).unwrap();
+        directory
+            .set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        path
+    }
+
+    fn sweep(state_dir: &Path, keep: Option<&str>) -> Report {
+        let mut report = Report::default();
+        delete_abandoned_scratch(
+            state_dir,
+            keep,
+            SystemTime::now(),
+            Duration::from_secs(ABANDONED_SCRATCH_HOURS * 3_600),
+            &mut report,
+        );
+        report
+    }
+
+    fn dead_marker(path: &Path) {
+        fs::write(
+            path.join(spore_policy::scratch_owner::MARKER),
+            br#"{"pid":4294967294,"start":1}"#,
+        )
+        .unwrap();
+    }
+
     #[test]
-    fn sbx_04_e3_a_live_session_keeps_an_old_nested_sandbox_output_directory() {
-        // The sandbox output directory of a session sits one level below the
-        // session scratch root. `delete_shell_scratch` reads only the entries of
-        // `shell/`, so a nested `spore-sandbox-output-*` of a session that still
-        // has its journal is never visited, however old it is. This test
-        // records that behavior. It does not claim it is wanted. SBX-07 changes
-        // the cleanup and must then change this assertion.
+    fn sbx_07_e4_a_directory_with_a_dead_owner_is_removed_at_once() {
         let root = tempfile::tempdir().unwrap();
         let state_dir = state_dir(root.path());
         session(
@@ -513,29 +716,317 @@ mod tests {
             "Live1111",
             &[json!({"type":"message","message":{"role":"user","text":"hi"}})],
         );
-        let nested = state::shell_dir(&state_dir)
-            .join("Live1111")
-            .join("spore-sandbox-output-abc");
-        fs::create_dir_all(&nested).unwrap();
-        fs::write(nested.join("big"), vec![0_u8; 4096]).unwrap();
-        // A second, abandoned top-level directory shows what the cleanup removes.
-        let abandoned = state::shell_dir(&state_dir).join("spore-output-old");
-        fs::create_dir_all(&abandoned).unwrap();
-        for path in [&nested, &abandoned] {
-            let modified = SystemTime::now() - Duration::from_secs(30 * 86_400);
-            let directory = fs::File::open(path).unwrap();
-            directory
-                .set_times(fs::FileTimes::new().set_modified(modified))
+        // A fresh directory: age alone would keep it. The dead marker removes it.
+        let path = output_dir(&state_dir, "Live1111", "dead", 0);
+        dead_marker(&path);
+        let report = sweep(&state_dir, None);
+        assert!(!path.exists());
+        assert_eq!(report.scratch_abandoned, 1);
+        assert_eq!(report.errors, 0);
+    }
+
+    #[test]
+    fn sbx_07_e5_a_live_owner_keeps_its_directory_however_old_it_is() {
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = state_dir(root.path());
+        let path = output_dir(&state_dir, "Other111", "live", 24 * 30);
+        spore_policy::scratch_owner::claim(&path).unwrap();
+        let report = sweep(&state_dir, None);
+        assert!(path.join("big").is_file(), "a live owner keeps the tree");
+        assert_eq!(report.scratch_abandoned, 0);
+        // E15: the size of live data is reported and never deleted.
+        assert!(report.live_scratch_bytes >= 4096, "{report:?}");
+    }
+
+    #[test]
+    fn sbx_07_a_directory_with_no_marker_follows_the_age_rule() {
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = state_dir(root.path());
+        let young = output_dir(&state_dir, "Other111", "young", 11);
+        let old = output_dir(&state_dir, "Other111", "old", 13);
+        let report = sweep(&state_dir, None);
+        assert!(young.exists(), "11 hours is below the 12 hour limit");
+        assert!(!old.exists(), "13 hours is above it");
+        assert_eq!(report.scratch_abandoned, 1);
+    }
+
+    #[test]
+    fn sbx_07_the_session_this_process_owns_is_never_swept() {
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = state_dir(root.path());
+        // No marker and very old: only the keep rule protects it.
+        let path = output_dir(&state_dir, "Mine1111", "mine", 24 * 30);
+        let report = sweep(&state_dir, Some("Mine1111"));
+        assert!(path.join("big").is_file());
+        assert_eq!(report.scratch_abandoned, 0);
+        assert!(report.live_scratch_bytes >= 4096);
+    }
+
+    #[test]
+    fn sbx_07_e6_e7_a_read_only_tree_goes_and_a_link_is_not_followed() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = state_dir(root.path());
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("keep.txt"), "keep").unwrap();
+        let path = output_dir(&state_dir, "Other111", "ro", 0);
+        dead_marker(&path);
+        fs::create_dir_all(path.join("cache/sub")).unwrap();
+        fs::write(path.join("cache/sub/f"), "x").unwrap();
+        std::os::unix::fs::symlink(outside.path(), path.join("link")).unwrap();
+        fs::set_permissions(path.join("cache/sub/f"), fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(path.join("cache/sub"), fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(path.join("cache"), fs::Permissions::from_mode(0o555)).unwrap();
+        let report = sweep(&state_dir, None);
+        assert!(!path.exists(), "the read-only tree is removed");
+        assert_eq!(report.errors, 0);
+        assert_eq!(
+            fs::read_to_string(outside.path().join("keep.txt")).unwrap(),
+            "keep",
+            "the target of a link inside the tree stays"
+        );
+    }
+
+    #[test]
+    fn sbx_07_e8_other_names_and_the_shared_caches_stay() {
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = state_dir(root.path());
+        let session_root = state::shell_dir(&state_dir).join("Other111");
+        let other = session_root.join("not-spore-output");
+        let toolchains = session_root.join("toolchains");
+        for path in [&other, &toolchains] {
+            fs::create_dir_all(path).unwrap();
+            fs::write(path.join("f"), "x").unwrap();
+            let old = SystemTime::now() - Duration::from_secs(90 * 86_400);
+            fs::File::open(path)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(old))
                 .unwrap();
         }
-        // The session is a keeper only when the caller names it, or when it is
-        // recent. Name it so the journal stays.
-        let report = clean(&state_dir, &old_policy(), Some("Live1111"));
-        assert!(!abandoned.exists(), "a top-level spore- directory goes");
-        // SBX-07 inverts this: a nested output directory that no live
-        // environment owns must be removed once it is old enough.
-        assert!(nested.join("big").is_file(), "the nested directory stays");
-        assert_eq!(report.shell_entries_deleted, 1);
+        let report = sweep(&state_dir, None);
+        assert!(other.join("f").is_file() && toolchains.join("f").is_file());
+        assert_eq!(report.scratch_abandoned, 0);
+    }
+
+    #[test]
+    fn sbx_07_e9_a_failed_removal_is_counted_and_does_not_stop_the_pass() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = state_dir(root.path());
+        let good = output_dir(&state_dir, "Other111", "good", 0);
+        dead_marker(&good);
+        // A session root with no write bit: the child cannot be unlinked there.
+        let blocked = output_dir(&state_dir, "Block111", "blocked", 0);
+        dead_marker(&blocked);
+        let block_root = blocked.parent().unwrap().to_path_buf();
+        fs::set_permissions(&block_root, fs::Permissions::from_mode(0o555)).unwrap();
+        let report = sweep(&state_dir, None);
+        fs::set_permissions(&block_root, fs::Permissions::from_mode(0o755)).unwrap();
+        // Root can write anywhere, so the failure cannot be forced for root.
+        if report.errors == 1 {
+            assert!(blocked.exists());
+        }
+        assert!(!good.exists(), "the other directory is still removed");
+    }
+
+    #[test]
+    fn sbx_07_e10_two_servers_never_remove_each_others_live_data() {
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = state_dir(root.path());
+        let theirs = output_dir(&state_dir, "Peer1111", "peer", 24 * 30);
+        spore_policy::scratch_owner::claim(&theirs).unwrap();
+        // Run the pass as the other server twice, one after the other.
+        for _ in 0..2 {
+            let report = sweep(&state_dir, Some("Mine1111"));
+            assert_eq!(report.scratch_abandoned, 0);
+        }
+        assert!(theirs.join("big").is_file());
+    }
+
+    #[test]
+    fn sbx_07_a_stray_link_in_a_session_root_is_unlinked_not_followed() {
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = state_dir(root.path());
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("keep.txt"), "keep").unwrap();
+        let session_root = state::shell_dir(&state_dir).join("Other111");
+        fs::create_dir_all(&session_root).unwrap();
+        let link = session_root.join("spore-sandbox-output-link");
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+        sweep(&state_dir, None);
+        assert!(fs::symlink_metadata(&link).is_err(), "the link is gone");
+        assert!(outside.path().join("keep.txt").is_file());
+    }
+
+    fn timer_fixture() -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = state_dir(root.path());
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        (root, state_dir, count)
+    }
+
+    fn start_timer(
+        state_dir: &Path,
+        count: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        session: &str,
+    ) -> (
+        tokio::task::JoinHandle<()>,
+        tokio_util::sync::CancellationToken,
+        tokio::sync::watch::Sender<String>,
+    ) {
+        let stop = tokio_util::sync::CancellationToken::new();
+        let (sender, receiver) = tokio::sync::watch::channel(session.to_owned());
+        let counter = std::sync::Arc::clone(count);
+        let task = tokio::spawn(run_periodic_cleanup(
+            state_dir.to_path_buf(),
+            old_policy(),
+            receiver,
+            Duration::from_secs(60),
+            stop.clone(),
+            move |_| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            },
+        ));
+        (task, stop, sender)
+    }
+
+    /// Advance the paused clock by one interval. The timer task must first run
+    /// to its `interval` await, or the advance passes before it registers.
+    async fn tick() {
+        settle().await;
+        tokio::time::advance(Duration::from_secs(60)).await;
+        settle().await;
+    }
+
+    /// Let the blocking pass finish. A blocking task runs on a real thread, so
+    /// the paused clock cannot wait for it. Sleep in real time, with a bound.
+    async fn settle() {
+        // `spawn_blocking` work ends on a real thread. Yield so the runtime can
+        // poll the timer task, and pause the real clock briefly between yields.
+        for _ in 0..40 {
+            tokio::task::yield_now().await;
+            tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(5)))
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true, flavor = "current_thread")]
+    async fn sbx_07_e12_e13_the_timer_cleans_at_each_tick_and_stops_with_the_server() {
+        let (_root, state_dir, count) = timer_fixture();
+        let (task, stop, _session) = start_timer(&state_dir, &count, "Mine1111");
+        // Nothing to remove yet: the timer stays quiet.
+        tokio::time::advance(Duration::from_secs(61)).await;
+        settle().await;
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // An abandoned directory appears while the server runs.
+        let path = output_dir(&state_dir, "Other111", "dead", 0);
+        dead_marker(&path);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        settle().await;
+        assert!(!path.exists(), "the next tick removed it");
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // The timer ends with the server and leaves no task behind.
+        stop.cancel();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the timer stops")
+            .unwrap();
+        let again = output_dir(&state_dir, "Other111", "later", 0);
+        dead_marker(&again);
+        tokio::time::advance(Duration::from_secs(600)).await;
+        settle().await;
+        assert!(again.exists(), "a stopped timer removes nothing");
+    }
+
+    #[tokio::test(start_paused = true, flavor = "current_thread")]
+    async fn sbx_07_the_timer_follows_a_resume_to_the_new_session() {
+        let (_root, state_dir, count) = timer_fixture();
+        // No marker and very old: only the keep rule protects each directory.
+        let first = output_dir(&state_dir, "First111", "a", 24 * 30);
+        let second = output_dir(&state_dir, "Secnd111", "b", 24 * 30);
+        let (task, stop, session) = start_timer(&state_dir, &count, "First111");
+        tick().await;
+        assert!(first.exists(), "the owned session is protected");
+        assert!(!second.exists(), "the other one is abandoned");
+        session.send("Secnd111".into()).unwrap();
+        let third = output_dir(&state_dir, "Secnd111", "c", 24 * 30);
+        let moved = output_dir(&state_dir, "First111", "d", 24 * 30);
+        tick().await;
+        assert!(third.exists(), "protection moved to the new session");
+        assert!(!moved.exists(), "the old session is no longer protected");
+        stop.cancel();
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true, flavor = "current_thread")]
+    async fn sbx_07_e14_a_slow_pass_does_not_start_a_second_pass() {
+        let (_root, state_dir, _count) = timer_fixture();
+        let stop = tokio_util::sync::CancellationToken::new();
+        let (_sender, receiver) = tokio::sync::watch::channel("Mine1111".to_owned());
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // A dead directory makes every pass report, and the sink blocks the pass
+        // until the test releases it. That models a slow disk.
+        let path = output_dir(&state_dir, "Other111", "dead", 0);
+        dead_marker(&path);
+        let (s, r) = (
+            std::sync::Arc::clone(&started),
+            std::sync::Arc::clone(&release),
+        );
+        let task = tokio::spawn(run_periodic_cleanup(
+            state_dir.clone(),
+            old_policy(),
+            receiver,
+            Duration::from_secs(60),
+            stop.clone(),
+            move |_| {
+                s.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                while !r.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            },
+        ));
+        tick().await;
+        assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // Three more ticks pass while the first pass still runs.
+        for _ in 0..3 {
+            let again = output_dir(&state_dir, "Other111", "more", 0);
+            dead_marker(&again);
+            tick().await;
+            assert!(again.exists(), "no second pass runs while one is active");
+        }
+        assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // The timer task itself stayed responsive, so it can stop at once.
+        stop.cancel();
+        release.store(true, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the timer stops after the pass ends")
+            .unwrap();
+    }
+
+    #[test]
+    fn sbx_07_clean_runs_the_pass_even_when_the_session_policy_is_zero() {
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = state_dir(root.path());
+        let path = output_dir(&state_dir, "Other111", "dead", 0);
+        dead_marker(&path);
+        let report = clean(
+            &state_dir,
+            &Policy {
+                session_hours: 0,
+                archived_tool_bytes: 0,
+            },
+            None,
+        );
+        assert!(!path.exists());
+        assert_eq!(report.scratch_abandoned, 1);
+        assert!(summary(&report).contains("abandoned sandbox dir"));
     }
 
     #[test]

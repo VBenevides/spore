@@ -1542,13 +1542,38 @@ fn spawn_storage_cleanup(app: &Application, state_dir: PathBuf) {
     let current = app.session_id().to_owned();
     tokio::task::spawn_blocking(move || {
         let report = spore_harness::storage::clean(&state_dir, &policy, Some(&current));
-        let changed = report.sessions_deleted > 0
-            || report.shell_entries_deleted > 0
-            || report.tools_pruned > 0;
-        if changed {
-            eprintln!("spore: {}", spore_harness::storage::summary(&report));
-        }
+        print_storage_report(&report);
     });
+}
+
+fn print_storage_report(report: &spore_harness::storage::Report) {
+    if report.changed() {
+        eprintln!("spore: {}", spore_harness::storage::summary(report));
+    }
+    if let Some(notice) = spore_harness::storage::live_scratch_notice(report) {
+        eprintln!("spore: {notice}");
+    }
+}
+
+/// Repeat the storage cleanup while the server runs. The task ends with `stop`.
+/// The sender carries the session id that this process owns, so a `/resume`
+/// moves the protection to the new session at the next tick.
+fn spawn_periodic_storage_cleanup(
+    app: &Application,
+    state_dir: PathBuf,
+    stop: CancellationToken,
+) -> tokio::sync::watch::Sender<String> {
+    let policy = spore_harness::storage::Policy::from_config(&app.config);
+    let (sender, receiver) = tokio::sync::watch::channel(app.session_id().to_owned());
+    tokio::spawn(spore_harness::storage::run_periodic_cleanup(
+        state_dir,
+        policy,
+        receiver,
+        spore_harness::storage::CLEANUP_INTERVAL,
+        stop,
+        print_storage_report,
+    ));
+    sender
 }
 
 /// Build the first state snapshot with the startup timings and accounts.
@@ -2160,6 +2185,12 @@ where
         .map_err(io::Error::other)?;
     let mut history_cache = HistoryCache::from_app(state.application().expect("application"));
     spawn_storage_cleanup(state.application().expect("application"), state_dir.clone());
+    let cleanup_stop = stop.child_token();
+    let cleanup_session = spawn_periodic_storage_cleanup(
+        state.application().expect("application"),
+        state_dir.clone(),
+        cleanup_stop.clone(),
+    );
     let mut initialized = false;
     let mut ids = RequestIds::new(100_000);
     let mut sequence = 0;
@@ -2194,6 +2225,11 @@ where
     }
     let outcome: io::Result<()> = async {
         loop{
+            // A `/resume` or a new session changes the id. The cleanup timer must
+            // protect the session that this process owns now.
+            if let Some(session)=snapshot["session"].as_str().filter(|session|!session.is_empty()) {
+                cleanup_session.send_if_modified(|current|{if current==session{false}else{*current=session.to_owned();true}});
+            }
             if !pending_toggles.is_empty() {
                 apply_pending_toggles(&mut state,&mut pending_toggles,&mut snapshot,&out_tx,&mut sequence).await?;
             }
@@ -3570,6 +3606,7 @@ where
         Ok(())
     }.await;
     api_proxy.stop().await;
+    cleanup_stop.cancel();
     exec_cancel.cancel();
     exec_tasks.abort_all();
     while exec_tasks.join_next().await.is_some() {}

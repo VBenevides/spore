@@ -25,6 +25,7 @@ mod mcp;
 pub mod permission;
 mod process;
 pub mod quota;
+pub mod scratch_owner;
 mod search;
 pub mod session;
 mod stream;

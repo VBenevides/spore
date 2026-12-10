@@ -20,6 +20,58 @@ pub struct BubblewrapBackend {
 }
 pub const DEFAULT_SCAN_LIMIT: usize = 1_000_000;
 pub const MAX_SCAN_LIMIT: usize = 1_000_000;
+/// The private output directory of one environment. It holds the worker home,
+/// the tool caches, and the files that a command writes below `/output`. The
+/// directory goes away when the last reference to the environment drops, so a
+/// job that still holds the environment keeps its data. A killed process never
+/// reaches this code, so the storage cleanup also removes an abandoned one.
+struct OutputDirectory(PathBuf);
+
+impl OutputDirectory {
+    fn create(scratch: Option<&Path>) -> std::io::Result<Self> {
+        let path = crate::process::private_directory_in(scratch, "spore-sandbox-output-")?.keep();
+        let directory = Self(path);
+        // The marker tells the storage cleanup that this process owns the tree.
+        // A failure is not fatal: the cleanup then falls back to the age rule.
+        let _ = crate::scratch_owner::claim(&directory.0);
+        Ok(directory)
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for OutputDirectory {
+    fn drop(&mut self) {
+        remove_output_tree(&self.0);
+    }
+}
+
+/// Remove a tree that may hold read-only files and directories. A tool such as
+/// `go` writes a module cache with no write bit, and a plain removal fails on
+/// it. A symlink is unlinked and never followed.
+pub fn remove_output_tree(root: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fn open_up(path: &Path, depth: usize) {
+        let Ok(metadata) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        if !metadata.is_dir() || depth > 64 {
+            return;
+        }
+        if metadata.permissions().mode() & 0o700 != 0o700 {
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+        }
+        if let Ok(entries) = std::fs::read_dir(path) {
+            for entry in entries.filter_map(Result::ok) {
+                open_up(&entry.path(), depth + 1);
+            }
+        }
+    }
+    open_up(root, 0);
+    let _ = std::fs::remove_dir_all(root);
+}
+
 pub struct BubblewrapEnvironment {
     profile: ExecutionProfile,
     worker: PathBuf,
@@ -28,7 +80,7 @@ pub struct BubblewrapEnvironment {
     read_only_masks: Vec<(PathBuf, PathBuf)>,
     /// The download folder, remounted `noexec` before `bwrap` starts.
     noexec: Option<PathBuf>,
-    output: PathBuf,
+    output: OutputDirectory,
     lifetime: CancellationToken,
     lsp: tokio::sync::Semaphore,
     container: Option<crate::container::Runtime>,
@@ -470,13 +522,9 @@ impl BubblewrapBackend {
                 )?;
             }
         }
-        let output = crate::process::private_directory_in(
-            profile.scratch.as_deref(),
-            "spore-sandbox-output-",
-        )?
-        .keep();
+        let output = OutputDirectory::create(profile.scratch.as_deref())?;
         if self.container.is_none() {
-            toolchains.prepare(&output)?;
+            toolchains.prepare(output.path())?;
         }
         let backend = self
             .container
@@ -583,7 +631,7 @@ impl BubblewrapEnvironment {
     fn sandbox_command(&self, empty: &Path) -> Result<Command, ExecutionError> {
         let mut command = sandbox_mounts(
             &self.profile,
-            &self.output,
+            self.output.path(),
             &self.masks,
             &self.read_only_masks,
             empty,
@@ -869,7 +917,7 @@ impl ExecutionEnvironment for BubblewrapEnvironment {
                 .execute(
                     &self.profile,
                     &self.worker,
-                    &self.output,
+                    self.output.path(),
                     &request_path,
                     &self.masks,
                     empty.path(),
