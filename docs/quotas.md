@@ -30,13 +30,14 @@ Bounds are `max_processes` 1 through 16, `memory_bytes` 16 MiB through 16 GiB, `
 
 ## Simple sandbox limits
 
-Two settings give the common case without the quota object. They live in
+Three settings give the common case without the quota object. They live in
 Settings > Sandbox > Isolation and apply to every shell command of the session.
 
 | Setting | Meaning |
 | --- | --- |
 | `sandbox_cpu_cores` (Maximum CPU cores) | Cores one shell command may use. Zero keeps every core this process may use |
 | `sandbox_memory_mb` (Maximum memory in MiB) | Memory one shell command may use. Zero means no limit |
+| `sandbox_scratch_mb` (Maximum scratch disk in MiB) | Disk space the private scratch of one session may use. The default is 10240. Zero means no limit. Bubblewrap only |
 
 The core limit is a CPU affinity mask, so the command cannot spread over more
 cores than the limit. It applies to the `none` and `bubblewrap` backends alike.
@@ -44,6 +45,18 @@ The memory limit is a cgroup v2 `memory.max` on a per-command cgroup named
 `spore-<pid>-<n>`; swap stays off when the host exposes `memory.swap.max`. When
 the command ends, Spore asks the kernel to kill whatever stayed in the cgroup
 and removes it.
+
+The scratch limit covers the private `/tmp` and the output directory of one
+session. Project files and ignored build directories such as `target/` are not
+counted. The host measures the allocated blocks every two seconds while a
+command runs. A sparse file counts by its allocated blocks. A hard link counts
+once. A file that a process deleted and still holds open is not counted, so a
+command can hide data from the measurement in that way. The limit guards a
+runaway command and is not a hard ceiling. A fast writer passes it before the
+next check: a test wrote 1500 MiB against a 64 MiB limit. When the total passes
+the limit, the command ends with an error that names the setting and the
+directory, and the files stay for diagnosis until the session ends. The `none`
+backend shows the setting greyed out.
 
 A host without a writable delegated cgroup refuses the command with a message
 that names the limit. The core limit has no such prerequisite, so it works on
