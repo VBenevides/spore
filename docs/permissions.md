@@ -276,7 +276,7 @@ commands run.
 
 The `bubblewrap` backend closes this gap. It mounts each denied path over an
 empty file or an empty directory, for the workspace, the extra roots, and
-`/home/agent`. A `deny_write` path mounts read-only, so a read still works. A
+the visible home at its real path. A `deny_write` path mounts read-only, so a read still works. A
 denied path that does not exist adds no mount. The mask list is built when the
 environment starts, so a file that a command creates later is visible until the
 next environment starts. A list above 256 masks fails with a named error.

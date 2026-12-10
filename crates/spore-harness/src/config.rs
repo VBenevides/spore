@@ -405,8 +405,9 @@ pub struct Config {
     /// Share the host network inside the Bubblewrap sandbox. Separate from
     /// `web_network`, which controls web tool access.
     pub sandbox_network: bool,
-    /// Mount the host HOME read-only at `/home/agent` in the sandbox while the
-    /// workspace remains the only writable project mount.
+    /// Mount the host HOME read-only at its real path in the sandbox, and make
+    /// `HOME` name that path, while the workspace and the writable roots stay
+    /// the only writable project mounts.
     #[serde(default)]
     pub sandbox_read_only_home: bool,
     /// Maximum CPU cores for one shell command. Zero keeps every allowed core.

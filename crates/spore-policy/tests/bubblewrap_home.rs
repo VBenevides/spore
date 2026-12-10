@@ -12,7 +12,11 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
-    let home = tempfile::tempdir().unwrap();
+    // The sandbox mounts the home at its own path and refuses one below `/tmp`.
+    let home = tempfile::Builder::new()
+        .prefix("home-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
     let projects = home.path().join("Projects");
     let workspace = projects.join("app");
     std::fs::create_dir_all(&workspace).unwrap();
@@ -71,7 +75,10 @@ async fn the_read_only_home_is_the_shell_home_and_stays_read_only() {
     )
     .await;
     let stdout = output.stdout;
-    assert!(stdout.contains("HOME=/home/agent"), "{stdout}");
+    assert!(
+        stdout.contains(&format!("HOME={}", fixture.home.display())),
+        "HOME names the real home path: {stdout}"
+    );
     assert!(
         stdout.contains("home file"),
         "`~` reads the mounted home: {stdout}"

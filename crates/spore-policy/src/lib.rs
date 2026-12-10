@@ -92,7 +92,7 @@ pub struct ExecutionProfile {
     /// paths. A write inside one follows the workspace rules.
     #[serde(default)]
     pub writable_roots: Vec<PathBuf>,
-    /// Mount the host HOME read-only at `/home/agent` inside a sandbox.
+    /// Mount the host HOME read-only at its real path inside a sandbox.
     #[serde(default)]
     pub read_only_home: bool,
     #[serde(default)]

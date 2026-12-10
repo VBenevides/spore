@@ -771,7 +771,7 @@ pub fn description(key: &str) -> &'static str {
             "Server egress for the web_search and url_context tools. Separate from sandbox_network, which controls shell network access. Queries and URLs go to public servers, so do not submit secrets. Applies on the restart that Apply performs."
         }
         "sandbox_read_only_home" => {
-            "Mount the host HOME read-only at /home/agent so other repositories are readable. The current workspace stays writable at /workspace. Spore state stays readable; the account store and known credential paths are masked. Not available with the none backend."
+            "Mount the host HOME read-only at its real path so other repositories are readable, and set HOME to that path. A tool config that holds an absolute path under the home then resolves. The current workspace stays writable at its host path and at /workspace. Spore state stays readable; the account store and known credential paths are masked. Not available with the none backend."
         }
         "sandbox_cpu_cores" => {
             "Maximum CPU cores one shell command may use. Zero keeps every core this process may use. The limit is a CPU affinity mask, so a build cannot spread over all cores."

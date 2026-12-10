@@ -213,8 +213,11 @@ pub struct BubblewrapEnvironment {
     /// Each entry is `(host_source, sandbox_target)` so a host symlink still
     /// appears at the path glibc expects.
     resolver: Vec<(PathBuf, PathBuf)>,
-    /// Canonical host `$HOME` mounted read-only at `/home/agent`.
+    /// Canonical host `$HOME`, mounted read-only at the same path in the sandbox.
     home: Option<PathBuf>,
+    /// The name that the host gives the home. It differs from `home` when the
+    /// host path crosses a symlink, and the sandbox then links it to `home`.
+    home_name: Option<PathBuf>,
     toolchains: crate::toolchains::Toolchains,
     toolchain_masks: Vec<(PathBuf, bool)>,
 }
@@ -460,13 +463,12 @@ impl BubblewrapBackend {
         }
         // The profile home is the directory that `~/` patterns name, so the
         // mount and the deny lists always describe the same directory.
-        let home = profile
-            .deny_home
-            .clone()
-            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
-            .ok_or_else(|| ExecutionError::Denied("HOME is not set".into()))?
-            .canonicalize()?;
-        if home == Path::new("/") || !home.is_dir() {
+        let name =
+            home_name(profile).ok_or_else(|| ExecutionError::Denied("HOME is not set".into()))?;
+        validate_home_path(&name).map_err(ExecutionError::Denied)?;
+        let home = name.canonicalize()?;
+        validate_home_path(&home).map_err(ExecutionError::Denied)?;
+        if !home.is_dir() {
             return Err(ExecutionError::Denied(
                 "read-only home must be a non-root directory".into(),
             ));
@@ -527,6 +529,7 @@ impl BubblewrapBackend {
             masks.push((PathBuf::from("/etc/ssl/private"), true));
         }
         let home = self.read_only_home(&profile, &mut masks)?;
+        let home_name = home.as_ref().and_then(|_| home_name(&profile));
         // A writable root below the host home is also bound at the sandbox home,
         // so `~/Projects` reaches it. Every mask below is duplicated for these
         // targets, so the second mount cannot expose a hidden file.
@@ -550,10 +553,13 @@ impl BubblewrapBackend {
         // inside the sandbox can read a denied path, whatever the language.
         let mut read_only_masks = vec![];
         if let Some(deny) = profile.deny_matcher() {
+            // The rules name the home. The mounted home is the canonical path,
+            // so a rule that names it through a link must match that path.
             let home_for_rules = profile
                 .deny_home
                 .clone()
                 .or_else(|| home.clone())
+                .map(|path| path.canonicalize().unwrap_or(path))
                 .unwrap_or_else(|| PathBuf::from("/"));
             deny_masks(
                 &deny,
@@ -581,7 +587,7 @@ impl BubblewrapBackend {
                     &profile.deny_paths,
                     &home_for_rules,
                     home,
-                    Path::new("/home/agent"),
+                    home,
                     &mut masks,
                     &mut read_only_masks,
                 )?;
@@ -691,6 +697,7 @@ impl BubblewrapBackend {
             system: system_paths()?,
             resolver: resolver_paths(),
             home,
+            home_name,
             toolchains,
             toolchain_masks,
             read_only_masks,
@@ -699,19 +706,65 @@ impl BubblewrapBackend {
     }
 }
 
-/// A writable root below the host home, with the sandbox path that makes it
-/// reachable through `~/`. The sandbox home is `/home/agent` with the read-only
-/// home and `/output/home` without it.
-fn home_aliases(profile: &ExecutionProfile, read_only_home: bool) -> Vec<(PathBuf, PathBuf)> {
-    let Some(home) = profile
+/// The name that the host gives the home: the profile home, or `$HOME`.
+fn home_name(profile: &ExecutionProfile) -> Option<PathBuf> {
+    profile
         .deny_home
         .clone()
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
-    else {
+}
+
+/// Directories that the sandbox builds for itself. A visible home below one of
+/// them would hide that directory or be hidden by it.
+const RESERVED_HOME_PARENTS: [&str; 13] = [
+    "/tmp",
+    "/output",
+    "/workspace",
+    "/references",
+    "/usr",
+    "/etc",
+    "/proc",
+    "/dev",
+    "/run",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib64",
+];
+
+/// Refuse a home that the sandbox cannot mount at its own path.
+fn validate_home_path(home: &Path) -> Result<(), String> {
+    if !home.is_absolute() {
+        return Err(format!(
+            "read-only home must be an absolute path; HOME is {}",
+            home.display()
+        ));
+    }
+    if home == Path::new("/") {
+        return Err("read-only home must be a non-root directory".into());
+    }
+    if let Some(reserved) = RESERVED_HOME_PARENTS
+        .iter()
+        .find(|reserved| home.starts_with(reserved))
+    {
+        return Err(format!(
+            "read-only home {} lies below {reserved}, which the sandbox builds itself; set HOME to another directory or turn off Make home visible",
+            home.display()
+        ));
+    }
+    Ok(())
+}
+
+/// A writable root below the host home, with the sandbox path that makes it
+/// reachable through `~/`. With the read-only home the sandbox home is the host
+/// home path itself, so such a root needs no second mount. Without it the home
+/// is `/output/home`.
+fn home_aliases(profile: &ExecutionProfile, read_only_home: bool) -> Vec<(PathBuf, PathBuf)> {
+    let Some(home) = home_name(profile) else {
         return Vec::new();
     };
     let target_home = if read_only_home {
-        PathBuf::from("/home/agent")
+        home.clone()
     } else {
         PathBuf::from("/output/home")
     };
@@ -720,7 +773,9 @@ fn home_aliases(profile: &ExecutionProfile, read_only_home: bool) -> Vec<(PathBu
         .iter()
         .filter_map(|root| {
             let relative = root.strip_prefix(&home).ok()?;
-            Some((root.clone(), target_home.join(relative)))
+            let target = target_home.join(relative);
+            // The root is bound at its host path already.
+            (target != *root).then(|| (root.clone(), target))
         })
         .collect()
 }
@@ -739,6 +794,7 @@ fn home_masks(home: &Path) -> Vec<(PathBuf, bool)> {
         ".local/share/spore/auth.json",
         ".ssh",
         ".aws",
+        ".azure",
         ".config/gh",
         ".cargo/credentials",
         ".cargo/credentials.toml",
@@ -753,7 +809,7 @@ fn home_masks(home: &Path) -> Vec<(PathBuf, bool)> {
             continue;
         };
         let is_dir = metadata.file_type().is_dir();
-        masks.push((PathBuf::from("/home/agent").join(relative), is_dir));
+        masks.push((home.join(relative), is_dir));
     }
     masks
 }
@@ -797,13 +853,10 @@ impl BubblewrapEnvironment {
             "--setenv",
             "HOME",
             // `~` must name the home the sandbox really mounted. With the
-            // read-only home that is `/home/agent`; without it the private
+            // read-only home that is the real host path, so a tool config that
+            // holds an absolute path still resolves. Without it the private
             // writable home under `/output` stays the only home.
-            if self.home.is_some() {
-                "/home/agent"
-            } else {
-                "/output/home"
-            },
+            self.sandbox_home().to_str().unwrap_or("/output/home"),
             "--setenv",
             "TMPDIR",
             if self.session_tmp.is_some() {
@@ -837,10 +890,9 @@ impl BubblewrapEnvironment {
 
     /// Sandbox path of the home the inner shell names with `~`.
     fn sandbox_home(&self) -> PathBuf {
-        if self.home.is_some() {
-            PathBuf::from("/home/agent")
-        } else {
-            PathBuf::from("/output/home")
+        match &self.home {
+            Some(home) => home.clone(),
+            None => PathBuf::from("/output/home"),
         }
     }
 
@@ -852,13 +904,17 @@ impl BubblewrapEnvironment {
         if let Ok(relative) = path.strip_prefix(&self.profile.workspace) {
             return Ok(Path::new("/workspace").join(relative).display().to_string());
         }
-        if let Some(home) = &self.home
-            && let Ok(relative) = path.strip_prefix(home)
-        {
-            return Ok(Path::new("/home/agent")
-                .join(relative)
-                .display()
-                .to_string());
+        // The home keeps its real path. A path that names the home by its host
+        // name maps to the canonical mount when the two differ.
+        if let Some(home) = &self.home {
+            if path.starts_with(home) {
+                return Ok(path.display().to_string());
+            }
+            if let Some(name) = &self.home_name
+                && let Ok(relative) = path.strip_prefix(name)
+            {
+                return Ok(home.join(relative).display().to_string());
+            }
         }
         for (index, root) in self.profile.read_only_roots.iter().enumerate() {
             if let Ok(relative) = path.strip_prefix(root) {
@@ -871,7 +927,10 @@ impl BubblewrapEnvironment {
         if path.starts_with("/workspace")
             || path.starts_with("/references")
             || path.starts_with("/output")
-            || (self.home.is_some() && path.starts_with("/home/agent"))
+            || self
+                .home
+                .as_ref()
+                .is_some_and(|home| path.starts_with(home))
         {
             return Ok(path.display().to_string());
         }
@@ -1012,7 +1071,7 @@ impl ExecutionEnvironment for BubblewrapEnvironment {
                         .map(|i| PathBuf::from(format!("/references/{i}"))),
                 )
                 .chain([PathBuf::from("/output")])
-                .chain(self.home.as_ref().map(|_| PathBuf::from("/home/agent")))
+                .chain(self.home.clone())
                 .collect(),
             environment,
             inherit_environment: false,
@@ -1338,17 +1397,33 @@ fn sandbox_mounts(
         None => command.args(["--tmpfs", "/tmp"]),
     };
     command
-        .args([
-            "--dir",
-            "/home",
-            "--dir",
-            "/home/agent",
-            "--dir",
-            "/run",
-            "--bind",
-        ])
+        .args(["--dir", "/home", "--dir", "/run", "--bind"])
         .arg(&profile.workspace)
         .arg("/workspace");
+    // The read-only home sits at its real path. It must come before every bind
+    // that can lie below it: a later bind of the home would hide them. The
+    // workspace, each read-only root, and each writable root below the home
+    // then stay as they are, and the masks that follow hide the credentials at
+    // the same real path.
+    if let Some(home) = home {
+        command.arg("--ro-bind").arg(home).arg(home);
+        // The host may name the home through a link, such as `/home/user` for
+        // `/var/home/user`. A command that uses that name must reach the same
+        // directory, so the sandbox gets the same link.
+        if let Some(name) = home_name(profile)
+            && name != home
+            && name.is_absolute()
+            && name.components().all(|part| {
+                matches!(
+                    part,
+                    std::path::Component::RootDir | std::path::Component::Normal(_)
+                )
+            })
+            && name.canonicalize().is_ok_and(|real| real == home)
+        {
+            command.arg("--symlink").arg(home).arg(&name);
+        }
+    }
     // A read-only root is reachable by its host path as well as `/references`,
     // so a shell command that names the project reads it without translation.
     // These binds come first, so a workspace or writable root below one of them
@@ -1358,7 +1433,7 @@ fn sandbox_mounts(
     }
     // Shell commands name the workspace by its host path. Bind it there too.
     if profile.workspace.is_absolute()
-        && !["/workspace", "/output", "/references", "/home/agent"]
+        && !["/workspace", "/output", "/references"]
             .iter()
             .any(|reserved| profile.workspace.starts_with(reserved))
     {
@@ -1366,9 +1441,6 @@ fn sandbox_mounts(
             .arg("--bind")
             .arg(&profile.workspace)
             .arg(&profile.workspace);
-    }
-    if let Some(home) = home {
-        command.arg("--ro-bind").arg(home).arg("/home/agent");
     }
     command.arg("--bind").arg(output).arg("/output");
     for (index, root) in profile.read_only_roots.iter().enumerate() {
@@ -1765,7 +1837,7 @@ mod tests {
         assert!(
             !masks
                 .iter()
-                .any(|(path, _)| path.as_path() == Path::new("/home/agent/.spore")),
+                .any(|(path, _)| path.as_path() == home.path().join(".spore")),
             "Spore state itself stays readable"
         );
         assert!(
@@ -1799,8 +1871,8 @@ mod tests {
             .unwrap(),
         );
         assert!(
-            binds_read_only(&arguments, home.path(), Path::new("/home/agent")),
-            "home is mounted read-only at /home/agent: {arguments:?}"
+            binds_read_only(&arguments, home.path(), home.path()),
+            "home is mounted read-only at its own path: {arguments:?}"
         );
         let host = workspace.path().to_string_lossy().into_owned();
         assert!(arguments.windows(3).any(|window| {
@@ -1819,6 +1891,118 @@ mod tests {
                 }),
                 "mask {target} is applied"
             );
+        }
+    }
+    /// The position of the first `--ro-bind` or `--bind` that has this target.
+    fn bind_position(arguments: &[String], target: &Path) -> Option<usize> {
+        let target = target.to_string_lossy();
+        arguments.windows(3).position(|window| {
+            (window[0] == "--ro-bind" || window[0] == "--bind") && window[2] == target
+        })
+    }
+
+    #[test]
+    fn sbx02_the_home_mounts_before_the_binds_that_lie_below_it() {
+        // The home may not lie below `/tmp`, so the test uses the ignored build
+        // tree of the project.
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&base).unwrap();
+        let root = tempfile::Builder::new().tempdir_in(base).unwrap();
+        let home = root.path().join("user");
+        let workspace = home.join("Projects/app");
+        let writable = home.join("Projects");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let output = tempfile::tempdir().unwrap();
+        let empty = tempfile::tempdir().unwrap();
+        let profile = ExecutionProfile {
+            workspace: workspace.clone(),
+            writable_roots: vec![writable.clone()],
+            read_only_home: true,
+            deny_home: Some(home.clone()),
+            ..Default::default()
+        };
+        let home = home.canonicalize().unwrap();
+        let arguments = arguments(
+            &sandbox_mounts(
+                &profile,
+                output.path(),
+                &[],
+                &[],
+                empty.path(),
+                &[],
+                &[],
+                Some(&home),
+                None,
+            )
+            .unwrap(),
+        );
+        assert!(binds_read_only(&arguments, &home, &home), "{arguments:?}");
+        let home_at = bind_position(&arguments, &home).unwrap();
+        // A later bind of the home would hide these, so the home comes first.
+        for below in [workspace.as_path(), writable.as_path()] {
+            let at = bind_position(&arguments, below).unwrap();
+            assert!(home_at < at, "{} binds before the home", below.display());
+        }
+        assert!(
+            !arguments.iter().any(|text| text.contains("/home/agent")),
+            "no `/home/agent` is left: {arguments:?}"
+        );
+    }
+
+    #[test]
+    fn sbx02_without_the_visible_home_no_home_path_is_mounted() {
+        let workspace = tempfile::tempdir().unwrap();
+        let output = tempfile::tempdir().unwrap();
+        let empty = tempfile::tempdir().unwrap();
+        let profile = ExecutionProfile {
+            workspace: workspace.path().into(),
+            ..Default::default()
+        };
+        let arguments = arguments(
+            &sandbox_mounts(
+                &profile,
+                output.path(),
+                &[],
+                &[],
+                empty.path(),
+                &[],
+                &[],
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+        assert!(!arguments.iter().any(|text| text.contains("/home/agent")));
+    }
+
+    #[test]
+    fn sbx02_a_home_the_sandbox_cannot_mount_is_refused() {
+        for (home, needle) in [
+            ("relative/home", "absolute"),
+            ("", "absolute"),
+            ("/", "non-root"),
+            ("/tmp", "below /tmp"),
+            ("/tmp/user", "below /tmp"),
+            ("/output/home", "below /output"),
+            ("/workspace", "below /workspace"),
+            ("/references/0", "below /references"),
+            ("/usr/local/home", "below /usr"),
+            ("/etc/home", "below /etc"),
+            ("/proc/1", "below /proc"),
+            ("/dev/shm/user", "below /dev"),
+            ("/run/user/1000", "below /run"),
+        ] {
+            let error = validate_home_path(Path::new(home)).expect_err(home);
+            assert!(error.contains(needle), "{home}: {error}");
+        }
+        for fine in [
+            "/home/user",
+            "/var/home/user",
+            "/root",
+            "/Users/me",
+            "/tmpfs/user",
+        ] {
+            assert!(validate_home_path(Path::new(fine)).is_ok(), "{fine}");
         }
     }
 }
