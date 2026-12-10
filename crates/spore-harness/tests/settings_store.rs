@@ -22,7 +22,13 @@ fn composer_line_numbers_persist_as_a_local_interface_setting() {
     Store::new(path.clone()).apply(&changes).unwrap();
     let store = Store::new(path);
     assert_eq!(store.load().unwrap().values[key], true);
-    let snapshot = store.snapshot(&Config::default()).unwrap();
+    // The credential summary of `snapshot` locks a file below `state_dir`. The
+    // default state directory lives below HOME, which can be read-only.
+    let config = Config {
+        state_dir: root.path().join("state"),
+        ..Config::default()
+    };
+    let snapshot = store.snapshot(&config).unwrap();
     let entry = snapshot
         .entries
         .iter()
@@ -46,7 +52,11 @@ fn vim_composer_setting_persists_and_resets_without_engine_restart() {
         store.load().unwrap().values["interface.composer_mode"],
         "vim"
     );
-    let snapshot = store.snapshot(&Config::default()).unwrap();
+    let config = Config {
+        state_dir: root.path().join("state"),
+        ..Config::default()
+    };
+    let snapshot = store.snapshot(&config).unwrap();
     let entry = snapshot
         .entries
         .iter()
