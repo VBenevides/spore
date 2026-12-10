@@ -387,9 +387,39 @@ pub trait ExecutionBackend: Send + Sync {
         profile: &ExecutionProfile,
         runtime: session::Runtime,
     ) -> Result<Box<dyn session::CodeSession>, ExecutionError> {
-        self.create(profile.clone())
-            .await?
-            .code_session(runtime)
-            .await
+        // The session runs inside the environment, so the environment must
+        // outlive it. A sandbox environment removes its output tree when it
+        // drops, and the running session reads that tree.
+        let environment = self.create(profile.clone()).await?;
+        let session = environment.code_session(runtime).await?;
+        Ok(Box::new(HeldSession {
+            session,
+            _environment: environment,
+        }))
+    }
+}
+
+/// A code session that keeps its environment alive. The environment owns the
+/// directories that the running session reads.
+struct HeldSession {
+    session: Box<dyn session::CodeSession>,
+    _environment: Arc<dyn ExecutionEnvironment>,
+}
+
+#[async_trait]
+impl session::CodeSession for HeldSession {
+    fn runtime(&self) -> &'static str {
+        self.session.runtime()
+    }
+    async fn run(
+        &self,
+        code: &str,
+        timeout_ms: u64,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<ExecutionOutput, ExecutionError> {
+        self.session.run(code, timeout_ms, cancel).await
+    }
+    async fn shutdown(&self) {
+        self.session.shutdown().await;
     }
 }
