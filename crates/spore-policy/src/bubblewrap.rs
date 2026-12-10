@@ -1085,13 +1085,17 @@ impl ExecutionEnvironment for BubblewrapEnvironment {
             // it with a named error when the total passes the limit.
             let guard =
                 ScratchGuard::start(self.scratch_limit_bytes, self.scratch_roots(), &cancel);
-            let supervised = crate::process::supervise_limited(
+            // The outer process outlives the operation timeout by a margin, so
+            // it takes the long ceiling. The worker inside the sandbox checks
+            // the real range of the operation and refuses a value outside it.
+            let supervised = crate::process::supervise_with_ceiling(
                 command,
                 timeout,
                 guard.token(),
                 self.lifetime.clone(),
                 1_048_576,
                 self.profile.limits.clone(),
+                true,
             )
             .await;
             guard.finish(supervised, &cancel)?

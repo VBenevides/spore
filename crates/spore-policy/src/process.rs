@@ -365,6 +365,30 @@ pub(crate) async fn supervise_limited(
     visible_limit: usize,
     limits: Limits,
 ) -> Result<ExecutionOutput, ExecutionError> {
+    supervise_with_ceiling(
+        command,
+        timeout_ms,
+        cancel,
+        lifetime,
+        visible_limit,
+        limits,
+        false,
+    )
+    .await
+}
+
+/// Run one command under the session limits. `job` selects the longer timeout
+/// ceiling of a managed job. A sandbox worker request uses it for the outer
+/// process, because that process outlives the job timeout by a short margin.
+pub(crate) async fn supervise_with_ceiling(
+    command: Command,
+    timeout_ms: u64,
+    cancel: CancellationToken,
+    lifetime: CancellationToken,
+    visible_limit: usize,
+    limits: Limits,
+    job: bool,
+) -> Result<ExecutionOutput, ExecutionError> {
     supervise_inner(
         command,
         timeout_ms,
@@ -372,6 +396,9 @@ pub(crate) async fn supervise_limited(
         lifetime,
         visible_limit,
         Supervision {
+            // This sets only the timeout ceiling. The worker inside the sandbox
+            // applies the real output rules of a job.
+            ceiling_job: job,
             limits,
             ..Default::default()
         },
@@ -390,6 +417,32 @@ struct Supervision {
     live: Option<PathBuf>,
     /// Per-operation CPU and memory limits. Empty runs unconstrained.
     limits: Limits,
+    /// Use the managed job timeout ceiling without the managed job output rules.
+    ceiling_job: bool,
+}
+
+/// Name the program and the directory of a command that did not start. The
+/// text holds no argument and no environment value, because an argument can
+/// hold a secret that the model must not see.
+fn launch_failure(command: &Command, error: std::io::Error) -> ExecutionError {
+    let std_command = command.as_std();
+    let program = std_command.get_program().to_string_lossy().into_owned();
+    let directory = std_command
+        .get_current_dir()
+        .map(|path| path.display().to_string());
+    let cause = match (error.kind(), &directory) {
+        // `spawn` reports the same error for a missing program and a missing
+        // working directory. Check the directory first, then the program.
+        (std::io::ErrorKind::NotFound, Some(directory)) if !Path::new(directory).is_dir() => {
+            format!("the working directory {directory} does not exist")
+        }
+        (std::io::ErrorKind::NotFound, _) => format!("the program {program} was not found"),
+        (std::io::ErrorKind::PermissionDenied, _) => {
+            format!("the program {program} cannot run: permission denied")
+        }
+        _ => format!("the program {program} did not start: {error}"),
+    };
+    ExecutionError::Failed(format!("command did not start: {cause}"))
 }
 
 async fn supervise_inner(
@@ -405,9 +458,10 @@ async fn supervise_inner(
         head_tail,
         live,
         limits,
+        ceiling_job,
     } = options;
     // Managed jobs may run for a day; synchronous shells stop at one hour.
-    let ceiling = if job {
+    let ceiling = if job || ceiling_job {
         86_400_000
     } else {
         crate::MAX_COMMAND_TIMEOUT_MS
@@ -429,7 +483,9 @@ async fn supervise_inner(
     limits.apply(command.as_std_mut(), cgroup.as_ref())?;
     let logs = private_directory("spore-output-")?;
     let stop = CancellationToken::new();
-    let mut child = command.spawn()?;
+    let mut child = command
+        .spawn()
+        .map_err(|error| launch_failure(&command, error))?;
     let group = ProcessGroup(
         child
             .id()
@@ -615,6 +671,7 @@ pub(crate) async fn shell_mode(
             head_tail: true,
             live,
             limits: profile.limits.clone(),
+            ceiling_job: false,
         },
     )
     .await
@@ -623,6 +680,50 @@ pub(crate) async fn shell_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn failure_text(command: &Command, kind: std::io::ErrorKind) -> String {
+        launch_failure(command, std::io::Error::from(kind)).to_string()
+    }
+
+    #[test]
+    fn sbx05_e4_a_missing_program_is_named() {
+        let mut command = Command::new("/nonexistent/spore-test-program");
+        command.current_dir(std::env::temp_dir());
+        let text = failure_text(&command, std::io::ErrorKind::NotFound);
+        assert!(
+            text.contains("the program /nonexistent/spore-test-program was not found"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn sbx05_e4_a_missing_directory_wins_over_the_program_name() {
+        let mut command = Command::new("/bin/sh");
+        command.current_dir("/nonexistent/spore-test-directory");
+        let text = failure_text(&command, std::io::ErrorKind::NotFound);
+        assert!(
+            text.contains("the working directory /nonexistent/spore-test-directory does not exist"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn sbx05_e5_the_launch_error_holds_no_argument_and_no_environment_value() {
+        let mut command = Command::new("/nonexistent/spore-test-program");
+        command
+            .arg("--token=SECRET-ARGUMENT-VALUE")
+            .env("API_KEY", "SECRET-ENVIRONMENT-VALUE")
+            .current_dir(std::env::temp_dir());
+        for kind in [
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::Other,
+        ] {
+            let text = failure_text(&command, kind);
+            assert!(!text.contains("SECRET"), "{kind:?}: {text}");
+            assert!(!text.contains("API_KEY"), "{kind:?}: {text}");
+        }
+    }
 
     #[tokio::test]
     async fn shell_sets_no_color_by_default_and_profile_choices_win() {
