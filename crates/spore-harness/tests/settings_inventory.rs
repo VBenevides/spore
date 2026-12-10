@@ -390,11 +390,19 @@ fn sandbox_defaults_are_greyed_out_for_other_backends() {
     };
     assert!(restriction("sandbox_network").is_some());
     assert!(restriction("sandbox_read_only_home").is_some());
+    // SBX-03 E12: the scratch limit exists only in Bubblewrap, so another
+    // backend shows it greyed out with a reason and never ignores it silently.
+    let reason = restriction("sandbox_scratch_mb").expect("greyed out under none");
+    assert!(reason.contains("scratch limit"), "{reason}");
     // Read-only paths still drive host reads under the none backend.
     assert!(restriction("read_only_roots").is_none());
 
     let bubblewrap = spore_harness::settings::inventory(&Config::default());
-    for key in ["sandbox_network", "sandbox_read_only_home"] {
+    for key in [
+        "sandbox_network",
+        "sandbox_read_only_home",
+        "sandbox_scratch_mb",
+    ] {
         let entry = bubblewrap
             .entries
             .iter()

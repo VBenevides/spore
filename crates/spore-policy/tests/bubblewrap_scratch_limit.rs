@@ -193,3 +193,38 @@ async fn a_start_with_a_bad_limit_is_refused_before_any_command() {
     };
     assert!(error.to_string().contains("scratch limit"), "{error}");
 }
+
+#[tokio::test]
+async fn e6_a_fast_writer_passes_the_limit_and_the_overshoot_is_measured() {
+    let _guard = SERIAL.lock().await;
+    let host = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let environment = create(host.path(), state.path(), "Hhhhhhhh", 64).await;
+    // Write as fast as the disk allows, with no pause, then idle. The check runs
+    // every two seconds, so the file can grow far past the limit first.
+    let error = environment
+        .execute(
+            shell(
+                "dd if=/dev/zero of=/tmp/burst bs=1M count=1500 2>/dev/null; sleep 60",
+                60_000,
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("the limit must still end the command");
+    assert!(error.to_string().contains("passed its limit"), "{error}");
+    let written = std::fs::metadata(host.path().join("spore/sandbox_Hhhhhhhh/burst"))
+        .unwrap()
+        .len();
+    let limit = 64_u64 * 1024 * 1024;
+    // This records the overshoot. The limit is a bound on the delay, not on the
+    // bytes, and the setting text says so. The file is below the 1500 MiB that
+    // the command tried to write only when the check won the race.
+    eprintln!(
+        "E6 measured: limit {} MiB, file {} MiB, overshoot {} MiB",
+        limit >> 20,
+        written >> 20,
+        written.saturating_sub(limit) >> 20
+    );
+    assert!(written >= limit, "the command wrote at least the limit");
+}

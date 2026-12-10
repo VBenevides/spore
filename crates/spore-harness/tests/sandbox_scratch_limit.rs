@@ -94,4 +94,8 @@ fn the_setting_is_a_restart_number_row_in_the_sandbox_isolation_section() {
         text.contains("fast writer"),
         "the overshoot is stated: {text}"
     );
+    assert!(
+        text.contains("not a hard ceiling"),
+        "the text does not promise a ceiling: {text}"
+    );
 }

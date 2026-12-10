@@ -154,7 +154,7 @@ fn confirmation_text(key: &str) -> Option<String> {
             "sandbox_network" => Some("Sandbox network shares the host network inside Bubblewrap isolation. It changes on the restart that Apply performs and is separate from web tool network access.".into()),
             "web_network" => Some("Web network lets the web_search and url_context tools send queries and URLs to public servers. It changes on the restart that Apply performs and is separate from sandbox network access. Do not submit secrets.".into()),
             "sandbox_cpu_cores" => Some("A shell command may use at most this many cores. Zero keeps every core. The limit applies to each command and changes on the restart that Apply performs.".into()),
-            "sandbox_scratch_mb" => Some("The private scratch of one session may use at most this much disk space. Zero removes the limit. The host measures the size every two seconds while a command runs, so a fast writer can pass the limit before the next check. A command over the limit ends with a named error. This setting changes on the restart that Apply performs.".into()),
+            "sandbox_scratch_mb" => Some("The private scratch of one session may use at most this much disk space. Zero removes the limit. The host measures the size every two seconds while a command runs, so a fast writer can pass the limit by a large margin before the next check. This is a guard against a runaway command and not a hard ceiling. A command over the limit ends with a named error. This setting changes on the restart that Apply performs.".into()),
             "sandbox_memory_mb" => Some("A shell command may use at most this much memory. Zero removes the limit. The kernel stops a command over the bound, and a host without a delegated cgroup refuses the command. This setting changes on the restart that Apply performs.".into()),
             "credentials_aws" => Some("The agent can read the AWS access key and secret, and any sandboxed command can read them too. The value becomes part of the session journal. This setting changes on the restart that Apply performs.".into()),
             "credentials_gcloud" => Some("The agent can read the Google Cloud application default credentials, and any sandboxed command can read them too. The refresh token becomes part of the session journal. This setting changes on the restart that Apply performs.".into()),
@@ -227,14 +227,16 @@ fn config_entry(config: &Config, values: &Value, key: &str) -> Setting {
     let value = display_value(config, values, key);
     // Sandbox defaults that only the Bubblewrap backend consumes stay
     // greyed out instead of blocking a backend switch with edits.
-    let inapplicable = (matches!(key, "sandbox_network" | "sandbox_read_only_home")
-        && config.backend != "bubblewrap")
-        .then(|| {
-            format!(
-                "Not used by the {} backend; sandbox network and the visible home apply only to Bubblewrap",
-                config.backend
-            )
-        });
+    let inapplicable = (matches!(
+        key,
+        "sandbox_network" | "sandbox_read_only_home" | "sandbox_scratch_mb"
+    ) && config.backend != "bubblewrap")
+    .then(|| {
+        format!(
+            "Not used by the {} backend; sandbox network, the visible home, and the scratch limit apply only to Bubblewrap",
+            config.backend
+        )
+    });
     Setting {
         key: key.into(),
         group: settings::group(key).into(),
