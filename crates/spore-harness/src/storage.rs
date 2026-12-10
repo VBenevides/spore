@@ -72,11 +72,20 @@ pub fn clean(state_dir: &Path, policy: &Policy, keep_session: Option<&str>) -> R
     crate::trash::purge(state_dir, keep_session, SystemTime::now(), &mut report);
     // Abandoned scratch has its own short limit. It does not depend on the
     // session retention, so a setting of zero days still removes dead data.
+    let abandoned_after = Duration::from_secs(ABANDONED_SCRATCH_HOURS * 3_600);
     delete_abandoned_scratch(
         state_dir,
         keep_session,
         SystemTime::now(),
-        Duration::from_secs(ABANDONED_SCRATCH_HOURS * 3_600),
+        abandoned_after,
+        &mut report,
+    );
+    delete_abandoned_session_tmp(
+        state_dir,
+        &spore_policy::private_tmp::host_tmp(),
+        keep_session,
+        SystemTime::now(),
+        abandoned_after,
         &mut report,
     );
     if policy.session_hours > 0 {
@@ -200,6 +209,77 @@ fn delete_abandoned_scratch(
             }
             let owner = spore_policy::scratch_owner::state(&path);
             if owner == spore_policy::scratch_owner::State::Live || owned_here {
+                report.live_scratch_bytes = report
+                    .live_scratch_bytes
+                    .saturating_add(directory_bytes(&path));
+                continue;
+            }
+            let old_enough = meta
+                .modified()
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age >= max_age);
+            if owner == spore_policy::scratch_owner::State::Unknown && !old_enough {
+                continue;
+            }
+            spore_policy::bubblewrap::remove_output_tree(&path);
+            if path.exists() {
+                report.errors += 1;
+            } else {
+                report.scratch_abandoned += 1;
+            }
+        }
+    }
+}
+
+/// Prefix of a private `/tmp` directory that a sandbox session owns.
+const SESSION_TMP_PREFIX: &str = spore_policy::private_tmp::PREFIX;
+
+/// Remove the private `/tmp` directories of sessions that no live process owns.
+/// Two places hold them: `<host tmp>/spore` and `<state>/shell/tmp`. A directory
+/// is removed when its marker names a dead process, or when it has no marker and
+/// is older than `max_age`. The session that the caller owns is never removed.
+fn delete_abandoned_session_tmp(
+    state_dir: &Path,
+    host_tmp: &Path,
+    keep_session: Option<&str>,
+    now: SystemTime,
+    max_age: Duration,
+    report: &mut Report,
+) {
+    let places = [
+        host_tmp.join(spore_policy::private_tmp::BASE_NAME),
+        state::shell_dir(state_dir).join("tmp"),
+    ];
+    for place in places {
+        // A link in place of the base is never followed.
+        let Ok(meta) = fs::symlink_metadata(&place) else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let Ok(children) = fs::read_dir(&place) else {
+            continue;
+        };
+        for child in children.filter_map(Result::ok) {
+            let name = child.file_name().to_string_lossy().into_owned();
+            let Some(id) = name.strip_prefix(SESSION_TMP_PREFIX) else {
+                continue;
+            };
+            let path = child.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                let _ = fs::remove_file(&path);
+                continue;
+            }
+            if !meta.is_dir() {
+                continue;
+            }
+            let owner = spore_policy::scratch_owner::state(&path);
+            if owner == spore_policy::scratch_owner::State::Live || Some(id) == keep_session {
                 report.live_scratch_bytes = report
                     .live_scratch_bytes
                     .saturating_add(directory_bytes(&path));
@@ -1008,6 +1088,111 @@ mod tests {
             .await
             .expect("the timer stops after the pass ends")
             .unwrap();
+    }
+
+    /// A private `/tmp` directory below `<base>/sandbox_<id>` with one file.
+    fn session_tmp(base: &Path, id: &str, hours: u64) -> std::path::PathBuf {
+        let path = base.join(format!("sandbox_{id}"));
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("obj.o"), vec![0_u8; 4096]).unwrap();
+        let modified = SystemTime::now() - Duration::from_secs(hours * 3_600);
+        fs::File::open(&path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        path
+    }
+
+    fn sweep_tmp(state_dir: &Path, host: &Path, keep: Option<&str>) -> Report {
+        let mut report = Report::default();
+        delete_abandoned_session_tmp(
+            state_dir,
+            host,
+            keep,
+            SystemTime::now(),
+            Duration::from_secs(ABANDONED_SCRATCH_HOURS * 3_600),
+            &mut report,
+        );
+        report
+    }
+
+    #[test]
+    fn sbx_01_e9_the_cleanup_removes_a_dead_session_tmp_in_both_places() {
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = state_dir(root.path());
+        let host = tempfile::tempdir().unwrap();
+        let on_disk = session_tmp(&host.path().join("spore"), "Dead1111", 0);
+        let in_state = session_tmp(&state::shell_dir(&state_dir).join("tmp"), "Dead2222", 0);
+        dead_marker(&on_disk);
+        dead_marker(&in_state);
+        let report = sweep_tmp(&state_dir, host.path(), None);
+        assert!(!on_disk.exists() && !in_state.exists());
+        assert_eq!(report.scratch_abandoned, 2);
+    }
+
+    #[test]
+    fn sbx_01_e9_a_live_session_keeps_its_tmp_however_old_it_is() {
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = state_dir(root.path());
+        let host = tempfile::tempdir().unwrap();
+        let live = session_tmp(&host.path().join("spore"), "Live1111", 24 * 30);
+        spore_policy::scratch_owner::claim(&live).unwrap();
+        let mine = session_tmp(&host.path().join("spore"), "Mine1111", 24 * 30);
+        let report = sweep_tmp(&state_dir, host.path(), Some("Mine1111"));
+        assert!(live.join("obj.o").is_file(), "a live marker keeps the tree");
+        assert!(mine.join("obj.o").is_file(), "the owned session stays");
+        assert_eq!(report.scratch_abandoned, 0);
+        assert!(report.live_scratch_bytes >= 8192, "{report:?}");
+    }
+
+    #[test]
+    fn sbx_01_a_tmp_with_no_marker_follows_the_age_rule() {
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = state_dir(root.path());
+        let host = tempfile::tempdir().unwrap();
+        let young = session_tmp(&host.path().join("spore"), "Young111", 11);
+        let old = session_tmp(&host.path().join("spore"), "Old11111", 13);
+        sweep_tmp(&state_dir, host.path(), None);
+        assert!(young.exists());
+        assert!(!old.exists());
+    }
+
+    #[test]
+    fn sbx_01_e11_a_read_only_tree_goes_and_other_names_stay() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = state_dir(root.path());
+        let host = tempfile::tempdir().unwrap();
+        let base = host.path().join("spore");
+        let ro = session_tmp(&base, "Ro111111", 0);
+        dead_marker(&ro);
+        fs::create_dir_all(ro.join("pkg/mod")).unwrap();
+        fs::write(ro.join("pkg/mod/f.go"), "x").unwrap();
+        fs::set_permissions(ro.join("pkg/mod/f.go"), fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(ro.join("pkg/mod"), fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(ro.join("pkg"), fs::Permissions::from_mode(0o555)).unwrap();
+        let stranger = base.join("not-a-session");
+        fs::create_dir_all(&stranger).unwrap();
+        fs::write(stranger.join("keep"), "x").unwrap();
+        let report = sweep_tmp(&state_dir, host.path(), None);
+        assert!(!ro.exists(), "the read-only tree is removed");
+        assert!(stranger.join("keep").is_file(), "other names stay");
+        assert_eq!(report.errors, 0);
+    }
+
+    #[test]
+    fn sbx_01_a_link_in_place_of_the_base_is_not_followed() {
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = state_dir(root.path());
+        let host = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let victim = session_tmp(outside.path(), "Victim11", 24 * 30);
+        std::os::unix::fs::symlink(outside.path(), host.path().join("spore")).unwrap();
+        sweep_tmp(&state_dir, host.path(), None);
+        assert!(
+            victim.join("obj.o").is_file(),
+            "the link target is untouched"
+        );
     }
 
     #[test]

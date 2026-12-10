@@ -16,6 +16,7 @@ pub const ALLOWED_SHELL_ENVIRONMENT: &[&str] = &[
     "GOMODCACHE",
     "PYTHONPYCACHEPREFIX",
     "GOTMPDIR",
+    "TMPDIR",
     "GOROOT",
     "CARGO_TARGET_DIR",
     "PIP_CACHE_DIR",

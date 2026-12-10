@@ -20,6 +20,50 @@ pub struct BubblewrapBackend {
 }
 pub const DEFAULT_SCAN_LIMIT: usize = 1_000_000;
 pub const MAX_SCAN_LIMIT: usize = 1_000_000;
+/// The private `/tmp` of one session on the host. The directory belongs to the
+/// session and outlives one environment, so a sandbox switch keeps the files
+/// that a build wrote there. The storage cleanup removes it after the session
+/// ends. The environment never removes it, because a second environment of the
+/// same session may still use it.
+struct SessionTmp {
+    path: PathBuf,
+}
+
+impl SessionTmp {
+    /// The directory for this profile, or `None` when the profile has no session
+    /// scratch root to take the session id from.
+    fn prepare(profile: &ExecutionProfile) -> Result<Option<Self>, ExecutionError> {
+        let Some(scratch) = profile.scratch.as_deref() else {
+            return Ok(None);
+        };
+        let Some(id) = scratch.file_name().and_then(|name| name.to_str()) else {
+            return Ok(None);
+        };
+        // The id comes from the name of the scratch root. A root that does not
+        // follow the `shell/<session id>` layout has no session to name, so it
+        // keeps the in-memory `/tmp`. A name that is not a plain id is never
+        // placed into a path.
+        if !crate::private_tmp::valid_id(id) {
+            return Ok(None);
+        }
+        // The state directory is two levels above `shell/<id>`.
+        let Some(state_tmp) = scratch.parent().map(|shell| shell.join("tmp")) else {
+            return Ok(None);
+        };
+        let placed = crate::private_tmp::place(
+            &crate::private_tmp::host_tmp(),
+            &state_tmp,
+            id,
+            &crate::private_tmp::filesystem_kind,
+        )?;
+        crate::private_tmp::ensure(&placed.path)?;
+        if let Some(notice) = placed.notice {
+            eprintln!("spore: {notice}");
+        }
+        Ok(Some(Self { path: placed.path }))
+    }
+}
+
 /// The private output directory of one environment. It holds the worker home,
 /// the tool caches, and the files that a command writes below `/output`. The
 /// directory goes away when the last reference to the environment drops, so a
@@ -81,6 +125,9 @@ pub struct BubblewrapEnvironment {
     /// The download folder, remounted `noexec` before `bwrap` starts.
     noexec: Option<PathBuf>,
     output: OutputDirectory,
+    /// The private `/tmp` of this session on the host. `None` keeps the old
+    /// in-memory `--tmpfs /tmp`, for a profile with no session scratch root.
+    session_tmp: Option<SessionTmp>,
     lifetime: CancellationToken,
     lsp: tokio::sync::Semaphore,
     container: Option<crate::container::Runtime>,
@@ -526,6 +573,11 @@ impl BubblewrapBackend {
         if self.container.is_none() {
             toolchains.prepare(output.path())?;
         }
+        let session_tmp = if self.container.is_none() {
+            SessionTmp::prepare(&profile)?
+        } else {
+            None
+        };
         let backend = self
             .container
             .as_ref()
@@ -553,6 +605,7 @@ impl BubblewrapBackend {
             worker,
             masks,
             output,
+            session_tmp,
             lifetime: CancellationToken::new(),
             lsp: tokio::sync::Semaphore::new(1),
             container: self.container.clone(),
@@ -638,6 +691,7 @@ impl BubblewrapEnvironment {
             &self.system,
             &self.resolver,
             self.home.as_deref(),
+            self.session_tmp.as_ref().map(|tmp| tmp.path.as_path()),
         )?;
         self.toolchains.apply(&mut command);
         // Apply masks after all installation mounts so a later parent mount
@@ -665,7 +719,11 @@ impl BubblewrapEnvironment {
             },
             "--setenv",
             "TMPDIR",
-            "/output",
+            if self.session_tmp.is_some() {
+                "/tmp"
+            } else {
+                "/output"
+            },
         ]);
         // The download folder stays readable and loses the execute bit. The
         // remount must happen in a namespace that `bwrap` inherits, so the
@@ -837,6 +895,11 @@ impl ExecutionEnvironment for BubblewrapEnvironment {
         };
         let mut environment = self.toolchains.environment.clone();
         environment.extend(self.profile.environment.clone());
+        // The shell of the worker takes `TMPDIR` from its own environment, not
+        // from `bwrap`. Name the private `/tmp` there so a build writes to disk.
+        if self.session_tmp.is_some() {
+            environment.insert("TMPDIR".into(), "/tmp".into());
+        }
         // A sandboxed shell must see the home the sandbox really mounted, so a
         // `~/` path reaches it. Without the read-only home, the private home
         // under `/output` stays the only writable one.
@@ -1132,6 +1195,7 @@ fn sandbox_mounts(
     system: &[(PathBuf, Option<PathBuf>)],
     resolver: &[(PathBuf, PathBuf)],
     home: Option<&Path>,
+    session_tmp: Option<&Path>,
 ) -> Result<Command, ExecutionError> {
     let mut command = Command::new("bwrap");
     command.env_clear().env("PATH", "/usr/bin:/bin").args([
@@ -1167,14 +1231,15 @@ fn sandbox_mounts(
             }
         }
     }
+    command.args(["--proc", "/proc", "--dev", "/dev"]);
+    // The private `/tmp` of the session lives on disk, so a large build never
+    // fills memory. Without one, `/tmp` stays an in-memory filesystem.
+    match session_tmp {
+        Some(directory) => command.arg("--bind").arg(directory).arg("/tmp"),
+        None => command.args(["--tmpfs", "/tmp"]),
+    };
     command
         .args([
-            "--proc",
-            "/proc",
-            "--dev",
-            "/dev",
-            "--tmpfs",
-            "/tmp",
             "--dir",
             "/home",
             "--dir",
@@ -1299,6 +1364,7 @@ mod tests {
                 &[],
                 resolver,
                 None,
+                None,
             )
             .unwrap(),
         )
@@ -1310,6 +1376,92 @@ mod tests {
         arguments
             .windows(3)
             .any(|window| window[0] == "--ro-bind" && window[1] == source && window[2] == target)
+    }
+
+    /// The mount arguments for a profile, with an optional session `/tmp`.
+    fn tmp_arguments(session_tmp: Option<&Path>) -> Vec<String> {
+        let workspace = tempfile::tempdir().unwrap();
+        let output = tempfile::tempdir().unwrap();
+        let empty = tempfile::tempdir().unwrap();
+        let profile = ExecutionProfile {
+            workspace: workspace.path().into(),
+            ..Default::default()
+        };
+        arguments(
+            &sandbox_mounts(
+                &profile,
+                output.path(),
+                &[],
+                &[],
+                empty.path(),
+                &[],
+                &[],
+                None,
+                session_tmp,
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_session_directory_is_bound_at_tmp_and_replaces_the_memory_mount() {
+        let arguments = tmp_arguments(Some(Path::new("/var/session/sandbox_Abc12345")));
+        assert!(
+            arguments.windows(3).any(|window| {
+                window[0] == "--bind"
+                    && window[1] == "/var/session/sandbox_Abc12345"
+                    && window[2] == "/tmp"
+            }),
+            "{arguments:?}"
+        );
+        assert!(
+            !arguments.iter().any(|argument| argument == "--tmpfs"),
+            "no memory filesystem is mounted"
+        );
+    }
+
+    #[test]
+    fn with_no_session_directory_tmp_stays_a_memory_filesystem() {
+        let arguments = tmp_arguments(None);
+        assert!(
+            arguments
+                .windows(2)
+                .any(|window| window[0] == "--tmpfs" && window[1] == "/tmp"),
+            "{arguments:?}"
+        );
+        assert!(
+            !arguments
+                .windows(3)
+                .any(|window| window[0] == "--bind" && window[2] == "/tmp")
+        );
+    }
+
+    #[test]
+    fn a_scratch_root_with_no_plain_session_id_keeps_the_memory_tmp() {
+        // A random name such as `.tmpAbC` from a temporary directory is not a
+        // session id, so the environment keeps the old in-memory `/tmp`.
+        for name in [".tmpAb12", "has space", "a.b", "x\u{7f}y"] {
+            let scratch = Path::new("/state/shell").join(name);
+            let profile = ExecutionProfile {
+                scratch: Some(scratch),
+                ..Default::default()
+            };
+            assert!(SessionTmp::prepare(&profile).unwrap().is_none(), "{name:?}");
+        }
+        let none = ExecutionProfile::default();
+        assert!(SessionTmp::prepare(&none).unwrap().is_none());
+    }
+
+    #[test]
+    fn the_container_backends_never_get_a_session_directory() {
+        // Docker and Podman keep their own temporary filesystem. The caller
+        // skips the preparation when a container runtime is set, so the helper
+        // itself is never reached for them. This test pins that rule.
+        let source = include_str!("bubblewrap.rs");
+        assert!(
+            source.contains("let session_tmp = if self.container.is_none() {"),
+            "the session directory is prepared only for the plain backend"
+        );
     }
 
     #[test]
@@ -1400,6 +1552,7 @@ mod tests {
                 empty.path(),
                 &[],
                 &[],
+                None,
                 None,
             )
             .unwrap(),
@@ -1542,6 +1695,7 @@ mod tests {
                 &[],
                 &[],
                 Some(home.path()),
+                None,
             )
             .unwrap(),
         );

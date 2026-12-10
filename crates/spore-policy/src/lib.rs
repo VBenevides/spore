@@ -23,6 +23,7 @@ pub mod limits;
 mod lsp;
 mod mcp;
 pub mod permission;
+pub mod private_tmp;
 mod process;
 pub mod quota;
 pub mod scratch_owner;

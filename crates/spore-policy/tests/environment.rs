@@ -6,6 +6,7 @@ use tokio_util::sync::CancellationToken;
 fn shell_environment_allows_build_caches_and_rejects_secrets() {
     for key in [
         "GOTMPDIR",
+        "TMPDIR",
         "GOROOT",
         "CARGO_TARGET_DIR",
         "GOPATH",
