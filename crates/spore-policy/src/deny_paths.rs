@@ -156,12 +156,23 @@ struct Rule {
     pattern: String,
     matcher: GlobMatcher,
     /// Matches the directory itself for a `base/**` pattern.
-    base: Option<GlobMatcher>,
+    base: Option<Base>,
+}
+
+/// The directory of a `base/**` pattern. A base without glob characters is a
+/// plain string, so it needs no compiled matcher and keeps far less memory.
+enum Base {
+    Literal(String),
+    Glob(GlobMatcher),
 }
 
 impl Rule {
     fn is_match(&self, value: &str) -> bool {
-        self.matcher.is_match(value) || self.base.as_ref().is_some_and(|base| base.is_match(value))
+        self.matcher.is_match(value)
+            || self.base.as_ref().is_some_and(|base| match base {
+                Base::Literal(text) => text == value,
+                Base::Glob(matcher) => matcher.is_match(value),
+            })
     }
 }
 
@@ -274,7 +285,13 @@ fn compile(label: &str, rows: &[String], home: &Path) -> Result<Vec<Rule>, Strin
             let base = expanded
                 .strip_suffix("/**")
                 .filter(|base| !base.is_empty())
-                .map(&build)
+                .map(|base| {
+                    if base.contains(['*', '?', '[', ']', '{', '}', '\\']) {
+                        build(base).map(Base::Glob)
+                    } else {
+                        Ok(Base::Literal(base.to_owned()))
+                    }
+                })
                 .transpose()?;
             Ok(Rule {
                 pattern: row.clone(),
@@ -485,6 +502,38 @@ mod tests {
             "/home/u/.sshd",
             "/home/u/.ssh_backup/x",
         ] {
+            assert_eq!(
+                matcher.check(Path::new(path), Access::Read),
+                Verdict::Allowed,
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_base_with_a_glob_character_still_matches_the_directory_itself() {
+        // A base without glob characters compares as a string. A base with one
+        // must keep compiling as a glob, or `~/proj*/**` would stop denying the
+        // directory that it names.
+        let paths = DenyPaths {
+            deny_read: vec!["~/proj*/**".into(), "~/lit/**".into()],
+            deny_write: Vec::new(),
+            allow_exceptions: Vec::new(),
+            writable_roots: Vec::new(),
+        };
+        let matcher = DenyMatcher::new(&paths, Path::new("/home/u")).unwrap();
+        for path in [
+            "/home/u/proj1",
+            "/home/u/proj1/a/b",
+            "/home/u/lit",
+            "/home/u/lit/a",
+        ] {
+            assert!(
+                denied(&matcher.check(Path::new(path), Access::Read)),
+                "{path}"
+            );
+        }
+        for path in ["/home/u/other", "/home/u/litter", "/home/u/pro"] {
             assert_eq!(
                 matcher.check(Path::new(path), Access::Read),
                 Verdict::Allowed,

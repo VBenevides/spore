@@ -62,8 +62,7 @@ impl Limits {
     /// Create the cgroup for one operation. `None` means the limits do not
     /// need a cgroup, or that this host keeps no writable cgroup for the user.
     pub fn prepare(&self) -> Result<Option<Cgroup>, crate::ExecutionError> {
-        self.validate()
-            .map_err(crate::ExecutionError::Denied)?;
+        self.validate().map_err(crate::ExecutionError::Denied)?;
         let Some(bytes) = self.memory_bytes else {
             return Ok(None);
         };
