@@ -37,7 +37,8 @@ mod verified_edit;
 pub use authorization::{Mode, ToolPolicy};
 pub use direct::resolve_path;
 pub use environment::{
-    ALLOWED_SHELL_ENVIRONMENT, inherited_environment, validate_shell_environment,
+    ALLOWED_SHELL_ENVIRONMENT, inherited_environment, validate_shared_environment,
+    validate_shell_environment,
 };
 pub use permission::PermissionMode;
 
@@ -98,6 +99,9 @@ pub struct ExecutionProfile {
     pub read_only_home: bool,
     #[serde(default)]
     pub environment: BTreeMap<String, String>,
+    /// Explicitly shared values from the user's environment.env, not inherited secrets.
+    #[serde(default)]
+    pub shared_environment: BTreeMap<String, String>,
     /// Start host shell commands from the launching shell's environment, minus
     /// credentials and Spore-managed variables. Only the `none` backend reads it.
     #[serde(default)]

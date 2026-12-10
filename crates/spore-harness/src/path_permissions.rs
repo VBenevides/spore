@@ -145,15 +145,21 @@ fn validate_row(list: List, row: &str) -> Result<String, String> {
             return Err("a writable root must be an absolute path".into());
         }
         if !path.is_dir() {
+            if crate::config::DANGEROUS_WRITABLE_ROOTS
+                .iter()
+                .any(|refused| path == Path::new(refused))
+            {
+                return Err(format!("this writable root is refused: {row}"));
+            }
             return Err(format!(
                 "a writable root must be an existing directory: {row}"
             ));
         }
         let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        let refused = [
-            "/", "/etc", "/usr", "/var", "/proc", "/dev", "/boot", "/sys",
-        ];
-        if refused.contains(&resolved.to_str().unwrap_or_default()) {
+        if crate::config::DANGEROUS_WRITABLE_ROOTS
+            .iter()
+            .any(|refused| resolved == Path::new(refused))
+        {
             return Err(format!(
                 "this writable root is refused: {}",
                 resolved.display()

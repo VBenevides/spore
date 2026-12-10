@@ -377,7 +377,11 @@ pub fn spawn_direct(
         .args(runtime.launch_arguments())
         .current_dir(&profile.workspace)
         .env_clear();
-    for (key, value) in &profile.environment {
+    for (key, value) in profile
+        .environment
+        .iter()
+        .chain(&profile.shared_environment)
+    {
         command.env(key, value);
     }
     Ok(Box::new(Worker::new(runtime, command, Vec::new())?))

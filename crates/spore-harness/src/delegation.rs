@@ -334,6 +334,7 @@ impl Pool {
             remaining,
             self.0.backend.create(ExecutionProfile {
                 workspace: workspace.workspace().to_path_buf(),
+                shared_environment: self.0.config.shared_environment.clone(),
                 quota: self.0.config.quota,
                 ..Default::default()
             }),

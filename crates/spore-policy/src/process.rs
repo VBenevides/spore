@@ -657,7 +657,11 @@ pub(crate) async fn shell_mode(
     {
         child.env("NO_COLOR", "1");
     }
-    for (key, value) in &profile.environment {
+    for (key, value) in profile
+        .environment
+        .iter()
+        .chain(&profile.shared_environment)
+    {
         child.env(key, value);
     }
     supervise_inner(
@@ -769,6 +773,36 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(output.stdout, "unset:1");
+    }
+
+    #[tokio::test]
+    async fn shared_environment_reaches_shell_and_managed_jobs_and_overrides_defaults() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = ExecutionProfile {
+            workspace: root.path().into(),
+            environment: [("LANG".into(), "old".into())].into(),
+            shared_environment: [
+                ("SONAR_TOKEN".into(), "test-token".into()),
+                ("LANG".into(), "shared".into()),
+                ("EMPTY".into(), String::new()),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        for job in [false, true] {
+            let output = shell_mode(
+                &profile,
+                "printf '%s:%s:%s' \"$SONAR_TOKEN\" \"$LANG\" \"${EMPTY-unset}\"".into(),
+                1000,
+                CancellationToken::new(),
+                CancellationToken::new(),
+                job,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(output.stdout, "test-token:shared:");
+        }
     }
 
     #[tokio::test]

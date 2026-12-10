@@ -9,6 +9,11 @@ use std::{
 
 const INVALID_CONFIGURATION: &str = "invalid configuration or unknown fields";
 
+/// Host directories that never serve as a writable root.
+pub const DANGEROUS_WRITABLE_ROOTS: [&str; 8] = [
+    "/", "/etc", "/usr", "/var", "/proc", "/dev", "/boot", "/sys",
+];
+
 /// Exact user-facing failure when a turn needs a model but none is selected.
 pub const NO_MODEL_SELECTED: &str =
     "No model is selected. Connect a provider with /login, then select a model with /model.";
@@ -465,6 +470,9 @@ pub struct Config {
     /// trusted configuration file or explicit launch flags.
     #[serde(default)]
     pub shell_environment: BTreeMap<String, String>,
+    /// Loaded from environment.env at startup. Never persisted in config.yml.
+    #[serde(skip)]
+    pub shared_environment: BTreeMap<String, String>,
     /// Under the `none` backend, shell commands start from the environment of
     /// the shell that launched Spore. Credentials and Spore variables are
     /// excluded, and `shell_environment` entries win. Default true. Launch
@@ -564,6 +572,7 @@ impl Default for Config {
             session_retention_days: spore_protocol::settings::DEFAULT_SESSION_RETENTION_DAYS,
             archived_tool_limit_kb: spore_protocol::settings::DEFAULT_ARCHIVED_TOOL_LIMIT_KB,
             shell_environment: BTreeMap::new(),
+            shared_environment: BTreeMap::new(),
             git: crate::git_identity::GitIdentity::default(),
             inherit_environment: true,
             shell_home: None,
@@ -1160,6 +1169,15 @@ impl Config {
                     root.display()
                 ));
             }
+            // A dangerous path is refused by name, whether or not this host has it.
+            // A sandbox can hide directories such as `/var`, and the answer must
+            // not depend on that view.
+            if DANGEROUS_WRITABLE_ROOTS
+                .iter()
+                .any(|refused| root == Path::new(refused))
+            {
+                return Err(format!("writable root is refused: {}", root.display()));
+            }
             let resolved = match root.canonicalize() {
                 Ok(resolved) => resolved,
                 Err(_) => {
@@ -1172,17 +1190,10 @@ impl Config {
                     root.display()
                 ));
             }
-            let refused_exact = [
-                PathBuf::from("/"),
-                PathBuf::from("/etc"),
-                PathBuf::from("/usr"),
-                PathBuf::from("/var"),
-                PathBuf::from("/proc"),
-                PathBuf::from("/dev"),
-                PathBuf::from("/boot"),
-                PathBuf::from("/sys"),
-            ];
-            if refused_exact.contains(&resolved) {
+            if DANGEROUS_WRITABLE_ROOTS
+                .iter()
+                .any(|refused| resolved == Path::new(refused))
+            {
                 return Err(format!("writable root is refused: {}", resolved.display()));
             }
             let credentials = [self.state_dir.clone(), crate::state::default_dir()];
@@ -1347,6 +1358,7 @@ impl Config {
         }
         crate::state::ensure_layout(&resolved)?;
         self.state_dir = resolved;
+        self.shared_environment = crate::shared_environment::load(&self.state_dir)?;
         // The download folder exists before any tool runs, with owner-only
         // rights, and old downloads leave at launch.
         let folder = crate::downloads::resolve(&self.workspace, &self.state_dir);

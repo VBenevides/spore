@@ -1080,6 +1080,7 @@ impl ExecutionEnvironment for BubblewrapEnvironment {
                 .chain(self.home.clone())
                 .collect(),
             environment,
+            shared_environment: self.profile.shared_environment.clone(),
             inherit_environment: false,
             host_paths: false,
             home: worker_home,

@@ -6,6 +6,37 @@ With inheritance off, shell tools run with a cleared environment, so provider ke
 
 These settings apply only to the explicit `none` backend. Bubblewrap, Docker, and Podman keep a private home and their own non-inherited environment. A sandbox failure never downgrades to `none`.
 
+## Agent-visible environment file
+
+Spore loads `<state_dir>/environment.env` at startup. The default path is `~/.spore/environment.env`.
+A missing file is created with an empty, commented template and owner-only permissions (`0600`). Existing files are not overwritten.
+
+Values in this file are deliberately visible to agents and their commands, including ordinary shells and managed jobs.
+This applies to `none` and `bubblewrap`, even with `--clean-env` or Make Home Visible disabled.
+Do not put a value here unless you accept that the agent can print, copy, or transmit it.
+The file does not grant extra filesystem or network permissions.
+
+For Sonar, edit the file yourself:
+
+```dotenv
+SONAR_TOKEN=your-token
+```
+
+Restart Spore after changes. Ouro and SonarScanner then receive `SONAR_TOKEN` when run through shell tools.
+This does not install the scanner or change the command search path.
+
+Use one `KEY=value` entry per line. Blank lines and full-line `#` comments are accepted.
+Keys use ASCII letters, digits, and underscores, and cannot start with a digit.
+Values can contain `=` and `#`. Matching single or double outer quotes are removed.
+No variable substitution, escape processing, command substitution, or shell execution occurs.
+Use absolute paths rather than `$HOME` or `~` in path values.
+Duplicate keys and malformed entries stop startup with a line number, without printing the value.
+The limits are 64 keys, 4096 bytes per value, and 320 KiB per file. NUL bytes and symlinked files are rejected.
+
+These explicit values override inherited variables, shell configuration, and toolchain defaults for child shells.
+They are not copied into `config.yml` and do not configure the model provider process.
+The existing `--shell-env` allowlist remains unchanged.
+
 ## Configuration
 
 Set `shell_environment` and `shell_home` in an explicitly selected YAML or JSON configuration file. `~/.spore/config.yml` is the normal host file; `--config FILE` supplants it for a launch.

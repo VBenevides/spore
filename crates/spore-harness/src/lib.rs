@@ -41,6 +41,7 @@ pub mod session_scope;
 pub mod sessions;
 pub mod settings;
 pub mod settings_store;
+mod shared_environment;
 pub mod state;
 pub mod storage;
 pub mod subagents;

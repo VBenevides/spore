@@ -781,6 +781,7 @@ fn execution_profile(config: &Config, session: Option<&str>) -> ExecutionProfile
         // The visible home is a Bubblewrap mount, so other backends ignore it.
         read_only_home: backend == "bubblewrap" && config.sandbox_read_only_home,
         environment,
+        shared_environment: config.shared_environment.clone(),
         home,
         // One directory per session owns every temporary directory created for
         // it, so `/storage clean` can delete the scratch with the session.
@@ -2932,6 +2933,30 @@ impl Application {
 #[cfg(test)]
 mod execution_profile_tests {
     use super::*;
+
+    #[test]
+    fn environment_file_reaches_both_backend_profiles_without_entering_saved_config() {
+        for backend in ["none", "bubblewrap"] {
+            let root = tempfile::tempdir().unwrap();
+            let workspace = root.path().join("work");
+            let state_dir = root.path().join("state");
+            std::fs::create_dir_all(&workspace).unwrap();
+            crate::state::ensure_layout(&state_dir).unwrap();
+            std::fs::write(state_dir.join("environment.env"), "SONAR_TOKEN=test-token").unwrap();
+            let mut config = Config {
+                workspace,
+                state_dir,
+                backend: backend.into(),
+                ..Default::default()
+            };
+            config.prepare_state().unwrap();
+            let profile = execution_profile(&config, None);
+            assert_eq!(profile.shared_environment["SONAR_TOKEN"], "test-token");
+            let saved = serde_json::to_string(&config).unwrap();
+            assert!(!saved.contains("test-token"));
+            assert!(!saved.contains("shared_environment"));
+        }
+    }
 
     #[test]
     fn default_config_enables_network_without_changing_the_workspace() {
