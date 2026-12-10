@@ -987,3 +987,63 @@ async fn a_running_job_output_can_be_read_before_it_finishes() {
     manager.shutdown().await.unwrap();
     env.shutdown().await.unwrap();
 }
+
+/// SBX-05 E1 to E3: the range of `timeout_ms` in the tool call matches the
+/// schema, and each rejection names the real range.
+#[tokio::test]
+async fn sbx05_the_tool_accepts_the_schema_range_and_names_it_on_rejection() {
+    let (_work, state, env) = setup().await;
+    let manager = Manager::open(state.path().into(), "session", env.clone()).unwrap();
+    let tool = JobTool::new(
+        manager.handle(),
+        ToolPolicy::new(Mode::Act, ["jobs", "bash"]),
+    );
+    let start = |id: &str, timeout: serde_json::Value| {
+        json!({
+            "action": "start", "id": id, "command": "true",
+            "objective": "check the range", "next_step": "stop",
+            "timeout_ms": timeout,
+        })
+    };
+    // E1: one hour was refused through the sandbox before the fix.
+    for (id, value) in [("one", 1), ("hour", 3_600_000), ("day", 86_400_000)] {
+        tool.execute(
+            start(id, json!(value)),
+            env.as_ref(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{value}: {error}"));
+    }
+    // E2 and E3: the text names the maximum.
+    for (id, value) in [("high", json!(86_400_001)), ("zero", json!(0))] {
+        let text = tool
+            .execute(
+                start(id, value.clone()),
+                env.as_ref(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(text.contains("between 1 and 86400000"), "{value}: {text}");
+    }
+    // A negative number gets the same message as zero.
+    for value in [json!(-1), json!(i64::MIN)] {
+        let negative = tool
+            .execute(
+                start("negative", value.clone()),
+                env.as_ref(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            negative.contains("between 1 and 86400000"),
+            "{value}: {negative}"
+        );
+    }
+    manager.shutdown().await.unwrap();
+    env.shutdown().await.unwrap();
+}

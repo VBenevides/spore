@@ -1247,6 +1247,15 @@ impl Builtin {
             return Ok((None, None));
         }
         map.entry("timeout_ms").or_insert(json!(120_000));
+        // A negative integer cannot become an unsigned one. Map it to zero, so the
+        // range check refuses it with the message that names the range.
+        if map
+            .get("timeout_ms")
+            .and_then(Value::as_i64)
+            .is_some_and(|value| value < 0)
+        {
+            map.insert("timeout_ms".into(), json!(0));
+        }
         let reduce_output = take_reduce_output(map)?;
         let command = map.get("command").and_then(Value::as_str);
         let reduction = if reduce_output {

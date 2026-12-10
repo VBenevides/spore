@@ -728,3 +728,25 @@ async fn successful_checks_note_that_optional_work_can_be_a_follow_up() {
         .to_string();
     assert!(!text.contains("note: check passed."), "{text}");
 }
+
+/// SBX-05 E3: zero and a negative number get a message that names the range.
+#[tokio::test]
+async fn sbx05_the_shell_names_its_range_for_zero_and_negative_timeouts() {
+    let tool = builtins()
+        .into_iter()
+        .find(|tool| tool.definition().name == "bash")
+        .unwrap();
+    let environment = FakeEnvironment::with_outputs(vec![]);
+    for value in [json!(0), json!(-1), json!(i64::MIN)] {
+        let text = tool
+            .execute(
+                json!({"command":"true","timeout_ms":value}),
+                &environment,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(text.contains("between 1 and 3600000"), "{value}: {text}");
+    }
+}

@@ -1376,7 +1376,9 @@ struct Arguments {
     session: Option<String>,
     id: Option<String>,
     command: Option<String>,
-    timeout_ms: Option<u64>,
+    /// Read as a signed number, so that -1 reaches the range check and gets
+    /// the message that names the range, not a bare type error.
+    timeout_ms: Option<i64>,
     wait_ms: Option<u64>,
     /// Why the job runs. Required for start, so a completion can continue it.
     objective: Option<String>,
@@ -1513,7 +1515,9 @@ impl Tool for JobTool {
                             &session,
                             id,
                             args.command.as_deref().unwrap_or(""),
-                            args.timeout_ms.unwrap_or(600_000),
+                            // A negative value maps to zero, which the range
+                            // check refuses with the message that names it.
+                            u64::try_from(args.timeout_ms.unwrap_or(600_000)).unwrap_or(0),
                             intent,
                         )
                         .await?
