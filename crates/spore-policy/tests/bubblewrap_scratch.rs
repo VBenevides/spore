@@ -104,6 +104,35 @@ async fn each_environment_removes_its_own_directory_and_keeps_its_neighbor() {
 }
 
 #[tokio::test]
+async fn e3_a_second_reference_keeps_the_directory_until_the_last_one_drops() {
+    // The job manager holds the same `Arc` as the application. `shutdown` of the
+    // application drops its own reference only. A running job keeps the other,
+    // so its files under `/output` must survive until that reference drops.
+    let scratch = tempfile::tempdir().unwrap();
+    let environment = create(scratch.path()).await;
+    let job_reference = environment.clone();
+    let out = shell(
+        environment.as_ref(),
+        "printf job > /output/job.txt && cat /output/job.txt",
+    )
+    .await;
+    assert_eq!(out.trim(), "job");
+    environment.shutdown().await.unwrap();
+    drop(environment);
+    let dir = outputs(scratch.path());
+    assert_eq!(dir.len(), 1, "the job still owns a reference");
+    assert_eq!(
+        std::fs::read_to_string(dir[0].join("job.txt")).unwrap(),
+        "job"
+    );
+    drop(job_reference);
+    assert!(
+        outputs(scratch.path()).is_empty(),
+        "the last drop removes it"
+    );
+}
+
+#[tokio::test]
 async fn a_tree_with_read_only_files_and_directories_is_removed() {
     let scratch = tempfile::tempdir().unwrap();
     let environment = create(scratch.path()).await;
