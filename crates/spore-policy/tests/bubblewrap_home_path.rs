@@ -324,3 +324,45 @@ async fn e12_the_tilde_and_the_absolute_path_name_the_same_file() {
     assert_eq!(text.matches("home file").count(), 2, "{text}");
     assert!(text.contains("same"), "{text}");
 }
+
+/// E7: with no `deny_home` and no `HOME`, the option is refused by name. The
+/// check runs in a child process, so it does not change the variable for the
+/// other tests of this file.
+#[tokio::test]
+async fn e7_an_unset_home_is_refused_with_a_named_error() {
+    if std::env::var_os("SBX02_CHILD").is_some() {
+        let workspace = tempfile::tempdir().unwrap();
+        let error = match backend()
+            .create(ExecutionProfile {
+                workspace: workspace.keep(),
+                read_only_home: true,
+                deny_home: None,
+                ..Default::default()
+            })
+            .await
+        {
+            Ok(_) => panic!("an unset HOME must be refused"),
+            Err(error) => error.to_string(),
+        };
+        println!("CHILD-ERROR: {error}");
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "e7_an_unset_home_is_refused_with_a_named_error",
+            "--nocapture",
+        ])
+        .env_remove("HOME")
+        .env("SBX02_CHILD", "1")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{text}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(text.contains("CHILD-ERROR: "), "{text}");
+    assert!(text.contains("HOME is not set"), "{text}");
+}
