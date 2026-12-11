@@ -63,6 +63,19 @@ A successful callback has an unknown dispatch outcome until an executor supplies
 These are tested primitives, not a claim that every future backend or adapter already applies them.
 CU-S03 remains incomplete until session, observation, cancellation, and adapter data flows verify the full privacy contract.
 
+## Trusted policy primitives
+
+The `policy` module holds read-only session scope, a disabled discovery gate, verified target evidence, and one-use exact-request approvals.
+A separate non-serializable `Controller` owns permission changes. No public tool argument can construct that controller or grant approval.
+Trusted startup code receives the controller. It must keep that value outside the model-facing channel.
+Approvals bind owner, session, generation, payload, target, app, state digest, and expiry. Execution consumes approval before calling a backend.
+The default policy refuses sensitive targets, lock screens, elevation prompts, background delivery, and unapproved foreground takeover.
+A generation restart clears access and approval. A changed state or payload cannot reuse the old approval.
+
+The current fixtures exercise policy with dispatch counters, not a live desktop.
+CU-S01 remains incomplete until the separate approval helper, trusted Spore confirmation UI, and verified backend evidence use this boundary.
+A controller API is not itself a trusted user interface. Do not enable real input from this library alone.
+
 ## Remaining gates
 
 CU-01 defines contracts only. CU-02 and CU-08 own the daemon, lifecycle, CLI, and MCP adapters.
