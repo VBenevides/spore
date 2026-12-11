@@ -419,6 +419,8 @@ struct Supervision {
     limits: Limits,
     /// Use the managed job timeout ceiling without the managed job output rules.
     ceiling_job: bool,
+    /// Session-owned storage for recovery logs, when available.
+    capture_root: Option<PathBuf>,
 }
 
 /// Name the program and the directory of a command that did not start. The
@@ -459,6 +461,7 @@ async fn supervise_inner(
         live,
         limits,
         ceiling_job,
+        capture_root,
     } = options;
     // Managed jobs may run for a day; synchronous shells stop at one hour.
     let ceiling = if job || ceiling_job {
@@ -481,7 +484,7 @@ async fn supervise_inner(
     // A limit that this host cannot enforce stops the command before it starts.
     let cgroup = limits.prepare()?;
     limits.apply(command.as_std_mut(), cgroup.as_ref())?;
-    let logs = private_directory("spore-output-")?;
+    let logs = private_directory_in(capture_root.as_deref(), "spore-output-")?;
     let stop = CancellationToken::new();
     let mut child = command
         .spawn()
@@ -676,6 +679,7 @@ pub(crate) async fn shell_mode(
             live,
             limits: profile.limits.clone(),
             ceiling_job: false,
+            capture_root: profile.scratch.clone(),
         },
     )
     .await

@@ -1126,7 +1126,7 @@ impl Tool for Builtin {
             .await?;
         }
         if let Some(profile) = reduction {
-            note_reduction_failure(profile, &mut output);
+            note_reduction_failure(profile, &mut output, environment);
         }
         let rendered = self
             .render_result(
@@ -1149,8 +1149,12 @@ impl Tool for Builtin {
 }
 
 /// Append a note when the output reduction fails. The raw output stays unchanged.
-fn note_reduction_failure(profile: reduction::Profile, output: &mut spore_policy::ExecutionOutput) {
-    if let Err(error) = reduction::reduce(profile, output) {
+fn note_reduction_failure(
+    profile: reduction::Profile,
+    output: &mut spore_policy::ExecutionOutput,
+    environment: &dyn ExecutionEnvironment,
+) {
+    if let Err(error) = reduction::reduce(profile, output, environment.capture_directory()) {
         output.stderr.push_str(&format!(
             "\nOutput reduction failed. Raw output is unchanged: {error}"
         ));

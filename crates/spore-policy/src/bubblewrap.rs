@@ -984,6 +984,9 @@ impl ExecutionEnvironment for BubblewrapEnvironment {
     fn workspace(&self) -> Option<&std::path::Path> {
         Some(std::path::Path::new("/workspace"))
     }
+    fn capture_directory(&self) -> Option<(&Path, &Path)> {
+        Some((self.output.path(), Path::new("/output")))
+    }
     fn quota(&self) -> quota::QuotaReport {
         self.quota.clone()
     }
@@ -1087,7 +1090,9 @@ impl ExecutionEnvironment for BubblewrapEnvironment {
             read_only_home: false,
             network: false,
             quota: quota::QuotaRequest::default(),
-            scratch: None,
+            // Recovery captures must survive worker exit and be readable by
+            // file tools. /tmp is private shell scratch, not a tool root.
+            scratch: Some(PathBuf::from("/output")),
             // Host paths do not exist inside the sandbox, and the guard checked
             // the call before it started. The worker uses the sandbox mounts.
             deny_paths: crate::deny_paths::DenyPaths::empty(),

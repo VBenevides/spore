@@ -94,6 +94,9 @@ impl ExecutionEnvironment for DirectEnvironment {
     fn workspace(&self) -> Option<&std::path::Path> {
         Some(&self.profile.workspace)
     }
+    fn capture_directory(&self) -> Option<(&Path, &Path)> {
+        self.profile.scratch.as_deref().map(|path| (path, path))
+    }
     fn quota(&self) -> quota::QuotaReport {
         self.quota.clone()
     }

@@ -202,7 +202,11 @@ struct ByteBound {
     omitted: usize,
 }
 
-pub(crate) fn reduce(profile: Profile, output: &mut ExecutionOutput) -> Result<(), ExecutionError> {
+pub(crate) fn reduce(
+    profile: Profile,
+    output: &mut ExecutionOutput,
+    capture_directory: Option<(&std::path::Path, &std::path::Path)>,
+) -> Result<(), ExecutionError> {
     if output.exit_code != 0
         || output.truncated
         || output.stdout.len() + output.stderr.len() > MAX_INPUT_BYTES
@@ -245,7 +249,7 @@ pub(crate) fn reduce(profile: Profile, output: &mut ExecutionOutput) -> Result<(
     let description = describe(profile, &stats, line_bound, byte_bound);
     // Capture before changing visible output. A capture failure leaves the raw
     // result untouched; the caller only adds a warning to stderr.
-    let reference = capture(output)?;
+    let reference = capture(output, capture_directory)?;
     let mut stdout = reduced;
     stdout.push_str(&format!(
         "\n[Reduced {description}. Private raw capture: {}. Retained until host removal.]\n",
@@ -774,7 +778,10 @@ fn skip_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
     }
 }
 
-fn capture(output: &ExecutionOutput) -> Result<std::path::PathBuf, ExecutionError> {
+fn capture(
+    output: &ExecutionOutput,
+    capture_directory: Option<(&std::path::Path, &std::path::Path)>,
+) -> Result<std::path::PathBuf, ExecutionError> {
     #[cfg(not(unix))]
     return Err(ExecutionError::Denied(
         "output reduction requires verified private capture permissions".into(),
@@ -782,10 +789,14 @@ fn capture(output: &ExecutionOutput) -> Result<std::path::PathBuf, ExecutionErro
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let directory = tempfile::Builder::new()
+        let mut builder = tempfile::Builder::new();
+        builder
             .prefix("spore-reduced-")
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()?;
+            .permissions(std::fs::Permissions::from_mode(0o700));
+        let directory = match capture_directory {
+            Some((host, _)) => builder.tempdir_in(host)?,
+            None => builder.tempdir()?,
+        };
         let path = directory.path().join("raw.json");
         let mut file = std::fs::OpenOptions::new()
             .write(true)
@@ -796,9 +807,19 @@ fn capture(output: &ExecutionOutput) -> Result<std::path::PathBuf, ExecutionErro
         file.flush()?;
         file.sync_all()?;
         std::fs::File::open(directory.path())?.sync_all()?;
-        let reference = path.display().to_string();
+        let reference = match capture_directory {
+            Some((_, visible)) => visible
+                .join(
+                    directory
+                        .path()
+                        .file_name()
+                        .expect("temporary directory name"),
+                )
+                .join("raw.json"),
+            None => path,
+        };
         let _retained = directory.keep();
-        Ok(reference.into())
+        Ok(reference)
     }
 }
 
@@ -1114,7 +1135,7 @@ mod tests {
         for (command, original, absent, retained, description) in cases {
             let profile = classify(command).expect(command);
             let mut output = output(original.clone());
-            reduce(profile, &mut output).expect(command);
+            reduce(profile, &mut output, None).expect(command);
             assert!(
                 output.stdout.contains("Private raw capture:"),
                 "{command}: {}",
@@ -1213,7 +1234,7 @@ mod tests {
                 exit_code,
                 truncated,
             };
-            reduce(classify("cargo test").unwrap(), &mut output).unwrap();
+            reduce(classify("cargo test").unwrap(), &mut output, None).unwrap();
             assert_eq!(output.stdout, stdout);
             assert_eq!(output.stderr, "error");
             assert_eq!(output.exit_code, exit_code);
@@ -1227,7 +1248,7 @@ mod tests {
                         progress 1\rprogress 2\rDone\n\
                         \x1b[?25l\x07\x08\x00\tindented\n";
         let mut output = output(original);
-        reduce(classify("pytest -q").unwrap(), &mut output).unwrap();
+        reduce(classify("pytest -q").unwrap(), &mut output, None).unwrap();
         assert!(!output.stdout.contains('\x1b'));
         assert!(!output.stdout.contains('\r'));
         // Newlines are retained and tabs are normalized to spaces; no other
@@ -1257,7 +1278,7 @@ mod tests {
             .collect::<String>();
         assert!(original.len() < MAX_INPUT_BYTES);
         let mut output = output(original.clone());
-        reduce(classify("rg needle .").unwrap(), &mut output).unwrap();
+        reduce(classify("rg needle .").unwrap(), &mut output, None).unwrap();
         assert!(
             output.stdout.len() <= MAX_VISIBLE_BYTES,
             "{}",
@@ -1274,7 +1295,7 @@ mod tests {
     fn small_reductions_do_not_lose_context_for_no_benefit() {
         let original = "test suite::case ... ok\n";
         let mut output = output(original);
-        reduce(classify("cargo test").unwrap(), &mut output).unwrap();
+        reduce(classify("cargo test").unwrap(), &mut output, None).unwrap();
         assert_eq!(output.stdout, original);
     }
 
@@ -1290,7 +1311,7 @@ mod tests {
             exit_code: 0,
             truncated: false,
         };
-        reduce(classify("cargo build").unwrap(), &mut output).unwrap();
+        reduce(classify("cargo build").unwrap(), &mut output, None).unwrap();
         assert!(!output.stdout.contains("Compiling crate_0"));
         assert!(!output.stdout.contains("Compiling crate_19"));
         assert!(output.stdout.contains("warning: unused value"));
@@ -1309,7 +1330,7 @@ mod tests {
             exit_code: 1,
             truncated: false,
         };
-        reduce(classify("cargo build").unwrap(), &mut output).unwrap();
+        reduce(classify("cargo build").unwrap(), &mut output, None).unwrap();
         assert_eq!(output.stdout, failed);
         assert_eq!(output.exit_code, 1);
     }
@@ -1326,7 +1347,7 @@ mod tests {
             exit_code: 0,
             truncated: false,
         };
-        reduce(classify("cargo test").unwrap(), &mut output).unwrap();
+        reduce(classify("cargo test").unwrap(), &mut output, None).unwrap();
         assert!(output.stdout.len() < original.len());
         assert!(output.stdout.contains("unknown detail"));
         assert!(output.stdout.contains("test odd name ... ok"));
@@ -1351,6 +1372,73 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn recovery_capture_uses_host_storage_but_returns_the_tool_visible_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let host = tempfile::tempdir().unwrap();
+        let visible = std::path::Path::new("/output");
+        let original = (0..100)
+            .map(|i| format!("test suite::case_{i} ... ok\n"))
+            .collect::<String>();
+        let mut output = output(original.clone());
+        reduce(
+            classify("cargo test").unwrap(),
+            &mut output,
+            Some((host.path(), visible)),
+        )
+        .unwrap();
+        let reference = capture_path(&output.stdout);
+        assert!(reference.starts_with(visible));
+        assert!(
+            reference
+                .parent()
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("spore-reduced-")
+        );
+        assert!(!output.stdout.contains(host.path().to_str().unwrap()));
+        let path = host.path().join(reference.strip_prefix(visible).unwrap());
+        assert_eq!(raw(&path)["stdout"], original);
+        assert_eq!(raw(&path)["stderr"], "warning: keep stderr");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
+
+    #[test]
+    fn missing_capture_storage_does_not_fall_back_to_host_tmp_or_change_output() {
+        let host = tempfile::tempdir().unwrap();
+        let missing = host.path().join("missing");
+        let original = (0..100)
+            .map(|i| format!("test suite::case_{i} ... ok\n"))
+            .collect::<String>();
+        let mut output = output(original.clone());
+        assert!(
+            reduce(
+                classify("cargo test").unwrap(),
+                &mut output,
+                Some((&missing, std::path::Path::new("/output")))
+            )
+            .is_err()
+        );
+        assert_eq!(output.stdout, original);
+        assert_eq!(output.stderr, "warning: keep stderr");
+        assert!(!missing.exists());
+    }
+
+    #[test]
     fn test_progress_and_doc_passes_are_reduced_together() {
         let original = (0..20)
             .map(|index| format!("   Compiling dependency_{index} v0.1.0\n"))
@@ -1362,7 +1450,7 @@ mod tests {
             exit_code: 0,
             truncated: false,
         };
-        reduce(classify("cargo test").unwrap(), &mut output).unwrap();
+        reduce(classify("cargo test").unwrap(), &mut output, None).unwrap();
         assert!(
             output
                 .stdout

@@ -358,6 +358,11 @@ pub trait ExecutionEnvironment: Send + Sync {
     fn workspace(&self) -> Option<&std::path::Path> {
         None
     }
+    /// Private output storage, as host and tool-visible paths respectively.
+    /// Captures must use this mapping rather than expose a host temporary path.
+    fn capture_directory(&self) -> Option<(&std::path::Path, &std::path::Path)> {
+        None
+    }
     /// Limits this environment actually enforces. Unknown limits are reported, not assumed.
     fn quota(&self) -> quota::QuotaReport {
         quota::QuotaReport::default()
