@@ -56,7 +56,7 @@ pub enum Trigger {
     Combined,
     /// `/` after other text: skills only.
     Skill,
-    /// `@` at a word boundary: workspace files and directories.
+    /// `@` at a word boundary: workspace or absolute files and directories.
     File,
     /// `./`, `../`, or `~/` at a word boundary: filesystem paths.
     Path,
@@ -66,6 +66,7 @@ pub enum Trigger {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PathScope {
     Workspace,
+    Root,
     Parent,
     Home,
     /// `/fs ` arguments: paths are workspace-relative and insert without a
@@ -226,9 +227,9 @@ impl Completion {
         self.refresh_with_workspace(editor, allowed, &state.skills, workspace);
     }
 
-    /// Like [`Self::refresh`], but resolves `@`, `./`, `../`, and `~/` against
-    /// the snapshot workspace. A missing, non-directory, or unresolvable
-    /// workspace closes filesystem completions rather than guessing a root.
+    /// Resolve relative tokens against the snapshot workspace.
+    /// Absolute `@/` tokens use filesystem root without requiring a workspace.
+    /// An unusable workspace closes relative completion rather than guessing.
     pub fn refresh_with_workspace(
         &mut self,
         editor: &Editor,
@@ -407,7 +408,10 @@ impl Completion {
         self.dismissed_text = if matches!(
             item.kind,
             CompletionKind::Command | CompletionKind::Argument
-        ) {
+        ) || (self.scope == Some(PathScope::Root)
+            && item.kind == CompletionKind::FileSystem
+            && !item.is_file)
+        {
             None
         } else {
             Some(editor.text())
@@ -442,6 +446,9 @@ fn token_at(text: &str, cursor: usize) -> Option<InputToken> {
     if let Some(token) = arguments::token(&chars, cursor) {
         return Some(token);
     }
+    if let Some(token) = absolute_quoted_token(&chars, line_begin, cursor) {
+        return Some(token);
+    }
     let mut start = cursor;
     while start > 0 && !chars[start - 1].is_whitespace() {
         start -= 1;
@@ -450,6 +457,38 @@ fn token_at(text: &str, cursor: usize) -> Option<InputToken> {
         return None;
     }
     path_token(&chars, start, cursor).or_else(|| command_token(&chars, start, cursor))
+}
+
+/// Decode the quoted absolute paths produced by filesystem insertion.
+fn absolute_quoted_token(chars: &[char], line_begin: usize, cursor: usize) -> Option<InputToken> {
+    let start = (line_begin..cursor).rev().find(|&start| {
+        start + 3 <= cursor
+            && (start == 0 || chars[start - 1].is_whitespace())
+            && chars.get(start..start + 3) == Some(&['@', '"', '/'])
+    })?;
+    let mut query = String::new();
+    let mut index = start + 3;
+    while index < cursor {
+        match chars[index] {
+            '"' => {
+                if index + 1 != cursor {
+                    return None;
+                }
+                break;
+            }
+            '\\' => {
+                index += 1;
+                let escaped = *chars.get(index).filter(|_| index < cursor)?;
+                if !matches!(escaped, '\\' | '"') {
+                    return None;
+                }
+                query.push(escaped);
+            }
+            character => query.push(character),
+        }
+        index += 1;
+    }
+    file_token(start, Trigger::File, PathScope::Root, query)
 }
 
 /// Index of the first character of the line that holds `cursor`.
@@ -485,8 +524,13 @@ fn fs_token(chars: &[char], cursor: usize, line_begin: usize) -> Option<InputTok
 fn path_token(chars: &[char], start: usize, cursor: usize) -> Option<InputToken> {
     let token = &chars[start..cursor];
     if chars[start] == '@' {
-        let query: String = token[1..].iter().collect();
-        return file_token(start, Trigger::File, PathScope::Workspace, query);
+        let (scope, offset) = if token.get(1) == Some(&'/') {
+            (PathScope::Root, 2)
+        } else {
+            (PathScope::Workspace, 1)
+        };
+        let query: String = token[offset..].iter().collect();
+        return file_token(start, Trigger::File, scope, query);
     }
     let head = (chars[start], token.get(1).copied(), token.get(2).copied());
     match head {
@@ -557,16 +601,20 @@ fn file_items(
     home: Option<&Path>,
 ) -> Option<(Vec<CompletionItem>, bool)> {
     let scope = token.scope?;
-    let workspace = canonical_directory(workspace?)?;
     let base = match scope {
-        PathScope::Workspace | PathScope::Fs => workspace,
-        PathScope::Parent => workspace.parent()?.to_path_buf(),
-        PathScope::Home => canonical_directory(home?)?,
+        PathScope::Root => PathBuf::from("/"),
+        PathScope::Workspace | PathScope::Fs => canonical_directory(workspace?)?,
+        PathScope::Parent => canonical_directory(workspace?)?.parent()?.to_path_buf(),
+        PathScope::Home => {
+            canonical_directory(workspace?)?;
+            canonical_directory(home?)?
+        }
     };
     if query_escapes(&token.query) {
         return None;
     }
     let prefix = match (token.trigger, scope) {
+        (Trigger::File, PathScope::Root) => "@/",
         (Trigger::File, _) => "@",
         (Trigger::Path, PathScope::Workspace) => "./",
         (Trigger::Path, PathScope::Parent) => "../",
@@ -703,7 +751,11 @@ fn compare_candidates(left: &PathCandidate, right: &PathCandidate) -> std::cmp::
 
 /// Turn a scanned candidate into the row the completion menu shows.
 fn completion_item(candidate: PathCandidate, prefix: &str) -> CompletionItem {
-    let insert = format!("{prefix}{}", quote_path(&candidate.insert_path));
+    let insert = if prefix == "@/" {
+        format!("@{}", quote_path(&format!("/{}", candidate.insert_path)))
+    } else {
+        format!("{prefix}{}", quote_path(&candidate.insert_path))
+    };
     CompletionItem {
         label: candidate.label,
         insert,

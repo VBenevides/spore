@@ -1745,3 +1745,327 @@ fn fs_command_completes_workspace_paths_without_replacing_the_command() {
     assert!(completion.handle_key(key(KeyCode::Tab), &mut editor));
     assert_eq!(editor.text(), "/fs references/");
 }
+
+#[test]
+fn absolute_mentions_list_root_without_a_workspace_and_insert_exact_paths() {
+    let mut completion = Completion::default();
+    completion.refresh(&editor("@/"), true, &[]);
+    assert!(completion.is_open());
+    assert!(!completion.matches().is_empty());
+    assert!(completion.matches().len() <= 256);
+    assert!(
+        completion
+            .matches()
+            .iter()
+            .all(|item| item.insert.starts_with("@/"))
+    );
+
+    let root = tempfile::tempdir().unwrap();
+    write_file(root.path(), "alpha.txt", "not loaded");
+    let input = format!("@{}/alpha", root.path().display());
+    let mut editor = editor(&input);
+    completion.refresh(&editor, true, &[]);
+    assert_eq!(completion.matches().len(), 1);
+    assert!(completion.accept(&mut editor));
+    assert_eq!(
+        editor.text(),
+        format!("@{}/alpha.txt", root.path().display())
+    );
+}
+
+#[test]
+fn absolute_empty_missing_and_unreadable_directories_never_reuse_matches() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    write_file(root.path(), "visible.txt", "x");
+    touch_dir(root.path(), "empty");
+    touch_dir(root.path(), "unreadable");
+    let unreadable = root.path().join("unreadable");
+    write_file(&unreadable, "hidden.txt", "x");
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+    let mut completion = Completion::default();
+    for directory in ["empty", "missing", "unreadable"] {
+        completion.refresh(&editor(&format!("@{}/", root.path().display())), true, &[]);
+        assert!(!completion.matches().is_empty());
+        completion.refresh(
+            &editor(&format!("@{}/{directory}/", root.path().display())),
+            true,
+            &[],
+        );
+        let empty = completion.matches().is_empty();
+        if directory == "unreadable" {
+            fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert!(empty, "{directory} must not fall back to another directory");
+        assert!(completion.is_open(), "@ keeps its established empty state");
+    }
+}
+
+#[test]
+fn absolute_directory_acceptance_opens_only_its_immediate_children() {
+    let root = tempfile::tempdir().unwrap();
+    for (directory, escaped) in [
+        ("child", "child"),
+        ("child space", "child space"),
+        ("child \"quote\"", "child \\\"quote\\\""),
+        ("child \\slash", "child \\\\slash"),
+    ] {
+        let parent = tempfile::tempdir_in(root.path()).unwrap();
+        write_file(
+            parent.path(),
+            &format!("{directory}/grandchild/deep.txt"),
+            "x",
+        );
+        write_file(parent.path(), &format!("{directory}/leaf.txt"), "x");
+        let mut editor = editor(&format!("@{}/chi", parent.path().display()));
+        let mut completion = Completion::default();
+        completion.refresh(&editor, true, &[]);
+        assert!(completion.accept(&mut editor));
+        let path = format!("{}/{escaped}/", parent.path().display());
+        let expected = if directory.contains(' ') {
+            format!("@\"{path}\"")
+        } else {
+            format!("@{path}")
+        };
+        assert_eq!(editor.text(), expected);
+        completion.refresh(&editor, true, &[]);
+        assert_eq!(labels(&completion), ["./grandchild/", "./leaf.txt"]);
+    }
+}
+
+#[test]
+fn absolute_names_keep_quotes_unicode_and_backslashes_in_one_token() {
+    let root = tempfile::tempdir().unwrap();
+    for (name, quoted) in [
+        ("space name.txt", "space name.txt"),
+        ("café.txt", "café.txt"),
+        ("quote\"name.txt", "quote\"name.txt"),
+        ("back\\slash.txt", "back\\slash.txt"),
+        ("quote \"name\".txt", "quote \\\"name\\\".txt"),
+        ("back \\slash.txt", "back \\\\slash.txt"),
+    ] {
+        let directory = tempfile::tempdir_in(root.path()).unwrap();
+        write_file(directory.path(), name, "x");
+        let mut editor = editor(&format!("@{}/", directory.path().display()));
+        let mut completion = Completion::default();
+        completion.refresh(&editor, true, &[]);
+        assert!(completion.accept(&mut editor));
+        let path = format!("{}/{quoted}", directory.path().display());
+        let expected = if name.chars().any(char::is_whitespace) {
+            format!("@\"{path}\"")
+        } else {
+            format!("@{path}")
+        };
+        assert_eq!(editor.text(), expected, "{name}");
+    }
+}
+
+#[test]
+fn absolute_completion_preserves_prose_and_the_suffix_after_a_mid_token_cursor() {
+    let root = tempfile::tempdir().unwrap();
+    write_file(root.path(), "alpha.txt", "x");
+    let prefix = format!("before @{}/al", root.path().display());
+    for suffix in [" after", "TAIL after"] {
+        let mut editor = editor_at(&format!("{prefix}{suffix}"), prefix.chars().count());
+        let mut completion = Completion::default();
+        completion.refresh(&editor, true, &[]);
+        assert!(completion.accept(&mut editor));
+        let inserted = format!("before @{}/alpha.txt", root.path().display());
+        assert_eq!(editor.text(), format!("{inserted}{suffix}"));
+        assert_eq!(editor.before_cursor(), inserted);
+    }
+}
+
+#[test]
+fn absolute_scans_keep_entry_and_match_caps_cache_and_explicit_refresh() {
+    let root = tempfile::tempdir().unwrap();
+    for index in 0..4098 {
+        write_file(root.path(), &format!("file-{index:05}.txt"), "x");
+    }
+    let mut editor = editor(&format!("@{}/file", root.path().display()));
+    let mut completion = Completion::default();
+    completion.refresh(&editor, true, &[]);
+    assert_eq!(completion.matches().len(), 256);
+    assert!(completion.is_partial());
+    let snapshot = labels(&completion)
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let buffer = render_completion(&completion, 70, 10);
+    let text = buffer
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(text.contains("partial list") && text.contains("Ctrl+R refresh"));
+    for entry in fs::read_dir(root.path()).unwrap() {
+        fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    completion.refresh(&editor, true, &[]);
+    assert_eq!(labels(&completion), snapshot);
+    assert!(completion.handle_key(KeyEvent::new(KeyCode::Char('r'), M::CONTROL), &mut editor));
+    completion.refresh(&editor, true, &[]);
+    assert!(completion.matches().is_empty());
+    assert!(!completion.is_partial());
+}
+
+#[test]
+fn absolute_queries_keep_symlink_traversal_control_and_length_restrictions() {
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    write_file(outside.path(), "secret.txt", "x");
+    symlink(outside.path(), root.path().join("link")).unwrap();
+    symlink(
+        outside.path().join("secret.txt"),
+        root.path().join("file-link"),
+    )
+    .unwrap();
+    write_file(root.path(), "control\u{7}name", "x");
+    let (completion, _) = opened_ws(&format!("@{}/", root.path().display()), root.path());
+    assert!(completion.matches().is_empty());
+    let (completion, _) = opened_ws(&format!("@{}/link/", root.path().display()), root.path());
+    assert!(completion.matches().is_empty());
+    for input in [
+        "@/../".to_owned(),
+        "@//etc/".to_owned(),
+        format!("@/{}", "x".repeat(4097)),
+        "@/bad\u{7}".to_owned(),
+    ] {
+        let (completion, _) = opened_ws(&input, root.path());
+        assert!(!completion.is_open(), "{input:?}");
+    }
+    let (completion, _) = opened_ws("@../", root.path());
+    assert!(
+        !completion.is_open(),
+        "relative containment must not change"
+    );
+}
+
+#[test]
+fn absolute_scope_survives_missing_workspaces_and_replaces_old_scope_results() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    write_file(root.path(), "absolute.txt", "x");
+    write_file(workspace.path(), "relative.txt", "x");
+    let mut completion = Completion::default();
+    let absolute = editor(&format!("@{}/", root.path().display()));
+    for workspace in [
+        None,
+        Some(workspace.path()),
+        Some(Path::new("/absent-workspace")),
+    ] {
+        completion.refresh_with_workspace(&absolute, true, &[], workspace);
+        assert_eq!(labels(&completion), ["./absolute.txt"]);
+    }
+    completion.refresh_with_workspace(&editor("@"), true, &[], Some(workspace.path()));
+    assert_eq!(labels(&completion), ["relative.txt"]);
+    completion.refresh_with_workspace(&absolute, true, &[], None);
+    assert_eq!(labels(&completion), ["./absolute.txt"]);
+}
+
+#[test]
+fn absolute_mentions_stay_literal_on_submission_and_text_paste() {
+    use spore_protocol::Command;
+    use spore_tui::commands::Interaction;
+    let root = tempfile::tempdir().unwrap();
+    write_file(
+        root.path(),
+        "note.txt",
+        "PRIVATE_PAYLOAD_NOT_FOR_SUBMISSION",
+    );
+    let paths = [root.path().join("note.txt"), root.path().join("absent.png")];
+    for path in paths {
+        let text = format!("inspect @{}", path.display());
+        let mut editor = Editor::default();
+        editor.insert_paste(&text);
+        let mut state = ClientState::default();
+        state.ready = true;
+        let mut interaction = Interaction::default();
+        let action = interaction
+            .submit(&editor.expanded_text(), &mut state)
+            .unwrap()
+            .unwrap();
+        let Command::Prompt {
+            text: submitted,
+            attachments,
+            ..
+        } = action.command
+        else {
+            panic!("expected a literal prompt");
+        };
+        assert_eq!(submitted, text);
+        assert!(attachments.is_empty());
+        assert!(!submitted.contains("PRIVATE_PAYLOAD"));
+        assert!(
+            interaction
+                .attach_pasted_path(&format!("@{}", path.display()), root.path(), None)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn absolute_image_paste_keeps_private_copy_and_size_and_count_limits() {
+    use spore_tui::commands::Interaction;
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let images = root.path().join("session/images");
+    let mut interaction = Interaction::default();
+    for index in 0..8u8 {
+        let path = root.path().join(format!("image-{index}.png"));
+        let bytes = [b"\x89PNG\r\n\x1a\n".as_slice(), &[index]].concat();
+        fs::write(&path, bytes).unwrap();
+        assert!(
+            interaction
+                .attach_pasted_path(
+                    &format!("@{}", path.display()),
+                    &workspace,
+                    Some((&images, "absolute-test"))
+                )
+                .unwrap()
+                .is_some()
+        );
+    }
+    assert_eq!(interaction.pending_attachments().len(), 8);
+    assert!(
+        interaction
+            .pending_attachments()
+            .iter()
+            .all(|path| path.starts_with("spore-session://absolute-test/"))
+    );
+    let extra = root.path().join("extra.png");
+    fs::write(&extra, b"\x89PNG\r\n\x1a\nextra").unwrap();
+    assert!(
+        interaction
+            .attach_pasted_path(
+                extra.to_str().unwrap(),
+                &workspace,
+                Some((&images, "absolute-test"))
+            )
+            .is_err()
+    );
+    let oversized = root.path().join("oversized.png");
+    fs::File::create(&oversized)
+        .unwrap()
+        .set_len(8 * 1024 * 1024 + 1)
+        .unwrap();
+    assert!(
+        Interaction::default()
+            .attach_pasted_path(oversized.to_str().unwrap(), &workspace, None)
+            .is_err()
+    );
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        fs::metadata(&images).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    for entry in fs::read_dir(&images).unwrap() {
+        assert_eq!(
+            entry.unwrap().metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+}
