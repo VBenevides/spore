@@ -1,4 +1,4 @@
-# Writing rules for architecture review
+# Writing rules for engineering audits
 
 Use these rules for new report prose, findings, recommendations, documentation, and status summaries. They work offline without another installed skill. They summarize the local `ste-writing` conventions, not the complete ASD-STE100 standard.
 

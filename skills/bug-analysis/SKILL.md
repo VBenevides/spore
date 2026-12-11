@@ -83,7 +83,7 @@ If this test is not practical, explain why. Define the smallest reliable alterna
 
 - If behavior needs clarification, record the open question in `BUG_REPORT.md` and ask the user for the intended behavior. Do not start planning or implementation before the user answers.
 - Otherwise load and execute `/skill:todo-planner` only when the current request or delegated context explicitly authorizes that handoff; otherwise recommend the command with `BUG_REPORT.md` as input.
-- For security-relevant defects, recommend `/skill:code-analysis` with `BUG_REPORT.md` as input. Do not run that review unless the user explicitly invokes it or an authorized handoff carries that provenance. Ordinary security checks do not require that workflow.
+- For security-relevant defects, recommend `/skill:engineering-audit-skill focus=security` with `BUG_REPORT.md` as input. Do not run that review unless the user explicitly invokes it or an authorized handoff carries that provenance. Ordinary security checks do not require that workflow.
 
 ## Completion checks
 

@@ -134,12 +134,38 @@ done
         home = self.root / "home/.spore"
         self.assertTrue((self.root / "home/.local/bin/spore").is_symlink())
         self.assertEqual((home.stat().st_mode & 0o777), 0o700)
-        self.assertTrue((home / "skills/example/references/guide.md").is_file())
-        (home / "skills/example/SKILL.md").write_text("custom")
+        self.assertEqual(list((home / "skills").iterdir()), [])
+        custom = home / "skills/example/SKILL.md"
+        custom.parent.mkdir()
+        custom.write_text("custom")
         self.assertEqual(self.install().returncode, 0)
         self.assertEqual((home / "skills/example/SKILL.md").read_text(), "custom")
 
-    def test_only_committed_repository_skills_are_packaged(self):
+    def test_release_installer_ignores_loose_skill_files(self):
+        self.extract()
+        # Even an extracted directory containing old-style loose skills must not copy them.
+        shutil.copytree(
+            self.repo / "skills", self.package / "skills", dirs_exist_ok=True
+        )
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(list((Path(self.env["SPORE_HOME"]) / "skills").iterdir()), [])
+
+    def test_release_installer_preserves_local_skills_and_permissions(self):
+        self.extract()
+        for name in ("example", "custom"):
+            skill = Path(self.env["SPORE_HOME"]) / "skills" / name / "SKILL.md"
+            skill.parent.mkdir(parents=True)
+            skill.write_text(f"local {name}\n")
+            skill.chmod(0o640)
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for name in ("example", "custom"):
+            skill = Path(self.env["SPORE_HOME"]) / "skills" / name / "SKILL.md"
+            self.assertEqual(skill.read_text(), f"local {name}\n")
+            self.assertEqual(skill.stat().st_mode & 0o777, 0o640)
+
+    def test_release_packages_no_loose_skills_or_references(self):
         with (self.repo / ".gitignore").open("a") as ignore:
             ignore.write(
                 "/skills/local-only/\n/skills/example/references/private.txt\n"
@@ -155,13 +181,7 @@ done
         global_skill.mkdir(parents=True)
         (global_skill / "SKILL.md").write_text("Global fixture")
         self.extract()
-        self.assertTrue((self.package / "skills/example/SKILL.md").is_file())
-        self.assertTrue((self.package / "skills/example/references/guide.md").is_file())
-        self.assertFalse((self.package / "skills/local-only").exists())
-        self.assertFalse((self.package / "skills/global-only").exists())
-        self.assertFalse(
-            (self.package / "skills/example/references/private.txt").exists()
-        )
+        self.assertFalse((self.package / "skills").exists())
 
     def test_checksum_mismatch_stops_before_installation(self):
         self.extract()

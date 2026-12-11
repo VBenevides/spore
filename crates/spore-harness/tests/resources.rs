@@ -14,12 +14,9 @@ use tokio_util::sync::CancellationToken;
 /// Bundle defaults and fallback behavior have their own integration suite.
 fn discovered_config(mut config: Config) -> Config {
     for name in [
-        "architecture-review",
         "bug-analysis",
-        "code-analysis",
+        "engineering-audit-skill",
         "format-commit",
-        "spec-planner",
-        "spec-solver",
         "ste-writing",
         "todo-planner",
         "todo-solver",

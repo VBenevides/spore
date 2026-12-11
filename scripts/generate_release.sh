@@ -76,8 +76,7 @@ build_release() {
         [[ $program != *INTERP* && $dynamic != *'(NEEDED)'* ]] || fail "$source is not statically linked."
         install -m 755 "$source" "$work/$name/bin/$binary"
     done
-    # Export only committed repository skills, never ignored files or global skills.
-    git archive "$head" -- skills | tar -x -C "$work/$name"
+    # Default skills and references are embedded in the binaries, not shipped as loose files.
     install -m 755 scripts/install_release.sh "$work/$name/install.sh"
     printf '%s\n' "$version" > "$work/$name/VERSION"
     cp CHANGELOG.md "$work/$name/CHANGELOG.md"

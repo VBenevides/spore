@@ -41,12 +41,13 @@ sha256sum -c spore-v0.1.0-linux-x86_64.tar.gz.sha256
 | `~/.spore/bin/spore-tui` | Archive `bin/spore-tui` | User through the `spore` symlink | Installer replaces the executable without compiling |
 | `~/.spore/bin/spore-server` | Archive `bin/spore-server` | TUI child process over JSON-RPC stdio | Must remain beside the TUI executable |
 | `~/.local/bin/spore` | Installer-created symlink | Shell through `PATH` | Installer refuses to replace an unrelated command |
-| `~/.spore/skills/<name>/` | Archive `skills/`, including references | Native skill discovery | Missing skills are copied privately; existing skills are preserved |
+| Built-in skills and references | Embedded binary resources | Skill discovery and explicit invocation | Updated with the binaries; no loose skill files are installed |
+| `~/.spore/skills/<name>/` | User-installed files or local overrides | Native skill discovery | Existing files and permissions are preserved |
 | Sessions, configuration, and credentials | Runtime state | Server and harness | Installer preserves contents; runtime retention still applies |
 
 The installer creates `bin`, `sessions`, `agent`, `skills`, `auth`, and `requests` with owner-only directory permissions. It rejects symlinked installation subdirectories and symlinked destination executables.
 
-Run the newer archive's installer to update the binaries. Existing skills are not refreshed automatically. Review bundled skill changes separately.
+Run the newer archive's installer to update the binaries and their embedded skills. Local skill files can override built-in skills and remain unchanged. Copies left by older installers are not deleted automatically. Review local customizations before moving obsolete copies outside the skill discovery root.
 
 `SPORE_HOME` overrides the installation root, and `LOCAL_BIN` overrides the command directory. These are installer settings, not runtime state selectors. For a custom state location, configure `SPORE_STATE_DIR` separately as described in [state resolution](state.md#resolution-order).
 
@@ -80,7 +81,7 @@ target/releases/spore-v0.1.0-linux-x86_64.tar.gz
 target/releases/spore-v0.1.0-linux-x86_64.tar.gz.sha256
 ```
 
-The archive contains both binaries, skills and references, `install.sh`, `VERSION`, and `CHANGELOG.md`.
+The archive contains both binaries, `install.sh`, `VERSION`, and `CHANGELOG.md`. Default skills and references are embedded in the binaries, not exported as loose files.
 
 The generator creates the local annotated tag `v0.1.0` after packaging. Existing tags or output files cause failure. Repository changes during the build also stop tag creation. If output publication fails after tagging, inspect the tag and output directory before retrying.
 
@@ -123,7 +124,7 @@ sequenceDiagram
     opt Matching checksum file exists
         Installer->>Archive: Verify archive checksum
     end
-    Installer->>Home: Copy binaries and missing skills
+    Installer->>Home: Copy binaries with embedded skills
     Installer->>Home: Create spore symlink
 ```
 

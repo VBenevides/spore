@@ -110,12 +110,12 @@ const BUILTINS: [(&str, &str, &str); 4] = [
     (
         "quality",
         "Pass the quality gate",
-        "Check whether /skill:ouro-quality is available and was loaded. Use it when available. Report any skill-loading failure. Run the Ouro quality gate with the deep stage and continue authorized remediation until the result is PASS. A PASS result is not sufficient by itself: require bugs = 0, vulnerabilities = 0, and security issues = 0. Code smells do not block completion. If any threshold is above the limit, continue remediation and rerun the same deep stage. Do not suppress warnings, weaken gates, change thresholds, or exclude code. If the skill or the ouro executable is unavailable, run the project's linters, formatters, and SAST tools, make the repository conform, and state that the SonarQube thresholds could not be verified. Do not claim unverified results.",
+        "Use /skill:engineering-audit-skill focus=all depth=deep to audit the requested scope and publish its timestamped report under .agent-work/enginnering-audit/. Check that the audit skill is available and was loaded. Report any skill-loading failure and do not claim the audit ran if loading failed. An unavailable audit or failed report publication blocks completion. Retain unresolved findings and verification limits in the report. The audit does not replace the Ouro gate. Check whether /skill:ouro-quality is available and was loaded. Use it when available. Report any skill-loading failure. Run the Ouro quality gate with the deep stage and continue authorized remediation until the result is PASS. A PASS result is not sufficient by itself: require bugs = 0, vulnerabilities = 0, and security issues = 0. Code smells do not block completion. If any threshold is above the limit, continue remediation and rerun the same deep stage. Do not suppress warnings, weaken gates, change thresholds, or exclude code. If the skill or the ouro executable is unavailable, run the project's linters, formatters, and SAST tools, make the repository conform, and state that the SonarQube thresholds could not be verified. Do not claim unverified results.",
     ),
     (
         "review",
         "Review the code",
-        "Check whether /skill:code-analysis is available and was loaded. If unavailable, report the limitation and use available local checks without claiming the skill ran. When available, use it to find correctness, security, performance, and maintainability problems. Identify hot paths and optimization opportunities, then implement safe, evidence-backed optimizations. Product code changes for these optimizations are explicitly authorized. Preserve behavior and security controls. Run the affected tests and measure performance before and after each optimization when feasible. Report measurement limits and do not claim unverified gains. Write the findings and implemented improvements to a report with severity, evidence, and verification results. Code smells do not block completion.",
+        "Use /skill:engineering-audit-skill focus=security,performance,maintainability for the requested scope. Check that it is available and was loaded. If unavailable, report the limitation and use available local checks without claiming the skill ran. When available, use it to find correctness, security, performance, and maintainability problems. Identify hot paths and optimization opportunities, then implement safe, evidence-backed optimizations. Product code changes for these optimizations are explicitly authorized. Preserve behavior and security controls. Run the affected tests and measure performance before and after each optimization when feasible. Report measurement limits and do not claim unverified gains. Write the findings and implemented improvements to a report with severity, evidence, and verification results. Code smells do not block completion.",
     ),
     (
         "document",
@@ -783,7 +783,7 @@ mod tests {
         let templates = GoalTemplates::new(root.path().to_path_buf());
         let review = templates.get("review").unwrap().unwrap();
         assert!(review.builtin);
-        assert!(review.objective.contains("/skill:code-analysis"));
+        assert!(review.objective.contains("/skill:engineering-audit-skill"));
         assert!(review.objective.contains("is available and was loaded"));
         assert!(review.objective.contains("without claiming the skill ran"));
         assert!(
@@ -824,6 +824,10 @@ mod tests {
             .get("quality")
             .unwrap()
             .unwrap();
+        assert!(quality.objective.contains("/skill:engineering-audit-skill"));
+        assert!(quality.objective.contains("focus=all depth=deep"));
+        assert!(quality.objective.contains(".agent-work/enginnering-audit/"));
+        assert!(quality.objective.chars().count() <= MAX_OBJECTIVE_CHARS);
         assert!(quality.objective.contains("/skill:ouro-quality"));
         assert!(quality.objective.contains("is available and was loaded"));
         assert!(

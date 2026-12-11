@@ -62,7 +62,7 @@ flowchart LR
 | Harness | [Application](../crates/spore-harness/src/application.rs) | Server commands and model events | Owns the session route and execution environment |
 | Journals | [Session store](../crates/spore-harness/src/sessions.rs) | Harness and maintenance lock | Private durable files, retained while open |
 | Cleanup | [Storage policy](../crates/spore-harness/src/storage.rs) | Startup and `clean_storage` | Deletes expired idle sessions and owned data, including favorites |
-| Installation | [Installer](../scripts/install_release.sh) | Prebuilt archive files | Copies binaries and missing skills without compilation |
+| Installation | [Installer](../scripts/install_release.sh) | Prebuilt archive files | Copies binaries with embedded skills without compilation |
 
 See [release packaging](releases.md) for the installation sequence, [state storage](state.md) for persistence, and [API proxy](api-proxy.md) for HTTP boundaries.
 

@@ -41,7 +41,7 @@ async fn bundle_is_available_without_installation_but_hidden_from_the_agent() {
     let root = tempfile::tempdir().unwrap();
     let resources = Resources::new(config(root.path()));
     let skills = resources.skills().unwrap();
-    assert_eq!(skills.len(), 11);
+    assert_eq!(skills.len(), 8);
     assert!(
         skills
             .iter()
@@ -73,6 +73,32 @@ async fn bundle_is_available_without_installation_but_hidden_from_the_agent() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn specification_skills_are_not_bundled_or_resolved() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    let resources = Resources::new(config.clone());
+    let skills = resources.skills().unwrap();
+    for name in ["spec-planner", "spec-solver"] {
+        assert!(!skills.iter().any(|skill| skill.name == name));
+        assert!(resources.invoke_manual(name).is_err());
+        let mention = format!("/skill:{name}");
+        let (prompt, loaded) = spore_harness::resources::expand_mentions(&config, &mention);
+        assert_eq!(prompt, mention);
+        assert!(loaded.is_empty());
+        assert!(
+            resources
+                .execute(
+                    json!({"action":"reference", "name":format!("{name}/references/STE_WRITING.md")}),
+                    &FakeEnvironment::default(),
+                    CancellationToken::new(),
+                )
+                .await
+                .is_err()
+        );
+    }
 }
 
 #[test]
@@ -604,12 +630,9 @@ fn required_native_references_arrive_without_resource_tools() {
     let mut config = config(root.path());
     config.tools.clear();
     for name in [
-        "architecture-review",
         "bug-analysis",
-        "code-analysis",
+        "engineering-audit-skill",
         "format-commit",
-        "spec-planner",
-        "spec-solver",
         "ste-writing",
         "todo-planner",
         "todo-solver",
@@ -619,7 +642,7 @@ fn required_native_references_arrive_without_resource_tools() {
         let (prompt, loaded) =
             spore_harness::resources::expand_mentions(&config, &format!("/skill:{name}"));
         assert_eq!(loaded.len(), 1, "{name}");
-        let expected = if matches!(name, "todo-solver" | "spec-solver") {
+        let expected = if matches!(name, "todo-solver" | "engineering-audit-skill") {
             3
         } else {
             1

@@ -40,7 +40,7 @@ cd "spore-v${version}-linux-x86_64"
 spore
 ```
 
-The installer copies static binaries and bundled skills without compiling. It verifies the archive when the matching checksum exists and stops on a mismatch. Without a checksum, it installs with a warning. Keep the archive until installation finishes.
+The installer copies static binaries without compiling. Default skills and their references are embedded in the binaries, not copied into `~/.spore/skills`. It verifies the archive when the matching checksum exists and stops on a mismatch. Without a checksum, it installs with a warning. Keep the archive until installation finishes.
 
 Linux x86-64, Bash, and standard GNU command-line tools are required. Rust is not required for prebuilt releases. Bubblewrap and unprivileged user namespaces are required for the default backend. Static linking does not bundle external tools.
 
@@ -64,7 +64,7 @@ Install the release binaries and create the state layout:
 make install
 ```
 
-`make install` builds with Cargo's release profile, installs `spore-tui` and `spore-server` under `~/.spore/bin`, and links `~/.local/bin/spore` to the TUI. It creates `~/.spore` with `sessions/`, `agent/`, `skills/`, `auth/`, and `requests/`, and copies the bundled skills into `~/.spore/skills`.
+`make install` builds with Cargo's release profile, installs `spore-tui` and `spore-server` under `~/.spore/bin`, and links `~/.local/bin/spore` to the TUI. It creates `~/.spore` with `sessions/`, `agent/`, `skills/`, `auth/`, and `requests/`. Default skills and their references load from the binaries. The `skills/` directory is reserved for user-installed skills and local overrides. Existing local skill files remain unchanged, except for the optional Ouro update described below.
 
 To build fully static binaries that do not depend on the host glibc, use:
 
@@ -82,7 +82,7 @@ rustup target add x86_64-unknown-linux-musl
 
 and either `zig` or `x86_64-linux-musl-gcc` on `PATH`. The helper at `scripts/musl-gcc` uses zig when present.
 
-By default, `make install` creates or updates the `ouro-quality` skill with `ouro skill` when `ouro` is on `PATH`. If Ouro is unavailable, installation continues without updating that skill. To disable this step, use:
+Ouro is external, not part of Spore's embedded skill bundle. By default, `make install` creates or updates the `ouro-quality` skill with `ouro skill` when `ouro` is on `PATH`. If Ouro is unavailable, installation continues without updating that skill. To disable this step, use:
 
 ```bash
 make install include-ouro=0

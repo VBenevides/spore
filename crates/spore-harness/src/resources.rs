@@ -1063,7 +1063,7 @@ pub fn expand_mentions_with_history(
         };
         // Supply the workflow's formatting dependency as reference text, not
         // as another manual invocation or a model-visible catalog entry.
-        if matches!(name.as_str(), "todo-solver" | "spec-solver")
+        if name == "todo-solver"
             && let Ok(dependency) = resources.invoke_manual("format-commit")
         {
             invocation.references.insert(

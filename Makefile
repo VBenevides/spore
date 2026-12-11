@@ -61,13 +61,7 @@ install: build
 	install -d -m 755 "$(LOCAL_BIN)"
 	install -m 755 "$(TARGET_DIR)/spore-tui" "$(SPORE_BIN)/spore-tui"
 	install -m 755 "$(TARGET_DIR)/spore-server" "$(SPORE_BIN)/spore-server"
-	@for skill in skills/*/; do \
-		[ -f "$$skill/SKILL.md" ] || continue; \
-		name=$$(basename "$$skill"); \
-		install -d -m 700 "$(SPORE_HOME)/skills/$$name"; \
-		cp -R "$$skill/." "$(SPORE_HOME)/skills/$$name/"; \
-	done
-	chmod -R go-rwx "$(SPORE_HOME)/skills"
+	# Default skills and references are embedded in the binaries. Preserve local overrides.
 	@if [ "$(include-ouro)" = 1 ]; then \
 		if command -v ouro >/dev/null 2>&1; then \
 			$(MAKE) install-ouro-skill; \
