@@ -2,6 +2,7 @@
 mod contract;
 pub mod ids;
 mod model;
+pub mod privacy;
 mod schema;
 mod validation;
 pub mod wire;

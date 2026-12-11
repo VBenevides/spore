@@ -41,12 +41,27 @@ Run both workspace checks when a change affects both components.
 
 ## Dependency inspection
 
-The locked graph contains 28 external packages and this core package. Declared licenses provide MIT alternatives.
+The initial contract graph contained 28 external packages and this core package. Their declared licenses provide MIT alternatives.
+Privacy primitives also use `libc`, `sha2`, and development-only `tempfile`. The lockfile records their resolved dependencies.
 `unicode-ident` also declares Unicode-3.0. Preserve dependency notices when distributing compiled artifacts.
 The metadata inspection found no provider SDK or Spore crate. It is not a full source or legal audit.
 An initial offline metadata check lacked a non-host WASI package. The later metadata check fetched that package and completed.
 The package listing includes the manifest, lockfile, license, docs, source, and fixtures. It excludes the local target directory.
 The manifest declares Rust 1.89. These checks used the installed toolchain, not a separate Rust 1.89 test run.
+
+## Privacy primitives
+
+The Linux `privacy` module provides owner-checked Unix sockets, bounded in-memory audit records, capture/export checks, and explicit private artifact retention.
+It keeps a directory descriptor and uses Linux `/proc/self/fd` paths. It requires Linux procfs and owner-only runtime directories.
+It does not expose a TCP option, persist audit payloads, or connect to the desktop.
+Artifact cleanup verifies the owned inode before removal. Retention remains off unless a trusted caller explicitly enables it.
+Same-user malicious processes remain outside this boundary. Trusted code must enforce session ownership after Unix peer authentication.
+
+Audit records contain hashes, decisions, error codes, and timing, not private payloads or error text.
+A full audit queue refuses new work. The emergency-stop path must not depend on queue capacity.
+A successful callback has an unknown dispatch outcome until an executor supplies observed evidence. It never increments the confirmed counter automatically.
+These are tested primitives, not a claim that every future backend or adapter already applies them.
+CU-S03 remains incomplete until session, observation, cancellation, and adapter data flows verify the full privacy contract.
 
 ## Remaining gates
 
