@@ -10,7 +10,7 @@ disable-model-invocation: true
 
 Use this skill after explicit `/skill:engineering-audit-skill` invocation or an authorized goal or handoff carrying that invocation and scope.
 Loading, mentioning, or editing the skill does not authorize an audit.
-A selected `quality` goal includes the audit. A selected `review` goal includes the focused review.
+A selected `quality` goal includes the audit. A selected `review` goal includes repeated file-by-file review, with all checklist sections by default or the user's explicit focus.
 Host policy and tool permissions remain authoritative.
 
 Audit application code read-only by default. Write only the required report.
@@ -73,6 +73,17 @@ Choose paths using business impact, exposure, and workload. Record the sample be
 Stop after the selected coverage is assessed or further evidence requires unavailable permission, tools, or runtime access.
 Record deferred paths and residual risks. Do not hide critical findings to meet report limits. Group related causes or link detailed evidence.
 Deep mode is not a promise of exhaustive coverage. Do not recursively audit generated or vendor trees unless relevant.
+
+### Selected `review` goal: coverage and convergence
+
+These rules override representative sampling and the single-pass stopping rule above only for the selected `review` goal.
+
+- Use the user's explicit focus; otherwise use `focus=all`. Inventory every in-scope file. Explain generated/vendor and other exclusions instead of silently omitting them.
+- Work file by file in bounded batches. Trace callers, callees, data flow, normal paths, and error paths across file boundaries. Assess every applicable checklist ID in the selected sections; explain N/A decisions.
+- Maintain a durable coverage ledger with file/path/checklist status, evidence, pass number, known findings, exclusions, and the next batch. Resume pending coverage across turns. Uninspected work is not PASS.
+- After the initial complete pass, repeat complete passes until a full confirmation pass finds no new evidence-backed findings. Deduplicate known causes. After any changes, validate affected paths and restart the confirmation pass.
+- A batch, a sample, or the first pass is not completion. Publish pass results and unresolved findings; convergence does not imply all findings are fixed or prove safety. Remediation still requires separate authorization.
+- Missing coverage, unavailable skill/checklist references, permissions, access, or exhausted budget must be reported as blockers with remaining work, not as successful completion. Host budgets and safety controls remain authoritative.
 
 ## Required references and output
 

@@ -115,7 +115,7 @@ const BUILTINS: [(&str, &str, &str); 4] = [
     (
         "review",
         "Review the code",
-        "Use /skill:engineering-audit-skill focus=security,performance,maintainability for the requested scope. Check that it is available and was loaded. If unavailable, report the limitation and use available local checks without claiming the skill ran. When available, use it to find correctness, security, performance, and maintainability problems. Identify hot paths and optimization opportunities, then implement safe, evidence-backed optimizations. Product code changes for these optimizations are explicitly authorized. Preserve behavior and security controls. Run the affected tests and measure performance before and after each optimization when feasible. Report measurement limits and do not claim unverified gains. Write the findings and implemented improvements to a report with severity, evidence, and verification results. Code smells do not block completion.",
+        "Use /skill:engineering-audit-skill depth=deep with the user's explicit focus, or focus=all when none is given. Check that it is available and was loaded. If unavailable, report the limitation and use available local checks without claiming the skill ran; missing checklist coverage blocks completion. Inventory in-scope files and review file by file, tracing callers, callees, data flow, normal and error paths across file boundaries. Assess every applicable check in the selected sections, not just representative samples. Keep a durable coverage ledger with files, paths, checklist IDs, evidence, exclusions, unresolved findings, and the next batch to resume across turns. Explain N/A checks and generated/vendor exclusions; never mark uninspected work PASS. Repeat complete passes over the scope until a full pass finds no new evidence-backed findings; the first pass alone is not sufficient. Deduplicate known findings rather than counting them as new. After changes, recheck affected paths and restart the confirmation pass. Do not report GOAL_COMPLETE while coverage or confirmation is pending. If permissions, access, or budget prevent coverage, report the blocker and remaining work, not success. Identify hot paths and optimization opportunities, then implement safe, evidence-backed optimizations. Product code changes for these optimizations are explicitly authorized. Preserve behavior and security controls. Run the affected tests and measure performance before and after each optimization when feasible. Report measurement limits and do not claim unverified gains. Publish findings, coverage, pass results, unresolved issues, and implemented improvements with severity, evidence, and verification results. No new findings does not mean no unresolved findings or proof of safety. Code smells do not block completion.",
     ),
     (
         "document",
@@ -775,6 +775,45 @@ mod tests {
         assert!(templates.update("missing", "Refused.").is_err());
         templates.delete("ship").unwrap();
         assert!(templates.get("ship").unwrap().is_none());
+    }
+
+    #[test]
+    fn review_repeats_full_coverage_until_no_new_findings() {
+        let root = tempfile::tempdir().unwrap();
+        let review = GoalTemplates::new(root.path().to_path_buf())
+            .get("review")
+            .unwrap()
+            .unwrap();
+        for requirement in [
+            "user's explicit focus, or focus=all",
+            "review file by file",
+            "tracing callers, callees, data flow, normal and error paths",
+            "every applicable check",
+            "durable coverage ledger",
+            "next batch to resume across turns",
+            "full pass finds no new evidence-backed findings",
+            "first pass alone is not sufficient",
+            "Deduplicate known findings",
+            "restart the confirmation pass",
+            "Do not report GOAL_COMPLETE while coverage or confirmation is pending",
+            "report the blocker and remaining work, not success",
+            "No new findings does not mean no unresolved findings",
+        ] {
+            assert!(review.objective.contains(requirement), "{requirement}");
+        }
+        let skill = include_str!("../../../skills/engineering-audit-skill/SKILL.md");
+        for requirement in [
+            "override representative sampling",
+            "otherwise use `focus=all`",
+            "every in-scope file",
+            "every applicable checklist ID",
+            "Resume pending coverage across turns",
+            "full confirmation pass finds no new evidence-backed findings",
+            "Remediation still requires separate authorization",
+            "Host budgets and safety controls remain authoritative",
+        ] {
+            assert!(skill.contains(requirement), "{requirement}");
+        }
     }
 
     #[test]

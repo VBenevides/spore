@@ -239,7 +239,7 @@ fn quality_and_review_goals_expand_the_unified_skill_without_losing_gate_policy(
     let templates = GoalTemplates::new(config.state_dir.clone());
     for (goal, focus) in [
         ("quality", "focus=all depth=deep"),
-        ("review", "focus=security,performance,maintainability"),
+        ("review", "focus=all when none is given"),
     ] {
         let template = templates.get(goal).unwrap().unwrap();
         assert!(template.objective.contains(focus));

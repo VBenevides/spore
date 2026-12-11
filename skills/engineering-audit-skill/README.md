@@ -38,7 +38,7 @@ The skill verifies the saved report before claiming success.
 
 Application code stays read-only unless remediation is separately authorized. Executable checks require authorization.
 The selected `quality` goal requests `focus=all depth=deep`, alongside the existing Ouro deep gate and thresholds.
-The selected `review` goal requests security, performance, and maintainability coverage with its existing optimization authorization.
+The selected `review` goal uses all checklist sections unless the user specifies a focus. It reviews file by file, traces cross-file execution paths, and keeps a durable coverage ledger across turns. After the initial pass, it repeats full passes until a confirmation pass finds no new findings; known unresolved findings remain in the report. Incomplete coverage blocks completion. Its existing optimization authorization is unchanged.
 Selecting either goal does not bypass tool policy. Missing skill loads and unavailable checks must be reported.
 
 ## Distribution and migration
