@@ -799,20 +799,21 @@ impl Guard {
     /// hard list counts, so `off` still allows every other command.
     fn hard_command_denial(&self, command: &str) -> Option<String> {
         let mut collected = Collected::default();
-        if let Err(reason) = self.collect(command, 0, &mut collected) {
-            return reason
-                .starts_with(HARD_DENIAL)
-                .then(|| format!("{reason}; {SHELL_LIMIT}"));
+        if let Err(reason) = self.collect(command, 0, &mut collected)
+            && reason.starts_with(HARD_DENIAL)
+        {
+            return Some(format!("{reason}; {SHELL_LIMIT}"));
         }
         self.hard_dynamic_denial(command)
     }
 
     /// A denial for a path that stays as text although a dynamic part hides it,
-    /// such as `"$HOME/.ssh/id_rsa"` or `$(echo ~/.ssh/id_rsa)`. The guard cannot
-    /// expand the variable, so it checks the literal text that stays.
+    /// such as `"$HOME/.ssh/id_rsa"` or `$(echo ~/.ssh/id_rsa)`. HOME uses the
+    /// configured home. Other dynamic text is not treated as a verified path.
     fn hard_dynamic_denial(&self, command: &str) -> Option<String> {
+        let home = self.policy.home.clone().or_else(|| home_directory().ok());
         for raw in command.split_whitespace() {
-            let stripped = strip_dynamic(raw);
+            let stripped = strip_dynamic(raw, home.as_deref());
             let token =
                 stripped.trim_matches(|c: char| matches!(c, '"' | '\'' | ';' | '(' | ')' | '`'));
             // Only a path-like token is worth a check. A plain word such as
@@ -1339,10 +1340,17 @@ impl Guard {
         if raw.contains('$') || raw.contains('`') {
             return Err(format!("path is dynamic: {raw:?}"));
         }
+        let home = || {
+            self.policy
+                .home
+                .clone()
+                .map(Ok)
+                .unwrap_or_else(home_directory)
+        };
         let expanded = if raw == "~" {
-            home_directory()?
+            home()?
         } else if let Some(rest) = raw.strip_prefix("~/") {
-            home_directory()?.join(rest)
+            home()?.join(rest)
         } else if raw.starts_with('~') {
             return Err(format!("unsupported tilde path: {raw:?}"));
         } else {
@@ -2046,9 +2054,9 @@ fn is_file_descriptor(value: &str) -> bool {
 }
 
 /// Remove the dynamic segments of one shell argument, kept as text. A command
-/// substitution becomes empty, and a variable becomes empty, so the literal
-/// path that stays is visible to the deny matcher.
-fn strip_dynamic(token: &str) -> String {
+/// substitution becomes empty. HOME uses the configured home for conservative
+/// denial checks only. Other variables become empty, not verified expansions.
+fn strip_dynamic(token: &str, home: Option<&Path>) -> String {
     let mut out = String::with_capacity(token.len());
     let mut chars = token.chars().peekable();
     while let Some(c) = chars.next() {
@@ -2056,10 +2064,17 @@ fn strip_dynamic(token: &str) -> String {
             '$' => match chars.peek() {
                 Some('{') => {
                     chars.next();
+                    let mut name = String::new();
                     for inner in chars.by_ref() {
                         if inner == '}' {
                             break;
                         }
+                        name.push(inner);
+                    }
+                    if name == "HOME"
+                        && let Some(home) = home
+                    {
+                        out.push_str(&home.to_string_lossy());
                     }
                 }
                 Some('(') => {
@@ -2079,11 +2094,17 @@ fn strip_dynamic(token: &str) -> String {
                     }
                 }
                 _ => {
+                    let mut name = String::new();
                     while chars
                         .peek()
                         .is_some_and(|next| next.is_ascii_alphanumeric() || *next == '_')
                     {
-                        chars.next();
+                        name.push(chars.next().unwrap());
+                    }
+                    if name == "HOME"
+                        && let Some(home) = home
+                    {
+                        out.push_str(&home.to_string_lossy());
                     }
                 }
             },
@@ -2987,6 +3008,53 @@ mod hard_denial_tests {
         setup
             .guard
             .check_file_tool("write", &json!({"path": path.to_string_lossy()}))
+    }
+
+    #[test]
+    fn dynamic_home_credentials_stay_denied_with_approvals_off() {
+        let s = setup();
+        s.guard.set_approval_policy(ApprovalPolicyMode::Off);
+        for path in [
+            "$HOME/.spore/auth/token".to_owned(),
+            "${HOME}/.spore/auth/token".to_owned(),
+            format!("{}/.spore/auth/token", s.home.path().display()),
+            "~/.spore/auth/token".to_owned(),
+            "$HOME/.spore/auth/$TOKEN".to_owned(),
+        ] {
+            for command in [
+                format!("cat {path}"),
+                format!("cat \"{path}\""),
+                format!("printf x > \"{path}\""),
+            ] {
+                let decision = s.guard.check_command(&command);
+                assert!(is_hard_deny(&decision), "{command}: {decision:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_expansion_stays_unresolved_and_safe_workspace_commands_keep_their_modes() {
+        let s = setup();
+        assert!(s.guard.resolve_path_text("$UNKNOWN/file").is_err());
+        for mode in MODES {
+            s.guard.set_approval_policy(mode);
+            let safe = s.guard.check_command("cat README.md");
+            assert!(matches!(safe, GuardDecision::Allow), "{mode:?}: {safe:?}");
+            if mode != ApprovalPolicyMode::Off {
+                assert!(matches!(
+                    s.guard.check_command("cat $UNKNOWN/file"),
+                    GuardDecision::Ask(_)
+                ));
+            }
+        }
+        assert_eq!(
+            strip_dynamic("$HOMELESS/file", Some(s.home.path())),
+            "/file"
+        );
+        assert_eq!(
+            strip_dynamic("${HOME:-other}/file", Some(s.home.path())),
+            "/file"
+        );
     }
 
     #[test]
