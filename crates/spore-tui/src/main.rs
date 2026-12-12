@@ -479,22 +479,65 @@ fn save_before_exit(
     }
     persistence.flush(Duration::from_secs(2))
 }
-/// Append each received key to the file named by `SPORE_KEY_TRACE`. Some
-/// terminals swallow chords before they reach the app; the trace shows exactly
-/// which code and modifiers arrived, so a dead shortcut can be diagnosed
-/// without guessing.
-fn trace_key(key: &KeyEvent) {
+/// Trace unmasked keys only. Diagnostics are optional and fail closed.
+fn trace_key(key: &KeyEvent, masked: bool) {
+    if masked {
+        return;
+    }
     let Some(path) = std::env::var_os("SPORE_KEY_TRACE") else {
         return;
     };
-    let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    else {
-        return;
-    };
-    let _ = writeln!(file, "{:?} {:?} {:?}", key.code, key.modifiers, key.kind);
+    let _ = trace_key_to(std::path::Path::new(&path), key, masked);
+}
+
+const MAX_KEY_TRACE_BYTES: u64 = 1024 * 1024;
+
+fn trace_key_to(path: &std::path::Path, key: &KeyEvent, masked: bool) -> io::Result<()> {
+    if masked {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::{
+            fd::AsRawFd,
+            unix::fs::{MetadataExt, OpenOptionsExt},
+        };
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        let metadata = file.metadata()?;
+        // SAFETY: geteuid has no preconditions. The descriptor stays live while locked.
+        if !metadata.is_file()
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.mode() & 0o077 != 0
+            || metadata.nlink() != 1
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "unsafe key trace file",
+            ));
+        }
+        // SAFETY: flock operates on the live descriptor. Closing it releases the lock.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let record = format!("{:?} {:?} {:?}\n", key.code, key.modifiers, key.kind);
+        if file.metadata()?.len().saturating_add(record.len() as u64) > MAX_KEY_TRACE_BYTES {
+            return Err(io::Error::other("key trace size limit reached"));
+        }
+        file.write_all(record.as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, key);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "safe key tracing is unavailable",
+        ))
+    }
 }
 /// Session image destination derived from the client snapshot. The session id
 /// is owned so callers can borrow it alongside the directory path.
@@ -1170,7 +1213,7 @@ async fn run_interactive(
                     attachment_graphics.invalidate(&mut io::stdout())?;
                 }
                 if let InputEvent::Key(key) = &event {
-                    trace_key(key);
+                    trace_key(key, interaction.masked());
                     if key.kind==KeyEventKind::Release{continue;}
                     state.composer_manual_scroll.set(None);
                     if let Some(scroll) = state.help_scroll.as_mut().filter(|_| state.approval.is_none() && state.question.is_none()) {
@@ -2526,6 +2569,94 @@ fn selection_text(buffer: &ratatui::buffer::Buffer, start: (u16, u16), end: (u16
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn key_trace_skips_masked_keys_and_bounds_private_diagnostics() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("trace");
+        for character in "synthetic-api-key-and-redirect-code".chars() {
+            trace_key_to(
+                &path,
+                &KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),
+                true,
+            )
+            .unwrap();
+        }
+        assert!(!path.exists());
+        let shortcut = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
+        trace_key_to(&path, &shortcut, false).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("CONTROL") && text.contains("Char('y')"));
+        assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        let previous = std::fs::read(&path).unwrap();
+        trace_key_to(
+            &path,
+            &KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+            true,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), previous);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(trace_key_to(&path, &shortcut, false).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), previous);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let alias = root.path().join("alias");
+        symlink(&path, &alias).unwrap();
+        assert!(trace_key_to(&alias, &shortcut, false).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), previous);
+        let hard = root.path().join("hard");
+        std::fs::hard_link(&path, &hard).unwrap();
+        assert!(trace_key_to(&hard, &shortcut, false).is_err());
+        std::fs::remove_file(hard).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(MAX_KEY_TRACE_BYTES)
+            .unwrap();
+        assert!(trace_key_to(&path, &shortcut, false).is_err());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), MAX_KEY_TRACE_BYTES);
+        assert!(trace_key_to(root.path(), &shortcut, false).is_err());
+        assert!(trace_key_to(&root.path().join("missing/trace"), &shortcut, false).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn key_trace_uses_owner_only_mode_even_with_a_permissive_umask() {
+        // Isolate umask in a subprocess instead of changing parallel tests.
+        if let Ok(path) = std::env::var("SPORE_TEST_KEY_TRACE_PATH") {
+            use std::os::unix::fs::MetadataExt;
+            unsafe {
+                libc::umask(0);
+            }
+            let path = std::path::Path::new(&path);
+            trace_key_to(
+                path,
+                &KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                false,
+            )
+            .unwrap();
+            assert_eq!(std::fs::metadata(path).unwrap().mode() & 0o777, 0o600);
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::key_trace_uses_owner_only_mode_even_with_a_permissive_umask",
+            ])
+            .env("SPORE_TEST_KEY_TRACE_PATH", root.path().join("trace"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(root.path().join("trace").exists());
+    }
 
     #[test]
     fn ctrl_y_copies_a_selection_and_yanks_without_one() {
