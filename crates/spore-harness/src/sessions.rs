@@ -288,7 +288,8 @@ impl JournalHandle {
     }
 }
 
-/// The data file itself is locked. Never replace it while a session is open.
+/// The canonical data inode is locked. Maintenance locks its replacement
+/// before publication, and openers reject stale descriptors after locking.
 pub struct Session {
     shared: Arc<Mutex<Writer>>,
     records: Vec<Value>,
@@ -413,6 +414,7 @@ impl Session {
         }
         let mut file = options.open(path)?;
         file.try_lock().map_err(io::Error::other)?;
+        verify_canonical_journal(path, &file)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -835,6 +837,26 @@ fn pruned_text(text: &str, limit: usize) -> Option<(String, u64)> {
     Some((replacement, saved))
 }
 
+/// A descriptor opened before prune may acquire the old inode's lock after
+/// replacement. It must not become a writer for the canonical session path.
+fn verify_canonical_journal(path: &Path, file: &File) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let opened = file.metadata()?;
+        let canonical = std::fs::symlink_metadata(path)?;
+        if !canonical.is_file()
+            || opened.dev() != canonical.dev()
+            || opened.ino() != canonical.ino()
+        {
+            return Err(io::Error::other("session journal was replaced; reopen it"));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (path, file);
+    Ok(())
+}
+
 impl IdleJournal {
     /// Take the writer lock without waiting. `None` means another process owns
     /// the journal; an error means the file is unsafe or unreadable.
@@ -850,6 +872,7 @@ impl IdleJournal {
         if file.try_lock().is_err() {
             return Ok(None);
         }
+        verify_canonical_journal(path, &file)?;
         let metadata = file.metadata()?;
         if !metadata.is_file() {
             return Err(io::Error::other("session is not a regular file"));
@@ -954,13 +977,15 @@ impl IdleJournal {
         let temporary = self.path.with_extension("jsonl.prune");
         let _ = std::fs::remove_file(&temporary);
         let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
+        options.read(true).write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
-        let mut out = io::BufWriter::with_capacity(64 * 1024, options.open(&temporary)?);
+        let replacement = options.open(&temporary)?;
+        replacement.try_lock().map_err(io::Error::other)?;
+        let mut out = io::BufWriter::with_capacity(64 * 1024, replacement);
         let result = (|| -> io::Result<(usize, u64)> {
             let mut read = self.reader();
             let mut line = Vec::with_capacity(64 * 1024);
@@ -997,16 +1022,21 @@ impl IdleJournal {
             out.get_ref().sync_all()?;
             Ok((pruned, saved))
         })();
-        drop(out);
         match result {
             Ok(counts) => {
+                let replacement = out.into_inner().map_err(|error| error.into_error())?;
                 if let Err(error) = std::fs::rename(&temporary, &self.path) {
                     let _ = std::fs::remove_file(&temporary);
                     return Err(error);
                 }
+                self.file = replacement;
+                if let Some(parent) = self.path.parent() {
+                    File::open(parent)?.sync_all()?;
+                }
                 Ok(counts)
             }
             Err(error) => {
+                drop(out);
                 let _ = std::fs::remove_file(&temporary);
                 Err(error)
             }
@@ -1043,6 +1073,35 @@ mod live_reader_tests {
     use crate::state;
     use serde_json::json;
     use spore_agent::SessionStore;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_descriptor_opened_before_replacement_cannot_become_the_canonical_writer() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("session.jsonl");
+        let session = Session::create_new(&path).unwrap();
+        drop(session);
+        let stale = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let maintenance = IdleJournal::open(&path).unwrap().unwrap();
+        assert!(stale.try_lock().is_err());
+        let next = tempfile::NamedTempFile::new_in(root.path()).unwrap();
+        next.as_file().try_lock().unwrap();
+        next.persist(&path).unwrap();
+        drop(maintenance);
+        stale.try_lock().unwrap();
+        assert!(verify_canonical_journal(&path, &stale).is_err());
+        let current = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        current.try_lock().unwrap();
+        verify_canonical_journal(&path, &current).unwrap();
+    }
 
     #[test]
     fn live_reader_reads_while_a_session_writer_is_open() {

@@ -98,6 +98,133 @@ fn texts(state_dir: &Path, id: &str) -> Vec<String> {
 }
 
 #[test]
+fn prune_replacement_keeps_the_canonical_writer_lock_and_new_appends() {
+    let root = tempfile::tempdir().unwrap();
+    let state_dir = layout(root.path());
+    let path = journal(&state_dir, "Race0001", 3, 20_000);
+    let mut maintenance = IdleJournal::open(&path).unwrap().unwrap();
+    assert_eq!(maintenance.prune_archived_tools(1024).unwrap().0, 3);
+    assert!(Session::open(&path).is_err());
+    assert!(IdleJournal::open(&path).unwrap().is_none());
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "prune_process_contender"])
+        .env("SPORE_TEST_PRUNE_PATH", &path)
+        .env("SPORE_TEST_PRUNE_EXPECT", "locked")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    drop(maintenance);
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "prune_process_contender"])
+        .env("SPORE_TEST_PRUNE_PATH", &path)
+        .env("SPORE_TEST_PRUNE_EXPECT", "append")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let session = Session::open_complete(&path).unwrap();
+    assert_eq!(
+        session.records().last().unwrap()["message"]["text"],
+        "acknowledged append"
+    );
+    let records = session.records();
+    let calls: Vec<_> = records
+        .iter()
+        .filter_map(|record| record["message"]["tool_calls"].as_array())
+        .flatten()
+        .filter_map(|call| call["id"].as_str())
+        .collect();
+    assert_eq!(calls.len(), 4);
+    for call in calls {
+        assert!(
+            records
+                .iter()
+                .any(|record| record["type"] == "tool_outcome" && record["id"] == call)
+        );
+    }
+}
+
+#[test]
+fn prune_process_contender() {
+    let Ok(path) = std::env::var("SPORE_TEST_PRUNE_PATH") else {
+        return;
+    };
+    let action = std::env::var("SPORE_TEST_PRUNE_EXPECT").unwrap();
+    if action == "hold" {
+        use std::io::{Read, Write};
+        let _owner = IdleJournal::open(Path::new(&path)).unwrap().unwrap();
+        println!("maintenance-owned");
+        std::io::stdout().flush().unwrap();
+        let _ = std::io::stdin().read(&mut [0]);
+    } else if action == "locked" {
+        assert!(Session::open(Path::new(&path)).is_err());
+    } else {
+        let mut session = Session::open(Path::new(&path)).unwrap();
+        session
+            .append(json!({"type":"message","message":Message::user("acknowledged append")}))
+            .unwrap();
+    }
+}
+
+#[test]
+fn failed_prune_leaves_the_original_journal_readable_and_unlocks_on_drop() {
+    let root = tempfile::tempdir().unwrap();
+    let state_dir = layout(root.path());
+    let path = journal(&state_dir, "Fail0001", 3, 20_000);
+    let before = std::fs::read(&path).unwrap();
+    let temporary = path.with_extension("jsonl.prune");
+    std::fs::create_dir(&temporary).unwrap();
+    let mut maintenance = IdleJournal::open(&path).unwrap().unwrap();
+    assert!(maintenance.prune_archived_tools(1024).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(Session::open(&path).is_err());
+    drop(maintenance);
+    assert!(Session::open_complete(&path).is_ok());
+    std::fs::remove_dir(temporary).unwrap();
+}
+
+#[test]
+fn terminating_maintenance_retains_the_journal_and_releases_ownership() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+    let root = tempfile::tempdir().unwrap();
+    let state_dir = layout(root.path());
+    let path = journal(&state_dir, "Kill0001", 3, 20_000);
+    let before = std::fs::read(&path).unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "prune_process_contender", "--nocapture"])
+        .env("SPORE_TEST_PRUNE_PATH", &path)
+        .env("SPORE_TEST_PRUNE_EXPECT", "hold")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reader = std::io::BufReader::new(child.stdout.take().unwrap());
+    loop {
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        if line.trim() == "maintenance-owned" {
+            break;
+        }
+    }
+    assert!(Session::open(&path).is_err());
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let mut session = Session::open(&path).unwrap();
+    session
+        .append(json!({"type":"message","message":Message::user("after termination")}))
+        .unwrap();
+}
+
+#[test]
 fn a_journal_that_another_process_holds_open_is_skipped() {
     let root = tempfile::tempdir().unwrap();
     let state_dir = layout(root.path());
