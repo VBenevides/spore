@@ -92,6 +92,84 @@ impl ScratchGuard {
     }
 }
 
+impl Drop for ScratchGuard {
+    /// An abandoned or cancelled operation drops its guard without `finish`. Stop the
+    /// watcher here so recurring scans never outlive the operation. A blocking scan that
+    /// already started may finish, but it schedules no follow-up.
+    fn drop(&mut self) {
+        self.done.cancel();
+        if let Some(watcher) = &self.watcher {
+            watcher.abort();
+        }
+    }
+}
+
+#[cfg(test)]
+mod scratch_guard_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dropping_a_below_limit_guard_stops_its_watcher() {
+        let root = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        let guard = ScratchGuard::start(Some(1 << 40), vec![root.path().into()], &cancel);
+        let watcher = guard.watcher.as_ref().unwrap().abort_handle();
+        let done = guard.done.clone();
+        tokio::task::yield_now().await;
+        assert!(!watcher.is_finished());
+        drop(guard);
+        assert!(done.is_cancelled());
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(watcher.is_finished());
+        assert!(!cancel.is_cancelled(), "the caller token stays untouched");
+    }
+
+    #[tokio::test]
+    async fn repeated_abandoned_operations_return_to_a_zero_baseline() {
+        let root = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        let mut handles = Vec::new();
+        for _ in 0..32 {
+            let guard = ScratchGuard::start(Some(1 << 40), vec![root.path().into()], &cancel);
+            handles.push(guard.watcher.as_ref().unwrap().abort_handle());
+            drop(guard);
+        }
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(handles.iter().all(|handle| handle.is_finished()));
+    }
+
+    #[tokio::test]
+    async fn a_dropped_guard_leaves_no_watcher_to_schedule_follow_up_scans() {
+        let root = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        let guard = ScratchGuard::start(Some(1 << 40), vec![root.path().into()], &cancel);
+        let watcher = guard.watcher.as_ref().unwrap().abort_handle();
+        // The first interval tick is consumed at start. Drop before the next scan.
+        tokio::task::yield_now().await;
+        drop(guard);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(watcher.is_finished());
+    }
+
+    #[tokio::test]
+    async fn normal_finish_keeps_its_result_and_stops_the_watcher() {
+        let root = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        let guard = ScratchGuard::start(Some(1 << 40), vec![root.path().into()], &cancel);
+        let watcher = guard.watcher.as_ref().unwrap().abort_handle();
+        let result = guard.finish(Ok(7), &cancel);
+        assert_eq!(result.unwrap(), 7);
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(watcher.is_finished());
+    }
+}
+
 /// The private `/tmp` of one session on the host. The directory belongs to the
 /// session and outlives one environment, so a sandbox switch keeps the files
 /// that a build wrote there. The storage cleanup removes it after the session
