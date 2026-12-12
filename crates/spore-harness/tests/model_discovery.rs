@@ -101,6 +101,120 @@ async fn compatible_endpoints_discover_models_without_cross_endpoint_cache() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn compatible_reasoning_is_scoped_to_endpoint() {
+    let root = state_dir();
+    let (first, server1) = endpoint(
+        200,
+        r#"{"data":[{"id":"same","supported_reasoning_efforts":["low"]}]}"#.into(),
+        1,
+    )
+    .await;
+    let (second, server2) = endpoint(
+        200,
+        r#"{"data":[{"id":"same","supported_reasoning_efforts":["high"]}]}"#.into(),
+        1,
+    )
+    .await;
+    for url in [&first, &second] {
+        model_discovery::list(
+            Kind::OpenAiCompatible,
+            root.path(),
+            None,
+            Some(url),
+            false,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    }
+    let first_plan =
+        model_discovery::compatible_reasoning_plan(root.path(), Some(&first), "same").unwrap();
+    let second_plan =
+        model_discovery::compatible_reasoning_plan(root.path(), Some(&second), "same").unwrap();
+    assert_eq!(first_plan.supported, [spore_models::ReasoningEffort::Low]);
+    assert_eq!(second_plan.supported, [spore_models::ReasoningEffort::High]);
+    server1.await.unwrap();
+    server2.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compatible_reasoning_is_scoped_to_selected_credential() {
+    let root = state_dir();
+    let store = credential_store(root.path());
+    let first = store
+        .add_account(
+            Kind::OpenAiCompatible.credential_id(),
+            Credential::api_key("first-key"),
+            None,
+        )
+        .unwrap();
+    let second = store
+        .add_account(
+            Kind::OpenAiCompatible.credential_id(),
+            Credential::api_key("second-key"),
+            None,
+        )
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        for effort in ["low", "high"] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = [0; 4096];
+            socket.read(&mut buffer).await.unwrap();
+            let body = format!(
+                r#"{{"data":[{{"id":"same","supported_reasoning_efforts":["{effort}"]}}]}}"#
+            );
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+    });
+    for (account, key) in [(&first, "first-key"), (&second, "second-key")] {
+        store
+            .select(Kind::OpenAiCompatible.credential_id(), Some(&account.id))
+            .unwrap();
+        model_discovery::list(
+            Kind::OpenAiCompatible,
+            root.path(),
+            Some(Secret::new(key)),
+            Some(&url),
+            false,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    }
+    store
+        .select(Kind::OpenAiCompatible.credential_id(), Some(&first.id))
+        .unwrap();
+    assert_eq!(
+        model_discovery::compatible_reasoning_plan(root.path(), Some(&url), "same")
+            .unwrap()
+            .supported,
+        [spore_models::ReasoningEffort::Low]
+    );
+    store
+        .select(Kind::OpenAiCompatible.credential_id(), Some(&second.id))
+        .unwrap();
+    assert_eq!(
+        model_discovery::compatible_reasoning_plan(root.path(), Some(&url), "same")
+            .unwrap()
+            .supported,
+        [spore_models::ReasoningEffort::High]
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn compatible_models_appear_in_the_application_picker_without_a_key() {
     let root = state_dir();
     let workspace = tempfile::tempdir().unwrap();

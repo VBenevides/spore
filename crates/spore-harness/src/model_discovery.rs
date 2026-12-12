@@ -1,5 +1,6 @@
 //! Private model-list cache. A cached identity is evidence about a route, not authority.
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use spore_models::{
     ModelError,
     auth::{Credential, CredentialStore, Secret, now, resolve_key},
@@ -11,6 +12,7 @@ use std::{
     collections::BTreeMap,
     fs::OpenOptions,
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
@@ -111,6 +113,62 @@ fn reviewed_reasoning_efforts(kind: Kind, model_id: &str) -> Option<&'static [&'
         (Kind::OpenCodeGo, "deepseek-v4-pro") => Some(&["high", "max"]),
         _ => None,
     }
+}
+
+// Compatible endpoints cannot share the route-only disk cache. Keep their model
+// lists in memory, keyed by endpoint and credential, never persisting fingerprints.
+type CompatibleKey = (String, [u8; 32]);
+fn compatible_cache() -> &'static Mutex<BTreeMap<CompatibleKey, Entry>> {
+    static CACHE: OnceLock<Mutex<BTreeMap<CompatibleKey, Entry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+fn compatible_key(endpoint: &str, token: &Secret) -> CompatibleKey {
+    (
+        endpoint.to_owned(),
+        Sha256::digest(token.expose().as_bytes()).into(),
+    )
+}
+
+/// Obtain the plan for the exact compatible endpoint and selected credential.
+/// A first lookup discovers the list; later lookups use the bounded in-memory cache.
+pub fn compatible_reasoning_plan(
+    state_dir: &Path,
+    endpoint: Option<&str>,
+    model_id: &str,
+) -> Option<spore_models::ReasoningPlan> {
+    let endpoint = endpoint?;
+    let kind = Kind::OpenAiCompatible;
+    let environment = std::env::var(kind.api_key_variable()).ok();
+    let token = if configured(kind, state_dir, environment.as_deref()) {
+        credential(kind, state_dir, environment.clone()).ok()?
+    } else {
+        Secret::new(String::new())
+    };
+    let key = compatible_key(endpoint, &token);
+    let cached = compatible_cache()
+        .lock()
+        .ok()?
+        .get(&key)
+        .filter(|entry| entry.fresh(now()))
+        .cloned();
+    let models = match cached {
+        Some(entry) => entry.models,
+        None => {
+            list_blocking(kind, state_dir, environment, Some(endpoint))
+                .ok()?
+                .models
+        }
+    };
+    let efforts = models
+        .iter()
+        .find(|model| model.id == model_id)?
+        .reasoning_efforts
+        .as_ref()?;
+    let mut plan = spore_models::ReasoningPlan::from_discovery(model_id, efforts)?;
+    // Compatible endpoints use the OpenAI Chat Completions wire shape even
+    // when the model ID happens to contain another provider's name.
+    plan.style = spore_models::ReasoningStyle::Chat;
+    Some(plan)
 }
 
 /// Reasoning plan from cached discovery metadata. Never performs network I/O.
@@ -390,8 +448,22 @@ pub async fn list(
         None if kind == Kind::OpenAiCompatible => Secret::new(String::new()),
         None => return Err(ModelError::Invalid(spore_models::NO_API_KEY.into())),
     };
-    let models = spore_models::discovery::fetch(kind, token, endpoint, cancel).await?;
+    let models = spore_models::discovery::fetch(kind, token.clone(), endpoint, cancel).await?;
     if kind == Kind::OpenAiCompatible {
+        if let Some(endpoint) = endpoint
+            && let Ok(mut cache) = compatible_cache().lock()
+        {
+            if cache.len() >= MAX_ROUTES {
+                cache.clear();
+            }
+            cache.insert(
+                compatible_key(endpoint, &token),
+                Entry {
+                    fetched_at: at,
+                    models: models.clone(),
+                },
+            );
+        }
         return Ok(Report {
             route: route.into(),
             from_cache: false,

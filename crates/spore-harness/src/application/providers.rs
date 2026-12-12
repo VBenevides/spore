@@ -73,6 +73,17 @@ impl ApiKeyProvider {
                 provider = provider.with_reasoning_plan(Some(discovered));
             }
         }
+        if kind == Kind::OpenAiCompatible
+            && config.reasoning_effort.is_some()
+            && let Some(discovered) = crate::model_discovery::compatible_reasoning_plan(
+                &config.state_dir,
+                config.endpoint.as_deref(),
+                config.model_id(),
+            )
+        {
+            plan = Some(discovered.clone());
+            provider = provider.with_reasoning_plan(Some(discovered));
+        }
         let provider = provider.with_reasoning(config.reasoning_effort)?;
         let supports_images = provider.supports_images();
         let model = provider.model();
@@ -512,6 +523,98 @@ mod tests {
             tools: vec![],
             max_output_tokens: 10,
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn compatible_discovered_effort_reaches_chat_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = [0; 8192];
+            let n = socket.read(&mut buffer).await.unwrap();
+            assert!(String::from_utf8_lossy(&buffer[..n]).starts_with("GET /v1/models "));
+            let body = r#"{"data":[{"id":"local","supported_reasoning_efforts":["low","high"]}]}"#;
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            loop {
+                let n = socket.read(&mut buffer).await.unwrap();
+                assert!(n > 0);
+                bytes.extend_from_slice(&buffer[..n]);
+                if let Some(index) = bytes.windows(4).position(|v| v == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&bytes[..index]);
+                    let length: usize = headers
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|value| value.trim().parse().unwrap())
+                        })
+                        .unwrap();
+                    if bytes.len() >= index + 4 + length {
+                        let body: serde_json::Value =
+                            serde_json::from_slice(&bytes[index + 4..index + 4 + length]).unwrap();
+                        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                        return body;
+                    }
+                }
+            }
+        });
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::state::credential_store(root.path());
+        let account = store
+            .add_account(
+                Kind::OpenAiCompatible.credential_id(),
+                Credential::api_key("fixture"),
+                None,
+            )
+            .unwrap();
+        store
+            .select(Kind::OpenAiCompatible.credential_id(), Some(&account.id))
+            .unwrap();
+        crate::model_discovery::list(
+            Kind::OpenAiCompatible,
+            root.path(),
+            Some(Secret::new("fixture")),
+            Some(&endpoint),
+            false,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let provider = ApiKeyProvider::new(Config {
+            provider: Some(Kind::OpenAiCompatible),
+            endpoint: Some(endpoint),
+            model: Some("local".into()),
+            reasoning_effort: Some(spore_models::ReasoningEffort::High),
+            state_dir: root.path().into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let (events, _receiver) = mpsc::channel(8);
+        let _ = provider
+            .attempt(
+                Secret::new("fixture"),
+                None,
+                None,
+                request(),
+                events,
+                CancellationToken::new(),
+            )
+            .await;
+        let body = server.await.unwrap();
+        assert_eq!(body["reasoning_effort"], "high");
     }
 
     #[tokio::test]

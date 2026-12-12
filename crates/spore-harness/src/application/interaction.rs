@@ -832,6 +832,17 @@ impl Application {
         let Some((kind, model)) = self.active_route() else {
             return Vec::new();
         };
+        if kind == Kind::OpenAiCompatible {
+            let endpoint = (self.config.provider == Some(kind))
+                .then_some(self.config.endpoint.as_deref())
+                .flatten();
+            return crate::reasoning::reasoning_levels_for_endpoint(
+                kind,
+                &self.config.state_dir,
+                &model,
+                endpoint,
+            );
+        }
         if matches!(kind, Kind::OpenCode | Kind::OpenCodeGo)
             && let Some(plan) =
                 crate::model_discovery::reasoning_plan(&kind, &self.config.state_dir, &model)

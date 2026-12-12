@@ -593,11 +593,14 @@ fn provider(config: &Config) -> Result<ProviderBundle, AppError> {
         {
             continue;
         }
-        let thinking = crate::reasoning::resolve_reasoning_effort(
+        let thinking = crate::reasoning::resolve_reasoning_effort_for_endpoint(
             route.provider,
             &config.state_dir,
             &route.model,
             route.thinking,
+            (route.provider == kind)
+                .then_some(config.endpoint.as_deref())
+                .flatten(),
         );
         let mut route_config = config.clone();
         route_config.reasoning_effort = thinking;

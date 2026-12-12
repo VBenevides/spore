@@ -9,6 +9,19 @@ use std::path::Path;
 
 /// Levels advertised by the bundled catalog plus cached discovery overrides.
 pub fn reasoning_levels(kind: Kind, state_dir: &Path, model: &str) -> Vec<ReasoningEffort> {
+    reasoning_levels_for_endpoint(kind, state_dir, model, None)
+}
+
+pub fn reasoning_levels_for_endpoint(
+    kind: Kind,
+    state_dir: &Path,
+    model: &str,
+    endpoint: Option<&str>,
+) -> Vec<ReasoningEffort> {
+    if kind == Kind::OpenAiCompatible {
+        return model_discovery::compatible_reasoning_plan(state_dir, endpoint, model)
+            .map_or_else(Vec::new, |plan| plan.supported);
+    }
     let Ok(mut provider) = HttpProvider::new(
         kind,
         model,
@@ -34,8 +47,18 @@ pub fn resolve_reasoning_effort(
     model: &str,
     effort: Option<ReasoningEffort>,
 ) -> Option<ReasoningEffort> {
+    resolve_reasoning_effort_for_endpoint(kind, state_dir, model, effort, None)
+}
+
+pub fn resolve_reasoning_effort_for_endpoint(
+    kind: Kind,
+    state_dir: &Path,
+    model: &str,
+    effort: Option<ReasoningEffort>,
+    endpoint: Option<&str>,
+) -> Option<ReasoningEffort> {
     let effort = effort?;
-    let levels = reasoning_levels(kind, state_dir, model);
+    let levels = reasoning_levels_for_endpoint(kind, state_dir, model, endpoint);
     if levels.contains(&effort) {
         return Some(effort);
     }

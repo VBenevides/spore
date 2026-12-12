@@ -303,9 +303,16 @@ fn proxy_reasoning_choices(config: &Config) -> Vec<Value> {
     let mut choices = vec![Value::String("default".into())];
     if let Some((kind, model)) = route {
         choices.extend(
-            crate::reasoning::reasoning_levels(kind, &config.state_dir, &model)
-                .into_iter()
-                .map(|level| Value::String(level.as_str().into())),
+            crate::reasoning::reasoning_levels_for_endpoint(
+                kind,
+                &config.state_dir,
+                &model,
+                (config.provider == Some(kind))
+                    .then_some(config.endpoint.as_deref())
+                    .flatten(),
+            )
+            .into_iter()
+            .map(|level| Value::String(level.as_str().into())),
         );
     }
     choices

@@ -1045,6 +1045,14 @@ impl Config {
                     &self.state_dir,
                     self.model_id(),
                 ));
+            } else if kind == Kind::OpenAiCompatible {
+                provider = provider.with_reasoning_plan(
+                    crate::model_discovery::compatible_reasoning_plan(
+                        &self.state_dir,
+                        self.endpoint.as_deref(),
+                        self.model_id(),
+                    ),
+                );
             }
             provider
                 .with_reasoning(Some(effort))
@@ -1488,40 +1496,33 @@ impl Config {
     /// Replace stored reasoning preferences the active model cannot honor.
     pub fn resolve_reasoning(&mut self) {
         let state_dir = self.state_dir.clone();
+        let endpoint = self.endpoint.clone();
+        let provider = self.provider;
+        let resolve = |kind, model: &str, effort| {
+            crate::reasoning::resolve_reasoning_effort_for_endpoint(
+                kind,
+                &state_dir,
+                model,
+                effort,
+                (provider == Some(kind))
+                    .then_some(endpoint.as_deref())
+                    .flatten(),
+            )
+        };
         if let Some(defaults) = self.default_models.as_mut() {
             for (_, route) in defaults.routes_mut() {
-                route.thinking = crate::reasoning::resolve_reasoning_effort(
-                    route.provider,
-                    &state_dir,
-                    &route.model,
-                    route.thinking,
-                );
+                route.thinking = resolve(route.provider, &route.model, route.thinking);
             }
         }
         if let Some(defaults) = self.launch_default_models.as_mut() {
             for (_, route) in defaults.routes_mut() {
-                route.thinking = crate::reasoning::resolve_reasoning_effort(
-                    route.provider,
-                    &state_dir,
-                    &route.model,
-                    route.thinking,
-                );
+                route.thinking = resolve(route.provider, &route.model, route.thinking);
             }
         }
         if let Some(route) = self.pinned_model.clone() {
-            self.reasoning_effort = crate::reasoning::resolve_reasoning_effort(
-                route.provider,
-                &state_dir,
-                &route.model,
-                self.reasoning_effort,
-            );
+            self.reasoning_effort = resolve(route.provider, &route.model, self.reasoning_effort);
         } else if let Some(kind) = self.provider {
-            self.reasoning_effort = crate::reasoning::resolve_reasoning_effort(
-                kind,
-                &state_dir,
-                self.model_id(),
-                self.reasoning_effort,
-            );
+            self.reasoning_effort = resolve(kind, self.model_id(), self.reasoning_effort);
         }
     }
 }
