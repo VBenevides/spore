@@ -2305,6 +2305,7 @@ dependencies = [
  "spore-policy",
  "spore-protocol",
  "spore-tools",
+ "spore-tui",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

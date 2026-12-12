@@ -423,7 +423,7 @@ impl State {
     pub fn widens_access(list: List, action: &str) -> bool {
         matches!(
             (list, action),
-            (List::WritableRoots, "add" | "update") | (List::DenyRead, "delete")
+            (List::WritableRoots, "add" | "update") | (List::DenyRead | List::DenyWrite, "delete")
         )
     }
 
