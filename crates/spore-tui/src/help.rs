@@ -170,7 +170,7 @@ SERVER OPTIONS
         and requires an isolated backend. An explicit --backend none must be
         paired with --no-delegate.
 
-    --max-agents N
+    --max-subagents N
         Limit concurrent child agents, from 1 through 8. The default is 2.
         This limit excludes the main agent.
 
@@ -375,7 +375,7 @@ EXAMPLES
     spore
         Start the TUI in the current workspace.
 
-    spore --workspace ~/src/project --max-agents 4
+    spore --workspace ~/src/project --max-subagents 4
         Work on one project with up to four concurrent child agents.
 
     spore --backend none --no-delegate --workspace /tmp/scratch

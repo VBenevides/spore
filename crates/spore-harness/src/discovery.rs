@@ -65,7 +65,7 @@ struct Discovery {
 #[async_trait]
 impl Tool for Discovery {
     fn definition(&self) -> ToolDefinition {
-        ToolDefinition { name:"discover_tools".into(),description:"Search session tool metadata, or explicitly load one exact tool schema. This never grants execution permission.".into(),parameters:json!({"type":"object","properties":{"query":{"type":"string","maxLength":128},"load":{"type":"string","maxLength":128}},"additionalProperties":false}) }
+        ToolDefinition { name:"discover_tools".into(),description:"Search session tool metadata, or explicitly load one exact tool schema. When searching, issue up to 3 discover_tools calls in the same turn with different terms (synonyms, tool names, verbs) because one wrong term can miss the tool. This never grants execution permission.".into(),parameters:json!({"type":"object","properties":{"query":{"type":"string","maxLength":128},"load":{"type":"string","maxLength":128}},"additionalProperties":false}) }
     }
     fn read_only(&self) -> bool {
         true

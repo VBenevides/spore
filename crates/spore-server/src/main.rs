@@ -488,7 +488,8 @@ fn parse_valued(
             config.tools = tools_profile(value)?;
             cli.overrides.tools = Some(config.tools.clone());
         }
-        "--max-agents" => config.max_agents = value.parse()?,
+        // --max-agents is a legacy alias for existing scripts.
+        "--max-subagents" | "--max-agents" => config.max_subagents = value.parse()?,
         "--sandbox-scan-limit" => {
             config.sandbox_scan_limit = value
                 .parse()
@@ -1079,6 +1080,17 @@ mod tests {
             read_only_fallback_reason("secret-path scan exceeds 1000000 entries", true),
             None
         );
+    }
+
+    #[test]
+    fn max_agents_flag_is_a_legacy_alias_for_max_subagents() {
+        let mut config = Config::default();
+        let mut cli = Cli::default();
+        parse_valued("--max-subagents", "4", &mut config, &mut cli).unwrap();
+        assert_eq!(config.max_subagents, 4);
+        parse_valued("--max-agents", "3", &mut config, &mut cli).unwrap();
+        assert_eq!(config.max_subagents, 3);
+        assert!(parse_valued("--not-a-flag", "3", &mut config, &mut cli).is_err());
     }
 
     #[test]

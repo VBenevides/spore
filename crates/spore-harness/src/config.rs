@@ -487,7 +487,9 @@ pub struct Config {
     pub tools: Vec<String>,
     /// Opt-in agents use the selected provider route and can incur additional usage.
     pub delegation_enabled: bool,
-    pub max_agents: usize,
+    /// Legacy YAML/JSON key `max_agents` is accepted on load; `max_subagents` is saved.
+    #[serde(alias = "max_agents")]
+    pub max_subagents: usize,
     pub modules: Vec<String>,
     /// Reviewed command hashes from the explicitly selected host configuration only.
     pub project_trust: Vec<crate::project_trust::Approval>,
@@ -581,7 +583,7 @@ impl Default for Config {
                 .map(|name| (*name).into())
                 .collect(),
             delegation_enabled: false,
-            max_agents: 2,
+            max_subagents: 2,
             modules: vec![],
             project_trust: vec![],
             post_edit_diagnostics: BTreeMap::new(),
@@ -851,7 +853,7 @@ impl Config {
         self.backend = "none".into();
         self.container_image = None;
         self.delegation_enabled = false;
-        self.max_agents = 1;
+        self.max_subagents = 1;
         self.mode = Mode::Ask;
         self.permission_mode = Some(PermissionMode::Strict);
         self.tool_approvals = false;
@@ -1092,8 +1094,8 @@ impl Config {
         Ok(())
     }
     fn validate_delegation(&self) -> Result<(), String> {
-        if self.max_agents == 0 || self.max_agents > crate::delegation::MAX_AGENTS {
-            return Err("max_agents must be 1 through 8".into());
+        if self.max_subagents == 0 || self.max_subagents > crate::delegation::MAX_AGENTS {
+            return Err("max_subagents must be 1 through 8".into());
         }
         if !self.delegation_enabled && self.tools.iter().any(|name| name == "delegate") {
             return Err("the delegate tool requires delegation_enabled".into());

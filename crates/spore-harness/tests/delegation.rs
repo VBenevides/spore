@@ -117,7 +117,7 @@ struct Fixture {
     model: Arc<Model>,
     closed: Arc<AtomicUsize>,
 }
-fn fixture(max_agents: usize, mode: Mode) -> Fixture {
+fn fixture(max_subagents: usize, mode: Mode) -> Fixture {
     let root = tempfile::tempdir().unwrap();
     let workspace = root.path().join("work");
     std::fs::create_dir(&workspace).unwrap();
@@ -129,7 +129,7 @@ fn fixture(max_agents: usize, mode: Mode) -> Fixture {
         state_dir: root.path().join("state"),
         backend: "bubblewrap".into(),
         delegation_enabled: true,
-        max_agents,
+        max_subagents,
         mode,
         tools: vec!["read".into(), "write".into()],
         ..Default::default()
@@ -421,10 +421,10 @@ async fn invalid_requests_and_disabled_or_misreported_isolation_fail_closed() {
     direct.shutdown().await.unwrap();
     config.backend = "bubblewrap".into();
     for limit in [0, 9] {
-        config.max_agents = limit;
+        config.max_subagents = limit;
         assert!(config.validate().is_err());
     }
-    config.max_agents = 1;
+    config.max_subagents = 1;
     // A backend that fails the runtime isolation check is refused even if configuration names a sandbox.
     let pool = Pool::new(config, backend, f.model.clone(), "session").unwrap();
     pool.spawn("done").await.unwrap();

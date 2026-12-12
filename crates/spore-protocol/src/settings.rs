@@ -130,7 +130,7 @@ pub const RESETTABLE: [&str; 58] = [
     "tools",
     "defer_optional_tools",
     "delegation_enabled",
-    "max_agents",
+    "max_subagents",
     "reasoning_effort",
     "interface.colors",
     "interface.theme",
@@ -247,7 +247,7 @@ pub const CONFIG_KEYS: [&str; 65] = [
     "git.email",
     "tools",
     "delegation_enabled",
-    "max_agents",
+    "max_subagents",
     "prewalk",
     "prewalk_into",
     "advisor",
@@ -307,7 +307,7 @@ pub const RESTART_KEYS: [&str; 53] = [
     "shell_home",
     "tools",
     "delegation_enabled",
-    "max_agents",
+    "max_subagents",
     "prewalk",
     "prewalk_into",
     "advisor",
@@ -460,7 +460,7 @@ impl Update {
                 "writable_roots" => valid_read_only_roots(value),
                 // Trusted config-file and launch-flag configuration only.
                 "shell_environment" | "shell_home" => false,
-                "max_agents" => value.as_u64().is_some_and(|v| (1..=8).contains(&v)),
+                "max_subagents" => value.as_u64().is_some_and(|v| (1..=8).contains(&v)),
                 "quota" => value.as_object().is_some_and(|quota| {
                     quota.iter().all(|(field, number)| {
                         QUOTA_FIELDS.contains(&field.as_str())
@@ -711,7 +711,7 @@ pub fn kind(key: &str) -> &'static str {
         "quota" => "quota",
         "read_only_roots" => "list",
         "writable_roots" => "list",
-        "max_agents"
+        "max_subagents"
         | "compact_reserve_tokens"
         | "compact_threshold_percent"
         | "compact_after_tokens"
@@ -852,7 +852,9 @@ pub fn description(key: &str) -> &'static str {
         "delegation_enabled" => {
             "Allow bounded child agents in private workspace copies. Child results need review."
         }
-        "max_agents" => "Maximum concurrent delegated children, from 1 to 8.",
+        "max_subagents" => {
+            "Maximum concurrent subagents besides the orchestrator, from 1 to 8. Default 2."
+        }
         "defer_optional_tools" => {
             "Keep optional built-in tool schemas hidden until discover_tools loads them for the session."
         }
@@ -1062,7 +1064,7 @@ pub fn default_value(key: &str) -> Value {
         ),
         "provider_retries" => Value::from(2),
         "quota" => Value::Object(serde_json::Map::new()),
-        "max_agents" => Value::from(2),
+        "max_subagents" => Value::from(2),
         "session_retention_days" => Value::from(DEFAULT_SESSION_RETENTION_DAYS),
         "archived_tool_limit_kb" => Value::from(DEFAULT_ARCHIVED_TOOL_LIMIT_KB),
         "compact_reserve_tokens" => Value::from(16_384),
@@ -1155,7 +1157,7 @@ pub fn group(key: &str) -> &'static str {
         | "permission_mode"
         | "tools"
         | "delegation_enabled"
-        | "max_agents"
+        | "max_subagents"
         | "prewalk"
         | "prewalk_into"
         | "advisor"
@@ -1189,7 +1191,7 @@ pub fn choices(key: &str) -> Vec<Value> {
     if key == "sandbox_network" || key == "web_network" {
         return vec![Value::Bool(false), Value::Bool(true)];
     }
-    if key == "max_agents" {
+    if key == "max_subagents" {
         return (1..=8).map(Value::from).collect();
     }
     if key == "api_proxy.reasoning_level" {

@@ -1069,11 +1069,14 @@ impl ClientState {
         // the streaming answer and its thinking blocks, and the durable history
         // already covers everything before this turn, so replacing them would
         // blank the rest of the turn until a page load re-rendered it.
-        if !self.busy {
+        // A rebuild also loses formatted tool blocks, because history keeps the
+        // raw tool text and no tool call. Replace only an empty transcript or a
+        // different session.
+        let session_changed = self.snapshot["session"] != snapshot["session"];
+        if !self.busy && (self.entries.is_empty() || session_changed) {
             self.entries = entries;
         }
         self.accept_snapshot_pages(&snapshot);
-        let session_changed = self.snapshot["session"] != snapshot["session"];
         self.snapshot = snapshot;
         if session_changed {
             self.load_command_output();
@@ -1262,6 +1265,9 @@ impl ClientState {
         self.status = format!("Running {name}");
         self.track_tool(&id, &name);
         let text = spore_protocol::preview::tool_preview(&name, arguments).unwrap_or_else(|| {
+            if name == "delegate" {
+                return spore_protocol::preview::delegate_call(arguments);
+            }
             format!(
                 "{name}{} · running",
                 arguments["command"]
@@ -1309,15 +1315,24 @@ impl ClientState {
         if diff_tool {
             finish_diff_entry(entry, tracked.as_deref() == Some("edit"), is_error, &output);
         } else {
-            let name = entry
-                .text
-                .strip_suffix(" · running")
-                .unwrap_or(&entry.text)
-                .to_owned();
-            entry.text = format!(
-                "{name} · {}\n{output}",
-                if is_error { "failed" } else { "completed" }
-            );
+            let text = entry.text.clone();
+            let (first, rest) = text.split_once('\n').unwrap_or((text.as_str(), ""));
+            let name = first.strip_suffix(" · running").unwrap_or(first).to_owned();
+            let output = if is_error {
+                output
+            } else {
+                spore_protocol::preview::readable_output(
+                    tracked.as_deref().unwrap_or_default(),
+                    &output,
+                )
+                .unwrap_or(output)
+            };
+            let status = if is_error { "failed" } else { "completed" };
+            entry.text = if rest.is_empty() {
+                format!("{name} · {status}\n{output}")
+            } else {
+                format!("{name} · {status}\n{rest}\n{output}")
+            };
             if is_error && entry.role != "exec" {
                 entry.role = "error".into();
             }

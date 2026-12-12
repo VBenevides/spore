@@ -969,6 +969,14 @@ fn status_row_shows_mode_adhd_and_sub_agents_with_deduplication() {
     assert!(rows[1].contains("⚡ ADHD ON"), "{}", rows[1]);
     assert!(rows[1].contains("🤖 Sub-agents: ON"), "{}", rows[1]);
 
+    state.snapshot["delegation"] = json!({
+        "enabled": true,
+        "max_subagents": 2,
+        "agents": [{"status": "running"}, {"status": "completed"}, {"status": "running"}]
+    });
+    let rows = footer::rows(&state, 120, Instant::now());
+    assert!(rows[1].contains("🤖 Sub-agents: ON (2/2)"), "{}", rows[1]);
+
     // Mode now always lives on the status row, even when footer details are on.
     state.preferences.footer_details = true;
     let rows = footer::rows(&state, 120, Instant::now());
@@ -976,7 +984,7 @@ fn status_row_shows_mode_adhd_and_sub_agents_with_deduplication() {
     assert!(!rows[1].contains("ACT"), "{}", rows[1]);
     assert!(rows[2].contains("🔧 ACT"), "{}", rows[2]);
     assert!(rows[2].contains("⚡ ADHD ON"), "{}", rows[2]);
-    assert!(rows[2].contains("Sub-agents: ON"), "{}", rows[2]);
+    assert!(rows[2].contains("Sub-agents: ON (2/2)"), "{}", rows[2]);
 }
 
 #[test]

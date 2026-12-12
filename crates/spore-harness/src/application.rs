@@ -1270,7 +1270,7 @@ impl Application {
             )));
         let approvals = crate::approvals::Approvals::with_grants(
             &id,
-            &json!({"mode":config.mode,"tools":config.effective_tools(),"backend":config.backend,"delegation_enabled":config.delegation_enabled,"max_agents":config.max_agents}),
+            &json!({"mode":config.mode,"tools":config.effective_tools(),"backend":config.backend,"delegation_enabled":config.delegation_enabled,"max_subagents":config.max_subagents}),
             Arc::new(crate::approval_grants::open(
                 &config.state_dir,
                 &config.workspace,
@@ -1631,9 +1631,9 @@ impl Application {
             return Ok(enabled);
         }
         if enabled {
-            if self.config.max_agents == 0 || self.config.max_agents > 8 {
+            if self.config.max_subagents == 0 || self.config.max_subagents > 8 {
                 return Err(AppError::Config(
-                    "max_agents must be 1 through 8 for delegation".into(),
+                    "max_subagents must be 1 through 8 for delegation".into(),
                 ));
             }
             let mut config = self.config.clone();
@@ -2021,7 +2021,7 @@ impl Application {
         } else {
             json!([])
         };
-        let mut snapshot = json!({"page_count":pages.len(),"page":pages.last(),"session":self.session_id,"state_dir":self.config.state_dir,"auto_resumed":self.auto_resumed,"workspace":self.config.workspace,"provider":self.config.selected_provider().map(interaction::route_name),"account":self.active_account_id(),"model":self.config.model.clone(),"reasoning_effort":self.config.reasoning_effort,"raw_history_bytes":history_bytes,"usage":{"input_tokens":input_tokens,"output_tokens":output_tokens,"cache_read_tokens":cache_read_tokens,"cache_write_tokens":cache_write_tokens,"prompt_tokens":prompt_tokens},"quota":null,"resource_quota":self.environment.quota(),"mode":self.config.mode,"permission_mode":self.config.permission_mode.map(PermissionMode::as_str),"approval_policy":self.approval_policy.as_str(),"sandbox_next":self.effective_backend(),"sandbox_configured":self.config.backend,"isolation":self.environment.isolation(),"tools":self.config.effective_tools(),"adhd":self.config.adhd,"skills":skills_metadata(&self.skills),"delegation":{"enabled":self.config.delegation_enabled,"max_agents":self.config.max_agents,"agents":self.delegation.as_ref().map(|pool|pool.status()).unwrap_or_default()},"route_role":self.route_role(),"fallback":self.config.fallback.as_ref().map(|route|format!("{}/{}",interaction::route_name(route.provider),route.model)),"messages":messages,"history_entries":self.history.len(),"snapshot_truncated":truncated,"read_only_host":self.read_only_host,"mode_locked":self.read_only_host,"read_only_reason":self.read_only_reason,"inspection_tools":inspection_tools});
+        let mut snapshot = json!({"page_count":pages.len(),"page":pages.last(),"session":self.session_id,"state_dir":self.config.state_dir,"auto_resumed":self.auto_resumed,"workspace":self.config.workspace,"provider":self.config.selected_provider().map(interaction::route_name),"account":self.active_account_id(),"model":self.config.model.clone(),"reasoning_effort":self.config.reasoning_effort,"raw_history_bytes":history_bytes,"usage":{"input_tokens":input_tokens,"output_tokens":output_tokens,"cache_read_tokens":cache_read_tokens,"cache_write_tokens":cache_write_tokens,"prompt_tokens":prompt_tokens},"quota":null,"resource_quota":self.environment.quota(),"mode":self.config.mode,"permission_mode":self.config.permission_mode.map(PermissionMode::as_str),"approval_policy":self.approval_policy.as_str(),"sandbox_next":self.effective_backend(),"sandbox_configured":self.config.backend,"isolation":self.environment.isolation(),"tools":self.config.effective_tools(),"adhd":self.config.adhd,"skills":skills_metadata(&self.skills),"delegation":{"enabled":self.config.delegation_enabled,"max_subagents":self.config.max_subagents,"agents":self.delegation.as_ref().map(|pool|pool.status()).unwrap_or_default()},"route_role":self.route_role(),"fallback":self.config.fallback.as_ref().map(|route|format!("{}/{}",interaction::route_name(route.provider),route.model)),"messages":messages,"history_entries":self.history.len(),"snapshot_truncated":truncated,"read_only_host":self.read_only_host,"mode_locked":self.read_only_host,"read_only_reason":self.read_only_reason,"inspection_tools":inspection_tools});
         snapshot["default_models"] = json!(self.config.effective_default_models());
         if let Some(defaults) = &self.config.default_models {
             snapshot["fallback"] = defaults
@@ -2143,7 +2143,7 @@ impl Application {
         }
         let mut system = crate::prompt::system_with_snapshot(&self.config, &self.project_snapshot)?;
         if self.config.delegation_enabled {
-            system.push_str(&crate::delegation::instructions(self.config.max_agents));
+            system.push_str(&crate::delegation::instructions(self.config.max_subagents));
         }
         let request = spore_models::Request {
             system,
@@ -2441,7 +2441,7 @@ impl Application {
             crate::resources::expand_mentions_with_history(&self.config, text, &history);
         self.history = history;
         if self.config.delegation_enabled {
-            system.push_str(&crate::delegation::instructions(self.config.max_agents));
+            system.push_str(&crate::delegation::instructions(self.config.max_subagents));
         }
         self.agent.steering().begin(&self.next_turn_id())?;
         self.agent

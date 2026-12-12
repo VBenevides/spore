@@ -1,15 +1,15 @@
 # Agent delegation
 
-Delegation runs child agents in private workspace copies. It is off by default. Children use the selected backend, including explicitly selected `none`. The main agent remains the orchestrator; `max_agents` limits additional, concurrent children, not the main agent.
+Delegation runs child agents in private workspace copies. It is off by default. Children use the selected backend, including explicitly selected `none`. The main agent remains the orchestrator; `max_subagents` limits additional, concurrent children, not the main agent.
 
 ## Configure
 
 ```text
-spore-tui --max-agents 2
+spore-tui --max-subagents 2
 spore-tui --no-delegate
 ```
 
-The server accepts the same flags. Configuration files use `delegation_enabled` and `max_agents`. Delegation is disabled by default; `--delegate` or `delegation_enabled: true` enables it, and a saved value wins over the default. The default limit is 2; the accepted range is 1–8. Both settings are available in `/settings` and take effect once the server restarts.
+The server accepts the same flags. Configuration files use `delegation_enabled` and `max_subagents`. Delegation is disabled by default; `--delegate` or `delegation_enabled: true` enables it, and a saved value wins over the default. The default limit is 2; the accepted range is 1–8. Both settings are available in `/settings` and take effect once the server restarts.
 
 With `--backend none --delegate`, children run with host-user privileges and no filesystem or network isolation. A private workspace copy prevents automatic merging, but it is not a security sandbox. Sandboxed configurations still require runtime filesystem and network isolation. Unsupported sandbox limits remain errors. No backend failure falls back to `none`.
 
@@ -40,7 +40,7 @@ Each child has a fresh conversation, context manager, private journal, workspace
 
 Children use the currently selected provider and billing route. Concurrent children can incur additional provider usage; no separate token or monetary budget is introduced. They inherit ASK/ACT policy and only the parent's enabled basic tools. They have no recursive delegation, login, interactive approval, worker, browser, MCP, or administrative tools. ASK children cannot mutate files or run unrestricted commands. Provider credentials remain in the host provider, not in tool environments.
 
-The main environment owns its persistent-worker quota ledger. Each child has a separate environment with the configured per-environment limits; `max_agents` bounds their concurrency. It is not a machine-wide aggregate process, memory, or spending quota.
+The main environment owns its persistent-worker quota ledger. Each child has a separate environment with the configured per-environment limits; `max_subagents` bounds their concurrency. It is not a machine-wide aggregate process, memory, or spending quota.
 
 ## Bounds and lifecycle
 

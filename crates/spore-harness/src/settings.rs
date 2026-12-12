@@ -33,7 +33,7 @@ const EDITABLE_KEYS: [&str; 38] = [
     "defer_optional_tools",
     "modules",
     "delegation_enabled",
-    "max_agents",
+    "max_subagents",
     "provider_rotation",
     "auto_continue_on_quota",
     "automatic_job_response",

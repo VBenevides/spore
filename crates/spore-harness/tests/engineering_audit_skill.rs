@@ -54,13 +54,24 @@ async fn unified_audit_is_bundled_manual_only_and_replaces_the_old_entry_points(
     let invocation = resources.invoke_manual(NAME).unwrap();
     assert!(invocation.text.contains("# Engineering Audit"));
     assert!(invocation.text.contains(REPORT));
-    assert_eq!(invocation.references.len(), 3);
-    for path in [
-        "references/STE_WRITING.md",
-        "references/report-storage.md",
-        "references/report-template.md",
-    ] {
-        assert!(!invocation.references[path].is_empty());
+    assert_eq!(invocation.references.len(), 33);
+    let expected: BTreeSet<_> = links(SOURCE).into_iter().collect();
+    assert_eq!(
+        invocation
+            .references
+            .keys()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>(),
+        expected
+    );
+    for path in expected {
+        let source = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../skills/engineering-audit-skill")
+                .join(path),
+        )
+        .unwrap();
+        assert_eq!(invocation.references[path], source, "{path}");
     }
     assert!(
         resources

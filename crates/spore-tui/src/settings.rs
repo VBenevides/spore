@@ -312,7 +312,7 @@ fn section(key: &str) -> &'static str {
         "context_prune" | "stale_tool_chars" | "instruction_files" | "deferred_tools"
         | "resources" => "Context",
         "delegation_enabled"
-        | "max_agents"
+        | "max_subagents"
         | "prewalk"
         | "prewalk_into"
         | "advisor"

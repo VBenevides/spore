@@ -240,7 +240,7 @@ OPTIONS
             default and requires an isolated backend. An explicit
             --backend none must be paired with --no-delegate.
 
-        --max-agents N
+        --max-subagents N
             Limit concurrent child agents, from 1 through 8. The default is 2
             and excludes the main agent.
 

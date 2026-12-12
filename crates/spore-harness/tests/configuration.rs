@@ -481,3 +481,30 @@ fn explicit_legacy_default_tools_gain_jobs_but_custom_lists_do_not() {
             .to_vec()
     );
 }
+
+#[test]
+fn legacy_max_agents_config_key_still_loads_and_is_saved_as_max_subagents() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("legacy.yml");
+    std::fs::write(
+        &path,
+        "backend: none\ndelegation_enabled: false\nmax_agents: 3\n",
+    )
+    .unwrap();
+    let config = Config::load(&path).unwrap();
+    assert_eq!(config.max_subagents, 3);
+
+    let saved = root.path().join("saved.yml");
+    config.save_yaml(&saved).unwrap();
+    let text = std::fs::read_to_string(&saved).unwrap();
+    assert!(text.contains("max_subagents: 3"), "{text}");
+    assert!(!text.contains("max_agents"), "{text}");
+
+    let legacy_json = root.path().join("legacy.json");
+    std::fs::write(
+        &legacy_json,
+        br#"{"backend":"none","delegation_enabled":false,"max_agents":3}"#,
+    )
+    .unwrap();
+    assert_eq!(Config::load(&legacy_json).unwrap().max_subagents, 3);
+}

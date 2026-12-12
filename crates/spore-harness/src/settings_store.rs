@@ -165,8 +165,12 @@ impl Store {
         if bytes.len() > 16384 {
             return Err(invalid("settings file exceeds size limit"));
         }
-        let saved: Saved = serde_json::from_slice(&bytes)
+        let mut saved: Saved = serde_json::from_slice(&bytes)
             .map_err(|_| invalid("invalid settings file; contents were not logged"))?;
+        // Keep old settings.json files with the pre-rename key readable.
+        if let Some(value) = saved.values.remove("max_agents") {
+            saved.values.entry("max_subagents".into()).or_insert(value);
+        }
         if !saved.values.is_empty() {
             Update {
                 revision: saved.revision,
@@ -516,5 +520,19 @@ mod tests {
                 .is_ok()
         );
         assert_eq!(second.load().unwrap().revision, 1);
+    }
+
+    #[test]
+    fn legacy_max_agents_settings_key_migrates_to_max_subagents() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        std::fs::write(&path, br#"{"revision":3,"values":{"max_agents":4}}"#).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let saved = Store::new(path).load().unwrap();
+        assert_eq!(saved.revision, 3);
+        assert_eq!(saved.values.get("max_subagents"), Some(&Value::from(4)));
+        assert!(!saved.values.contains_key("max_agents"));
     }
 }

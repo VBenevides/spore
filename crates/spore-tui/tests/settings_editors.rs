@@ -186,7 +186,7 @@ fn mouse_clicks_and_wheel_change_the_selection() {
             json!(false),
             0,
         ),
-        setting("max_agents", "number", json!(2), json!(2), 1),
+        setting("max_subagents", "number", json!(2), json!(2), 1),
     ]);
     window.list_y.set(4);
     window.list_start.set(0);
@@ -245,11 +245,11 @@ fn page_keys_page_rows_and_scroll_open_details() {
             json!(false),
             0,
         ),
-        setting("max_agents", "number", json!(2), json!(2), 1),
+        setting("max_subagents", "number", json!(2), json!(2), 1),
     ]);
     assert_eq!(window.entries()[0].key, "delegation_enabled");
     window.key(key(KeyCode::PageDown));
-    assert_eq!(window.entries()[window.selected].key, "max_agents");
+    assert_eq!(window.entries()[window.selected].key, "max_subagents");
     window.key(key(KeyCode::PageUp));
     assert_eq!(window.entries()[window.selected].key, "delegation_enabled");
     window.details = true;
@@ -262,11 +262,17 @@ fn page_keys_page_rows_and_scroll_open_details() {
 
 #[test]
 fn restore_sets_a_null_draft_and_null_removes_the_override() {
-    let mut window = window(vec![setting("max_agents", "number", json!(4), json!(2), 1)]);
+    let mut window = window(vec![setting(
+        "max_subagents",
+        "number",
+        json!(4),
+        json!(2),
+        1,
+    )]);
     assert!(matches!(window.key(key(KeyCode::Char('r'))), Effect::None));
-    assert_eq!(window.drafts.get("max_agents"), Some(&Value::Null));
+    assert_eq!(window.drafts.get("max_subagents"), Some(&Value::Null));
     let update: spore_protocol::settings::Update =
-        serde_json::from_value(json!({"revision":1,"changes":{"max_agents":null}})).unwrap();
+        serde_json::from_value(json!({"revision":1,"changes":{"max_subagents":null}})).unwrap();
     update.validate().unwrap();
     let invalid: spore_protocol::settings::Update =
         serde_json::from_value(json!({"revision":1,"changes":{"workspace":null}})).unwrap();
@@ -276,7 +282,7 @@ fn restore_sets_a_null_draft_and_null_removes_the_override() {
 #[test]
 fn search_filters_across_tabs_and_enter_selects_the_entry() {
     let mut window = window(vec![
-        setting("max_agents", "number", json!(2), json!(2), 1),
+        setting("max_subagents", "number", json!(2), json!(2), 1),
         Setting {
             key: "model".into(),
             group: GROUPS[1].into(),
@@ -301,10 +307,10 @@ fn search_filters_across_tabs_and_enter_selects_the_entry() {
         window.key(key(KeyCode::Char(c)));
     }
     assert_eq!(window.entries().len(), 1);
-    assert_eq!(window.entries()[0].key, "max_agents");
+    assert_eq!(window.entries()[0].key, "max_subagents");
     assert!(matches!(window.key(key(KeyCode::Enter)), Effect::None));
     assert!(window.search.is_none());
-    assert_eq!(window.entries()[window.selected].key, "max_agents");
+    assert_eq!(window.entries()[window.selected].key, "max_subagents");
     window.key(key(KeyCode::Char('/')));
     window.key(key(KeyCode::Char('z')));
     assert!(window.entries().is_empty());
@@ -330,7 +336,13 @@ fn booleans_toggle_without_opening_a_text_editor() {
 
 #[test]
 fn numbers_accept_only_digits_and_respect_the_entry_length_limit() {
-    let mut window = window(vec![setting("max_agents", "number", json!(2), json!(2), 1)]);
+    let mut window = window(vec![setting(
+        "max_subagents",
+        "number",
+        json!(2),
+        json!(2),
+        1,
+    )]);
     window.key(key(KeyCode::Enter));
     window.key(key(KeyCode::Char('x')));
     assert_eq!(window.editing.as_ref().unwrap().1.text(), "2");
@@ -340,7 +352,7 @@ fn numbers_accept_only_digits_and_respect_the_entry_length_limit() {
     let Effect::Apply(update) = window.key(key(KeyCode::Enter)) else {
         panic!("number changes commit on Enter")
     };
-    assert_eq!(update.changes["max_agents"], json!(4));
+    assert_eq!(update.changes["max_subagents"], json!(4));
 }
 
 #[test]
@@ -531,7 +543,13 @@ fn inline_editor_supports_readline_bindings() {
 
 #[test]
 fn search_input_supports_readline_bindings() {
-    let mut window = window(vec![setting("max_agents", "number", json!(2), json!(2), 1)]);
+    let mut window = window(vec![setting(
+        "max_subagents",
+        "number",
+        json!(2),
+        json!(2),
+        1,
+    )]);
     window.key(key(KeyCode::Char('/')));
     for c in "alpha beta".chars() {
         window.key(key(KeyCode::Char(c)));

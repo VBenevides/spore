@@ -10,7 +10,7 @@ The coordinator owns the durable map, coverage ledger, accepted findings, and fi
 3. Record node IDs, symbols, files, callers, callees, data ownership, trust boundaries, normal paths, errors, cancellation, and persistent effects.
 4. Record the commit, relevant worktree content identities, selected focus, pass number, evidence, and pending branches with the map.
 5. Assign applicable checklist IDs once per component. Record per-file evidence and exceptions without repeating identical justifications.
-6. Review each branch file by file. Reuse shared-path analysis, but inspect each caller's contract and boundary conditions.
+6. Review each branch file by file. Reuse shared-path analysis, but inspect each caller's contract and boundary conditions. Require each child to end with a short summary of what it did, for the coordinator to validate.
 7. Reconcile the graph with the full inventory. Inspect unlinked files, plugins, callbacks, generated entry points, and indirect dispatch.
 8. Explain exclusions. An unreachable or unmapped file is pending, not automatically dead, excluded, N/A, or PASS.
 
@@ -28,12 +28,12 @@ Record that execution mode once. It is not a blocker and does not reduce coverag
 
 When delegation is available:
 
-1. Keep one coordinator. Delegate independent branches to at most three concurrent children, within configured `max_agents` and remaining budgets.
+1. Keep one coordinator. Split the work into disjoint flows first, so no two children own the same file region or question. Delegate them to at most the configured `max_subagents` concurrent children (default 2, plus the coordinator) within remaining budgets.
 2. Give each child entry points, owned branches, shared boundaries, source identities, checklist IDs, and bounded inspection scope.
 3. Include the necessary checklist text and map excerpt in its task. Do not assume the child inherits activated skills or references.
 4. Keep tasks within the tool's size limit. Split oversized assignments without dropping required checks.
 5. Require read-only inspection. Children must not edit product code, the shared map, ledger, or reports, or start nested delegation.
-6. Require evidence by file and symbol, assessed IDs, justified N/A decisions, findings, dependencies, inspected source identities, and pending work.
+6. Require evidence by file and symbol, assessed IDs, justified N/A decisions, findings, dependencies, inspected source identities, and pending work. Require each child to end with a short summary of what it did, for the coordinator to validate.
 7. Collect results through advertised `status`, `wait`, and `inspect` actions. Continue independent inspection while children run.
 8. Validate returned evidence and revision identity before merging coverage. Reject stale or unsupported conclusions and deduplicate shared causes.
 9. Inspect cross-branch contracts centrally. A successful child task does not prove PASS or complete the goal.

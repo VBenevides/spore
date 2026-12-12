@@ -1143,11 +1143,38 @@ fn status_badges(state: &ClientState, ascii: bool) -> Vec<Piece> {
         ));
     }
     let sub_agents = snapshot["delegation"]["enabled"].as_bool().unwrap_or(false);
+    let usage = if sub_agents {
+        snapshot["delegation"]["max_subagents"].as_u64().map(|max| {
+            let running = snapshot["delegation"]["agents"]
+                .as_array()
+                .map_or(0, |agents| {
+                    agents
+                        .iter()
+                        .filter(|agent| agent["status"].as_str() == Some("running"))
+                        .count()
+                });
+            format!("{running}/{max}")
+        })
+    } else {
+        None
+    };
     let (label, token) = match (sub_agents, ascii) {
-        (true, false) => ("🤖 Sub-agents: ON", Token::Emerald),
-        (false, false) => ("🤖 Sub-agents: OFF", Token::Muted),
-        (true, true) => ("[SUB ON]", Token::Emerald),
-        (false, true) => ("[SUB OFF]", Token::Muted),
+        (true, false) => (
+            match &usage {
+                Some(usage) => format!("🤖 Sub-agents: ON ({usage})"),
+                None => "🤖 Sub-agents: ON".to_string(),
+            },
+            Token::Emerald,
+        ),
+        (false, false) => ("🤖 Sub-agents: OFF".to_string(), Token::Muted),
+        (true, true) => (
+            match &usage {
+                Some(usage) => format!("[SUB ON {usage}]"),
+                None => "[SUB ON]".to_string(),
+            },
+            Token::Emerald,
+        ),
+        (false, true) => ("[SUB OFF]".to_string(), Token::Muted),
     };
     badges.push(Piece::new(label, token));
     if let Some(session) = session_field(snapshot) {

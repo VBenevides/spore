@@ -20,7 +20,7 @@ fn force_read_only_host_sets_a_restricted_posture() {
         workspace: root.path().join("workspace"),
         state_dir: root.path().join("state"),
         delegation_enabled: true,
-        max_agents: 4,
+        max_subagents: 4,
         mode: Mode::Act,
         permission_mode: Some(PermissionMode::Permissive),
         tool_approvals: true,
@@ -61,7 +61,7 @@ fn force_read_only_host_sets_a_restricted_posture() {
     assert_eq!(config.backend, "none");
     assert_eq!(config.container_image, None);
     assert!(!config.delegation_enabled);
-    assert_eq!(config.max_agents, 1);
+    assert_eq!(config.max_subagents, 1);
     assert_eq!(config.mode, Mode::Ask);
     assert_eq!(config.permission_mode, Some(PermissionMode::Strict));
     assert!(!config.tool_approvals);

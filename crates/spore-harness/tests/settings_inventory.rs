@@ -109,7 +109,7 @@ fn the_merged_tab_owns_every_key_of_both_old_tabs() {
         "permission_mode",
         "tools",
         "delegation_enabled",
-        "max_agents",
+        "max_subagents",
         "prewalk",
         "prewalk_into",
         "advisor",
@@ -271,7 +271,10 @@ fn the_module_inventory_lists_compiled_modules() {
             .any(|choice| choice == "runtime_contract")
     );
     assert!(modules.restriction.is_none());
-    assert_eq!(spore_protocol::settings::title("max_agents"), "Max agents");
+    assert_eq!(
+        spore_protocol::settings::title("max_subagents"),
+        "Max subagents"
+    );
 }
 
 #[test]

@@ -13,10 +13,10 @@ fn delegation_is_off_by_default_and_limits_are_validated() {
             .any(|name| name == "delegate")
     );
     for value in [0, 9, usize::MAX] {
-        config.max_agents = value;
+        config.max_subagents = value;
         assert!(config.validate().is_err());
     }
-    config.max_agents = 2;
+    config.max_subagents = 2;
     config.delegation_enabled = true;
     assert!(
         config
@@ -28,9 +28,10 @@ fn delegation_is_off_by_default_and_limits_are_validated() {
     config.validate().unwrap();
     let prompt = instructions(3);
     for requirement in [
-        "3 concurrent",
+        "3 concurrent subagents",
+        "disjoint owned paths",
+        "short summary",
         "fresh contexts",
-        "non-overlapping",
         "wait",
         "unverified",
         "never merged automatically",
@@ -51,7 +52,7 @@ fn settings_preserve_the_toggle_and_limit_for_the_next_launch() {
     let initial = store.snapshot(&config).unwrap();
     for (key, value) in [
         ("delegation_enabled", json!(true)),
-        ("max_agents", json!(4)),
+        ("max_subagents", json!(4)),
     ] {
         let item = initial
             .entries
@@ -59,22 +60,22 @@ fn settings_preserve_the_toggle_and_limit_for_the_next_launch() {
             .find(|setting| setting.key == key)
             .unwrap();
         assert!(item.restriction.is_none());
-        let invalid: Update = serde_json::from_value(json!({"revision":initial.revision,"changes":{key: if key == "max_agents" { json!(0) } else { json!("yes") }}})).unwrap();
+        let invalid: Update = serde_json::from_value(json!({"revision":initial.revision,"changes":{key: if key == "max_subagents" { json!(0) } else { json!("yes") }}})).unwrap();
         assert!(invalid.validate().is_err());
         assert!(item.choices.contains(&value));
     }
     let update: Update = serde_json::from_value(
-        json!({"revision":initial.revision,"changes":{"delegation_enabled":true,"max_agents":4}}),
+        json!({"revision":initial.revision,"changes":{"delegation_enabled":true,"max_subagents":4}}),
     )
     .unwrap();
     store.apply(&update).unwrap();
     let mut next = Config::load(&config.state_dir.join("config.yml")).unwrap();
     spore_harness::settings_store::apply_defaults(&mut next, &[]).unwrap();
     assert!(next.delegation_enabled);
-    assert_eq!(next.max_agents, 4);
+    assert_eq!(next.max_subagents, 4);
     let saved = store.load().unwrap();
     assert!(!saved.values.contains_key("delegation_enabled"));
-    assert!(!saved.values.contains_key("max_agents"));
+    assert!(!saved.values.contains_key("max_subagents"));
 }
 
 #[test]

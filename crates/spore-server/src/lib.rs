@@ -1227,7 +1227,10 @@ fn display_arguments(arguments: &Value) -> Value {
         "limit": arguments["limit"].as_u64(),
         "content": clipped(&arguments["content"], 32768),
         "old_text": clipped(&arguments["old_text"], 32768),
-        "new_text": clipped(&arguments["new_text"], 32768)
+        "new_text": clipped(&arguments["new_text"], 32768),
+        "task": clipped(&arguments["task"], 32768),
+        "query": clipped(&arguments["query"], 128),
+        "load": clipped(&arguments["load"], 128)
     });
     let mut edits = Vec::new();
     let mut remaining = 32768usize;
@@ -2264,8 +2267,11 @@ where
         )
         .await?;
     }
+    let mut agent_poll = tokio::time::interval(std::time::Duration::from_secs(1));
+    agent_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let outcome: io::Result<()> = async {
         loop{
+            let agents_polling = initialized && snapshot["delegation"]["enabled"].as_bool() == Some(true);
             // A `/resume` or a new session changes the id. The cleanup timer must
             // protect the session that this process owns now.
             if let Some(session)=snapshot["session"].as_str().filter(|session|!session.is_empty()) {
@@ -2321,6 +2327,23 @@ where
                     if pending_restart.is_none() { std::future::pending::<()>().await; }
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 }=>{ continue; }
+                // Sub-agents run inside a turn that owns the application, so the cached
+                // snapshot never sees them start or finish. Poll the durable records and
+                // resend the state only when the agent list actually changed.
+                _=agent_poll.tick(), if agents_polling =>{
+                    if let Some(session)=snapshot["session"].as_str().filter(|session|!session.is_empty())
+                        && let Ok(listed)=spore_harness::delegation::list(&state_dir, Some(session))
+                    {
+                        let agents:Vec<Value>=listed.iter().map(|agent|json!({"id":agent.id,"task":agent.task,"status":agent.status,"started":agent.started_at,"output":agent.output,"error":agent.error})).collect();
+                        let key=|items:&[Value]|{let mut keys:Vec<String>=items.iter().map(|agent|format!("{}:{}",agent["id"].as_str().unwrap_or_default(),agent["status"].as_str().unwrap_or_default())).collect();keys.sort();keys};
+                        let known:Vec<Value>=snapshot["delegation"]["agents"].as_array().cloned().unwrap_or_default();
+                        if key(&agents)!=key(&known) {
+                            snapshot["delegation"]["agents"]=json!(agents);
+                            sequence+=1;
+                            send(&out_tx,notification(&Event{sequence,turn_id:None,kind:EventKind::State{snapshot:snapshot.clone().into()}})).await?;
+                        }
+                    }
+                }
                 _goal_tick=async move {
                     if !goal_due { std::future::pending::<()>().await; }
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -3400,8 +3423,8 @@ where
                                     }
                                     continue;
                                 }
-                                if target && (state.side_config.max_agents==0 || state.side_config.max_agents>8) {
-                                    send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"max_agents must be 1 through 8 for delegation")).await?;continue;
+                                if target && (state.side_config.max_subagents==0 || state.side_config.max_subagents>8) {
+                                    send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"max_subagents must be 1 through 8 for delegation")).await?;continue;
                                 }
                                 match save_during_turn(&settings_store,&state.side_config,"delegation_enabled",json!(target)) {
                                     Ok(())=>{
@@ -3716,6 +3739,30 @@ mod read_only_guard_tests {
         assert!(proxy_action_allowed(true, &Action::Status));
         assert!(proxy_action_allowed(true, &Action::Disable));
         assert!(!proxy_action_allowed(true, &Action::Enable));
+    }
+}
+
+#[cfg(test)]
+mod display_argument_tests {
+    use super::*;
+
+    #[test]
+    fn forwarded_preview_carries_the_delegate_task_and_discovery_fields() {
+        let forwarded = display_arguments(&json!({
+            "action":"spawn",
+            "task":"audit the parser",
+            "query":"jobs",
+            "load":"delegate",
+            "secret":"must not be forwarded"
+        }));
+        assert_eq!(forwarded["action"], json!("spawn"));
+        assert_eq!(forwarded["task"], json!("audit the parser"));
+        assert_eq!(forwarded["query"], json!("jobs"));
+        assert_eq!(forwarded["load"], json!("delegate"));
+        assert!(forwarded.get("secret").is_none());
+        let long = "x".repeat(40_000);
+        let bounded = display_arguments(&json!({"action":"spawn","task":long}));
+        assert_eq!(bounded["task"].as_str().unwrap().chars().count(), 32_768);
     }
 }
 
