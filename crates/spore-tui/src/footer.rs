@@ -1768,7 +1768,17 @@ fn tracked_additions(workspace: &Path) -> Option<u64> {
 /// timeouts, oversized output, or nonzero exits return `None`, so counts are
 /// omitted while the filesystem branch reader keeps working.
 pub fn git_changes_uncached(workspace: &Path) -> Option<GitChanges> {
-    let (added, removed) = match run_git(workspace, &["diff", "--numstat", "HEAD", "--"]) {
+    let (added, removed) = match run_git(
+        workspace,
+        &[
+            "diff",
+            "--numstat",
+            "--no-ext-diff",
+            "--no-textconv",
+            "HEAD",
+            "--",
+        ],
+    ) {
         Some(bytes) => parse_numstat(&bytes)?,
         None => {
             let status = git_status(workspace)?;
