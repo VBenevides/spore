@@ -157,9 +157,48 @@ async fn read_frame(
         .map_err(|_| ExecutionError::Failed("debug adapter frame is not valid JSON".into()))
 }
 
-async fn shutdown(child: &mut Child) {
-    let _ = child.kill().await;
-    let _ = child.wait().await;
+/// Owns the adapter and its process group. Dropping it, including when the call future is
+/// dropped or aborted, kills the whole group so no descendant outlives the call.
+struct Adapter {
+    child: Child,
+    group: Option<i32>,
+}
+
+impl Adapter {
+    fn kill_group(&self) {
+        #[cfg(unix)]
+        if let Some(group) = self.group {
+            // SAFETY: killpg only signals the group that this child created.
+            unsafe {
+                libc::killpg(group, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+impl Drop for Adapter {
+    fn drop(&mut self) {
+        self.kill_group();
+        let _ = self.child.start_kill();
+    }
+}
+
+impl std::ops::Deref for Adapter {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        &self.child
+    }
+}
+impl std::ops::DerefMut for Adapter {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.child
+    }
+}
+
+async fn shutdown(adapter: &mut Adapter) {
+    adapter.kill_group();
+    let _ = adapter.child.kill().await;
+    let _ = adapter.child.wait().await;
 }
 
 /// Run one bounded scripted session: send every request, then collect responses and events.
@@ -175,6 +214,18 @@ pub async fn run(
         return Err(ExecutionError::Cancelled);
     }
     let path = validate(profile, program, arguments, requests, timeout_ms)?;
+    // Build and bound every frame before any process exists, so an oversized later
+    // request cannot leave a started adapter behind.
+    let mut payload = Vec::new();
+    for (index, request) in requests.iter().enumerate() {
+        let message = json!({
+            "seq": index + 1,
+            "type": "request",
+            "command": request["command"],
+            "arguments": request.get("arguments").cloned().unwrap_or(Value::Null)
+        });
+        payload.extend_from_slice(&frame(&message)?);
+    }
     let mut command = Command::new(&path);
     command
         .args(arguments)
@@ -182,13 +233,18 @@ pub async fn run(
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
         .env_clear();
+    #[cfg(unix)]
+    command.process_group(0);
     for (key, value) in &profile.environment {
         command.env(key, value);
     }
-    let mut child = command.spawn().map_err(|error| {
+    let child = command.spawn().map_err(|error| {
         ExecutionError::Failed(format!("debug adapter could not start: {error}"))
     })?;
+    let group = child.id().and_then(|id| i32::try_from(id).ok());
+    let mut child = Adapter { child, group };
     let mut stdin = child
         .stdin
         .take()
@@ -201,23 +257,28 @@ pub async fn run(
     let mut responses = Vec::new();
     let mut events = Vec::new();
     let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
-    for (index, request) in requests.iter().enumerate() {
-        let message = json!({
-            "seq": index + 1,
-            "type": "request",
-            "command": request["command"],
-            "arguments": request.get("arguments").cloned().unwrap_or(Value::Null)
-        });
-        let bytes = frame(&message)?;
-        stdin
-            .write_all(&bytes)
-            .await
-            .map_err(|_| ExecutionError::Failed("debug adapter input closed".into()))?;
+    // One bounded, cancellable transfer. A write or flush failure stops the adapter group.
+    let transfer = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(ExecutionError::Cancelled),
+        _ = tokio::time::sleep_until(deadline) => {
+            Err(ExecutionError::Failed("debug session deadline exceeded".into()))
+        }
+        result = async {
+            stdin
+                .write_all(&payload)
+                .await
+                .map_err(|_| ExecutionError::Failed("debug adapter input closed".into()))?;
+            stdin
+                .flush()
+                .await
+                .map_err(|_| ExecutionError::Failed("debug adapter input failed".into()))
+        } => result,
+    };
+    if let Err(error) = transfer {
+        shutdown(&mut child).await;
+        return Err(error);
     }
-    stdin
-        .flush()
-        .await
-        .map_err(|_| ExecutionError::Failed("debug adapter input failed".into()))?;
     // Collect until every request is answered, the adapter closes, or the deadline passes.
     while responses.len() < requests.len() {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
