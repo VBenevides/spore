@@ -716,7 +716,7 @@ impl Config {
     /// An unsafe, invalid, or newer file also gives the defaults and never an
     /// empty list, so a damaged file cannot switch the denial off.
     pub fn deny_paths(&self) -> (spore_policy::deny_paths::DenyPaths, Option<String>) {
-        let (mut paths, notice) = match spore_policy::deny_paths::load(&self.state_dir) {
+        let (mut paths, mut notice) = match spore_policy::deny_paths::load(&self.state_dir) {
             Ok(paths) => (paths, None),
             Err(error) => (
                 spore_policy::deny_paths::DenyPaths::default(),
@@ -729,6 +729,40 @@ impl Config {
         // (`SPORE_STATE_DIR` or a launch flag), so anchor the secret rows there too.
         let state = self.state_dir.to_string_lossy();
         let state = state.trim_end_matches('/');
+        // Validate the complete effective lists before using any saved policy.
+        // Falling back is explicit: never silently omit mandatory state rows.
+        let state_rows = [
+            spore_policy::deny_paths::STATE_DENY_READ,
+            spore_policy::deny_paths::STATE_DENY_WRITE,
+        ];
+        let anchored = state_rows.map(|rows| {
+            rows.iter()
+                .map(|row| format!("{state}/{row}"))
+                .collect::<Vec<_>>()
+        });
+        let mut complete = [paths.deny_read.clone(), paths.deny_write.clone()];
+        for (list, rows) in complete.iter_mut().zip(&anchored) {
+            let mut seen = std::collections::HashSet::new();
+            list.retain(|row| seen.insert(row.clone()));
+            for row in rows {
+                if !list.contains(row) {
+                    list.push(row.clone());
+                }
+            }
+        }
+        if complete
+            .iter()
+            .any(|list| list.len() > spore_policy::deny_paths::MAX_ROWS)
+        {
+            paths = spore_policy::deny_paths::DenyPaths::default();
+            notice = Some(
+                "Path permissions: using the built-in defaults. Saved denial lists leave no room for mandatory state protections. Remove redundant rows before retrying."
+                    .into(),
+            );
+        } else {
+            paths.deny_read = complete[0].clone();
+            paths.deny_write = complete[1].clone();
+        }
         // A credential flag adds narrow exception rows. The deny rows stay, so
         // only the named files become readable.
         for (enabled, rows) in [

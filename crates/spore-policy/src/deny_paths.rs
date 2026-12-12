@@ -54,7 +54,7 @@ pub const DEFAULT_DENY_WRITE: &[&str] = &[
 
 /// Rows relative to the state directory that always apply to the active state
 /// directory, whatever its location. They hold the account store and the lists.
-pub const STATE_DENY_READ: &[&str] = &["auth/**", "auth.json", "auth.lock"];
+pub const STATE_DENY_READ: &[&str] = &["auth/**", "auth.json", "auth.lock", "agents/**"];
 pub const STATE_DENY_WRITE: &[&str] = &[
     "approval-grants.json",
     "approval-policy.json",
