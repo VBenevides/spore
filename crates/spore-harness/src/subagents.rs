@@ -420,3 +420,128 @@ impl Subagent {
         fs::remove_dir_all(&self.root)
     }
 }
+
+/// Completed and abandoned child copies and their evidence expire after this age.
+pub const RETENTION: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+const MAX_SWEEP_ENTRIES: usize = 20_000;
+
+/// Outcome of one retention sweep. Errors never stop later entries.
+#[derive(Debug, Default)]
+pub struct SweepReport {
+    pub removed: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+fn agent_name(name: &str) -> bool {
+    name.strip_prefix("agent-").is_some_and(|hex| {
+        hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+fn real_directory(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+}
+
+/// Newest modification time below a copy. Symbolic links are not followed. A copy that
+/// exceeds the walk bound or cannot be read counts as new, so it is kept.
+fn newest_activity(root: &Path, now: std::time::SystemTime) -> std::time::SystemTime {
+    let mut newest = std::time::SystemTime::UNIX_EPOCH;
+    let mut stack = vec![root.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(directory) = stack.pop() {
+        let Ok(metadata) = fs::symlink_metadata(&directory) else {
+            return now;
+        };
+        newest = newest.max(metadata.modified().unwrap_or(now));
+        let Ok(entries) = fs::read_dir(&directory) else {
+            return now;
+        };
+        for entry in entries {
+            seen += 1;
+            let Ok(entry) = entry else { return now };
+            if seen > MAX_SWEEP_ENTRIES {
+                return now;
+            }
+            let Ok(metadata) = entry.metadata() else {
+                return now;
+            };
+            newest = newest.max(metadata.modified().unwrap_or(now));
+            if metadata.is_dir() && !metadata.file_type().is_symlink() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    newest
+}
+
+fn expired(newest: std::time::SystemTime, now: std::time::SystemTime) -> bool {
+    now.duration_since(newest).is_ok_and(|age| age >= RETENTION)
+}
+
+/// Remove copies and evidence that are at least `RETENTION` old. Ids in `protected` belong to
+/// live or unapplied work and are never removed. Only well-formed names that are real
+/// directories or regular files are touched, and a symbolic link is never followed.
+pub fn sweep(
+    state_dir: &Path,
+    protected: &std::collections::HashSet<String>,
+    now: std::time::SystemTime,
+) -> SweepReport {
+    let mut report = SweepReport::default();
+    let agents = state_dir.join("agents");
+    if real_directory(&agents) {
+        match fs::read_dir(&agents) {
+            Ok(entries) => {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let path = entry.path();
+                    if !agent_name(&name) || protected.contains(&name) || !real_directory(&path) {
+                        continue;
+                    }
+                    if !expired(newest_activity(&path, now), now) {
+                        continue;
+                    }
+                    match fs::remove_dir_all(&path) {
+                        Ok(()) => report.removed.push(name),
+                        Err(error) => report.errors.push(format!("{name}: {error}")),
+                    }
+                }
+            }
+            Err(error) => report.errors.push(format!("agents: {error}")),
+        }
+    }
+    let evidence = state_dir.join("delegation");
+    if real_directory(&evidence)
+        && let Ok(sessions) = fs::read_dir(&evidence)
+    {
+        for session in sessions.flatten() {
+            let directory = session.path();
+            if !real_directory(&directory) {
+                continue;
+            }
+            let Ok(files) = fs::read_dir(&directory) else {
+                continue;
+            };
+            for file in files.flatten() {
+                let name = file.file_name().to_string_lossy().into_owned();
+                let stem = name
+                    .strip_suffix(".jsonl")
+                    .or_else(|| name.strip_suffix(".json"))
+                    .unwrap_or("");
+                if !agent_name(stem) || protected.contains(stem) {
+                    continue;
+                }
+                let Ok(metadata) = fs::symlink_metadata(file.path()) else {
+                    continue;
+                };
+                if !metadata.is_file() || !expired(metadata.modified().unwrap_or(now), now) {
+                    continue;
+                }
+                match fs::remove_file(file.path()) {
+                    Ok(()) => report.removed.push(name),
+                    Err(error) => report.errors.push(format!("{name}: {error}")),
+                }
+            }
+        }
+    }
+    report
+}

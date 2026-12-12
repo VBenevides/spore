@@ -153,7 +153,7 @@ impl Pool {
             _ => None,
         };
         let mode = config.mode;
-        Ok(Self(Arc::new(Inner {
+        let pool = Self(Arc::new(Inner {
             config,
             backend,
             guard,
@@ -167,7 +167,10 @@ impl Pool {
             }),
             lifecycle: AsyncMutex::new(()),
             ready: Notify::new(),
-        })))
+        }));
+        // Restart cleanup for copies abandoned by a crash.
+        pool.sweep_in_background();
+        Ok(pool)
     }
 
     pub fn ensure_idle(&self) -> Result<(), ExecutionError> {
@@ -589,6 +592,21 @@ impl Pool {
         state.events.retain(|event| event.id != id);
         Ok(())
     }
+    /// Remove expired child copies and evidence. Live and unapplied work in this pool is
+    /// protected, and nothing younger than the retention bound is removed.
+    pub fn sweep_abandoned(&self) -> crate::subagents::SweepReport {
+        let protected = self
+            .0
+            .state
+            .lock()
+            .expect("delegation state")
+            .entries
+            .iter()
+            .filter(|(_, entry)| active(entry) || (entry.workspace.is_some() && !entry.applied))
+            .map(|(id, _)| id.clone())
+            .collect();
+        crate::subagents::sweep(&self.0.config.state_dir, &protected, SystemTime::now())
+    }
     pub async fn select_session(&self, session: &str) -> Result<(), ExecutionError> {
         validate_session(session)?;
         let _lifecycle = self.0.lifecycle.lock().await;
@@ -597,12 +615,23 @@ impl Pool {
         }
         self.stop_all().await?;
         self.0.state.lock().expect("delegation state").session = session.into();
+        self.sweep_in_background();
         Ok(())
     }
     pub async fn shutdown(&self) -> Result<(), ExecutionError> {
         let _lifecycle = self.0.lifecycle.lock().await;
         self.0.state.lock().expect("delegation state").closed = true;
-        self.stop_all().await
+        let result = self.stop_all().await;
+        let _ = self.sweep_abandoned();
+        result
+    }
+    fn sweep_in_background(&self) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let pool = self.clone();
+            handle.spawn_blocking(move || {
+                let _ = pool.sweep_abandoned();
+            });
+        }
     }
     /// Cancel outstanding work without closing the pool or dropping completion events.
     pub async fn cancel_all(&self) -> Result<(), ExecutionError> {

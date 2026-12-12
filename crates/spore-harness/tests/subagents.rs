@@ -231,3 +231,95 @@ fn a_symbolic_link_in_the_child_copy_is_refused() {
     let second = Subagent::prepare(state.path(), parent.path()).unwrap();
     assert!(!second.workspace().join("parent-link").exists());
 }
+
+mod retention {
+    use super::*;
+    use spore_harness::subagents::{RETENTION, sweep};
+    use std::{collections::HashSet, time::SystemTime};
+
+    fn seed(state: &std::path::Path, name: &str) -> std::path::PathBuf {
+        let root = state.join("agents").join(name);
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/lib.rs"), "x").unwrap();
+        root
+    }
+    const OLD: &str = "agent-00000000000000aa";
+    const LIVE: &str = "agent-00000000000000bb";
+
+    #[test]
+    fn nothing_is_removed_before_seven_days_and_eligible_copies_go_at_seven() {
+        let state = private_dir();
+        let root = seed(state.path(), OLD);
+        let now = SystemTime::now();
+        let before = now + RETENTION - std::time::Duration::from_secs(60);
+        assert!(
+            sweep(state.path(), &HashSet::new(), before)
+                .removed
+                .is_empty()
+        );
+        assert!(root.exists());
+        let at = now + RETENTION + std::time::Duration::from_secs(60);
+        let report = sweep(state.path(), &HashSet::new(), at);
+        assert_eq!(report.removed, vec![OLD.to_string()]);
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn protected_live_or_unapplied_copies_survive_and_restart_finds_orphans() {
+        let state = private_dir();
+        let live = seed(state.path(), LIVE);
+        let orphan = seed(state.path(), OLD);
+        let late = SystemTime::now() + RETENTION * 2;
+        let protected = HashSet::from([LIVE.to_string()]);
+        let report = sweep(state.path(), &protected, late);
+        assert_eq!(report.removed, vec![OLD.to_string()]);
+        assert!(live.exists());
+        assert!(!orphan.exists());
+    }
+
+    #[test]
+    fn malformed_names_and_symlinks_never_delete_outside_targets() {
+        let state = private_dir();
+        let outside = private_dir();
+        fs::write(outside.path().join("keep"), "x").unwrap();
+        let agents = state.path().join("agents");
+        fs::create_dir_all(agents.join("not-an-agent")).unwrap();
+        fs::write(agents.join("agent-zz"), "x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path(), agents.join(OLD)).unwrap();
+        // A symlink inside an eligible copy is not followed either.
+        let copy = seed(state.path(), LIVE);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path(), copy.join("link")).unwrap();
+        let late = SystemTime::now() + RETENTION * 2;
+        let report = sweep(state.path(), &HashSet::new(), late);
+        assert_eq!(report.removed, vec![LIVE.to_string()]);
+        assert!(agents.join("not-an-agent").exists());
+        assert!(agents.join("agent-zz").exists());
+        assert!(outside.path().join("keep").exists());
+        #[cfg(unix)]
+        assert!(agents.join(OLD).symlink_metadata().is_ok());
+    }
+
+    #[test]
+    fn expired_evidence_is_removed_and_errors_do_not_stop_the_sweep() {
+        let state = private_dir();
+        let dir = state.path().join("delegation/session");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(format!("{OLD}.json")), "{}").unwrap();
+        fs::write(dir.join(format!("{OLD}.jsonl")), "").unwrap();
+        fs::write(dir.join("notes.txt"), "x").unwrap();
+        let live_file = dir.join(format!("{LIVE}.json"));
+        fs::write(&live_file, "{}").unwrap();
+        let protected = HashSet::from([LIVE.to_string()]);
+        let late = SystemTime::now() + RETENTION * 2;
+        let report = sweep(state.path(), &protected, late);
+        assert_eq!(report.removed.len(), 2);
+        assert!(report.errors.is_empty());
+        assert!(live_file.exists());
+        assert!(dir.join("notes.txt").exists());
+        // A missing state directory is not an error.
+        let empty = private_dir();
+        assert!(sweep(empty.path(), &HashSet::new(), late).errors.is_empty());
+    }
+}
