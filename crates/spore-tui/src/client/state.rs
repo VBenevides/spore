@@ -1448,11 +1448,11 @@ impl ClientState {
         }
         let context = approval_context(&request);
         let name = if request.name.is_empty() {
-            "unknown"
+            "unknown".to_owned()
         } else {
-            &request.name
+            crate::sanitize(&request.name.chars().take(64).collect::<String>())
         };
-        self.note(format!("Tool approval pending{context}. Review {name} arguments: {}. Up and Down move the highlight, Enter answers the highlighted choice: Allow once, Allow and remember, or Deny. Ctrl+Y allows this call once. Ctrl+A or Ctrl+Shift+Y always allows this exact command or path. Ctrl+N, Ctrl+C, or Escape denies. The prompt waits until you answer or cancel.", request.arguments));
+        self.note(format!("Tool approval pending{context}. Review {name} arguments in the approval dialog. Argument values are omitted from notices. Up and Down move the highlight, Enter answers the highlighted choice: Allow once, Allow and remember, or Deny. Ctrl+Y allows this call once. Ctrl+A or Ctrl+Shift+Y always allows this exact command or path. Ctrl+N, Ctrl+C, or Escape denies. The prompt waits until you answer or cancel."));
         self.approval_cursor = 0;
         self.approval = Some(request);
     }

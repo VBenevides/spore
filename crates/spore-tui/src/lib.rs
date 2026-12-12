@@ -134,33 +134,13 @@ pub fn sanitize(text: &str) -> String {
         .collect()
 }
 
-/// Bounded guard context shown with an approval request. Arrays are joined in
-/// order and the whole prefix is capped so one request cannot crowd out the
-/// review controls.
+/// Keep raw arguments, reasons, and operations out of durable notices. They
+/// can contain credentials or file bodies. Only recognized risk labels remain.
 fn approval_context(request: &spore_protocol::ApprovalRequest) -> String {
-    const MAX_APPROVAL_CONTEXT_CHARS: usize = 512;
-    let mut context = String::new();
-    if let Some(risk) = &request.risk {
-        context.push_str(&format!(" (risk: {})", sanitize(risk)));
+    match request.risk.as_deref() {
+        Some(risk @ ("low" | "medium" | "high")) => format!(" (risk: {risk})"),
+        _ => String::new(),
     }
-    for (label, values) in [
-        (" Reasons: ", &request.reasons),
-        (" Operations: ", &request.operations),
-    ] {
-        let values = values
-            .iter()
-            .map(|value| sanitize(value))
-            .filter(|value| !value.is_empty())
-            .collect::<Vec<_>>();
-        if !values.is_empty() {
-            context.push_str(label);
-            context.push_str(&values.join("; "));
-        }
-    }
-    sanitize(&context)
-        .chars()
-        .take(MAX_APPROVAL_CONTEXT_CHARS)
-        .collect()
 }
 
 const MAX_SKILLS: usize = 128;
