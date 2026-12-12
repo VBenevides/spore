@@ -15,6 +15,23 @@ fn reopen(root: &tempfile::TempDir) -> Goals {
 }
 
 #[test]
+fn loading_an_absent_state_directory_does_not_create_it() {
+    let root = dir();
+    let missing = root.path().join("absent-state");
+    let goals = Goals::new(missing.clone());
+    assert!(goals.load().unwrap().is_none());
+    assert!(!missing.exists());
+    goals
+        .start("create state explicitly", Budget::default(), None)
+        .unwrap();
+    assert!(missing.is_dir());
+    assert_eq!(
+        goals.load().unwrap().unwrap().objective,
+        "create state explicitly"
+    );
+}
+
+#[test]
 fn a_goal_survives_a_restart_and_needs_durable_output_to_complete() {
     let root = dir();
     let goals = reopen(&root);
@@ -351,11 +368,36 @@ fn only_one_goal_is_open_and_inputs_are_bounded() {
     );
     goals.start("first", Budget::default(), None).unwrap();
     assert!(goals.start("second", Budget::default(), None).is_err());
-    // A denied action on an unknown goal reports instead of creating state.
-    let empty = Goals::new(dir().path().to_path_buf());
-    assert!(empty.record_turn(1).is_err());
-    assert!(empty.complete(&["out".into()]).is_err());
+    // A denied action on an unknown goal reports instead of creating a goal.
+    let empty_dir = dir();
+    let empty = Goals::new(empty_dir.path().to_path_buf());
+    assert!(empty_dir.path().is_dir());
+    assert!(
+        empty
+            .record_turn(1)
+            .unwrap_err()
+            .to_string()
+            .contains("no goal is recorded")
+    );
+    assert!(empty_dir.path().is_dir());
+    assert!(
+        empty
+            .complete(&["out".into()])
+            .unwrap_err()
+            .to_string()
+            .contains("no goal is recorded")
+    );
+    assert!(empty_dir.path().is_dir());
     assert!(empty.load().unwrap().is_none());
+    empty
+        .start("valid fixture control", Budget::default(), None)
+        .unwrap();
+    assert_eq!(empty.record_turn(1).unwrap().turns, 1);
+    assert_eq!(
+        empty.complete(&["durable output".into()]).unwrap().status,
+        Status::Completed
+    );
+    assert!(empty_dir.path().is_dir());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
