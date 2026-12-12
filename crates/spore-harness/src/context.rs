@@ -150,6 +150,7 @@ struct Speculation {
 }
 
 struct SpeculationTask {
+    finished: CancellationToken,
     boundary: usize,
     digest: String,
     source_digest: String,
@@ -530,14 +531,28 @@ impl ContextManager {
     /// Wait for the owned preparation task, if one is running. Used by callers
     /// that need the result before the next request.
     pub async fn wait_speculation(&self) -> Vec<Usage> {
-        self.poll_speculation(true).await
+        self.poll_speculation(true, CancellationToken::new()).await
     }
-    async fn poll_speculation(&self, wait: bool) -> Vec<Usage> {
-        let task = {
-            let mut held = self.speculation_task.lock().expect("speculation task lock");
-            match held.as_ref() {
-                Some(task) if wait || task.handle.is_finished() => held.take(),
-                _ => None,
+    async fn poll_speculation(&self, wait: bool, cancel: CancellationToken) -> Vec<Usage> {
+        // Leave pending work owned by the manager while a foreground caller
+        // waits. Cancelling or dropping that waiter never detaches the task.
+        let task = loop {
+            let (ready, finished) = {
+                let mut held = self.speculation_task.lock().expect("speculation task lock");
+                match held.as_ref() {
+                    Some(task) if task.handle.is_finished() => (held.take(), None),
+                    Some(task) if wait => (None, Some(task.finished.clone())),
+                    _ => (None, None),
+                }
+            };
+            if ready.is_some() || finished.is_none() {
+                break ready;
+            }
+            let finished = finished.unwrap();
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return vec![],
+                _ = finished.cancelled() => tokio::task::yield_now().await,
             }
         };
         let Some(task) = task else {
@@ -658,7 +673,7 @@ impl ContextManager {
             Err(error) => return (Err(error), vec![]),
         };
         let mut usage = vec![];
-        usage.extend(self.poll_speculation(false).await);
+        usage.extend(self.poll_speculation(false, cancel.clone()).await);
         if self
             .speculation
             .lock()
@@ -696,7 +711,10 @@ impl ContextManager {
             }
             let provider = self.provider.clone();
             let events = events.cloned();
+            let finished = CancellationToken::new();
+            let completion = finished.clone().drop_guard();
             let handle = tokio::spawn(async move {
+                let _completion = completion;
                 let mut usage = Vec::new();
                 let reply = summary_attempt(
                     provider,
@@ -711,6 +729,7 @@ impl ContextManager {
                 Ok::<_, ModelError>((reply, usage))
             });
             *self.speculation_task.lock().expect("speculation task lock") = Some(SpeculationTask {
+                finished,
                 boundary: split,
                 digest,
                 source_digest,
@@ -1377,7 +1396,10 @@ impl ContextManager {
                 })
                 .await;
         }
-        usage.extend(self.poll_speculation(wait).await);
+        usage.extend(self.poll_speculation(wait, cancel.clone()).await);
+        if cancel.is_cancelled() {
+            return Err(ModelError::Cancelled);
+        }
         if !manual && !over_trigger {
             request.check_budget(&model)?;
             return Ok(request);

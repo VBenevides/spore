@@ -23,6 +23,83 @@ fn filled(chars: usize) -> String {
     "x".repeat(chars)
 }
 
+#[tokio::test(start_paused = true)]
+async fn cancelling_a_foreground_summary_wait_preserves_owned_work_and_usage() {
+    for complete_first in [false, true] {
+        let mut step = summary_step("owned prepared summary");
+        step.delay_ms = 30_000;
+        let provider = Arc::new(ScriptedProvider::new(vec![step]));
+        let manager = ContextManager::new(provider.clone()).with_compact_reserve_tokens(8_000);
+        let request = history(1_000);
+        manager
+            .speculate(&request, CancellationToken::new())
+            .await
+            .0
+            .unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(provider.requests().len(), 1);
+        if complete_first {
+            tokio::time::advance(std::time::Duration::from_secs(30)).await;
+            tokio::task::yield_now().await;
+        }
+        let foreground = CancellationToken::new();
+        let future = manager.prepare(above_trigger(request.clone()), foreground.clone());
+        tokio::pin!(future);
+        if !complete_first {
+            tokio::select! {
+                biased;
+                result = &mut future => panic!("summary must still be pending: {result:?}"),
+                _ = tokio::task::yield_now() => {},
+            }
+        }
+        foreground.cancel();
+        let (result, mut usage) =
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut future)
+                .await
+                .unwrap();
+        assert!(matches!(result, Err(ModelError::Cancelled)));
+        assert_eq!(request.messages[0].text, "Never delete user files.");
+        usage.extend(manager.wait_speculation().await);
+        assert_eq!(usage.len(), 1);
+        assert_eq!(usage[0].output_tokens, 20);
+        assert!(manager.wait_speculation().await.is_empty());
+        let applied = manager
+            .apply(above_trigger(request), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(applied.messages[0].text.contains("owned prepared summary"));
+        assert_eq!(provider.requests().len(), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_wait_does_not_publish_a_failed_or_invalid_preparation() {
+    for failed in [false, true] {
+        let mut step = summary_step("");
+        step.delay_ms = 30_000;
+        if failed {
+            step.error = Some("synthetic provider failure".into());
+        }
+        let provider = Arc::new(ScriptedProvider::new(vec![step]));
+        let manager = ContextManager::new(provider).with_compact_reserve_tokens(8_000);
+        let request = history(1_000);
+        manager
+            .speculate(&request, CancellationToken::new())
+            .await
+            .0
+            .unwrap();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let (result, _) = manager
+            .prepare(above_trigger(request.clone()), cancel)
+            .await;
+        assert!(matches!(result, Err(ModelError::Cancelled)));
+        manager.wait_speculation().await;
+        assert_eq!(manager.carried_summary(), None);
+        assert_eq!(request.messages[0].text, "Never delete user files.");
+    }
+}
+
 /// A history above 60% of the 32000 token window, with one current interaction.
 fn history(tail_chars: usize) -> Request {
     Request {
