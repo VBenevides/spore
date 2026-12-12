@@ -329,7 +329,11 @@ fn private_directory(path: &Path) -> io::Result<()> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
-            fs::DirBuilder::new().mode(0o700).create(path)?;
+            match fs::DirBuilder::new().mode(0o700).create(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => {}
+                Err(error) => return Err(error),
+            }
         }
         #[cfg(not(unix))]
         fs::create_dir_all(path)?;
@@ -372,6 +376,42 @@ impl Goals {
     }
     pub fn path(&self) -> &Path {
         &self.path
+    }
+    /// Serialize mutations on a stable sidecar, not the atomically replaced
+    /// record inode. Closing this descriptor releases ownership after errors.
+    fn mutation_lock(&self) -> io::Result<File> {
+        let parent = self
+            .path
+            .parent()
+            .ok_or_else(|| invalid("goal path needs a parent"))?;
+        private_directory(parent)?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = options.open(self.path.with_extension("lock"))?;
+        if !file.metadata()?.is_file() {
+            return Err(invalid("goal lock must be a regular file"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = file.metadata()?;
+            // SAFETY: geteuid has no preconditions.
+            if metadata.mode() & 0o077 != 0
+                || metadata.uid() != unsafe { libc::geteuid() }
+                || metadata.nlink() != 1
+            {
+                return Err(invalid("goal lock must be private and owned"));
+            }
+        }
+        file.lock()?;
+        Ok(file)
     }
     fn read(&self) -> io::Result<Saved> {
         let mut options = OpenOptions::new();
@@ -463,6 +503,7 @@ impl Goals {
             return Err(invalid("goal objective must contain 1 to 2000 characters"));
         }
         budget.validate()?;
+        let _lock = self.mutation_lock()?;
         let mut saved = self.read()?;
         if !replace
             && saved
@@ -496,6 +537,7 @@ impl Goals {
         })
     }
     fn update(&self, change: impl FnOnce(&mut Goal) -> io::Result<()>) -> io::Result<Goal> {
+        let _lock = self.mutation_lock()?;
         let mut saved = self.read()?;
         let goal = saved
             .goal
@@ -649,6 +691,7 @@ impl Goals {
     }
     /// Clear the durable goal record. Clearing an absent goal is a no-op success.
     pub fn clear(&self) -> io::Result<()> {
+        let _lock = self.mutation_lock()?;
         let mut saved = self.read()?;
         if saved.goal.is_none() {
             return Ok(());
@@ -661,6 +704,35 @@ impl Goals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_goal_write_preserves_record_and_releases_mutation_lock() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let goals = Goals::new(root.path().to_path_buf());
+        goals
+            .start("previous record", Budget::default(), None)
+            .unwrap();
+        let previous = fs::read(goals.path()).unwrap();
+        // Permission-based failure injection requires a non-root test process.
+        if unsafe { libc::geteuid() } != 0 {
+            let result = goals.update(|goal| {
+                goal.turns += 1;
+                fs::set_permissions(root.path(), fs::Permissions::from_mode(0o500))?;
+                Ok(())
+            });
+            fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(result.is_err());
+            assert_eq!(fs::read(goals.path()).unwrap(), previous);
+        }
+        assert_eq!(goals.record_turn(2).unwrap().turns, 1);
+        assert!(goals.complete(&[]).is_err());
+        assert_eq!(goals.record_turn(2).unwrap().turns, 2);
+        goals.clear().unwrap();
+        assert!(goals.pause().is_err());
+        goals.start("next record", Budget::default(), None).unwrap();
+    }
 
     #[test]
     fn legacy_time_and_turn_limits_no_longer_block_resume_or_continuation() {
