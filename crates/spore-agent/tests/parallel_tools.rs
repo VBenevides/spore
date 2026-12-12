@@ -947,3 +947,243 @@ async fn a_before_hook_can_fail_closed_before_intent_and_execution() {
         "{outcome}"
     );
 }
+
+/// Early tool that ignores cancellation until released by the test.
+struct StubbornTool {
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+    executed: Arc<AtomicUsize>,
+    name: &'static str,
+    early: bool,
+    cooperative: bool,
+    dropped: Arc<AtomicUsize>,
+}
+struct DropCount(Arc<AtomicUsize>);
+impl Drop for DropCount {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+#[async_trait]
+impl Tool for StubbornTool {
+    fn definition(&self) -> ToolDefinition {
+        definition(self.name)
+    }
+    fn read_only(&self) -> bool {
+        true
+    }
+    fn parallel_safe(&self) -> bool {
+        true
+    }
+    fn early_start(&self) -> bool {
+        self.early
+    }
+    async fn execute(
+        &self,
+        _: Value,
+        _: &dyn ExecutionEnvironment,
+        cancel: CancellationToken,
+    ) -> Result<String, ExecutionError> {
+        let _guard = DropCount(self.dropped.clone());
+        self.executed.fetch_add(1, Ordering::SeqCst);
+        self.started.notify_one();
+        if self.cooperative {
+            cancel.cancelled().await;
+            return Err(ExecutionError::Failed("cancelled".into()));
+        }
+        self.release.notified().await;
+        Ok(format!("{} result", self.name))
+    }
+}
+
+struct MixedProvider {
+    calls: Vec<ToolCall>,
+    started: Arc<Notify>,
+    requests: AtomicUsize,
+}
+#[async_trait]
+impl Provider for MixedProvider {
+    fn model(&self) -> ModelInfo {
+        ModelInfo::default()
+    }
+    async fn stream(
+        &self,
+        _: Request,
+        events: mpsc::Sender<ModelEvent>,
+        cancel: CancellationToken,
+    ) -> Result<Reply, ModelError> {
+        if self.requests.fetch_add(1, Ordering::SeqCst) > 0 {
+            return Ok(Reply {
+                text: "done".into(),
+                ..Default::default()
+            });
+        }
+        events
+            .send(ModelEvent::FirstResponse)
+            .await
+            .map_err(|_| ModelError::Cancelled)?;
+        events
+            .send(ModelEvent::ToolCallReady(self.calls[0].clone()))
+            .await
+            .map_err(|_| ModelError::Cancelled)?;
+        tokio::select! {
+            _ = cancel.cancelled() => return Err(ModelError::Cancelled),
+            _ = self.started.notified() => {}
+        }
+        Ok(Reply {
+            tool_calls: self.calls.clone(),
+            ..Default::default()
+        })
+    }
+}
+
+struct Adopted {
+    agent: Agent,
+    executed: Arc<AtomicUsize>,
+    release: Arc<Notify>,
+    dropped: Arc<AtomicUsize>,
+    sibling_dropped: Arc<AtomicUsize>,
+}
+fn adopted_agent(mixed: bool) -> Adopted {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let executed = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let sibling_dropped = Arc::new(AtomicUsize::new(0));
+    let mut tools: Vec<Arc<dyn Tool>> = vec![Arc::new(StubbornTool {
+        started: started.clone(),
+        release: release.clone(),
+        executed: executed.clone(),
+        name: "search",
+        early: true,
+        cooperative: false,
+        dropped: dropped.clone(),
+    })];
+    let mut calls = vec![call("early", "search")];
+    let mut allowed = vec!["search"];
+    if mixed {
+        tools.push(Arc::new(StubbornTool {
+            started: Arc::new(Notify::new()),
+            release: release.clone(),
+            executed: Arc::new(AtomicUsize::new(0)),
+            name: "sibling",
+            early: false,
+            cooperative: true,
+            dropped: sibling_dropped.clone(),
+        }));
+        calls.push(call("regular", "sibling"));
+        allowed.push("sibling");
+    }
+    let provider = Arc::new(MixedProvider {
+        calls,
+        started,
+        requests: AtomicUsize::new(0),
+    });
+    let agent = Agent::new(
+        provider,
+        tools,
+        Arc::new(FakeEnvironment::default()),
+        ToolPolicy::new(Mode::Act, allowed),
+    )
+    .unwrap();
+    Adopted {
+        agent,
+        executed,
+        release,
+        dropped,
+        sibling_dropped,
+    }
+}
+
+async fn run_adopted(
+    adopted: &Adopted,
+    cancel: CancellationToken,
+) -> (Result<String, AgentError>, Vec<Value>) {
+    let (tx, _rx) = mpsc::channel(128);
+    let mut history = vec![];
+    let mut store = Memory::default();
+    let result = adopted
+        .agent
+        .run(
+            Turn {
+                system: "fixture",
+                prompt: "work",
+                history: &mut history,
+                store: &mut store,
+            },
+            tx,
+            cancel,
+        )
+        .await;
+    (result, store.0)
+}
+
+#[tokio::test]
+async fn cancellation_releases_a_single_noncooperative_adopted_tool() {
+    let adopted = adopted_agent(false);
+    let cancel = CancellationToken::new();
+    let trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        trigger.cancel();
+    });
+    let (result, records) =
+        tokio::time::timeout(Duration::from_secs(2), run_adopted(&adopted, cancel))
+            .await
+            .expect("cancellation must release the engine");
+    assert!(matches!(result, Err(AgentError::Stopped(_))));
+    assert_eq!(adopted.executed.load(Ordering::SeqCst), 1);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(adopted.dropped.load(Ordering::SeqCst), 1, "task aborted");
+    assert!(records.iter().all(|r| r["type"] != "tool_outcome"));
+}
+
+#[tokio::test]
+async fn cancellation_aborts_and_joins_siblings_of_an_adopted_tool() {
+    let adopted = adopted_agent(true);
+    let cancel = CancellationToken::new();
+    let trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        trigger.cancel();
+    });
+    let (result, records) =
+        tokio::time::timeout(Duration::from_secs(2), run_adopted(&adopted, cancel))
+            .await
+            .expect("cancellation must release the mixed group");
+    assert!(matches!(result, Err(AgentError::Stopped(_))));
+    assert_eq!(adopted.dropped.load(Ordering::SeqCst), 1);
+    assert_eq!(adopted.sibling_dropped.load(Ordering::SeqCst), 1, "joined");
+    assert!(records.iter().all(|r| r["type"] != "tool_outcome"));
+}
+
+#[tokio::test]
+async fn a_completion_racing_with_cancellation_keeps_its_real_result() {
+    let adopted = adopted_agent(false);
+    let cancel = CancellationToken::new();
+    let trigger = cancel.clone();
+    let release = adopted.release.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        release.notify_one();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        trigger.cancel();
+    });
+    let (result, records) =
+        tokio::time::timeout(Duration::from_secs(2), run_adopted(&adopted, cancel))
+            .await
+            .expect("run finishes");
+    assert_eq!(result.unwrap(), "done");
+    let outcomes: Vec<_> = records
+        .iter()
+        .filter(|r| r["type"] == "tool_outcome")
+        .collect();
+    assert_eq!(outcomes.len(), 1);
+    assert!(
+        outcomes[0]["message"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("search result")
+    );
+    assert_eq!(adopted.executed.load(Ordering::SeqCst), 1);
+}

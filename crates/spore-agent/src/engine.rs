@@ -559,6 +559,26 @@ impl EarlyStarts {
     }
 }
 
+type EarlyOutcome = (Result<String, ExecutionError>, u64);
+
+impl EarlyRun {
+    /// Await an adopted run unless cancellation wins first. A finished run keeps
+    /// its real result. A pending run is aborted and never invents an outcome.
+    async fn join(mut self, cancel: &CancellationToken) -> Option<EarlyOutcome> {
+        tokio::select! {
+            biased;
+            joined = &mut self.handle => Some(joined.unwrap_or_else(|_| {
+                (Err(ExecutionError::Failed("early tool task failed".into())), 0)
+            })),
+            _ = cancel.cancelled() => {
+                self.handle.abort();
+                let _ = (&mut self.handle).await;
+                None
+            }
+        }
+    }
+}
+
 impl Drop for EarlyStarts {
     fn drop(&mut self) {
         for (_, run) in self.runs.drain() {
@@ -1712,15 +1732,9 @@ impl Agent {
         prepared: &PreparedCall,
         early: &mut EarlyStarts,
         cancel: &CancellationToken,
-    ) -> (Result<String, ExecutionError>, u64) {
+    ) -> Option<EarlyOutcome> {
         if let Some(run) = early.take(&prepared.call) {
-            return match run.handle.await {
-                Ok(result) => result,
-                Err(_) => (
-                    Err(ExecutionError::Failed("early tool task failed".into())),
-                    0,
-                ),
-            };
+            return run.join(cancel).await;
         }
         let tool_started = Instant::now();
         let outcome = prepared
@@ -1732,7 +1746,7 @@ impl Agent {
             )
             .await;
         let duration_ms = u64::try_from(tool_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        (outcome, duration_ms)
+        Some((outcome, duration_ms))
     }
     /// Run speculative and threshold compaction before a request. A failed or
     /// skipped speculation never fails the turn; only the preparation can.
@@ -1812,7 +1826,10 @@ impl Agent {
         announce_prepared(&prepared, turn, events).await?;
         if prepared.len() == 1 {
             let prepared = prepared.pop().expect("one prepared call");
-            let (outcome, duration_ms) = self.run_single_call(&prepared, early, cancel).await;
+            let Some((outcome, duration_ms)) = self.run_single_call(&prepared, early, cancel).await
+            else {
+                return Err(AgentError::Stopped("cancelled".into()));
+            };
             self.finish_tool_call(&prepared.call, outcome, duration_ms, turn, events)
                 .await?;
         } else {
@@ -1858,15 +1875,23 @@ impl Agent {
         }
         let mut outcomes: Vec<Option<(Result<String, ExecutionError>, u64)>> =
             (0..count).map(|_| None).collect();
-        for (index, run) in early_runs.into_iter().enumerate() {
+        let mut early_runs = early_runs.into_iter().enumerate();
+        while let Some((index, run)) = early_runs.next() {
             if let Some(run) = run {
-                outcomes[index] = Some(match run.handle.await {
-                    Ok(result) => result,
-                    Err(_) => (
-                        Err(ExecutionError::Failed("early tool task failed".into())),
-                        0,
-                    ),
-                });
+                match run.join(cancel).await {
+                    Some(result) => outcomes[index] = Some(result),
+                    None => {
+                        for (_, rest) in early_runs {
+                            if let Some(rest) = rest {
+                                rest.handle.abort();
+                                let _ = rest.handle.await;
+                            }
+                        }
+                        tasks.abort_all();
+                        while tasks.join_next().await.is_some() {}
+                        return Err(AgentError::Stopped("cancelled".into()));
+                    }
+                }
             }
         }
         while !tasks.is_empty() {
