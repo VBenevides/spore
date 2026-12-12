@@ -36,7 +36,6 @@ struct VerifiedFile {
     file: fs::File,
     _lock: Unlock,
     original: String,
-    #[cfg(unix)]
     resolved: std::path::PathBuf,
     #[cfg(unix)]
     identity: (u64, u64),
@@ -139,7 +138,6 @@ fn open_verified(
         file,
         _lock: lock,
         original,
-        #[cfg(unix)]
         resolved,
         #[cfg(unix)]
         identity: {
@@ -171,14 +169,98 @@ impl VerifiedFile {
         Ok(())
     }
 
-    /// Write the complete edited body once so a failure leaves the file untouched.
-    fn commit(mut self, edited: &str) -> Result<(), ExecutionError> {
+    /// Write the edited body in place. The original stays recoverable first: a private
+    /// durable backup is written next to the file, and any failed write is rolled back and
+    /// read back for verification. The backup is removed only after success or a verified
+    /// rollback. If rollback fails, the backup path is reported and the backup is kept.
+    fn commit(self, edited: &str) -> Result<(), ExecutionError> {
+        self.commit_with(edited, |file, bytes| file.write_all(bytes))
+    }
+
+    fn commit_with(
+        mut self,
+        edited: &str,
+        write: impl FnOnce(&mut fs::File, &[u8]) -> std::io::Result<()>,
+    ) -> Result<(), ExecutionError> {
+        let backup = self.write_backup();
+        let result = (|| {
+            self.file.seek(SeekFrom::Start(0))?;
+            write(&mut self.file, edited.as_bytes())?;
+            self.file.set_len(edited.len() as u64)?;
+            self.file.sync_all()
+        })();
+        let outcome = match result {
+            Ok(()) => Ok(()),
+            Err(error) => match self.rollback() {
+                Ok(()) => Err(ExecutionError::Failed(format!(
+                    "edit failed and the original file was restored: {error}"
+                ))),
+                Err(rollback) => {
+                    let kept = backup
+                        .as_ref()
+                        .map(|path| format!(" Recovery copy: {}", path.display()))
+                        .unwrap_or_default();
+                    // Keep the backup for manual recovery.
+                    return Err(ExecutionError::Failed(format!(
+                        "edit failed ({error}) and restoring the original failed ({rollback}).{kept}"
+                    )));
+                }
+            },
+        };
+        if let Some(path) = backup {
+            let _ = fs::remove_file(path);
+        }
+        let _ = self.file.unlock();
+        outcome
+    }
+
+    /// Restore the original bytes and verify them by reading them back.
+    fn rollback(&mut self) -> std::io::Result<()> {
         self.file.seek(SeekFrom::Start(0))?;
-        self.file.write_all(edited.as_bytes())?;
-        self.file.set_len(edited.len() as u64)?;
+        self.file.write_all(self.original.as_bytes())?;
+        self.file.set_len(self.original.len() as u64)?;
         self.file.sync_all()?;
-        self.file.unlock()?;
+        self.file.seek(SeekFrom::Start(0))?;
+        let mut check = Vec::with_capacity(self.original.len());
+        std::io::Read::by_ref(&mut self.file)
+            .take(MAX_EDIT_BYTES.saturating_add(1) as u64)
+            .read_to_end(&mut check)?;
+        if check != self.original.as_bytes() {
+            return Err(std::io::Error::other("restored bytes differ"));
+        }
         Ok(())
+    }
+
+    /// Durable private copy of the original for recovery after abrupt termination. A
+    /// directory that refuses a new file leaves only the in-process rollback.
+    fn write_backup(&self) -> Option<std::path::PathBuf> {
+        let parent = self.resolved_parent()?;
+        let name = self.resolved_name()?;
+        let path = parent.join(format!(".{name}.spore-edit-backup"));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = options.open(&path).ok()?;
+        if file
+            .write_all(self.original.as_bytes())
+            .and_then(|()| file.sync_all())
+            .is_err()
+        {
+            drop(file);
+            let _ = fs::remove_file(&path);
+            return None;
+        }
+        Some(path)
+    }
+    fn resolved_parent(&self) -> Option<&Path> {
+        self.resolved.parent()
+    }
+    fn resolved_name(&self) -> Option<String> {
+        Some(self.resolved.file_name()?.to_string_lossy().into_owned())
     }
 }
 
@@ -440,5 +522,80 @@ mod lock_tests {
         other.try_lock().unwrap();
         other.unlock().unwrap();
         drop(inherited);
+    }
+
+    fn open_fixture(content: &str) -> (tempfile::TempDir, std::path::PathBuf, VerifiedFile) {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("file");
+        fs::write(&path, content).unwrap();
+        let profile = ExecutionProfile {
+            workspace: root.path().into(),
+            ..Default::default()
+        };
+        let digest = format!("{:x}", Sha256::digest(content.as_bytes()));
+        let verified = open_verified(&profile, "file", &digest).unwrap();
+        (root, path, verified)
+    }
+
+    #[test]
+    fn a_short_write_restores_the_original_and_removes_the_backup() {
+        let (root, path, verified) = open_fixture("old contents that are long\n");
+        let error = verified
+            .commit_with("new contents\n", |file, bytes| {
+                file.write_all(&bytes[..4])?;
+                Err(std::io::Error::from_raw_os_error(libc::ENOSPC))
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("original file was restored"));
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "old contents that are long\n"
+        );
+        assert!(!root.path().join(".file.spore-edit-backup").exists());
+    }
+
+    #[test]
+    fn a_failed_restore_keeps_a_verified_recovery_copy() {
+        let (root, path, mut verified) = open_fixture("original\n");
+        // A read-only descriptor makes both the write and the rollback fail.
+        verified.file = fs::File::open(&path).unwrap();
+        let error = verified
+            .commit_with("changed\n", |file, bytes| file.write_all(bytes))
+            .unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("Recovery copy"), "{text}");
+        let backup = root.path().join(".file.spore-edit-backup");
+        assert_eq!(fs::read_to_string(backup).unwrap(), "original\n");
+    }
+
+    #[test]
+    fn success_replaces_the_body_keeps_permissions_and_leaves_no_backup() {
+        let (root, path, verified) = open_fixture("one\ntwo\nthree\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        verified.commit("x\n").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "x\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o640
+            );
+        }
+        assert!(!root.path().join(".file.spore-edit-backup").exists());
+    }
+
+    #[test]
+    fn an_abrupt_stop_leaves_the_backup_with_the_original_bytes() {
+        let (root, _path, verified) = open_fixture("keep me\n");
+        let backup = verified.write_backup().unwrap();
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "keep me\n");
+        assert_eq!(backup, root.path().join(".file.spore-edit-backup"));
+        // A second edit never overwrites an unrecovered backup.
+        assert!(verified.write_backup().is_none());
     }
 }
