@@ -54,6 +54,60 @@ fn the_child_copy_excludes_secrets_and_records_base_digests() {
 }
 
 #[test]
+fn generated_and_ignored_content_does_not_exhaust_copy_limits_or_reach_apply() {
+    let state = private_dir();
+    let parent = workspace();
+    fs::write(parent.path().join(".gitignore"), "cache/\n").unwrap();
+    for name in ["target", "node_modules", ".agent-work", "cache"] {
+        fs::create_dir(parent.path().join(name)).unwrap();
+        let file = fs::File::create(parent.path().join(name).join("huge.bin")).unwrap();
+        file.set_len(spore_harness::subagents::MAX_TOTAL_BYTES + 1)
+            .unwrap();
+    }
+    fs::write(parent.path().join("src/untracked.rs"), "uncommitted input").unwrap();
+    let mut child = Subagent::prepare(state.path(), parent.path()).unwrap();
+    for name in ["target", "node_modules", ".agent-work", "cache"] {
+        assert!(!child.workspace().join(name).exists(), "{name}");
+    }
+    assert_eq!(
+        fs::read_to_string(child.workspace().join("src/untracked.rs")).unwrap(),
+        "uncommitted input"
+    );
+    fs::create_dir(child.workspace().join("target")).unwrap();
+    fs::write(
+        child.workspace().join("target/child-output"),
+        "build artifact",
+    )
+    .unwrap();
+    fs::write(child.workspace().join("src/new.rs"), "reviewed change").unwrap();
+    assert_eq!(child.changed().unwrap().len(), 1);
+    assert_eq!(child.apply(parent.path()).unwrap().len(), 1);
+    assert!(!parent.path().join("target/child-output").exists());
+    assert_eq!(
+        fs::metadata(parent.path().join("target/huge.bin"))
+            .unwrap()
+            .len(),
+        spore_harness::subagents::MAX_TOTAL_BYTES + 1
+    );
+}
+
+#[test]
+fn ordinary_source_files_still_enforce_copy_limits() {
+    let state = private_dir();
+    let parent = workspace();
+    let file = fs::File::create(parent.path().join("large-source.bin")).unwrap();
+    file.set_len(spore_harness::subagents::MAX_TOTAL_BYTES + 1)
+        .unwrap();
+    assert!(
+        Subagent::prepare(state.path(), parent.path())
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("copy limits")
+    );
+}
+
+#[test]
 fn child_edits_reach_the_parent_only_through_apply() {
     let state = private_dir();
     let parent = workspace();

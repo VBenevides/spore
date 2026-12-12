@@ -243,7 +243,7 @@ fn saved_defaults_are_below_profile_and_explicit_flags() {
 }
 
 #[test]
-fn yolo_never_changes_the_backend_and_still_requires_isolation_for_delegation() {
+fn yolo_never_changes_the_backend_and_allows_explicit_unsandboxed_delegation() {
     let mut explicit = Config::default();
     let overrides = Overrides {
         backend: Some("bubblewrap".into()),
@@ -262,9 +262,6 @@ fn yolo_never_changes_the_backend_and_still_requires_isolation_for_delegation() 
     };
     Profile::Yolo.apply(&mut none, &Overrides::default());
     assert_eq!(none.backend, "none");
-    let error = none.validate().unwrap_err();
-    assert!(
-        error.contains("delegation requires an isolated execution backend"),
-        "{error}"
-    );
+    assert!(none.delegation_enabled);
+    none.validate().unwrap();
 }

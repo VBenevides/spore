@@ -642,10 +642,12 @@ fn required_native_references_arrive_without_resource_tools() {
         let (prompt, loaded) =
             spore_harness::resources::expand_mentions(&config, &format!("/skill:{name}"));
         assert_eq!(loaded.len(), 1, "{name}");
-        let expected = if matches!(name, "todo-solver" | "engineering-audit-skill") {
-            3
-        } else {
-            1
+        let expected = match name {
+            "engineering-audit-skill" => 33,
+            "todo-solver" => 5,
+            "update-changelog" => 2,
+            "update-docs" => 4,
+            _ => 1,
         };
         assert_eq!(loaded[0].references.len(), expected, "{name}");
         let (path, text) = loaded[0]

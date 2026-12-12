@@ -163,6 +163,62 @@ async fn terminal(pool: &Pool) -> Vec<Event> {
 }
 
 #[tokio::test]
+async fn sandbox_profile_completes_with_large_generated_artifacts() {
+    let f = fixture(1, Mode::Act);
+    for directory in ["target", ".agent-work", "node_modules"] {
+        let path = f.config.workspace.join(directory);
+        std::fs::create_dir(&path).unwrap();
+        std::fs::File::create(path.join("large.bin"))
+            .unwrap()
+            .set_len(spore_harness::subagents::MAX_TOTAL_BYTES + 1)
+            .unwrap();
+    }
+    let child = f.pool.spawn("write review.txt").await.unwrap();
+    let event = terminal(&f.pool).await.remove(0);
+    assert_eq!(event.status, "completed", "{event:?}");
+    for directory in ["target", ".agent-work", "node_modules"] {
+        assert!(!event.workspace.as_ref().unwrap().join(directory).exists());
+    }
+    assert!(!f.config.workspace.join("review.txt").exists());
+    f.pool.inspect(&child).unwrap();
+    f.pool.apply(&child).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(f.config.workspace.join("review.txt")).unwrap(),
+        "child output"
+    );
+    f.pool.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires Linux namespaces, bwrap, and SPORE_TEST_WORKER pointing to spore-worker"]
+async fn real_bubblewrap_subagent_writes_only_its_copy_before_apply() {
+    let f = fixture(1, Mode::Act);
+    let worker = std::env::var_os("SPORE_TEST_WORKER")
+        .expect("set SPORE_TEST_WORKER to the built spore-worker binary");
+    let backend =
+        Arc::from(spore_policy::select_backend_with_worker("bubblewrap", worker.into()).unwrap());
+    let pool = Pool::new(
+        f.config.clone(),
+        backend,
+        f.model.clone(),
+        "bubblewrap-smoke",
+    )
+    .unwrap();
+    let child = pool.spawn("write smoke.txt").await.unwrap();
+    let event = terminal(&pool).await.remove(0);
+    assert_eq!(event.status, "completed", "{event:?}");
+    assert!(!f.config.workspace.join("smoke.txt").exists());
+    pool.inspect(&child).unwrap();
+    pool.apply(&child).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(f.config.workspace.join("smoke.txt")).unwrap(),
+        "child output"
+    );
+    pool.shutdown().await.unwrap();
+    f.pool.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn independent_contexts_and_copies_report_events_without_automatic_merge() {
     let f = fixture(2, Mode::Act);
     let first = f.pool.spawn("write first.txt").await.unwrap();
@@ -337,7 +393,7 @@ async fn failures_conflicts_and_inherited_ask_policy_are_observable() {
 }
 
 #[tokio::test]
-async fn invalid_requests_and_disabled_or_unisolated_configuration_fail_closed() {
+async fn invalid_requests_and_disabled_or_misreported_isolation_fail_closed() {
     let f = fixture(1, Mode::Act);
     assert!(f.pool.spawn("").await.is_err());
     assert!(f.pool.spawn(&"x".repeat(32769)).await.is_err());
@@ -351,7 +407,18 @@ async fn invalid_requests_and_disabled_or_unisolated_configuration_fail_closed()
     assert!(Pool::new(config.clone(), backend.clone(), f.model.clone(), "session").is_err());
     config.delegation_enabled = true;
     config.backend = "none".into();
-    assert!(Pool::new(config.clone(), backend.clone(), f.model.clone(), "session").is_err());
+    let direct = Pool::new(config.clone(), backend.clone(), f.model.clone(), "session").unwrap();
+    let child = direct.spawn("write direct.txt").await.unwrap();
+    let event = terminal(&direct).await.remove(0);
+    assert_eq!(event.status, "completed", "{event:?}");
+    assert!(!config.workspace.join("direct.txt").exists());
+    direct.inspect(&child).unwrap();
+    direct.apply(&child).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(config.workspace.join("direct.txt")).unwrap(),
+        "child output"
+    );
+    direct.shutdown().await.unwrap();
     config.backend = "bubblewrap".into();
     for limit in [0, 9] {
         config.max_agents = limit;

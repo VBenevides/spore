@@ -3400,9 +3400,6 @@ where
                                     }
                                     continue;
                                 }
-                                if target && state.side_config.backend=="none" {
-                                    send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"delegation requires an isolated execution backend")).await?;continue;
-                                }
                                 if target && (state.side_config.max_agents==0 || state.side_config.max_agents>8) {
                                     send(&out_tx,spore_protocol::error(Some(&request.id),-32000,"max_agents must be 1 through 8 for delegation")).await?;continue;
                                 }

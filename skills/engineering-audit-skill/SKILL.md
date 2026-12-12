@@ -86,6 +86,13 @@ These rules override representative sampling and the single-pass stopping rule a
 - Pending coverage, large scope, and context-window pressure are unfinished work, not blockers. Save evidence, coverage, findings, and the next batch in a durable checkpoint. The host compacts context automatically. No model-callable compaction tool is required. Resume from the checkpoint after compaction. If a turn must end with work pending, emit neither terminal marker so the active goal continues.
 - Distinguish the context window from the cumulative goal token budget. Only observed failures that prevent further authorized progress justify a blocker. Examples include unavailable required references, denied access, exhausted goal budgets, or an actual compaction failure. Record the observed error and remaining work. Do not predict a compaction failure from task size. Host budgets and safety controls remain authoritative.
 
+### Flow-first execution
+
+For the selected `review` goal, follow [the review workflow](references/review-workflow.md).
+Build a reusable flow graph from entry points and reconcile it with every in-scope file.
+Use read-only delegated reviewers only when enabled and available. Otherwise use one sequential reviewer.
+Keep compact checkpoints and complete pass reports. Optimize after initial coverage, then restart confirmation after changes.
+
 ## Required references and output
 
 Read [writing rules](references/STE_WRITING.md), [report storage](references/report-storage.md), and [report template](references/report-template.md).

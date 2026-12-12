@@ -1,6 +1,6 @@
 # Agent delegation
 
-Delegation runs child agents in isolated workspace copies. It is off by default and requires an isolated backend; an explicit `--backend none` cannot be combined with it. The main agent remains the orchestrator; `max_agents` limits additional, concurrent children, not the main agent.
+Delegation runs child agents in private workspace copies. It is off by default. Children use the selected backend, including explicitly selected `none`. The main agent remains the orchestrator; `max_agents` limits additional, concurrent children, not the main agent.
 
 ## Configure
 
@@ -11,7 +11,7 @@ spore-tui --no-delegate
 
 The server accepts the same flags. Configuration files use `delegation_enabled` and `max_agents`. Delegation is disabled by default; `--delegate` or `delegation_enabled: true` enables it, and a saved value wins over the default. The default limit is 2; the accepted range is 1–8. Both settings are available in `/settings` and take effect once the server restarts.
 
-Delegation requires an isolated backend. `none` is refused unless delegation is disabled, including when it was explicitly authorized for other work. Unsupported sandbox limits remain errors; there is no weaker-backend fallback.
+With `--backend none --delegate`, children run with host-user privileges and no filesystem or network isolation. A private workspace copy prevents automatic merging, but it is not a security sandbox. Sandboxed configurations still require runtime filesystem and network isolation. Unsupported sandbox limits remain errors. No backend failure falls back to `none`.
 
 ## Orchestrator and event pool
 
@@ -36,7 +36,7 @@ A `completed` event means execution finished, not that the work is correct. The 
 
 ## Context and authority
 
-Each child has a fresh conversation, context manager, private journal, workspace copy, and execution environment. It receives the supplied task and trusted configured instructions, not the parent's conversation history. Copies use the existing subagent exclusions and bounds: no symbolic links or known secret paths, at most 2000 files and 64 MiB. These exclusions do not prove the workspace contains no secrets.
+Each child has a fresh conversation, context manager, private journal, workspace copy, and execution environment. It receives the supplied task and trusted configured instructions, not the parent's conversation history. Copies honor local ignore rules, skip `target`, `node_modules`, and `.agent-work` directories, and exclude symbolic links and known secret paths. Nonignored uncommitted source files are included. The limits remain 2000 files and 64 MiB. Generated directories are also excluded from change inspection and apply. These exclusions do not prove the workspace contains no secrets.
 
 Children use the currently selected provider and billing route. Concurrent children can incur additional provider usage; no separate token or monetary budget is introduced. They inherit ASK/ACT policy and only the parent's enabled basic tools. They have no recursive delegation, login, interactive approval, worker, browser, MCP, or administrative tools. ASK children cannot mutate files or run unrestricted commands. Provider credentials remain in the host provider, not in tool environments.
 
@@ -52,4 +52,13 @@ Private intent/outcome records live at `state_dir/delegation/<session>/<agent>.j
 
 ## Verification
 
-Offline tests are in `crates/spore-harness/tests/delegation.rs` and `delegation_settings.rs`. They cover independent contexts/copies, concurrent admission, completion events, cancellation, session changes, failures, inherited ASK restrictions, explicit apply and conflicts, record limits, failed intent persistence, settings, and unisolated-backend refusal. The filesystem adapter is a test fixture, not proof of real sandbox isolation or live-provider delegation.
+Offline tests are in `crates/spore-harness/tests/delegation.rs` and `delegation_settings.rs`. They cover independent contexts/copies, concurrent admission, completion events, cancellation, session changes, failures, inherited ASK restrictions, explicit apply and conflicts, record limits, failed intent persistence, settings, and rejection of sandbox configurations backed by unisolated environments. Real `none` execution and artifact-heavy workspace regression tests run offline. The filesystem adapter is a test fixture, not proof of real sandbox isolation or live-provider delegation.
+
+A separate live Bubblewrap smoke test requires Linux namespaces, `bwrap`, and the worker binary:
+
+```sh
+cargo build --offline -p spore-policy --bin spore-worker
+SPORE_TEST_WORKER="$PWD/target/debug/spore-worker" cargo test --offline -p spore-harness --test delegation real_bubblewrap_subagent -- --ignored --nocapture
+```
+
+This test uses a synthetic model, checks child writes before explicit apply, and fails on unavailable sandbox execution. It is ignored in the default suite because host namespace support is required.

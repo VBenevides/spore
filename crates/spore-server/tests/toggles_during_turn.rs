@@ -257,8 +257,7 @@ async fn delegation_and_fallback_are_saved_during_a_turn() {
     let root = tempfile::tempdir().unwrap();
     let (mut write, mut lines, task) = running_server(root.path(), spore_policy::Mode::Act).await;
 
-    // The scripted fixture has no isolated backend, so enabling is refused at
-    // once instead of failing after the turn.
+    // Explicit unsandboxed delegation is accepted and deferred until the turn ends.
     let delegate = request(
         &mut write,
         &mut lines,
@@ -267,13 +266,8 @@ async fn delegation_and_fallback_are_saved_during_a_turn() {
         json!({"enabled":true}),
     )
     .await;
-    assert!(
-        delegate["error"]["message"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("isolated execution backend"),
-        "{delegate}"
-    );
+    assert_eq!(delegate["result"]["enabled"], true, "{delegate}");
+    assert_eq!(delegate["result"]["deferred"], true, "{delegate}");
     let off = request(
         &mut write,
         &mut lines,

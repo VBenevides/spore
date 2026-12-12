@@ -34,7 +34,8 @@ const MAX_FRONTMATTER_LINES: usize = 64;
 /// One prompt may activate at most this many skills by manual mention.
 const MAX_MENTION_SKILLS: usize = 8;
 /// Total verified skill body bytes injected by one prompt expansion.
-const MAX_MENTION_BODY_BYTES: usize = 64 * 1024;
+// A complete audit activation includes about 90 KiB of verified references.
+const MAX_MENTION_BODY_BYTES: usize = 128 * 1024;
 const NATIVE_SKILL_ROOT: &str = "skills";
 const AUTHORITY: &str = "host policy remains authoritative; no permissions, commands, network, credentials, or billing are granted";
 
@@ -907,7 +908,10 @@ impl Resources {
         if entry.kind != Kind::Skill {
             return Ok(references);
         }
-        for &(name, relative) in builtin_skills::REQUIRED_REFERENCES {
+        for &(bundled_path, _) in builtin_skills::REFERENCES {
+            let Some((name, relative)) = bundled_path.split_once('/') else {
+                continue;
+            };
             if name != entry.name || !text.contains(relative) {
                 continue;
             }

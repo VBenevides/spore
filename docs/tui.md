@@ -13,7 +13,7 @@ A fresh state has no provider and no model. Connect credentials with `/login`, t
 
 API keys and OAuth completion input stay hidden. The server stores credentials. The TUI does not add authentication input to prompts, input history, or session files. Launch environment keys still take precedence over stored API keys.
 
-Bubblewrap is the default. Use `--backend none` only when host execution is intended; delegation is off by default and requires an isolated backend, so `--backend none` cannot be combined with an enabled delegation. The footer marks this mode as UNSANDBOXED. ACT is the default, so `--act` remains accepted but is redundant on a fresh configuration. Use `--ask` to block mutation and shell execution; approval policy only adds confirmation for enabled calls and never re-enables a tool.
+Bubblewrap is the default. Use `--backend none` only when host execution is intended; delegation is off by default. If enabled with `none`, children also have host-user privileges without OS isolation. The footer marks this mode as UNSANDBOXED. ACT is the default, so `--act` remains accepted but is redundant on a fresh configuration. Use `--ask` to block mutation and shell execution; approval policy only adds confirmation for enabled calls and never re-enables a tool.
 
 Use `--server PATH` if the server is not beside the TUI executable. Other supported launch options pass through to the server.
 
@@ -125,7 +125,7 @@ Core slash commands:
 | `/mode [ask\|act]` | Show or set the live tool mode. ASK advertises only read-only tools and hard-denies write calls; ACT exposes the enabled tools and mutations. |
 | `/approval-policy [status\|off\|lax\|strict\|profile]` | Show or set the persistent approval policy. `status` or no argument returns the current mode; a change requires an idle session and is rejected on read-only host inspection. `profile` shows the stored command history. Must be sent alone. |
 | `/sandbox [status\|none\|bubblewrap\|docker\|podman\|default]` | Show or set the sandbox backend of this session. The choice is stored beside the session journal, so it survives a resume. A change rebuilds the execution environment at once, which ends the jobs and child processes of the running session. `status` works during a turn. `default` removes the stored choice and uses the configured backend. Must be sent alone. |
-| `/delegate [on\|off\|status]` | Toggle delegated sub-agents for the running session. Enabling requires an isolated execution backend. |
+| `/delegate [on\|off\|status]` | Toggle delegated sub-agents for the running session. Children use the selected backend. With `none`, they have host-user privileges without OS isolation. |
 | `/accounts` | Open `/settings` > Auth > Providers. `/accounts PROVIDER` opens that provider's account manager: Enter switches, `x` removes, `a` adds. |
 | `/usage` | Open `/settings` > Auth > Usage: provider, account, auth type, 5h/7d/30d remaining quota, soonest reset, status, and token expiry on wide terminals. Space expands local details, `r` refreshes, and Esc closes. |
 | `/compact` | Summarize older interactions now and keep the current interaction. With background compaction enabled, the server runs it in a spawned task and holds queued prompts until it completes. |

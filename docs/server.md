@@ -4,7 +4,7 @@ Build with `cargo build --workspace`. Run `target/debug/spore-server --help` for
 
 A fresh configuration selects no provider and no model. A prompt in that state fails with `No model is selected. Connect a provider with /login, then select a model with /model.` In the TUI, run `/login` and then `/model`. Headless launches can use `--provider PROVIDER` and optionally `--model ID`; `--provider` alone uses that provider's built-in model default, while a bare `--model` without a provider leaves the route unselected.
 
-The default backend is Bubblewrap and the default policy is ACT with approval policy `lax`: safe enabled write, edit, and shell calls run without prompts, while dangerous writes ask. `--act` remains accepted but is redundant on a fresh configuration; select `--ask` to restrict mutations and shell execution. Delegation is off by default and requires an isolated backend, so an explicit `--backend none` cannot be combined with it; enable delegation with `--delegate` or `delegation_enabled: true`.
+The default backend is Bubblewrap and the default policy is ACT with approval policy `lax`: safe enabled write, edit, and shell calls run without prompts, while dangerous writes ask. `--act` remains accepted but is redundant on a fresh configuration; select `--ask` to restrict mutations and shell execution. Delegation is off by default. Enable it with `--delegate` or `delegation_enabled: true`. Children use the selected backend. With explicit `--backend none`, children run with host-user privileges and no OS isolation.
 
 ## Authentication
 

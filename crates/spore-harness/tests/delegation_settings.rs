@@ -25,7 +25,7 @@ fn delegation_is_off_by_default_and_limits_are_validated() {
             .any(|name| name == "delegate")
     );
     config.backend = "none".into();
-    assert!(config.validate().unwrap_err().contains("isolated"));
+    config.validate().unwrap();
     let prompt = instructions(3);
     for requirement in [
         "3 concurrent",

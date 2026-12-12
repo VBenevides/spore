@@ -38,7 +38,8 @@ fn workflow_dependencies_receive_formatting_without_another_manual_invocation() 
 #[test]
 fn review_goal_activates_manual_audit_without_enabling_autonomous_loading() {
     let root = tempfile::tempdir().unwrap();
-    let config = config(root.path());
+    let mut config = config(root.path());
+    config.tools.clear();
     let template = spore_harness::goals::GoalTemplates::new(config.state_dir.clone())
         .get("review")
         .unwrap()
@@ -51,11 +52,50 @@ fn review_goal_activates_manual_audit_without_enabling_autonomous_loading() {
     assert_eq!(audit.invocation, "manual");
     assert!(!audit.model_invocable);
     assert!(prompt.contains("It does not prohibit this activated use"));
-    assert!(
-        audit
-            .references
-            .contains_key("references/report-template.md")
-    );
+    assert_eq!(audit.references.len(), 33);
+    for key in [
+        "arch",
+        "code",
+        "time",
+        "mem",
+        "db",
+        "data",
+        "conc",
+        "async",
+        "cache",
+        "net",
+        "api",
+        "dist",
+        "rel",
+        "scale",
+        "res",
+        "sec",
+        "obs",
+        "cfg",
+        "test",
+        "build",
+        "ops",
+        "cost",
+        "ui",
+        "pipe",
+        "ai",
+        "backend",
+        "frontend",
+        "sources",
+        "operation-inventory",
+        "report-template",
+        "report-storage",
+        "review-workflow",
+        "STE_WRITING",
+    ] {
+        let path = format!("references/{key}.md");
+        let content = audit.references.get(&path).unwrap();
+        assert!(!content.is_empty(), "{path}");
+        assert!(
+            prompt.contains(&serde_json::to_string(content).unwrap()),
+            "{path}"
+        );
+    }
 }
 
 #[test]

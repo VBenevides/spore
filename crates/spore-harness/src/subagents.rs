@@ -86,6 +86,11 @@ fn secret_name(name: &str) -> bool {
         || lower == "settings.json"
 }
 
+/// Build output and host audit history are not child source inputs.
+fn generated_directory(name: &str) -> bool {
+    matches!(name, "target" | "node_modules" | ".agent-work")
+}
+
 fn relative(root: &Path, path: &Path) -> io::Result<String> {
     let relative = path
         .strip_prefix(root)
@@ -181,19 +186,10 @@ fn copy_workspace_entry(
     root: &Path,
     base: &mut BTreeMap<String, String>,
     total: &mut u64,
-    stack: &mut Vec<PathBuf>,
-    entry: fs::DirEntry,
+    path: &Path,
 ) -> io::Result<()> {
-    if secret_name(&entry.file_name().to_string_lossy()) {
-        return Ok(());
-    }
-    let path = entry.path();
-    let metadata = fs::symlink_metadata(&path)?;
+    let metadata = fs::symlink_metadata(path)?;
     if metadata.file_type().is_symlink() {
-        return Ok(());
-    }
-    if metadata.is_dir() {
-        stack.push(path);
         return Ok(());
     }
     if !metadata.is_file() {
@@ -206,7 +202,7 @@ fn copy_workspace_entry(
             "workspace exceeds the subagent copy limits; reduce the workspace",
         ));
     }
-    let (relative, digest) = copy_into(parent, &path, root)?;
+    let (relative, digest) = copy_into(parent, path, root)?;
     base.insert(relative, digest);
     Ok(())
 }
@@ -219,11 +215,25 @@ fn copy_workspace(
     base: &mut BTreeMap<String, String>,
 ) -> io::Result<()> {
     let mut total = 0u64;
-    let mut stack = vec![parent.to_path_buf()];
-    while let Some(directory) = stack.pop() {
-        for entry in fs::read_dir(&directory)? {
-            copy_workspace_entry(parent, root, base, &mut total, &mut stack, entry?)?;
+    let mut walker = ignore::WalkBuilder::new(parent);
+    walker
+        .hidden(false)
+        .parents(false)
+        .git_global(false)
+        .require_git(false)
+        .follow_links(false)
+        .filter_entry(|entry| {
+            entry.depth() == 0
+                || (!secret_name(&entry.file_name().to_string_lossy())
+                    && !(entry.file_type().is_some_and(|kind| kind.is_dir())
+                        && generated_directory(&entry.file_name().to_string_lossy())))
+        });
+    for entry in walker.build() {
+        let entry = entry.map_err(io::Error::other)?;
+        if entry.depth() == 0 {
+            continue;
         }
+        copy_workspace_entry(parent, root, base, &mut total, entry.path())?;
     }
     Ok(())
 }
@@ -273,7 +283,10 @@ impl Subagent {
                     return Err(invalid("subagent workspace contains a symbolic link"));
                 }
                 if metadata.is_dir() {
-                    stack.push(path);
+                    if !generated_directory(&path.file_name().unwrap_or_default().to_string_lossy())
+                    {
+                        stack.push(path);
+                    }
                 } else if metadata.is_file() {
                     current.insert(relative(&self.root, &path)?, digest(&path)?);
                 }

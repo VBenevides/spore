@@ -410,9 +410,9 @@ NOTES
     without approval dialogs unless one-call approvals are configured; --ask
     restricts mutation and shell execution.
 
-    Delegation is on by default and requires an isolated execution backend.
-    --backend none explicitly selects host-user privileges, so it must be
-    paired with --no-delegate.
+    Delegation is off by default. When enabled, children use the selected backend.
+    --backend none runs children with host-user privileges, without filesystem
+    or network isolation. Private workspace copies are not a security sandbox.
 
     A fresh state has no model. A prompt sent before selection fails with:
     \"No model is selected. Connect a provider with /login, then select a

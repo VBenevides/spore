@@ -1095,9 +1095,6 @@ impl Config {
         if self.max_agents == 0 || self.max_agents > crate::delegation::MAX_AGENTS {
             return Err("max_agents must be 1 through 8".into());
         }
-        if self.delegation_enabled && self.backend == "none" {
-            return Err("delegation requires an isolated execution backend".into());
-        }
         if !self.delegation_enabled && self.tools.iter().any(|name| name == "delegate") {
             return Err("the delegate tool requires delegation_enabled".into());
         }

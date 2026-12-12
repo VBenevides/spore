@@ -103,13 +103,7 @@ async fn mode_switches_live_and_delegate_reports_backend_requirement() {
         json!({"enabled":true}),
     )
     .await;
-    assert!(
-        delegate["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("isolated execution backend"),
-        "{delegate}"
-    );
+    assert_eq!(delegate["result"]["enabled"], true, "{delegate}");
 
     write.shutdown().await.unwrap();
     server.await.unwrap().unwrap();

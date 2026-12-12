@@ -31,6 +31,7 @@ pub const REFERENCES: &[(&str, &str)] = references![
     "engineering-audit-skill/references/report-storage.md",
     "engineering-audit-skill/references/report-template.md",
     "engineering-audit-skill/references/res.md",
+    "engineering-audit-skill/references/review-workflow.md",
     "engineering-audit-skill/references/scale.md",
     "engineering-audit-skill/references/sec.md",
     "engineering-audit-skill/references/sources.md",
@@ -49,20 +50,6 @@ pub const REFERENCES: &[(&str, &str)] = references![
     "update-docs/references/DIAGRAMS.md",
     "update-docs/references/README.md",
     "update-docs/references/STE_WRITING.md",
-];
-/// References delivered with a native skill before its workflow starts.
-/// Other bundled references remain available through the resources tool.
-pub const REQUIRED_REFERENCES: &[(&str, &str)] = &[
-    ("bug-analysis", "references/STE_WRITING.md"),
-    ("engineering-audit-skill", "references/STE_WRITING.md"),
-    ("engineering-audit-skill", "references/report-storage.md"),
-    ("engineering-audit-skill", "references/report-template.md"),
-    ("format-commit", "references/STE_WRITING.md"),
-    ("ste-writing", "references/OUTPUT_RULES.md"),
-    ("todo-planner", "references/STE_WRITING.md"),
-    ("todo-solver", "references/STE_WRITING.md"),
-    ("update-changelog", "references/STE_WRITING.md"),
-    ("update-docs", "references/STE_WRITING.md"),
 ];
 
 pub const SKILLS: &[(&str, &str)] = &[

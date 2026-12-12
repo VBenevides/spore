@@ -1631,11 +1631,6 @@ impl Application {
             return Ok(enabled);
         }
         if enabled {
-            if self.config.backend == "none" {
-                return Err(AppError::Config(
-                    "delegation requires an isolated execution backend".into(),
-                ));
-            }
             if self.config.max_agents == 0 || self.config.max_agents > 8 {
                 return Err(AppError::Config(
                     "max_agents must be 1 through 8 for delegation".into(),

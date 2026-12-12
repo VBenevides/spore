@@ -115,7 +115,7 @@ const BUILTINS: [(&str, &str, &str); 4] = [
     (
         "review",
         "Review the code",
-        "Use /skill:engineering-audit-skill depth=deep with the user's explicit focus, or focus=all when none is given. Check that it is available and was loaded. If unavailable, report the limitation and use available local checks without claiming the skill ran; missing checklist coverage blocks completion. Inventory in-scope files and review file by file, tracing callers, callees, data flow, normal and error paths across file boundaries. Assess every applicable check in the selected sections, not just representative samples. Keep a durable coverage ledger with files, paths, checklist IDs, evidence, exclusions, unresolved findings, and the next batch to resume across turns. Explain N/A checks and generated/vendor exclusions; never mark uninspected work PASS. Repeat complete passes over the scope until a full pass finds no new evidence-backed findings; the first pass alone is not sufficient. Deduplicate known findings rather than counting them as new. After changes, recheck affected paths and restart the confirmation pass. Do not report GOAL_COMPLETE while coverage or confirmation is pending. If access, permissions, or the cumulative goal token budget prevent progress, report the blocker and remaining work, not success. Context pressure is not a blocker: checkpoint and let the host compact and continue. Identify hot paths and optimization opportunities, then implement safe, evidence-backed optimizations. Product code changes for these optimizations are explicitly authorized. Preserve behavior and security controls. Run the affected tests and measure performance before and after each optimization when feasible. Report measurement limits and do not claim unverified gains. Publish findings, coverage, pass results, unresolved issues, and implemented improvements with severity, evidence, and verification results. No new findings does not mean no unresolved findings or proof of safety. Code smells do not block completion.",
+        "Use /skill:engineering-audit-skill depth=deep with the user's explicit focus, or focus=all when none is given. Check that it is available and was loaded. If unavailable, report it without claiming the skill ran; missing checklist coverage blocks completion. Build a reusable flow graph from entry points. Inventory all files and review file by file, tracing callers, callees, data flow, normal and error paths. Follow the skill's delegated-review and single-reviewer fallback rules. Assess every applicable check in the selected sections, not just representative samples. Keep a durable coverage ledger with files, paths, checklist IDs, evidence, exclusions, unresolved findings, and the next batch to resume across turns. Explain N/A checks and generated/vendor exclusions; never mark uninspected work PASS. Repeat complete passes over the scope until a full pass finds no new evidence-backed findings; the first pass alone is not sufficient. Deduplicate known findings rather than counting them as new. After changes, recheck affected paths and restart the confirmation pass. Do not report GOAL_COMPLETE while coverage or confirmation is pending. If access, permissions, or the cumulative goal token budget prevent progress, report the blocker and remaining work, not success. Context pressure is not a blocker: checkpoint and let the host compact and continue. Identify hot paths and optimization opportunities, then implement safe, evidence-backed optimizations. Product code changes for these optimizations are explicitly authorized. Preserve behavior and security controls. Run the affected tests and measure performance before and after each optimization when feasible. Report measurement limits and do not claim unverified gains. Use compact checkpoints and complete pass reports. Optimize after initial coverage. No new findings does not mean no unresolved findings or proof of safety. Code smells do not block completion.",
     ),
     (
         "document",
@@ -831,6 +831,42 @@ mod tests {
         ] {
             assert!(skill.contains(requirement), "{requirement}");
         }
+    }
+
+    #[test]
+    fn review_uses_flow_maps_and_optional_read_only_reviewers() {
+        let root = tempfile::tempdir().unwrap();
+        let review = GoalTemplates::new(root.path().to_path_buf())
+            .get("review")
+            .unwrap()
+            .unwrap();
+        for requirement in [
+            "reusable flow graph from entry points",
+            "delegated-review and single-reviewer fallback rules",
+            "compact checkpoints and complete pass reports",
+            "Optimize after initial coverage",
+        ] {
+            assert!(review.objective.contains(requirement), "{requirement}");
+        }
+        let skill =
+            include_str!("../../../skills/engineering-audit-skill/references/review-workflow.md");
+        for requirement in [
+            "link shared dependencies instead of duplicating nodes",
+            "Reconcile the graph with the full inventory",
+            "Cached conclusions do not replace fresh confirmation inspection",
+            "use one reviewer: the current agent executes the same branches sequentially",
+            "Do not enable delegation, change configuration, increase limits",
+            "within configured `max_agents` and remaining budgets",
+            "Do not assume the child inherits activated skills or references",
+            "Children must not edit product code, the shared map, ledger, or reports",
+            "Reject stale or unsupported conclusions",
+            "Inspect cross-branch contracts centrally",
+            "Do not apply child workspace changes",
+            "Finish initial coverage before implementing authorized optimizations",
+        ] {
+            assert!(skill.contains(requirement), "{requirement}");
+        }
+        assert!(review.objective.chars().count() <= MAX_OBJECTIVE_CHARS);
     }
 
     #[test]

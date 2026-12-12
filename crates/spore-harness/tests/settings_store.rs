@@ -483,18 +483,13 @@ fn a_failed_save_reports_the_real_validation_message() {
     let root = tempfile::tempdir().unwrap();
     let store = Store::new(root.path().join("settings.json"));
     let error = store
-        .apply(&update(
-            0,
-            json!({"backend":"none","delegation_enabled":true}),
-        ))
+        .apply(&update(0, json!({"writable_roots":["/"]})))
         .err()
-        .expect("the isolation conflict is refused");
+        .expect("the dangerous writable root is refused");
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     assert!(
-        error
-            .to_string()
-            .contains("delegation requires an isolated execution backend"),
-        "the isolation reason survives: {error}"
+        error.to_string().contains("writable root is refused"),
+        "the configuration reason survives: {error}"
     );
     assert!(
         !config_path(root.path()).exists(),

@@ -143,9 +143,6 @@ impl Pool {
         if config.max_agents == 0 || config.max_agents > MAX_AGENTS {
             return Err(denied("max_agents must be 1 through 8"));
         }
-        if config.backend == "none" {
-            return Err(denied("delegation requires an isolated execution backend"));
-        }
         let guard = match config.permission_mode {
             Some(mode) if mode.guard_enabled() => Some(Arc::new(
                 spore_policy::guard::Guard::new(config.guard_policy()).map_err(denied)?,
@@ -353,7 +350,9 @@ impl Pool {
         let remaining = CHILD_TIMEOUT.saturating_sub(started.elapsed());
         let run_cancel = cancel.child_token();
         let run = async {
-            if !environment.isolation().filesystem || !environment.isolation().network {
+            if self.0.config.backend != "none"
+                && (!environment.isolation().filesystem || !environment.isolation().network)
+            {
                 return Err(denied(
                     "delegated backend must isolate the filesystem and network",
                 ));
