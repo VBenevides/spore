@@ -254,29 +254,55 @@ impl CodeSession for Worker {
                 return Err(ExecutionError::Cancelled);
             }
             let marker = format!("__spore_done_{:016x}", nonce());
-            let mut process = self.process.lock().await;
+            // One budget covers lock admission, the stdin transfer, and the reply.
+            let deadline =
+                tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+            let mut process = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(ExecutionError::Cancelled),
+                _ = tokio::time::sleep_until(deadline) => {
+                    return Err(ExecutionError::Failed(
+                        "code worker deadline exceeded while waiting for the session".into(),
+                    ));
+                }
+                guard = self.process.lock() => guard,
+            };
             if process.stopped.load(Ordering::Acquire) {
                 return Err(ExecutionError::Failed(
                     "code worker is stopped; reset the session".into(),
                 ));
             }
             {
-                let stdin = process
-                    .stdin
-                    .as_mut()
-                    .ok_or_else(|| ExecutionError::Failed("code worker input is closed".into()))?;
                 let payload = format!("{code}\n{}\n", self.runtime.marker_statement(&marker));
-                stdin
-                    .write_all(payload.as_bytes())
-                    .await
-                    .map_err(|_| ExecutionError::Failed("code worker input closed".into()))?;
-                stdin
-                    .flush()
-                    .await
-                    .map_err(|_| ExecutionError::Failed("code worker input failed".into()))?;
+                let transfer = {
+                    let stdin = process.stdin.as_mut().ok_or_else(|| {
+                        ExecutionError::Failed("code worker input is closed".into())
+                    })?;
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => Err(ExecutionError::Cancelled),
+                        _ = tokio::time::sleep_until(deadline) => Err(ExecutionError::Failed(
+                            "code worker deadline exceeded while sending input".into(),
+                        )),
+                        result = async {
+                            stdin
+                                .write_all(payload.as_bytes())
+                                .await
+                                .map_err(|_| ExecutionError::Failed("code worker input closed".into()))?;
+                            stdin
+                                .flush()
+                                .await
+                                .map_err(|_| ExecutionError::Failed("code worker input failed".into()))
+                        } => result,
+                    }
+                };
+                if let Err(error) = transfer {
+                    // A partial request would corrupt the next one. Stop the worker so a
+                    // reset starts a fresh runtime.
+                    Self::stop(&mut process).await;
+                    return Err(error);
+                }
             }
-            let deadline =
-                tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
             let mut collected = String::new();
             let mut truncated = false;
             loop {
