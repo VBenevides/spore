@@ -342,25 +342,90 @@ fn optional_text(
         Some(_) => Err(failed(format!("invalid MCP {label}"))),
     }
 }
-fn base64_size(encoded: &str) -> usize {
+/// Validate standard base64 without allocating a decoded blob. Padding is
+/// optional. ASCII whitespace is ignored, and unused trailing bits must be zero.
+fn base64_size(encoded: &str) -> Result<usize, ExecutionError> {
+    // Match the largest resource frame budget, including whitespace.
+    if encoded.len() > 524_288 {
+        return Err(failed("MCP resource blob exceeds 512 KiB encoded"));
+    }
     let mut bytes = 0usize;
     let mut padding = 0usize;
-    for byte in encoded.bytes().rev() {
-        if byte.is_ascii_whitespace() {
-            continue;
-        }
-        if byte == b'=' && padding < 2 {
+    let mut last = 0u8;
+    for byte in encoded.bytes().filter(|byte| !byte.is_ascii_whitespace()) {
+        if byte == b'=' {
             padding += 1;
+            if padding > 2 {
+                return Err(failed("invalid MCP resource base64"));
+            }
             continue;
         }
-        break;
+        if padding != 0 {
+            return Err(failed("invalid MCP resource base64"));
+        }
+        last = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err(failed("invalid MCP resource base64")),
+        };
+        bytes += 1;
     }
-    for byte in encoded.bytes() {
-        if !byte.is_ascii_whitespace() {
-            bytes += 1;
+    let remainder = bytes % 4;
+    if remainder == 1
+        || (padding != 0 && (bytes == 0 || (bytes + padding) % 4 != 0))
+        || (remainder == 2 && last & 15 != 0)
+        || (remainder == 3 && last & 3 != 0)
+    {
+        return Err(failed("invalid MCP resource base64"));
+    }
+    Ok(bytes * 3 / 4)
+}
+
+#[cfg(test)]
+mod base64_tests {
+    use super::*;
+
+    #[test]
+    fn resource_blob_validation_matches_shared_fixtures() {
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/mcp_base64.json")).unwrap();
+        for row in fixtures.as_array().unwrap() {
+            let blob = row["encoded"].as_str().unwrap();
+            let result = normalize_resource_contents(
+                &json!({"contents": [{"uri": "test://blob", "blob": blob}]}),
+            );
+            if let Some(size) = row["size"].as_u64() {
+                assert_eq!(base64_size(blob).unwrap(), size as usize, "{blob:?}");
+                assert!(
+                    result.unwrap()["contents"][0]["blob"]
+                        .as_str()
+                        .unwrap()
+                        .contains(&format!("{size} bytes"))
+                );
+            } else {
+                assert!(base64_size(blob).is_err(), "{blob:?}");
+                assert!(result.is_err(), "{blob:?}");
+            }
         }
     }
-    bytes.saturating_mul(3) / 4 - padding
+
+    #[test]
+    fn resource_blob_size_limit_cannot_wrap_or_be_bypassed_by_whitespace() {
+        let boundary = "AAAA".repeat(524_288 / 4);
+        assert_eq!(base64_size(&boundary).unwrap(), 393_216);
+        for blob in [format!("{boundary}AAAA"), format!("{boundary} ")] {
+            assert!(base64_size(&blob).is_err());
+            assert!(
+                normalize_resource_contents(
+                    &json!({"contents": [{"uri": "test://blob", "blob": blob}]})
+                )
+                .is_err()
+            );
+        }
+    }
 }
 fn normalize_tools(result: &Value) -> Result<Vec<Value>, ExecutionError> {
     if result
@@ -474,7 +539,7 @@ fn normalize_resource_contents(result: &Value) -> Result<Value, ExecutionError> 
                 entry["text"] = json!(sanitize_text(text));
             }
             (None, Some(Value::String(blob))) => {
-                entry["blob"] = json!(format!("<blob omitted: {} bytes>", base64_size(blob)));
+                entry["blob"] = json!(format!("<blob omitted: {} bytes>", base64_size(blob)?));
             }
             (None, None) => return Err(failed("MCP resource content lacks text or blob")),
             _ => return Err(failed("invalid MCP resource content payload")),
@@ -795,7 +860,13 @@ impl Tool for Mcp {
         };
         let result: Value =
             serde_json::from_str(&stdout).map_err(|_| denied("invalid MCP host result"))?;
-        let result = normalize(action, result)?;
+        // Both transport boundaries already validate resource payloads and
+        // replace blobs with omission markers. Do not decode those markers.
+        let result = if action == McpAction::ReadResource {
+            result
+        } else {
+            normalize(action, result)?
+        };
         if let McpAction::Tools = action {
             let tools = result["tools"]
                 .as_array()
