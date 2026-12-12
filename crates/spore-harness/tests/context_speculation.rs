@@ -393,3 +393,56 @@ async fn unused_preparation_is_discarded_and_never_leaks_into_another_route() {
     assert_eq!(quiet.unwrap(), None);
     assert!(usage.is_empty());
 }
+
+#[tokio::test]
+async fn completed_attempts_keep_usage_when_the_retry_fails_or_succeeds() {
+    for retry_fails in [true, false] {
+        let retry = if retry_fails {
+            Step {
+                error: Some("retry failed".into()),
+                ..Default::default()
+            }
+        } else {
+            summary_step("valid retry summary")
+        };
+        let provider = Arc::new(ScriptedProvider::new(vec![summary_step(""), retry]));
+        let manager = ContextManager::new(provider.clone()).with_compact_reserve_tokens(8_000);
+        let request = history(1_000);
+        let (prepared, mut usage) = manager.speculate(&request, CancellationToken::new()).await;
+        prepared.unwrap();
+        usage.extend(manager.wait_speculation().await);
+        assert_eq!(usage.len(), if retry_fails { 1 } else { 2 });
+        assert_eq!(usage[0].output_tokens, 20);
+        assert_eq!(provider.requests().len(), 2);
+        let applied = manager.carried_summary();
+        assert_eq!(applied, None);
+        if !retry_fails {
+            let next = manager
+                .apply(above_trigger(request), CancellationToken::new())
+                .await
+                .unwrap();
+            assert!(next.messages[0].text.contains("valid retry summary"));
+            assert_eq!(provider.requests().len(), 2);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancellation_during_the_retry_keeps_only_completed_usage() {
+    let mut retry = summary_step("never used");
+    retry.delay_ms = 30_000;
+    let provider = Arc::new(ScriptedProvider::new(vec![summary_step(""), retry]));
+    let manager = ContextManager::new(provider.clone()).with_compact_reserve_tokens(8_000);
+    let request = history(1_000);
+    let cancel = CancellationToken::new();
+    manager.speculate(&request, cancel.clone()).await.0.unwrap();
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(provider.requests().len(), 2);
+    cancel.cancel();
+    let usage = manager.wait_speculation().await;
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0].output_tokens, 20);
+    assert!(manager.wait_speculation().await.is_empty());
+}

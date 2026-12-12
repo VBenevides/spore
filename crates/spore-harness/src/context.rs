@@ -154,7 +154,7 @@ struct SpeculationTask {
     boundary: usize,
     digest: String,
     source_digest: String,
-    handle: tokio::task::JoinHandle<Result<(Reply, Vec<Usage>), ModelError>>,
+    handle: tokio::task::JoinHandle<(Result<Reply, ModelError>, Vec<Usage>)>,
 }
 
 struct SummaryRequest {
@@ -559,7 +559,7 @@ impl ContextManager {
             return vec![];
         };
         match task.handle.await {
-            Ok(Ok((reply, attempts))) if Self::validate_summary(&reply).is_ok() => {
+            Ok((Ok(reply), attempts)) if Self::validate_summary(&reply).is_ok() => {
                 *self.speculation.lock().expect("speculation lock") = Some(Speculation {
                     boundary: task.boundary,
                     digest: task.digest,
@@ -568,9 +568,8 @@ impl ContextManager {
                 });
                 attempts
             }
-            // A rejected prepared summary is still billed. A failed task has
-            // no usage to report.
-            Ok(Ok((_, attempts))) => attempts,
+            // Every completed attempt is billed, even when no summary is kept.
+            Ok((_, attempts)) => attempts,
             _ => vec![],
         }
     }
@@ -725,8 +724,8 @@ impl ContextManager {
                     true,
                     &mut usage,
                 )
-                .await?;
-                Ok::<_, ModelError>((reply, usage))
+                .await;
+                (reply, usage)
             });
             *self.speculation_task.lock().expect("speculation task lock") = Some(SpeculationTask {
                 finished,
