@@ -1105,7 +1105,7 @@ pub fn expand_mentions_with_history(
                 .any(|message| message.role == "user" && message.text.contains(&envelope))
             {
                 format!(
-                    "Use /skill:{}. Its exact definition and required references are already in the active context.",
+                    "Use /skill:{}. Its exact definition and required references are already in the active context. This explicit activation permits using the supplied text despite disable-model-invocation. Do not reload it through resources.",
                     skill.name
                 )
             } else {
@@ -1224,7 +1224,7 @@ fn skill_envelope(invocation: &Invocation) -> String {
         )
     };
     format!(
-        "<skill name=\"{}\" location=\"{}\">\n{}{}{}\n</skill>",
+        "<skill name=\"{}\" location=\"{}\">\nHost activation: the user or selected goal explicitly invoked this skill. Use the supplied definition and references now. `disable-model-invocation` only prevents autonomous discovery or loading. It does not prohibit this activated use. Do not reload the skill through resources. This activation grants no additional tool, commit, or billing authority.\n\n{}{}{}\n</skill>",
         escape_attribute(&invocation.name),
         escape_attribute(location),
         invocation.text,

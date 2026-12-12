@@ -138,6 +138,41 @@ fn changed_tasks_and_uncertain_effects_need_a_user_decision() {
 }
 
 #[test]
+fn uncertain_stop_persists_the_resume_guard_and_rejects_invalid_transitions() {
+    for paused in [false, true] {
+        let root = dir();
+        let goals = reopen(&root);
+        goals
+            .start("uncertain operation", Budget::default(), None)
+            .unwrap();
+        if paused {
+            goals.pause().unwrap();
+        }
+        let before = std::fs::read(goals.path()).unwrap();
+        for reason in ["".to_owned(), " ".to_owned(), "x".repeat(201)] {
+            assert!(goals.stop_uncertain(&reason).is_err());
+            assert_eq!(std::fs::read(goals.path()).unwrap(), before);
+        }
+        let stopped = goals.stop_uncertain("  effect is uncertain  ").unwrap();
+        let restored = reopen(&root).load().unwrap().unwrap();
+        assert_eq!(restored, stopped);
+        assert_eq!(restored.status, Status::Stopped);
+        assert_eq!(restored.stop_reason.as_deref(), Some("effect is uncertain"));
+        assert!(restored.resume_forbidden);
+        assert!(reopen(&root).resume().is_err());
+        let before = std::fs::read(goals.path()).unwrap();
+        assert!(goals.stop_uncertain("again").is_err());
+        assert_eq!(std::fs::read(goals.path()).unwrap(), before);
+
+        goals.start("completed", Budget::default(), None).unwrap();
+        goals.complete(&["output".into()]).unwrap();
+        let before = std::fs::read(goals.path()).unwrap();
+        assert!(goals.stop_uncertain("too late").is_err());
+        assert_eq!(std::fs::read(goals.path()).unwrap(), before);
+    }
+}
+
+#[test]
 fn an_explicit_resume_reopens_a_stopped_goal_without_resetting_progress() {
     let root = dir();
     let goals = reopen(&root);

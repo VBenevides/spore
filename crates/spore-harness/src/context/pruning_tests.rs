@@ -287,3 +287,31 @@ fn a_reduced_body_keeps_its_bytes_until_escalation_forces_it() {
     // The newest results stay verbatim in both passes.
     assert_eq!(messages.last().unwrap().text, body);
 }
+
+#[test]
+fn call_index_keeps_the_last_duplicate_without_changing_arguments() {
+    let mut messages = vec![
+        call("duplicate", "read", serde_json::json!({"path":"old"})),
+        call("", "read", serde_json::json!({"path":"ignored"})),
+        call(
+            "duplicate",
+            "edit",
+            serde_json::json!({
+                "path":"current", "old_text":"x".repeat(32_768), "new_text":"replacement"
+            }),
+        ),
+        result("duplicate", "applied", false),
+        call("later", "read", serde_json::json!({"path":"current"})),
+        result("later", "fresh", false),
+        result("missing", "orphan", false),
+    ];
+    let original = messages.clone();
+    prune_stale_tools(&mut messages, &eager());
+    assert_eq!(
+        messages[3].text,
+        "[pruned: this edit result for current is out of date; the file was read again later]"
+    );
+    for index in [0, 1, 2, 4, 5, 6] {
+        assert_eq!(messages[index], original[index]);
+    }
+}

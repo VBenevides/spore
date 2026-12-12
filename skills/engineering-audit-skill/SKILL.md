@@ -83,7 +83,8 @@ These rules override representative sampling and the single-pass stopping rule a
 - Maintain a durable coverage ledger with file/path/checklist status, evidence, pass number, known findings, exclusions, and the next batch. Resume pending coverage across turns. Uninspected work is not PASS.
 - After the initial complete pass, repeat complete passes until a full confirmation pass finds no new evidence-backed findings. Deduplicate known causes. After any changes, validate affected paths and restart the confirmation pass.
 - A batch, a sample, or the first pass is not completion. Publish pass results and unresolved findings; convergence does not imply all findings are fixed or prove safety. Remediation still requires separate authorization.
-- Missing coverage, unavailable skill/checklist references, permissions, access, or exhausted budget must be reported as blockers with remaining work, not as successful completion. Host budgets and safety controls remain authoritative.
+- Pending coverage, large scope, and context-window pressure are unfinished work, not blockers. Save evidence, coverage, findings, and the next batch in a durable checkpoint. The host compacts context automatically. No model-callable compaction tool is required. Resume from the checkpoint after compaction. If a turn must end with work pending, emit neither terminal marker so the active goal continues.
+- Distinguish the context window from the cumulative goal token budget. Only observed failures that prevent further authorized progress justify a blocker. Examples include unavailable required references, denied access, exhausted goal budgets, or an actual compaction failure. Record the observed error and remaining work. Do not predict a compaction failure from task size. Host budgets and safety controls remain authoritative.
 
 ## Required references and output
 

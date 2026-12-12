@@ -277,6 +277,61 @@ async fn an_unfinished_goal_starts_its_next_turn_by_itself() {
 }
 
 #[tokio::test]
+async fn a_context_checkpoint_continues_without_stopping_the_goal() {
+    let root = tempfile::tempdir().unwrap();
+    let (_write, mut lines, goals, _server) = open(
+        root.path(),
+        vec![
+            reply("Context pressure: saved coverage and the next batch in a durable checkpoint."),
+            reply("Resumed the checkpoint and finished.\nGOAL_COMPLETE: review report"),
+            reply("This turn must never start."),
+        ],
+        Budget::default(),
+    )
+    .await;
+
+    let (finished, notices, started) = until_settled(&mut lines, 2).await;
+    assert_eq!(started, 2);
+    assert_eq!(finished.len(), 2);
+    assert!(finished.iter().all(|turn| turn["status"] == "completed"));
+    assert!(
+        notices
+            .iter()
+            .all(|notice| !notice.contains("Goal blocked"))
+    );
+    let goal = goals.load().unwrap().unwrap();
+    assert_eq!(goal.status, Status::Completed);
+    assert_eq!(
+        goal.turns, 1,
+        "the checkpoint turn counts toward the goal budget"
+    );
+    assert_eq!(goal.outputs, vec!["review report".to_owned()]);
+}
+
+#[tokio::test]
+async fn a_user_requested_pause_returns_the_answer_without_another_goal_turn() {
+    let root = tempfile::tempdir().unwrap();
+    let (_write, mut lines, goals, _server) = open(
+        root.path(),
+        vec![reply("Here is the requested summary.\nGOAL_PAUSED: user requested a stop after this iteration"),
+             reply("This turn must never start.")],
+        Budget::default(),
+    ).await;
+    let (finished, notices, started) = until_settled(&mut lines, 1).await;
+    assert_eq!(started, 1);
+    assert_eq!(finished[0]["status"], "completed");
+    assert!(
+        finished[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("requested summary")
+    );
+    assert!(notices.iter().any(|notice| notice.contains("Goal paused")));
+    assert_eq!(goals.load().unwrap().unwrap().status, Status::Paused);
+    assert_eq!(goals.resume().unwrap().status, Status::Active);
+}
+
+#[tokio::test]
 async fn a_failed_goal_turn_pauses_instead_of_retrying() {
     let root = tempfile::tempdir().unwrap();
     // The agent retries a provider error once, so one failing step is what a

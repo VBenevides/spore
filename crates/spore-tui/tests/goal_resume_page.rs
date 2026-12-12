@@ -107,7 +107,14 @@ fn goal_status_error_is_shown_as_a_command_result() {
 
 #[test]
 fn changing_a_goal_shows_the_previous_status_and_the_new_objective() {
-    for command in ["/goal set new objective", "/goal select solve"] {
+    for command in [
+        "/goal set new objective",
+        "/goal select solve",
+        "/goal select quality",
+        "/goal select review",
+        "/goal select document",
+        "/goal select custom",
+    ] {
         for status in ["active", "paused", "stopped", "completed"] {
             let mut ui = Interaction::default();
             let mut state = ClientState::default();
@@ -140,6 +147,21 @@ fn changing_a_goal_shows_the_previous_status_and_the_new_objective() {
             let prompt = ui.take_deferred_prompt().unwrap();
             assert!(prompt.starts_with("new objective\n"));
             assert!(!prompt.contains("old objective"));
+            for requirement in [
+                "Context-window pressure, a large scope, and unfinished coverage are not blockers",
+                "durable checkpoint",
+                "host compacts context automatically",
+                "No model-callable compaction tool is required",
+                "emit neither terminal marker",
+                "Resume from the checkpoint after compaction",
+                "cumulative goal token budget",
+                "actual compaction failure with its observed error",
+                "A blocked subtask does not block independent work",
+                "Record its blocker and continue other authorized steps",
+                "only when no further authorized progress is possible",
+            ] {
+                assert!(prompt.contains(requirement), "{requirement}");
+            }
             let mut terminal =
                 ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
             terminal

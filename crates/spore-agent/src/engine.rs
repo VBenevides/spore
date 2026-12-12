@@ -269,15 +269,12 @@ pub fn checkpoint_transition(
     // A record-level cut preserves every removed user message verbatim and an
     // exact suffix. Validate both sides before accepting a new checkpoint.
     for split in 1..history.len() {
-        let users = history[..split]
-            .iter()
-            .filter(|m| m.role == "user")
-            .cloned()
-            .collect::<Vec<_>>();
+        let users = history[..split].iter().filter(|m| m.role == "user");
+        let user_count = users.clone().count();
         let suffix = &history[split..];
-        if retained.len() != users.len() + suffix.len()
-            || retained[..users.len()] != users
-            || retained[users.len()..] != *suffix
+        if retained.len() != user_count + suffix.len()
+            || !retained.iter().take(user_count).eq(users.clone())
+            || retained[user_count..] != *suffix
         {
             continue;
         }
@@ -330,7 +327,7 @@ pub fn checkpoint_transition(
             through,
             active_from,
             summary: summary.text.clone(),
-            preserved_users: Some(users),
+            preserved_users: Some(users.cloned().collect()),
         }));
     }
     if retained.first().is_none_or(|m| m.role != "user") || !history.ends_with(retained) {
@@ -2613,6 +2610,36 @@ mod tests {
             AgentError::Stopped(message)
                 if message == "context transition must retain a complete message suffix"
         ));
+    }
+
+    #[test]
+    fn a_late_checkpoint_preserves_large_user_messages_and_provider_fields() {
+        let history = (0..48)
+            .map(|index| {
+                if index % 2 == 0 {
+                    let mut user = Message::user(format!("{index} {}", "x".repeat(8192)));
+                    user.provider_data = Some(json!({"synthetic_user_metadata":index}));
+                    user
+                } else {
+                    Message::assistant_text(format!("answer {index}"))
+                }
+            })
+            .collect::<Vec<_>>();
+        let cut = history.len() - 2;
+        let users = history[..cut]
+            .iter()
+            .filter(|message| message.role == "user")
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut next = vec![Message::assistant_text("summary")];
+        next.extend(users.iter().cloned());
+        next.extend_from_slice(&history[cut..]);
+        let transition = checkpoint(&next, &history).unwrap().unwrap();
+        assert_eq!(transition.through, cut as u64);
+        assert_eq!(transition.active_from, cut as u64 + 2);
+        assert_eq!(transition.preserved_users, Some(users));
+        next[1].provider_data = Some(json!({"altered":true}));
+        assert!(checkpoint(&next, &history).is_err());
     }
 
     #[test]

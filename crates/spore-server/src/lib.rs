@@ -777,6 +777,28 @@ fn goal_step(
     if goal.status != Status::Active {
         return Ok(None);
     }
+    if let Some(reason) = text
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .and_then(|line| line.trim().strip_prefix("GOAL_PAUSED:"))
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+    {
+        let accounted = goals.record_turn(tokens)?;
+        if accounted.status == Status::Stopped {
+            return Ok(Some(GoalStep::Budget(
+                accounted
+                    .stop_reason
+                    .unwrap_or_else(|| "goal budget exhausted".into()),
+            )));
+        }
+        goals.pause()?;
+        return Ok(Some(GoalStep::Pause(format!(
+            "user-requested pause: {}",
+            clip_bytes(reason, 200)
+        ))));
+    }
     if let Some(step) = goal_reported_step(goals, text)? {
         return Ok(Some(step));
     }
@@ -949,10 +971,7 @@ async fn job_follow(app: &Application, chain: usize) -> io::Result<Option<JobFol
     // A completion the journal already acknowledges was consumed once. The job
     // store can be reset, copied, or rebound to another session, so the journal
     // is the record that stops it acting twice.
-    let acknowledged: Vec<String> = spore_harness::acks::job_events(app.display_records())
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
+    let acknowledged = spore_harness::acks::job_events(app.display_records());
     // A read-only host cannot run anything, so off-mode presentation applies.
     let automatic = app.config.automatic_job_response && !app.config.read_only_host;
     if automatic {
@@ -979,12 +998,15 @@ async fn job_follow(app: &Application, chain: usize) -> io::Result<Option<JobFol
         let all = jobs.pending_events(&session).await?;
         // The journal says these completions were consumed. Close them in the
         // store too, so both records agree and the inbox stays empty.
-        for job in all.iter().filter(|job| acknowledged.contains(&job.event)) {
+        for job in all
+            .iter()
+            .filter(|job| acknowledged.contains(job.event.as_str()))
+        {
             let _ = jobs.acknowledge_continuation(&session, &job.event).await;
         }
         let pending: Vec<_> = all
             .into_iter()
-            .filter(|job| !acknowledged.contains(&job.event))
+            .filter(|job| !acknowledged.contains(job.event.as_str()))
             .collect();
         // One turn carries one objective. Try each objective in age order so a
         // stale batch cannot starve the next one.
@@ -1008,7 +1030,7 @@ async fn job_follow(app: &Application, chain: usize) -> io::Result<Option<JobFol
             let mut batch = batch;
             let (done, kept): (Vec<_>, Vec<_>) = batch
                 .drain(..)
-                .partition(|job| acknowledged.contains(&job.event));
+                .partition(|job| acknowledged.contains(job.event.as_str()));
             for job in &done {
                 let _ = jobs.acknowledge_continuation(&session, &job.event).await;
             }
@@ -1028,7 +1050,7 @@ async fn job_follow(app: &Application, chain: usize) -> io::Result<Option<JobFol
         .claim_continuations(&session, spore_harness::jobs::MAX_PENDING_EVENTS)
         .await?
         .into_iter()
-        .filter(|job| !acknowledged.contains(&job.event))
+        .filter(|job| !acknowledged.contains(job.event.as_str()))
         .collect();
     if pending.is_empty() {
         return Ok(None);
@@ -1097,7 +1119,17 @@ fn continuation_prompt(objective: &str) -> String {
          The previous turn ended, but the objective is not complete. Do not stop to ask \
          for confirmation, and do not end the turn because one step finished. Pick up the \
          next unfinished step, verify it, keep the tree clean, and continue working.\n\n\
-         When you stop, your final response must end with exactly one marker line of its own:\n\n\
+         Context-window pressure, a large scope, and unfinished coverage are not blockers. \
+         Save progress, evidence, and the next step in a durable checkpoint. The host compacts \
+         context automatically and continues active goals across turns. No model-callable \
+         compaction tool is required. Resume from the checkpoint after compaction. Do not \
+         confuse the context window with the cumulative goal token budget. Preserve goal \
+         budgets and security controls. Report an actual compaction failure with its observed \
+         error, not a predicted lack of context. A blocked subtask does not block independent \
+         work. Record its blocker and continue other authorized steps. Emit GOAL_BLOCKED only \
+         when no further authorized progress is possible.\n\n\
+         If the user asks to stop, pause, or finish this iteration and then stop, honor the request. Answer the message and save a checkpoint. End with `GOAL_PAUSED: <reason>` on the final line. Do not pause for quoted examples or requests to continue.\n\n\
+         When the goal is complete or genuinely blocked, end with one marker line of its own:\n\n\
          - `GOAL_COMPLETE: <durable result>` - the objective is met. Put the concrete output \
          in the argument: what changed, which checks passed, which commit.\n\
          - `GOAL_BLOCKED: <reason>` - only for a real blocker: missing access, approval, \
@@ -3761,8 +3793,12 @@ mod ack_tests {
         let root = tempfile::tempdir().unwrap();
         let app = opened(root.path()).await;
         let (session, event) = pending_event(&app).await;
-        // The journal records that this completion was already consumed.
-        acknowledge_jobs(&app, &session, std::slice::from_ref(&event));
+        // A history of other acknowledgments must not change exact-once delivery.
+        let mut acknowledged: Vec<String> = (0..128)
+            .map(|index| format!("old-event-{index:04}"))
+            .collect();
+        acknowledged.extend([event.clone(), event.clone()]);
+        acknowledge_jobs(&app, &session, &acknowledged);
         // The application reads its own records, so reopen it as a resume does.
         drop(app);
         let app = Application::open(
@@ -3782,6 +3818,11 @@ mod ack_tests {
         .unwrap();
         let events = spore_harness::acks::job_events(app.display_records());
         assert!(events.contains(event.as_str()), "the ack is in the journal");
+        assert_eq!(
+            events.len(),
+            129,
+            "duplicate acknowledgments stay deduplicated"
+        );
         let follow = job_follow(&app, 0).await.unwrap();
         assert!(follow.is_none(), "a consumed completion started a turn");
         // The store agrees after the decision: the event is closed, not pending.
@@ -4537,6 +4578,49 @@ mod goal_markers {
     use super::*;
 
     #[test]
+    fn pause_requires_a_final_marker_with_a_reason() {
+        for text in [
+            "Example: GOAL_PAUSED: not a request",
+            "GOAL_PAUSED: example\nContinue working.",
+            "GOAL_PAUSED:",
+            "```text\nGOAL_PAUSED: example\n```",
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let goals = spore_harness::goals::Goals::new(root.path().to_path_buf());
+            goals.start("finish", Default::default(), None).unwrap();
+            assert!(matches!(
+                goal_step(&goals, text, "completed", 0).unwrap(),
+                Some(GoalStep::Continue(_))
+            ));
+        }
+        assert!(continuation_prompt("finish").contains("GOAL_PAUSED: <reason>"));
+    }
+
+    #[test]
+    fn a_requested_pause_accounts_for_tokens_and_keeps_budget_limits() {
+        for tokens in [10, spore_harness::goals::Budget::default().max_tokens] {
+            let root = tempfile::tempdir().unwrap();
+            let goals = spore_harness::goals::Goals::new(root.path().to_path_buf());
+            goals.start("finish", Default::default(), None).unwrap();
+            let step = goal_step(
+                &goals,
+                "Summary.\nGOAL_PAUSED: requested",
+                "completed",
+                tokens,
+            )
+            .unwrap();
+            let goal = goals.load().unwrap().unwrap();
+            assert_eq!(goal.tokens, tokens);
+            assert_eq!(goal.turns, 1);
+            if tokens == 10 {
+                assert!(matches!(step, Some(GoalStep::Pause(_))));
+            } else {
+                assert!(matches!(step, Some(GoalStep::Budget(_))));
+            }
+        }
+    }
+
+    #[test]
     fn a_long_blocker_reason_stops_the_goal_instead_of_looping() {
         let root = tempfile::tempdir().unwrap();
         let goals = spore_harness::goals::Goals::new(root.path().to_path_buf());
@@ -4547,6 +4631,26 @@ mod goal_markers {
         assert!(matches!(step, Some(GoalStep::Blocked(shown)) if shown.len() <= 200));
         let goal = goals.load().unwrap().unwrap();
         assert_eq!(goal.status, spore_harness::goals::Status::Stopped);
+    }
+
+    #[test]
+    fn continuation_distinguishes_context_pressure_from_a_real_blocker() {
+        let prompt = continuation_prompt("review every file");
+        for requirement in [
+            "Context-window pressure, a large scope, and unfinished coverage are not blockers",
+            "durable checkpoint",
+            "host compacts context automatically",
+            "No model-callable compaction tool is required",
+            "Resume from the checkpoint after compaction",
+            "cumulative goal token budget",
+            "actual compaction failure with its observed error",
+            "A blocked subtask does not block independent work",
+            "Record its blocker and continue other authorized steps",
+            "only when no further authorized progress is possible",
+            "If work remains and nothing blocks it, emit neither marker",
+        ] {
+            assert!(prompt.contains(requirement), "{requirement}");
+        }
     }
 
     #[test]
@@ -4562,6 +4666,35 @@ mod goal_markers {
         // Prose that merely quotes the contract is not a marker.
         assert_eq!(goal_marker("End with `GOAL_COMPLETE: x` when done"), None);
         assert_eq!(goal_marker("still working"), None);
+    }
+
+    #[test]
+    fn every_builtin_continues_after_a_nonterminal_subtask_blocker() {
+        let root = tempfile::tempdir().unwrap();
+        let templates = spore_harness::goals::GoalTemplates::new(root.path().to_path_buf());
+        for template in templates.list().unwrap() {
+            let goals =
+                spore_harness::goals::Goals::for_session(root.path().to_path_buf(), &template.name)
+                    .unwrap();
+            goals
+                .start(&template.objective, template.budget, None)
+                .unwrap();
+            let step = goal_step(
+                &goals,
+                "One subtask needs credentials. Recorded its blocker and continued independent work.",
+                "completed",
+                10,
+            )
+            .unwrap();
+            assert!(
+                matches!(step, Some(GoalStep::Continue(_))),
+                "{}",
+                template.name
+            );
+            let goal = goals.load().unwrap().unwrap();
+            assert_eq!(goal.status, spore_harness::goals::Status::Active);
+            assert_eq!((goal.turns, goal.tokens), (1, 10));
+        }
     }
 
     #[test]

@@ -138,7 +138,7 @@ pub fn prune(messages: &mut [Message], policy: &Policy) -> usize {
 /// File events by path, and the index of the last todo result.
 fn index_events(
     messages: &[Message],
-    calls: &HashMap<String, ToolCall>,
+    calls: &HashMap<&str, &ToolCall>,
 ) -> (HashMap<String, Vec<PathEvent>>, Option<usize>) {
     let mut by_path: HashMap<String, Vec<PathEvent>> = HashMap::new();
     let mut last_todo = None;
@@ -253,7 +253,7 @@ fn decide(messages: &[Message], policy: &Policy) -> HashMap<usize, Decision> {
 /// body and the failure status untouched.
 fn decide_historical_errors(
     messages: &[Message],
-    calls: &HashMap<String, ToolCall>,
+    calls: &HashMap<&str, &ToolCall>,
     protected_from: usize,
     policy: &Policy,
     decisions: &mut HashMap<usize, Decision>,
@@ -307,7 +307,7 @@ fn decide_historical_errors(
 /// post-reduction target.
 fn decide_historical_results(
     messages: &[Message],
-    calls: &HashMap<String, ToolCall>,
+    calls: &HashMap<&str, &ToolCall>,
     protected_from: usize,
     policy: &Policy,
     decisions: &mut HashMap<usize, Decision>,
@@ -418,7 +418,7 @@ fn later_event(events: &[PathEvent], index: usize, span: &str, is_read: bool) ->
     None
 }
 
-fn collect_calls(messages: &[Message]) -> HashMap<String, ToolCall> {
+fn collect_calls(messages: &[Message]) -> HashMap<&str, &ToolCall> {
     let mut calls = HashMap::new();
     for message in messages {
         if message.role != ASSISTANT {
@@ -428,15 +428,15 @@ fn collect_calls(messages: &[Message]) -> HashMap<String, ToolCall> {
             if call.id.is_empty() {
                 continue;
             }
-            calls.insert(call.id.clone(), call.clone());
+            calls.insert(call.id.as_str(), call);
         }
     }
     calls
 }
 
-fn call_for<'a>(message: &Message, calls: &'a HashMap<String, ToolCall>) -> Option<&'a ToolCall> {
+fn call_for<'a>(message: &Message, calls: &HashMap<&str, &'a ToolCall>) -> Option<&'a ToolCall> {
     let id = message.tool_call_id.as_deref()?;
-    calls.get(id)
+    calls.get(id).copied()
 }
 
 /// Only plain, untouched bodies may be rewritten: replay-sensitive content and

@@ -90,12 +90,20 @@ Defaults are 50,000,000 tokens and 1 retry. Maximums are 50,000,000 tokens and 3
 
 ## Continuation
 
+A user can ask the agent to pause in an ordinary message, including steering during a turn. The agent answers the message and saves a checkpoint. It ends with `GOAL_PAUSED: <reason>` on the final nonempty line. The host persists `paused` and starts no further goal turn. `/goal resume` continues the same goal without resetting its budget. Quoted examples and requests to continue are not pause requests.
+
+Skills invoked by the user or selected goal arrive as activated definitions with references. `disable-model-invocation` blocks autonomous loading, not use of that supplied definition. The activation does not grant additional tool or commit authority.
+
 The host, not the model, keeps the goal moving. While a goal is `active`, every finished turn is accounted for before the run settles:
 
 1. The finished turn's text is scanned for a terminal marker of its own: a line starting with `GOAL_COMPLETE:` or `GOAL_BLOCKED:`. A marker quoted inside prose does not count.
 2. `GOAL_COMPLETE: <result>` completes the goal with `<result>` as its output; `GOAL_BLOCKED: <reason>` stops it with that reason.
 3. Without a marker, a failed or cancelled turn pauses the goal instead of retrying it, so a failure cannot loop.
 4. Otherwise the turn is recorded with the output tokens it used, the budget is enforced, and the host starts the next goal turn with a continuation prompt that names the objective and asks for a terminal marker.
+
+Context-window pressure, a large scope, and unfinished coverage are not goal blockers. The host compacts context automatically at configured thresholds and retries a provider context-limit rejection once after forced compaction. This does not require a model-callable compaction tool. The agent must save progress, evidence, and the next step in a durable checkpoint. After compaction, it resumes that checkpoint. If a turn ends with work pending, it emits neither terminal marker so the host can continue the active goal. The context window is separate from the cumulative goal token budget. An actual compaction failure must retain its observed error. Goal budgets, cancellation, permissions, and security controls still apply.
+
+These continuation rules apply to `solve`, `quality`, `review`, `document`, and custom goals. A blocked subtask does not block independent work. Record its blocker and continue other authorized steps. Emit `GOAL_BLOCKED` only when no further authorized progress is possible. The `solve` workflow must continue independent TODO items before reporting unresolved blockers.
 
 A turn the host retries by itself after a quota switch is not counted and does not pause the goal, because its work runs again. Only an explicit marker in it settles the goal, and a settled goal means there is nothing to retry.
 
@@ -123,4 +131,4 @@ Cancellation uses `stop` with a reason. The stop and the reason are durable.
 - The controller itself schedules nothing. The server schedules the next goal turn; see [Continuation](#continuation).
 - The console does not show the goal. Only the `goal` command reads it.
 - The server reports the output tokens of each finished turn. Nothing else measures usage.
-- `stop_uncertain` sets the flag after the stop, so a crash between the two writes leaves a stopped goal without the flag. The goal still does not resume by itself.
+- `stop_uncertain` persists the stopped status, reason, and resume guard together in one atomic replacement.

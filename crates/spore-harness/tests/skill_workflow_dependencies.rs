@@ -36,6 +36,48 @@ fn workflow_dependencies_receive_formatting_without_another_manual_invocation() 
 }
 
 #[test]
+fn review_goal_activates_manual_audit_without_enabling_autonomous_loading() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    let template = spore_harness::goals::GoalTemplates::new(config.state_dir.clone())
+        .get("review")
+        .unwrap()
+        .unwrap();
+    let (prompt, loaded) = expand_mentions(&config, &template.objective);
+    let audit = loaded
+        .iter()
+        .find(|skill| skill.name == "engineering-audit-skill")
+        .unwrap();
+    assert_eq!(audit.invocation, "manual");
+    assert!(!audit.model_invocable);
+    assert!(prompt.contains("It does not prohibit this activated use"));
+    assert!(
+        audit
+            .references
+            .contains_key("references/report-template.md")
+    );
+}
+
+#[test]
+fn document_goal_activates_both_required_manual_skills() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    let template = spore_harness::goals::GoalTemplates::new(config.state_dir.clone())
+        .get("document")
+        .unwrap()
+        .unwrap();
+    let (_, loaded) = expand_mentions(&config, &template.objective);
+    for name in ["update-changelog", "update-docs"] {
+        assert!(
+            loaded
+                .iter()
+                .any(|skill| skill.name == name && skill.invocation == "manual"),
+            "document goal did not activate {name}"
+        );
+    }
+}
+
+#[test]
 fn dependency_is_not_injected_for_other_prompts_or_disabled_skills() {
     let root = tempfile::tempdir().unwrap();
     let mut config = config(root.path());

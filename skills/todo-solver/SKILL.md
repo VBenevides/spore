@@ -52,10 +52,14 @@ place and leave it untracked.
 
 A progress checkpoint is not a stopping point. Do not return a final answer
 after one item, and do not ask for confirmation between items. After the
-checkpoint finishes, immediately begin the next unchecked item in the same
-turn. End the turn only when no executable item remains or a real blocker
-prevents further progress. If the host goal wrapper supplies a completion
-marker, use the marker exactly as instructed.
+checkpoint finishes, immediately begin the next executable item. A blocked
+item does not stop later independent work. Context-window pressure is not a blocker.
+Save the active item, evidence, and next step in the selected TODO file before compaction.
+The host compacts context automatically. Resume from that checkpoint after compaction.
+If a goal turn must end while executable work remains, emit neither terminal marker.
+The host continues the active goal in the next turn. Use a completion marker only
+when all items are complete. Report a goal blocker only when no executable item
+remains and observed blockers prevent completion. Preserve host budgets and security controls.
 
 ## Startup
 

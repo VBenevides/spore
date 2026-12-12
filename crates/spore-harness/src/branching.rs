@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use spore_agent::SessionStore;
 use std::{
     fs::OpenOptions,
-    io::{self, Read},
+    io::{self, BufRead, Read},
     path::Path,
     time::UNIX_EPOCH,
 };
@@ -333,7 +333,7 @@ fn read_header(path: &Path) -> io::Result<(Value, u64)> {
         .unwrap_or_default()
         .as_secs();
     let mut bytes = Vec::new();
-    file.take(MAX_SCAN_BYTES).read_to_end(&mut bytes)?;
+    io::BufReader::new(file.take(MAX_SCAN_BYTES)).read_until(b'\n', &mut bytes)?;
     let line = bytes
         .split_inclusive(|byte| *byte == b'\n')
         .next()
@@ -637,4 +637,76 @@ pub fn tree(state: &Path, current_id: &str, records: &[Value], active: bool) -> 
         "max_branches": MAX_BRANCHES,
         "max_pages": MAX_PAGES,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    const HEADER: &[u8] = b"{\"version\":1,\"entry\":{\"type\":\"session\"}}";
+
+    #[test]
+    fn header_scan_accepts_a_complete_header_before_an_invalid_body() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(HEADER).unwrap();
+        file.write_all(b"\n").unwrap();
+        file.write_all(&vec![0xff; MAX_SCAN_BYTES as usize * 2])
+            .unwrap();
+        let (header, _) = read_header(file.path()).unwrap();
+        assert_eq!(header["type"], "session");
+    }
+
+    #[test]
+    fn header_scan_keeps_the_existing_byte_limit() {
+        for (newline_at_limit, expected_ok) in [(true, true), (false, false)] {
+            let mut bytes = HEADER.to_vec();
+            bytes.resize(
+                MAX_SCAN_BYTES as usize - usize::from(newline_at_limit),
+                b' ',
+            );
+            bytes.push(b'\n');
+            let mut file = tempfile::NamedTempFile::new().unwrap();
+            file.write_all(&bytes).unwrap();
+            let result = read_header(file.path());
+            assert_eq!(result.is_ok(), expected_ok);
+            if let Err(error) = result {
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            }
+        }
+    }
+
+    #[test]
+    fn header_scan_rejects_missing_newlines_and_invalid_headers() {
+        for (bytes, expected) in [
+            (HEADER, io::ErrorKind::InvalidData),
+            (b"", io::ErrorKind::InvalidData),
+            (b"{\"type\":\"session\"}\n", io::ErrorKind::InvalidData),
+            (b"not json\n", io::ErrorKind::Other),
+        ] {
+            let mut file = tempfile::NamedTempFile::new().unwrap();
+            file.write_all(bytes).unwrap();
+            assert_eq!(read_header(file.path()).unwrap_err().kind(), expected);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn header_scan_preserves_private_file_and_symlink_checks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = tempfile::tempdir().unwrap();
+        let mut file = tempfile::NamedTempFile::new_in(root.path()).unwrap();
+        file.write_all(HEADER).unwrap();
+        file.write_all(b"\n").unwrap();
+        std::fs::set_permissions(file.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            read_header(file.path()).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        std::fs::set_permissions(file.path(), std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = root.path().join("linked.jsonl");
+        symlink(file.path(), &link).unwrap();
+        assert!(read_header(&link).is_err());
+        assert!(read_header(file.path()).is_ok());
+    }
 }

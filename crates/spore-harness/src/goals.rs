@@ -105,7 +105,7 @@ const BUILTINS: [(&str, &str, &str); 4] = [
     (
         "solve",
         "Solve the TODO",
-        "Use /skill:todo-solver to complete every pending item in the active TODO file until every item is complete or blocked. Do not wait for user decisions. When a decision is required, choose the smallest safe default, record every decision and its reason in the active TODO.md, and continue. End with GOAL_COMPLETE or GOAL_BLOCKED.",
+        "Use /skill:todo-solver to complete every pending item in the active TODO file until every item is complete or blocked. Do not wait for user decisions. When a decision is required, choose the smallest safe default, record every decision and its reason in the active TODO.md, and continue. A blocked item does not stop independent items. Use GOAL_COMPLETE only when every item is complete, or GOAL_BLOCKED when no executable item remains and unresolved blockers prevent completion. For context pressure, save a checkpoint and continue across compaction without either terminal marker.",
     ),
     (
         "quality",
@@ -115,12 +115,12 @@ const BUILTINS: [(&str, &str, &str); 4] = [
     (
         "review",
         "Review the code",
-        "Use /skill:engineering-audit-skill depth=deep with the user's explicit focus, or focus=all when none is given. Check that it is available and was loaded. If unavailable, report the limitation and use available local checks without claiming the skill ran; missing checklist coverage blocks completion. Inventory in-scope files and review file by file, tracing callers, callees, data flow, normal and error paths across file boundaries. Assess every applicable check in the selected sections, not just representative samples. Keep a durable coverage ledger with files, paths, checklist IDs, evidence, exclusions, unresolved findings, and the next batch to resume across turns. Explain N/A checks and generated/vendor exclusions; never mark uninspected work PASS. Repeat complete passes over the scope until a full pass finds no new evidence-backed findings; the first pass alone is not sufficient. Deduplicate known findings rather than counting them as new. After changes, recheck affected paths and restart the confirmation pass. Do not report GOAL_COMPLETE while coverage or confirmation is pending. If permissions, access, or budget prevent coverage, report the blocker and remaining work, not success. Identify hot paths and optimization opportunities, then implement safe, evidence-backed optimizations. Product code changes for these optimizations are explicitly authorized. Preserve behavior and security controls. Run the affected tests and measure performance before and after each optimization when feasible. Report measurement limits and do not claim unverified gains. Publish findings, coverage, pass results, unresolved issues, and implemented improvements with severity, evidence, and verification results. No new findings does not mean no unresolved findings or proof of safety. Code smells do not block completion.",
+        "Use /skill:engineering-audit-skill depth=deep with the user's explicit focus, or focus=all when none is given. Check that it is available and was loaded. If unavailable, report the limitation and use available local checks without claiming the skill ran; missing checklist coverage blocks completion. Inventory in-scope files and review file by file, tracing callers, callees, data flow, normal and error paths across file boundaries. Assess every applicable check in the selected sections, not just representative samples. Keep a durable coverage ledger with files, paths, checklist IDs, evidence, exclusions, unresolved findings, and the next batch to resume across turns. Explain N/A checks and generated/vendor exclusions; never mark uninspected work PASS. Repeat complete passes over the scope until a full pass finds no new evidence-backed findings; the first pass alone is not sufficient. Deduplicate known findings rather than counting them as new. After changes, recheck affected paths and restart the confirmation pass. Do not report GOAL_COMPLETE while coverage or confirmation is pending. If access, permissions, or the cumulative goal token budget prevent progress, report the blocker and remaining work, not success. Context pressure is not a blocker: checkpoint and let the host compact and continue. Identify hot paths and optimization opportunities, then implement safe, evidence-backed optimizations. Product code changes for these optimizations are explicitly authorized. Preserve behavior and security controls. Run the affected tests and measure performance before and after each optimization when feasible. Report measurement limits and do not claim unverified gains. Publish findings, coverage, pass results, unresolved issues, and implemented improvements with severity, evidence, and verification results. No new findings does not mean no unresolved findings or proof of safety. Code smells do not block completion.",
     ),
     (
         "document",
         "Update the documentation",
-        "Use the update-changelog and update-docs skills. Analyze the code and the current changes, then create or update the required documentation and changelog entries. Do not invent behavior or claim unverified results.",
+        "Use /skill:update-changelog and /skill:update-docs for documentation maintenance. Analyze the code and the current changes, then create or update the required documentation and changelog entries. Do not invent behavior or claim unverified results.",
     ),
 ];
 
@@ -599,6 +599,9 @@ impl Goals {
     }
     /// Stop the goal for a stated reason. Cancellation uses the same path.
     pub fn stop(&self, reason: &str) -> io::Result<Goal> {
+        self.stop_inner(reason, false)
+    }
+    fn stop_inner(&self, reason: &str, resume_forbidden: bool) -> io::Result<Goal> {
         if reason.trim().is_empty() || reason.len() > 200 {
             return Err(invalid("goal stop reason must contain 1 to 200 characters"));
         }
@@ -608,20 +611,13 @@ impl Goals {
             }
             goal.status = Status::Stopped;
             goal.stop_reason = Some(reason.trim().into());
+            goal.resume_forbidden |= resume_forbidden;
             Ok(())
         })
     }
     /// An uncertain mutation stops the goal and forbids an automatic resume.
     pub fn stop_uncertain(&self, reason: &str) -> io::Result<Goal> {
-        let goal = self.stop(reason)?;
-        self.update(|goal| {
-            goal.resume_forbidden = true;
-            Ok(())
-        })
-        .map(|_| Goal {
-            resume_forbidden: true,
-            ..goal
-        })
+        self.stop_inner(reason, true)
     }
     /// Count one bounded retry. The retry budget is separate from the token budget.
     pub fn record_retry(&self) -> io::Result<Goal> {
@@ -743,6 +739,18 @@ mod tests {
                 .contains("/skill:todo-solver")
         );
 
+        let solve = templates.get("solve").unwrap().unwrap();
+        for rule in [
+            "A blocked item does not stop independent items",
+            "no executable item remains",
+            "save a checkpoint and continue across compaction without either terminal marker",
+        ] {
+            assert!(solve.objective.contains(rule), "{rule}");
+        }
+        let skill = include_str!("../../../skills/todo-solver/SKILL.md");
+        assert!(skill.contains("Context-window pressure is not a blocker"));
+        assert!(skill.contains("emit neither terminal marker"));
+
         let saved = templates
             .save(
                 "ship",
@@ -797,6 +805,8 @@ mod tests {
             "restart the confirmation pass",
             "Do not report GOAL_COMPLETE while coverage or confirmation is pending",
             "report the blocker and remaining work, not success",
+            "cumulative goal token budget",
+            "Context pressure is not a blocker: checkpoint and let the host compact and continue",
             "No new findings does not mean no unresolved findings",
         ] {
             assert!(review.objective.contains(requirement), "{requirement}");
@@ -810,6 +820,13 @@ mod tests {
             "Resume pending coverage across turns",
             "full confirmation pass finds no new evidence-backed findings",
             "Remediation still requires separate authorization",
+            "context-window pressure are unfinished work, not blockers",
+            "The host compacts context automatically",
+            "No model-callable compaction tool is required",
+            "Resume from the checkpoint after compaction",
+            "emit neither terminal marker",
+            "cumulative goal token budget",
+            "Do not predict a compaction failure from task size",
             "Host budgets and safety controls remain authoritative",
         ] {
             assert!(skill.contains(requirement), "{requirement}");
