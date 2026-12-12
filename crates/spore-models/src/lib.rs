@@ -697,4 +697,66 @@ mod tests {
         assert!(wrapped.is_quota());
         assert!(!ModelError::Provider("ordinary failure".into()).is_quota());
     }
+
+    #[test]
+    fn image_validation_matches_the_decoder_language_and_rejects_corruption() {
+        use base64::Engine;
+        let decoder = base64::engine::general_purpose::STANDARD;
+        let mut payload = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        for size in [1, 2, 3, 4, 5, 6, 64, 1000] {
+            payload.resize(8 + size, 7);
+            let encoded = decoder.encode(&payload);
+            let part = ImagePart::new("image/png", &payload, None).unwrap();
+            assert_eq!(part.data, encoded);
+            assert_eq!(part.bytes().unwrap(), payload);
+            assert_eq!(
+                Message::user("x").with_image(part).images_bytes().unwrap(),
+                payload.len()
+            );
+        }
+        for candidate in [
+            "A",
+            "AAA",
+            "AAAA=",
+            "AA=A",
+            "AB==",
+            "AAB=",
+            "****",
+            "AA==AA==",
+            "AAA===",
+            "AA\u{7f}==",
+        ] {
+            assert!(decoder.decode(candidate).is_err(), "{candidate}");
+            let part = ImagePart {
+                media_type: "image/png".into(),
+                data: candidate.into(),
+                source: None,
+            };
+            assert!(part.validate().is_err(), "{candidate}");
+        }
+        // An empty payload decodes to nothing and has no magic bytes.
+        assert!(
+            ImagePart {
+                media_type: "image/png".into(),
+                data: String::new(),
+                source: None,
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_corrupt_middle_payload_still_fails_image_validation() {
+        let mut payload = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        payload.resize(4096, 7);
+        let part = ImagePart::new("image/png", &payload, None).unwrap();
+        let mut corrupt = part.clone();
+        let middle = corrupt.data.len() / 2;
+        corrupt.data.replace_range(middle..middle + 1, "*");
+        assert!(corrupt.validate().is_err());
+        let mut mismatch = part;
+        mismatch.media_type = "image/jpeg".into();
+        assert!(mismatch.validate().is_err());
+    }
 }

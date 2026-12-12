@@ -537,23 +537,60 @@ impl Editor {
         self.cursor = self.buffer.len();
     }
     /// Place the caret at the closest character on a rendered composer row.
+    ///
+    /// The rendered row of a prefix never decreases as the prefix grows, so the
+    /// first prefix that reaches a row is found by binary search. Only the rows
+    /// within one of the target row can hold the closest caret: another row
+    /// costs a full row of distance, more than the widest column correction.
     pub fn place_caret(&mut self, row: usize, column: usize, width: usize) {
-        let mut prefix = String::new();
+        let width = width.max(1);
+        let len = self.buffer.len();
+        let caret = |index: usize| {
+            let prefix: String = self.buffer[..index].iter().collect();
+            components::caret_position(&sanitize(&prefix), width)
+        };
+        let first_at_or_after = |target: usize| {
+            if caret(len).0 < target {
+                return len + 1;
+            }
+            let (mut low, mut high) = (0usize, len);
+            while low < high {
+                let middle = low + (high - low) / 2;
+                if caret(middle).0 >= target {
+                    high = middle;
+                } else {
+                    low = middle + 1;
+                }
+            }
+            low
+        };
+        let start = first_at_or_after(row.saturating_sub(1));
+        let end = first_at_or_after(row.saturating_add(2));
+        let (from, to) = if start < end {
+            (start, end)
+        } else if start > len {
+            // Every prefix stays above the target row: use the last row.
+            (first_at_or_after(caret(len).0), len + 1)
+        } else {
+            // The target row lies in a gap: check the row below and the row here.
+            let below = start
+                .checked_sub(1)
+                .map_or(start, |index| first_at_or_after(caret(index).0));
+            let above = first_at_or_after(caret(start).0.saturating_add(1));
+            (below, above.max(start + 1))
+        };
         let mut best = (usize::MAX, 0);
-        for index in 0..=self.buffer.len() {
-            let (y, x) = components::caret_position(&sanitize(&prefix), width.max(1));
+        for index in from..=to.min(len) {
+            let (y, x) = caret(index);
             let distance = y
                 .abs_diff(row)
-                .saturating_mul(width.max(1) + 1)
+                .saturating_mul(width + 1)
                 .saturating_add(x.abs_diff(column));
             if distance < best.0 {
                 best = (distance, index);
             }
-            if let Some(character) = self.buffer.get(index) {
-                prefix.push(*character);
-            }
         }
-        self.move_to(best.1, false);
+        self.move_to(best.1.min(len), false);
     }
 
     fn move_to(&mut self, index: usize, extend: bool) {
@@ -2086,5 +2123,91 @@ mod cancel_tests {
         state.activity.start(std::time::Instant::now());
         let status = state.working_status(std::time::Instant::now());
         assert!(status.contains("Esc again to interrupt"), "{status}");
+    }
+}
+
+#[cfg(test)]
+mod place_caret_tests {
+    use super::*;
+
+    fn reference(editor: &Editor, row: usize, column: usize, width: usize) -> usize {
+        let mut prefix = String::new();
+        let mut best = (usize::MAX, 0);
+        for index in 0..=editor.buffer.len() {
+            let (y, x) = components::caret_position(&sanitize(&prefix), width.max(1));
+            let distance = y
+                .abs_diff(row)
+                .saturating_mul(width.max(1) + 1)
+                .saturating_add(x.abs_diff(column));
+            if distance < best.0 {
+                best = (distance, index);
+            }
+            if let Some(character) = editor.buffer.get(index) {
+                prefix.push(*character);
+            }
+        }
+        best.1
+    }
+
+    fn editor(text: &str) -> Editor {
+        let mut editor = Editor::default();
+        for character in text.chars() {
+            editor.insert(character);
+        }
+        editor
+    }
+
+    fn sample(length: usize, seed: u64) -> String {
+        const ALPHABET: [char; 12] = [
+            'a', 'b', 'c', ' ', ' ', 'x', 'y', 'z', '\n', '\t', 'é', '中',
+        ];
+        let mut state = seed;
+        let mut text = String::new();
+        for _ in 0..length {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            text.push(ALPHABET[(state >> 33) as usize % ALPHABET.len()]);
+        }
+        text
+    }
+
+    #[test]
+    fn place_caret_matches_the_reference_scan() {
+        for (length, seed) in [(0, 1), (1, 2), (3, 3), (40, 4), (257, 5), (600, 7)] {
+            let text = sample(length, seed);
+            let source = editor(&text);
+            for width in [1usize, 2, 7, 20, 80] {
+                let (rows, widest) = {
+                    let (y, x) = components::caret_position(&sanitize(&text), width);
+                    (y, width.max(1) + x)
+                };
+                for row in [0usize, 1, rows / 2, rows, rows + 2] {
+                    for column in [0usize, widest / 2, widest, widest + 3] {
+                        let mut placed = editor(&text);
+                        placed.place_caret(row, column, width);
+                        assert_eq!(
+                            placed.cursor,
+                            reference(&source, row, column, width),
+                            "length={length} width={width} row={row} column={column}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "manual timing for the composer click placement"]
+    fn place_caret_timing() {
+        for length in [2_000usize, 8_000, 20_000] {
+            let text = sample(length, 11);
+            let start = std::time::Instant::now();
+            for row in 0..4 {
+                let mut placed = editor(&text);
+                placed.place_caret(row * 3, 40, 80);
+            }
+            println!("length={length} elapsed={:?}", start.elapsed());
+        }
     }
 }
