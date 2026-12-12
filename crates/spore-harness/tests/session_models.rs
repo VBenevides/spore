@@ -55,6 +55,87 @@ async fn new_session_uses_defaults_without_inheriting_a_manual_pin() {
 }
 
 #[tokio::test]
+async fn switching_to_a_saved_compatible_model_restores_only_its_endpoint() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("work");
+    std::fs::create_dir(&workspace).unwrap();
+    let saved = Config {
+        workspace,
+        state_dir: root.path().join("state"),
+        backend: "none".into(),
+        provider: Some(Kind::OpenAiCompatible),
+        model: Some("swift-local".into()),
+        endpoint: Some("http://127.0.0.1:8081/v1".into()),
+        delegation_enabled: false,
+        ..Default::default()
+    };
+    spore_harness::state::ensure_private_dir(&saved.state_dir).unwrap();
+    saved
+        .save_yaml(&spore_harness::state::config_path(&saved.state_dir))
+        .unwrap();
+    let mut active = saved.clone();
+    active.provider = Some(Kind::OpenAi);
+    active.model = Some("gpt-4.1".into());
+    active.endpoint = None;
+    let mut app = Application::open(active.clone(), std::env::current_exe().unwrap(), None)
+        .await
+        .unwrap();
+    app.select_model("openai-compatible", "swift-local")
+        .unwrap();
+    assert_eq!(app.config.endpoint.as_deref(), saved.endpoint.as_deref());
+    app.select_model("openai", "gpt-4.1").unwrap();
+    assert_eq!(
+        app.config.endpoint, None,
+        "the compatible endpoint must not leak to OpenAI"
+    );
+    app.select_model("openai-compatible", "swift-local")
+        .unwrap();
+    let session = app.session_id().to_owned();
+    app.shutdown().await.unwrap();
+    drop(app);
+    let mut resumed = Application::open(active, std::env::current_exe().unwrap(), Some(&session))
+        .await
+        .unwrap();
+    assert_eq!(resumed.config.provider, Some(Kind::OpenAiCompatible));
+    assert_eq!(
+        resumed.config.endpoint.as_deref(),
+        saved.endpoint.as_deref()
+    );
+    resumed.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn compatible_model_never_reuses_another_providers_saved_endpoint() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("work");
+    std::fs::create_dir(&workspace).unwrap();
+    let config = Config {
+        workspace,
+        state_dir: root.path().join("state"),
+        backend: "none".into(),
+        provider: Some(Kind::OpenAi),
+        model: Some("gpt-4.1".into()),
+        endpoint: Some("http://127.0.0.1:8081/v1".into()),
+        delegation_enabled: false,
+        ..Default::default()
+    };
+    spore_harness::state::ensure_private_dir(&config.state_dir).unwrap();
+    config
+        .save_yaml(&spore_harness::state::config_path(&config.state_dir))
+        .unwrap();
+    let mut app = Application::open(config.clone(), std::env::current_exe().unwrap(), None)
+        .await
+        .unwrap();
+    assert!(
+        app.select_model("openai-compatible", "swift-local")
+            .is_err()
+    );
+    assert_eq!(app.config.provider, Some(Kind::OpenAi));
+    assert_eq!(app.config.endpoint, config.endpoint);
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn each_session_keeps_its_own_mode() {
     use spore_policy::Mode;
     let root = tempfile::tempdir().unwrap();

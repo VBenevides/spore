@@ -135,6 +135,7 @@ impl RoleRoute {
 fn parse_provider(value: &str) -> Option<Kind> {
     match value {
         "openai" | "open_ai" | "open-ai" => Some(Kind::OpenAi),
+        "openai-compatible" => Some(Kind::OpenAiCompatible),
         "anthropic" => Some(Kind::Anthropic),
         "codex" => Some(Kind::Codex),
         "claude" => Some(Kind::Claude),
@@ -147,6 +148,7 @@ fn parse_provider(value: &str) -> Option<Kind> {
 pub fn provider_name(provider: Kind) -> &'static str {
     match provider {
         Kind::OpenAi => "openai",
+        Kind::OpenAiCompatible => "openai-compatible",
         Kind::Anthropic => "anthropic",
         Kind::Codex => "codex",
         Kind::Claude => "claude",

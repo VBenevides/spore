@@ -43,6 +43,7 @@ pub(super) async fn rejection(
         Kind::Codex => "Codex subscription",
         Kind::Claude => "Claude subscription",
         Kind::OpenAi => "OpenAI API",
+        Kind::OpenAiCompatible => "OpenAI-compatible endpoint",
         Kind::Anthropic => "Anthropic API",
         Kind::OpenCode => "OpenCode Zen",
         Kind::OpenCodeGo => "OpenCode Go",

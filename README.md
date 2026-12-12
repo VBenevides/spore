@@ -282,16 +282,19 @@ Global skills live in `~/.spore/skills/`, with `SKILL.md` or `<child>/SKILL.md` 
 
 ## Authentication
 
-Spore supports six provider routes:
+Spore supports seven provider routes:
 
 | Route | Credential path | Billing |
 |---|---|---|
 | `openai` | `OPENAI_API_KEY` or a stored API key | API billing |
+| `openai-compatible` | Optional `OPENAI_COMPATIBLE_API_KEY` or stored key | Endpoint dependent |
 | `anthropic` | `ANTHROPIC_API_KEY` or a stored API key | API billing |
 | `codex` | ChatGPT subscription OAuth | Subscription |
 | `claude` | Claude subscription OAuth | Subscription |
 | `opencode` | `OPENCODE_API_KEY` or a stored API key | API billing |
 | `opencode-go` | Device-code OAuth or `OPENCODE_GO_API_KEY` / stored key | Go subscription or API key |
+
+In the TUI, choose **OpenAI-compatible Endpoint** from `/login`. Enter the API base URL, then enter an API key or press Enter to omit it. For example, `http://127.0.0.1:8000/v1` uses `/v1/models` for discovery and `/v1/chat/completions` for chat. An endpoint without a path also uses `/v1`. HTTPS is required except on loopback. The endpoint must return at least one model. The first model is selected. Use `/model` to choose another. Discovery requests are not cached across endpoints.
 
 In the TUI, `/login` starts the provider login flow. From the headless server, use `spore-server login PROVIDER`. In the TUI, Codex login starts a localhost callback and keeps manual paste as a fallback. Claude uses its hosted callback and requires pasting the returned `code#state`. The standalone server login command uses manual completion, except `login opencode-go`, which uses device-code OAuth by default and displays a verification URL and user code.
 
@@ -302,7 +305,7 @@ spore-server key openai
 spore-server key opencode-go
 ```
 
-The `key` command stores API-key credentials directly, while `/login` handles both subscription and API-key routes. Credentials are separate per route, environment keys take precedence over stored keys, and subscription failures never trigger API-key billing. Do not paste authorization codes or keys into the agent conversation.
+The `key` command stores API-key credentials directly, while `/login` handles both subscription and API-key routes. Credentials are separate per route. Environment keys take precedence, except for the explicit OpenAI-compatible login choice. Subscription failures never trigger API-key billing. Do not paste authorization codes or keys into the agent conversation.
 
 ## State layout
 

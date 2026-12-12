@@ -68,7 +68,11 @@ pub(super) fn session_config(config: &Config, records: &[Value]) -> Result<Confi
         }
     }
     if next.provider != config.provider {
-        next.endpoint = None;
+        next.endpoint = if next.provider == Some(Kind::OpenAiCompatible) {
+            compatible_endpoint(config)
+        } else {
+            None
+        };
     }
     if let Some(model) = &next.model {
         validate_model(model)?;
@@ -84,6 +88,7 @@ fn route_kind(provider: &str) -> Option<Kind> {
         "claude" => Some(Kind::Claude),
         "opencode-go" => Some(Kind::OpenCodeGo),
         "openai-api" => Some(Kind::OpenAi),
+        "openai-compatible" => Some(Kind::OpenAiCompatible),
         "anthropic-api" => Some(Kind::Anthropic),
         "opencode" => Some(Kind::OpenCode),
         _ => None,
@@ -122,6 +127,7 @@ pub(super) struct PendingLogin {
     flow: Option<OAuthFlow>,
     callback: Option<LoopbackCallback>,
     device: Option<PendingDevice>,
+    compatible_endpoint: Option<String>,
     started: Instant,
 }
 
@@ -297,20 +303,39 @@ fn contains_model(rows: &[ModelRow], provider: &str, id: &str) -> bool {
         .any(|row| row.provider == provider && row.id == id)
 }
 
+/// Resolve only an explicitly configured compatible endpoint. Never reuse a
+/// different provider's endpoint or send its credentials to this route.
+pub(super) fn compatible_endpoint(config: &Config) -> Option<String> {
+    if config.provider == Some(Kind::OpenAiCompatible) && config.endpoint.is_some() {
+        return config.endpoint.clone();
+    }
+    let saved = Config::load(&crate::state::config_path(&config.state_dir)).ok()?;
+    (saved.provider == Some(Kind::OpenAiCompatible))
+        .then_some(saved.endpoint)
+        .flatten()
+}
+
 /// Live discovery fills identities the bundled catalog does not know. A
 /// configured OpenCode Go account still has a selectable default even when
 /// discovery fails and the route publishes no other entry.
 fn add_discovered_models(config: &Config, models: &mut Vec<ModelRow>) {
     let mut go_discovered = false;
     let mut go_fallback = false;
+    let compatible_endpoint = compatible_endpoint(config);
     for kind in [
         Kind::OpenAi,
+        Kind::OpenAiCompatible,
         Kind::Anthropic,
         Kind::OpenCode,
         Kind::OpenCodeGo,
     ] {
         let environment = std::env::var(kind.api_key_variable()).ok();
-        if !crate::model_discovery::configured(kind, &config.state_dir, environment.as_deref()) {
+        if kind == Kind::OpenAiCompatible && compatible_endpoint.is_none() {
+            continue;
+        }
+        if kind != Kind::OpenAiCompatible
+            && !crate::model_discovery::configured(kind, &config.state_dir, environment.as_deref())
+        {
             continue;
         }
         let billing = billing_label(kind, &config.state_dir).to_owned();
@@ -318,7 +343,13 @@ fn add_discovered_models(config: &Config, models: &mut Vec<ModelRow>) {
             kind,
             &config.state_dir,
             environment,
-            config.endpoint.as_deref(),
+            if kind == Kind::OpenAiCompatible {
+                compatible_endpoint.as_deref()
+            } else if config.provider == Some(Kind::OpenAiCompatible) {
+                None
+            } else {
+                config.endpoint.as_deref()
+            },
         ) {
             Ok(report) if !report.models.is_empty() => {
                 go_discovered |= kind == Kind::OpenCodeGo;
@@ -348,15 +379,15 @@ fn add_discovered_models(config: &Config, models: &mut Vec<ModelRow>) {
 }
 
 /// Whether each route has a stored account or an environment API key.
-fn configured_routes(
-    state_dir: &std::path::Path,
-) -> std::collections::BTreeMap<&'static str, bool> {
-    let credentials = crate::state::credential_store(state_dir);
+fn configured_routes(config: &Config) -> std::collections::BTreeMap<&'static str, bool> {
+    let credentials = crate::state::credential_store(&config.state_dir);
+    let compatible_endpoint = compatible_endpoint(config);
     let mut configured = std::collections::BTreeMap::new();
     for kind in [
         Kind::Codex,
         Kind::Claude,
         Kind::OpenAi,
+        Kind::OpenAiCompatible,
         Kind::Anthropic,
         Kind::OpenCode,
         Kind::OpenCodeGo,
@@ -367,7 +398,8 @@ fn configured_routes(
             .unwrap_or(false);
         let from_env =
             std::env::var(kind.api_key_variable()).is_ok_and(|value| !value.trim().is_empty());
-        configured.insert(route_name(kind), stored || from_env);
+        let endpoint_ready = kind == Kind::OpenAiCompatible && compatible_endpoint.is_some();
+        configured.insert(route_name(kind), stored || from_env || endpoint_ready);
     }
     configured
 }
@@ -377,11 +409,12 @@ pub(super) fn route(name: &str) -> Result<Kind, AppError> {
         "codex" => Ok(Kind::Codex),
         "claude" => Ok(Kind::Claude),
         "openai" | "open_ai" => Ok(Kind::OpenAi),
+        "openai-compatible" => Ok(Kind::OpenAiCompatible),
         "anthropic" => Ok(Kind::Anthropic),
         "opencode" => Ok(Kind::OpenCode),
         "opencode-go" | "opencode_go" => Ok(Kind::OpenCodeGo),
         _ => Err(AppError::Config(
-            "unknown provider; use codex, claude, openai, anthropic, opencode, or opencode-go"
+            "unknown provider; use codex, claude, openai, openai-compatible, anthropic, opencode, or opencode-go"
                 .into(),
         )),
     }
@@ -391,6 +424,7 @@ pub(super) fn route_name(kind: Kind) -> &'static str {
         Kind::Codex => "codex",
         Kind::Claude => "claude",
         Kind::OpenAi => "openai",
+        Kind::OpenAiCompatible => "openai-compatible",
         Kind::Anthropic => "anthropic",
         Kind::OpenCode => "opencode",
         Kind::OpenCodeGo => "opencode-go",
@@ -428,7 +462,7 @@ impl Application {
                 model.json(current_provider == Some(model.provider) && model.id == current_model)
             })
             .collect::<Vec<_>>();
-        let configured = configured_routes(&config.state_dir);
+        let configured = configured_routes(config);
         for (value, model) in values.iter_mut().zip(models.iter()) {
             value["configured"] = json!(configured.get(model.provider).copied().unwrap_or(false));
         }
@@ -973,7 +1007,11 @@ impl Application {
         let mut config = self.config.clone();
         let kind = route(name)?;
         if Some(kind) != config.provider {
-            config.endpoint = None;
+            config.endpoint = if kind == Kind::OpenAiCompatible {
+                compatible_endpoint(&config)
+            } else {
+                None
+            };
         }
         config.provider = Some(kind);
         config.model = Some(model.into());
@@ -1026,12 +1064,13 @@ impl Application {
                 Some("Local callback unavailable. Manual paste is still available."),
             ),
         };
-        let challenge = json!({"provider":route_name(kind), "method":if flow.is_some() {"oauth"} else {"api_key"}, "url":flow.as_ref().map(|f| f.authorization_url()), "automatic":callback.is_some(), "notice":notice});
+        let challenge = json!({"provider":route_name(kind), "method":if kind == Kind::OpenAiCompatible {"compatible_endpoint"} else if flow.is_some() {"oauth"} else {"api_key"}, "url":flow.as_ref().map(|f| f.authorization_url()), "automatic":callback.is_some(), "notice":notice});
         self.login = Some(PendingLogin {
             kind,
             flow,
             callback,
             device: None,
+            compatible_endpoint: None,
             started: Instant::now(),
         });
         Ok(challenge)
@@ -1081,6 +1120,7 @@ impl Application {
                 flow,
                 authorization,
             }),
+            compatible_endpoint: None,
             started: Instant::now(),
         });
         Ok(challenge)
@@ -1248,6 +1288,9 @@ impl Application {
         if input.len() > 16384 || input.contains('\0') {
             return Err(AppError::Config("invalid login input".into()));
         }
+        if pending.kind == Kind::OpenAiCompatible {
+            return self.finish_compatible_login(pending, input, cancel).await;
+        }
         let credential = match pending.flow {
             Some(flow) => tokio::time::timeout(
                 Duration::from_secs(60),
@@ -1279,6 +1322,71 @@ impl Application {
             "API key saved. Launch environment keys take precedence. Use /model to select the API route (API billing)."
         };
         Ok(json!({"provider":route_name(pending.kind),"message":message,"account":account.id}))
+    }
+
+    async fn finish_compatible_login(
+        &mut self,
+        mut pending: PendingLogin,
+        input: &str,
+        cancel: CancellationToken,
+    ) -> Result<Value, AppError> {
+        let Some(endpoint) = pending.compatible_endpoint.take() else {
+            let endpoint = input.trim();
+            if endpoint.is_empty() || endpoint.len() > 4096 {
+                self.login = Some(pending);
+                return Err(AppError::Config("Enter a valid endpoint URL.".into()));
+            }
+            if let Err(error) = spore_models::http::HttpProvider::new(
+                Kind::OpenAiCompatible,
+                "validation",
+                spore_models::auth::Secret::new(String::new()),
+                Some(endpoint),
+                None,
+            ) {
+                self.login = Some(pending);
+                return Err(error.into());
+            }
+            pending.compatible_endpoint = Some(endpoint.to_owned());
+            self.login = Some(pending);
+            return Ok(
+                json!({"provider":"openai-compatible", "method":"compatible_key", "automatic":false}),
+            );
+        };
+        let key = if input.trim().is_empty() {
+            spore_models::auth::Secret::new(String::new())
+        } else {
+            resolve_key(Some(input.trim()), None, None)?
+        };
+        let models = spore_models::discovery::fetch(
+            Kind::OpenAiCompatible,
+            key.clone(),
+            Some(&endpoint),
+            cancel.clone(),
+        )
+        .await?;
+        if cancel.is_cancelled() {
+            return Err(ModelError::Cancelled.into());
+        }
+        let model = &models[0].id;
+        let store = crate::state::credential_store(&self.config.state_dir);
+        let account = store.upsert_account(
+            Kind::OpenAiCompatible.credential_id(),
+            Credential::ApiKey { key },
+        )?;
+        store.select(Kind::OpenAiCompatible.credential_id(), Some(&account.id))?;
+        let settings =
+            crate::settings_store::Store::new(self.config.state_dir.join("settings.json"));
+        settings.configure_compatible(&endpoint, model)?;
+        let previous = self.config.clone();
+        self.config.provider = Some(Kind::OpenAiCompatible);
+        self.config.endpoint = Some(endpoint);
+        if let Err(error) = self.select_model("openai-compatible", model) {
+            self.config = previous;
+            return Err(error);
+        }
+        Ok(
+            json!({"provider":"openai-compatible", "message":"Endpoint configured. Use /model to choose a discovered model."}),
+        )
     }
 }
 

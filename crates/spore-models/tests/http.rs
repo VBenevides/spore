@@ -33,6 +33,25 @@ fn request() -> Request {
 }
 
 #[tokio::test]
+async fn compatible_endpoint_streams_chat_without_an_api_key() {
+    let url = endpoint("data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n", 200).await;
+    let provider = HttpProvider::new(
+        Kind::OpenAiCompatible,
+        "local-model",
+        Secret::new(String::new()),
+        Some(&url),
+        None,
+    )
+    .unwrap();
+    let (tx, _rx) = mpsc::channel(16);
+    let reply = provider
+        .stream(request(), tx, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(reply.text, "hello");
+}
+
+#[tokio::test]
 async fn fragmented_chat_stream_normalizes_text_and_usage() {
     let url = endpoint("data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n", 200).await;
     let provider = HttpProvider::new(

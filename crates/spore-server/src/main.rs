@@ -67,13 +67,14 @@ fn print_prompt_text(text: &str) -> std::io::Result<()> {
 fn provider(value: &str) -> Result<Kind, String> {
     match value {
         "openai" | "open_ai" => Ok(Kind::OpenAi),
+        "openai-compatible" => Ok(Kind::OpenAiCompatible),
         "anthropic" => Ok(Kind::Anthropic),
         "codex" => Ok(Kind::Codex),
         "claude" => Ok(Kind::Claude),
         "opencode" => Ok(Kind::OpenCode),
         "opencode-go" | "opencode_go" => Ok(Kind::OpenCodeGo),
         _ => Err(
-            "provider must be openai, anthropic, codex, claude, opencode, or opencode-go".into(),
+            "provider must be openai, openai-compatible, anthropic, codex, claude, opencode, or opencode-go".into(),
         ),
     }
 }

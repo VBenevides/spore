@@ -528,7 +528,12 @@ fn providers_belong_only_to_auth_and_models() {
         .iter()
         .filter(|entry| entry.key.starts_with("auth."))
         .collect();
-    assert_eq!(providers.len(), 6);
+    assert_eq!(providers.len(), 7);
+    assert!(
+        providers
+            .iter()
+            .any(|provider| provider.key == "auth.openai-compatible")
+    );
     for provider in providers {
         assert_eq!(provider.group, spore_protocol::settings::GROUPS[1]);
     }

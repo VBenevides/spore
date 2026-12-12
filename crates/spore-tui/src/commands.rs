@@ -4205,14 +4205,20 @@ impl Interaction {
             );
         }
         if self.masked() {
-            if text.trim().is_empty() || text.len() > 16384 {
+            let compatible = matches!(&self.mode, Mode::Login { provider, .. } if provider == "openai-compatible");
+            let endpoint_stage = matches!(&self.mode, Mode::Login { provider, automatic: true, .. } if provider == "openai-compatible");
+            if (text.trim().is_empty() && (!compatible || endpoint_stage)) || text.len() > 16384 {
                 return Err("Enter the requested login input (at most 16 KiB).".into());
             }
             return Ok(Some(Action {
                 command: Command::LoginComplete {
                     input: SensitiveInput::new(text.into()),
                 },
-                pending: Pending::Login,
+                pending: if endpoint_stage {
+                    Pending::Challenge
+                } else {
+                    Pending::Login
+                },
             }));
         }
         let trimmed = text.trim();
@@ -6083,7 +6089,8 @@ impl Interaction {
         self.mode = Mode::Login {
             provider: provider.into(),
             url,
-            automatic: value["automatic"].as_bool().unwrap_or(false),
+            automatic: value["method"] == "compatible_endpoint"
+                || value["automatic"].as_bool().unwrap_or(false),
             user_code,
             expires_in,
         };
@@ -6202,6 +6209,13 @@ impl Interaction {
                 url.clone(),
                 if *automatic { "Waiting for browser approval. You can also paste the redirect URL below. Input is hidden." } else { "Paste the full redirect URL or code#state below. Input is hidden." }.into(),
             ],
+            Mode::Login { provider, url: None, automatic, .. } if provider == "openai-compatible" => {
+                if *automatic {
+                    vec!["Enter the OpenAI-compatible API endpoint below. Esc cancels.".into(), "Use HTTPS, or HTTP for localhost.".into()]
+                } else {
+                    vec!["Enter the optional API key below. Input is hidden.".into(), "Press Enter without a key to continue. Esc cancels.".into()]
+                }
+            }
             Mode::Login {
                 provider,
                 url: None,
@@ -6246,7 +6260,7 @@ type ChallengeTarget = (Option<String>, Option<String>, Option<u64>);
 /// the note to show when the reply is not valid.
 fn challenge_target(value: &Value) -> Result<ChallengeTarget, &'static str> {
     match value["method"].as_str() {
-        Some("api_key") => Ok((None, None, None)),
+        Some("api_key" | "compatible_endpoint" | "compatible_key") => Ok((None, None, None)),
         Some("device") => {
             let url = ["url", "verification_url"]
                 .into_iter()

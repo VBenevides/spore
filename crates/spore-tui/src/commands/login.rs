@@ -50,6 +50,9 @@ fn login_provider_label(provider: &str, category: LoginCategory) -> &'static str
         (LoginCategory::Subscription, "claude") => "Claude · subscription",
         (LoginCategory::Subscription, "opencode-go") => "opencode-go · Go subscription (OAuth)",
         (LoginCategory::ApiKeys, "openai") => "OpenAI · API key (API billing)",
+        (LoginCategory::ApiKeys, "openai-compatible") => {
+            "OpenAI-compatible Endpoint · API key (optional)"
+        }
         (LoginCategory::ApiKeys, "anthropic") => "Anthropic · API key (API billing)",
         (LoginCategory::ApiKeys, "opencode") => "opencode · API key",
         (LoginCategory::ApiKeys, "opencode-go") => "opencode-go · API key",
@@ -86,6 +89,7 @@ pub(super) fn provider_choices(login: bool, auth: impl Fn(&str) -> Option<String
                 ("claude", _) => "Claude · subscription".into(),
                 ("openai", true) => "OpenAI · API key (API billing)".into(),
                 ("openai", false) => "OpenAI · API billing".into(),
+                ("openai-compatible", _) => "OpenAI-compatible Endpoint".into(),
                 ("anthropic", true) => "Anthropic · API key (API billing)".into(),
                 ("anthropic", false) => "Anthropic · API billing".into(),
                 _ => auth(provider)

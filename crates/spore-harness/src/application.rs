@@ -492,10 +492,13 @@ fn route_provider(
                 .with_reasoning(config.reasoning_effort)?,
         ));
     }
+    let compatible_endpoint = (kind == spore_models::http::Kind::OpenAiCompatible)
+        .then(|| interaction::compatible_endpoint(config))
+        .flatten();
     let mut config = config.clone();
     config.provider = Some(kind);
     config.model = Some(model.into());
-    config.endpoint = endpoint;
+    config.endpoint = endpoint.or(compatible_endpoint);
     config.provider_rotation |= config.default_models.is_some();
     Ok(Arc::new(providers::ApiKeyProvider::new(config)?))
 }

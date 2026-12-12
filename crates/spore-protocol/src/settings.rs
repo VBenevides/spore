@@ -1261,6 +1261,7 @@ pub fn choices(key: &str) -> Vec<Value> {
             "codex",
             "claude",
             "openai",
+            "openai-compatible",
             "anthropic",
             "opencode",
             "opencode-go",

@@ -1478,6 +1478,7 @@ impl Config {
     pub fn model_id(&self) -> &str {
         self.model.as_deref().unwrap_or(match self.provider {
             Some(Kind::OpenAi) => "gpt-4.1",
+            Some(Kind::OpenAiCompatible) => "",
             Some(Kind::Anthropic) | Some(Kind::Claude) => "claude-sonnet-4-6",
             Some(Kind::OpenCode) | Some(Kind::OpenCodeGo) => "kimi-k3",
             Some(Kind::Codex) | None => "gpt-6.1-sol",

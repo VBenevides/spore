@@ -201,10 +201,12 @@ pub fn credential(
     state_dir: &Path,
     environment: Option<String>,
 ) -> Result<Secret, ModelError> {
-    if let Some(value) = environment {
+    let store = crate::state::credential_store(state_dir);
+    let selected_compatible_account =
+        kind == Kind::OpenAiCompatible && store.selected_id(kind.credential_id())?.is_some();
+    if let Some(value) = environment.filter(|_| !selected_compatible_account) {
         return resolve_key(None, Some(value.as_str()), None);
     }
-    let store = crate::state::credential_store(state_dir);
     let Some(account) = store.active(kind.credential_id(), now())? else {
         return resolve_key(None, None, None);
     };
@@ -371,7 +373,8 @@ pub async fn list(
     let route = kind.credential_id();
     let at = spore_models::auth::now();
     let mut cache = load(state_dir);
-    if !refresh
+    if kind != Kind::OpenAiCompatible
+        && !refresh
         && let Some(entry) = cache.routes.get(route)
         && entry.fresh(at)
     {
@@ -382,8 +385,20 @@ pub async fn list(
             fetched_at: Some(entry.fetched_at),
         });
     }
-    let token = token.ok_or_else(|| ModelError::Invalid(spore_models::NO_API_KEY.into()))?;
+    let token = match token {
+        Some(token) => token,
+        None if kind == Kind::OpenAiCompatible => Secret::new(String::new()),
+        None => return Err(ModelError::Invalid(spore_models::NO_API_KEY.into())),
+    };
     let models = spore_models::discovery::fetch(kind, token, endpoint, cancel).await?;
+    if kind == Kind::OpenAiCompatible {
+        return Ok(Report {
+            route: route.into(),
+            from_cache: false,
+            models,
+            fetched_at: Some(at),
+        });
+    }
     if cache.routes.len() >= MAX_ROUTES && !cache.routes.contains_key(route) {
         return Err(ModelError::Invalid(
             "model cache has reached its route limit".into(),
@@ -416,7 +431,8 @@ pub fn list_blocking(
 ) -> Result<Report, ModelError> {
     let route = kind.credential_id();
     let at = now();
-    if let Some(entry) = load(state_dir).routes.get(route)
+    if kind != Kind::OpenAiCompatible
+        && let Some(entry) = load(state_dir).routes.get(route)
         && entry.fresh(at)
     {
         return Ok(Report {
@@ -426,7 +442,12 @@ pub fn list_blocking(
             fetched_at: Some(entry.fetched_at),
         });
     }
-    let token = credential(kind, state_dir, environment)?;
+    let token =
+        if kind == Kind::OpenAiCompatible && !configured(kind, state_dir, environment.as_deref()) {
+            Secret::new(String::new())
+        } else {
+            credential(kind, state_dir, environment)?
+        };
     let state = state_dir.to_path_buf();
     let endpoint = endpoint.map(str::to_owned);
     std::thread::spawn(move || {

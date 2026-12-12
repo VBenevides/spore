@@ -1,9 +1,15 @@
 use crate::config::Config;
 use async_trait::async_trait;
+use sha2::{Digest, Sha256};
 use spore_models::{
     ModelError, ModelEvent, ModelInfo, Provider, ReasoningPlan, Reply, Request,
     auth::{Credential, Secret, resolve_key},
     http::{HttpProvider, Kind},
+};
+use std::{
+    collections::HashMap,
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -23,6 +29,25 @@ pub(super) struct ApiKeyProvider {
     /// summary output.
     disable_reasoning: bool,
 }
+struct CachedCapabilities {
+    fetched_at: Instant,
+    models: HashMap<String, Option<bool>>,
+}
+
+// Shared between provider instances so switching models retains discoveries.
+// Never persist credential fingerprints or share entries across endpoints.
+type CapabilityCache = HashMap<(String, [u8; 32]), CachedCapabilities>;
+static CAPABILITIES: OnceLock<Mutex<CapabilityCache>> = OnceLock::new();
+fn capability_cache() -> &'static Mutex<CapabilityCache> {
+    CAPABILITIES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+fn capability_identity(endpoint: &str, key: &Secret) -> (String, [u8; 32]) {
+    (
+        endpoint.to_owned(),
+        Sha256::digest(key.expose().as_bytes()).into(),
+    )
+}
+
 impl ApiKeyProvider {
     pub fn new(config: Config) -> Result<Self, ModelError> {
         let kind = config.provider.unwrap_or(Kind::Codex);
@@ -163,7 +188,15 @@ impl Provider for ApiKeyProvider {
             .provider
             .unwrap_or(Kind::Codex)
             .api_key_variable();
-        let environment = std::env::var(variable).ok();
+        let selected_compatible_account = self.config.provider == Some(Kind::OpenAiCompatible)
+            && crate::state::credential_store(&self.config.state_dir)
+                .selected_id(Kind::OpenAiCompatible.credential_id())?
+                .is_some();
+        let environment = if selected_compatible_account {
+            None
+        } else {
+            std::env::var(variable).ok()
+        };
         let had_environment_key = environment.is_some();
         if let Some(value) = environment
             && let Some(reply) = self
@@ -223,16 +256,79 @@ impl Provider for ApiKeyProvider {
                 other => return other,
             }
         }
+        if self.config.provider == Some(Kind::OpenAiCompatible)
+            && !had_environment_key
+            && pool.is_empty()
+        {
+            return self
+                .attempt(
+                    Secret::new(String::new()),
+                    None,
+                    None,
+                    request,
+                    events,
+                    cancel,
+                )
+                .await;
+        }
         Err(ModelError::Quota)
     }
 }
 impl ApiKeyProvider {
+    async fn image_support(
+        &self,
+        key: &Secret,
+        cancel: &CancellationToken,
+    ) -> Result<Option<bool>, ModelError> {
+        if cancel.is_cancelled() {
+            return Err(ModelError::Cancelled);
+        }
+        let identity =
+            capability_identity(self.config.endpoint.as_deref().unwrap_or_default(), key);
+        let ttl = Duration::from_secs(crate::model_discovery::CACHE_TTL_SECONDS);
+        if let Ok(cache) = capability_cache().lock()
+            && let Some(entry) = cache.get(&identity)
+            && entry.fetched_at.elapsed() < ttl
+        {
+            return Ok(entry.models.get(self.config.model_id()).copied().flatten());
+        }
+        let models = spore_models::discovery::fetch(
+            Kind::OpenAiCompatible,
+            key.clone(),
+            self.config.endpoint.as_deref(),
+            cancel.clone(),
+        )
+        .await;
+        if cancel.is_cancelled() {
+            return Err(ModelError::Cancelled);
+        }
+        let Ok(models) = models else { return Ok(None) };
+        let models: HashMap<_, _> = models
+            .into_iter()
+            .map(|model| (model.id, model.supports_images))
+            .collect();
+        let support = models.get(self.config.model_id()).copied().flatten();
+        if let Ok(mut cache) = capability_cache().lock() {
+            if cache.len() >= 8 && !cache.contains_key(&identity) {
+                cache.clear();
+            }
+            cache.insert(
+                identity,
+                CachedCapabilities {
+                    fetched_at: Instant::now(),
+                    models,
+                },
+            );
+        }
+        Ok(support)
+    }
+
     async fn attempt(
         &self,
         key: Secret,
         account_id: Option<String>,
         org_id: Option<String>,
-        request: Request,
+        mut request: Request,
         events: mpsc::Sender<ModelEvent>,
         cancel: CancellationToken,
     ) -> Result<Reply, ModelError> {
@@ -240,6 +336,18 @@ impl ApiKeyProvider {
             return Err(ModelError::Cancelled);
         }
         let kind = self.config.provider.unwrap_or(Kind::Codex);
+        if kind == Kind::OpenAiCompatible && request.has_images() {
+            request.check_images()?;
+            if self.image_support(&key, &cancel).await? == Some(false) {
+                for message in &mut request.messages {
+                    if !message.images.is_empty() && message.text.is_empty() {
+                        message.text =
+                            "[Image omitted: the selected model does not accept images.]".into();
+                    }
+                }
+                request.strip_images();
+            }
+        }
         let mut provider = HttpProvider::new(
             kind,
             self.config.model_id(),
@@ -403,6 +511,236 @@ mod tests {
             messages: vec![Message::user("hello")],
             tools: vec![],
             max_output_tokens: 10,
+        }
+    }
+
+    #[tokio::test]
+    async fn compatible_discovery_failures_are_not_cached() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for status in [500, 200] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut bytes = [0; 4096];
+                socket.read(&mut bytes).await.unwrap();
+                let body =
+                    r#"{"data":[{"id":"text","architecture":{"input_modalities":["text"]}}]}"#;
+                socket.write_all(format!("HTTP/1.1 {status} result\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).as_bytes()).await.unwrap();
+            }
+        });
+        let root = tempfile::tempdir().unwrap();
+        let provider = ApiKeyProvider::new(Config {
+            provider: Some(Kind::OpenAiCompatible),
+            endpoint: Some(endpoint),
+            model: Some("text".into()),
+            state_dir: root.path().into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let key = Secret::new("test");
+        let cancel = CancellationToken::new();
+        assert_eq!(provider.image_support(&key, &cancel).await.unwrap(), None);
+        assert_eq!(
+            provider.image_support(&key, &cancel).await.unwrap(),
+            Some(false)
+        );
+        tokio::time::timeout(CLIENT_TIMEOUT, server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn compatible_capabilities_are_cached_by_model_and_credential_until_expiry() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut bytes = [0; 4096];
+                let count = socket.read(&mut bytes).await.unwrap();
+                assert!(String::from_utf8_lossy(&bytes[..count]).starts_with("GET /v1/models "));
+                let body = r#"{"data":[{"id":"text","architecture":{"input_modalities":["text"]}},{"id":"vision","architecture":{"input_modalities":["text","image"]}}]}"#;
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+        let root = tempfile::tempdir().unwrap();
+        let provider = ApiKeyProvider::new(Config {
+            provider: Some(Kind::OpenAiCompatible),
+            endpoint: Some(endpoint),
+            model: Some("text".into()),
+            state_dir: root.path().into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let key_a = Secret::new("first");
+        let key_b = Secret::new("second");
+        let cancel = CancellationToken::new();
+        assert_eq!(
+            provider.image_support(&key_a, &cancel).await.unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            provider.image_support(&key_a, &cancel).await.unwrap(),
+            Some(false)
+        );
+        let mut vision_config = provider.config.clone();
+        vision_config.model = Some("vision".into());
+        let vision = ApiKeyProvider::new(vision_config).unwrap();
+        assert_eq!(
+            vision.image_support(&key_a, &cancel).await.unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            provider.image_support(&key_b, &cancel).await.unwrap(),
+            Some(false)
+        );
+        let identity = capability_identity(provider.config.endpoint.as_deref().unwrap(), &key_a);
+        assert_ne!(
+            identity,
+            capability_identity("http://127.0.0.1:1/v1", &key_a)
+        );
+        capability_cache()
+            .lock()
+            .unwrap()
+            .get_mut(&identity)
+            .unwrap()
+            .fetched_at =
+            Instant::now() - Duration::from_secs(crate::model_discovery::CACHE_TTL_SECONDS);
+        assert_eq!(
+            provider.image_support(&key_a, &cancel).await.unwrap(),
+            Some(false)
+        );
+        tokio::time::timeout(CLIENT_TIMEOUT, server)
+            .await
+            .unwrap()
+            .unwrap();
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(matches!(
+            provider
+                .image_support(&Secret::new("third"), &cancelled)
+                .await,
+            Err(ModelError::Cancelled)
+        ));
+    }
+
+    #[tokio::test]
+    async fn compatible_model_modalities_control_images_without_changing_history() {
+        use serde_json::{Value, json};
+        use spore_models::ImagePart;
+        for modalities in [
+            Some(vec!["text"]),
+            Some(vec!["text", "image"]),
+            Some(vec![]),
+            None,
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+            let expected = modalities.clone();
+            let server = tokio::spawn(async move {
+                let (mut discovery, _) = listener.accept().await.unwrap();
+                let mut buffer = [0; 16384];
+                let count = discovery.read(&mut buffer).await.unwrap();
+                assert!(String::from_utf8_lossy(&buffer[..count]).starts_with("GET /v1/models "));
+                let mut model = json!({"id":"local-model"});
+                if let Some(modalities) = expected {
+                    model["architecture"] = json!({"input_modalities":modalities});
+                }
+                let body = json!({"data":[model]}).to_string();
+                discovery
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                let (mut chat, _) = listener.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                let body_start;
+                let length;
+                loop {
+                    let n = chat.read(&mut buffer).await.unwrap();
+                    assert!(n > 0);
+                    bytes.extend_from_slice(&buffer[..n]);
+                    if let Some(pos) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+                        body_start = pos + 4;
+                        let headers = String::from_utf8_lossy(&bytes[..pos]).to_lowercase();
+                        length = headers
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length: "))
+                            .unwrap()
+                            .parse::<usize>()
+                            .unwrap();
+                        break;
+                    }
+                }
+                while bytes.len() < body_start + length {
+                    let n = chat.read(&mut buffer).await.unwrap();
+                    assert!(n > 0);
+                    bytes.extend_from_slice(&buffer[..n]);
+                }
+                let payload: Value =
+                    serde_json::from_slice(&bytes[body_start..body_start + length]).unwrap();
+                let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                chat.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).as_bytes()).await.unwrap();
+                payload
+            });
+            let root = tempfile::tempdir().unwrap();
+            let provider = ApiKeyProvider::new(Config {
+                provider: Some(Kind::OpenAiCompatible),
+                endpoint: Some(endpoint),
+                model: Some("local-model".into()),
+                state_dir: root.path().into(),
+                ..Default::default()
+            })
+            .unwrap();
+            let image = ImagePart::new("image/png", b"\x89PNG\r\n\x1a\n", None).unwrap();
+            let mut input = request();
+            input
+                .messages
+                .push(Message::user("attached").with_image(image.clone()));
+            input.messages.push(Message::user("").with_image(image));
+            let (events, _receiver) = mpsc::channel(8);
+            let result = tokio::time::timeout(
+                CLIENT_TIMEOUT,
+                provider.attempt(
+                    Secret::new(String::new()),
+                    None,
+                    None,
+                    input.clone(),
+                    events,
+                    CancellationToken::new(),
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(result.text, "ok");
+            let payload = server.await.unwrap();
+            let sent_image = payload.to_string().contains("image_url");
+            assert_eq!(sent_image, modalities != Some(vec!["text"]));
+            assert!(payload.to_string().contains("attached"));
+            assert_eq!(
+                payload.to_string().contains("Image omitted"),
+                modalities == Some(vec!["text"])
+            );
+            assert!(input.has_images(), "session history must retain images");
+            assert!(input.messages.last().unwrap().text.is_empty());
         }
     }
 

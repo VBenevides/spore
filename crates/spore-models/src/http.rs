@@ -91,6 +91,8 @@ fn http_client() -> Result<Client, ModelError> {
 pub enum Kind {
     #[serde(rename = "open_ai", alias = "openai")]
     OpenAi,
+    #[serde(rename = "openai-compatible")]
+    OpenAiCompatible,
     Anthropic,
     Codex,
     Claude,
@@ -104,6 +106,7 @@ impl Kind {
         match self {
             Self::OpenCode => "OPENCODE_API_KEY",
             Self::OpenCodeGo => "OPENCODE_GO_API_KEY",
+            Self::OpenAiCompatible => "OPENAI_COMPATIBLE_API_KEY",
             Self::OpenAi | Self::Codex => "OPENAI_API_KEY",
             Self::Anthropic | Self::Claude => "ANTHROPIC_API_KEY",
         }
@@ -118,6 +121,7 @@ impl Kind {
     pub fn credential_id(self) -> &'static str {
         match self {
             Self::OpenAi => "openai-api",
+            Self::OpenAiCompatible => "openai-compatible",
             Self::Anthropic => "anthropic-api",
             Self::Codex => "codex",
             Self::Claude => "claude",
@@ -132,6 +136,7 @@ impl Kind {
     pub fn name(self) -> &'static str {
         match self {
             Self::OpenAi => "openai",
+            Self::OpenAiCompatible => "openai-compatible",
             Self::Anthropic => "anthropic",
             Self::Codex => "codex",
             Self::Claude => "claude",
@@ -206,7 +211,7 @@ pub(crate) fn uses_responses(kind: Kind, model: &str, endpoint: Option<&str>) ->
 /// Image capability for one computed route.
 pub(crate) fn route_supports_images(kind: Kind, responses: bool) -> bool {
     match kind {
-        Kind::OpenAi | Kind::OpenCode | Kind::OpenCodeGo => !responses,
+        Kind::OpenAi | Kind::OpenAiCompatible | Kind::OpenCode | Kind::OpenCodeGo => !responses,
         Kind::Anthropic | Kind::Claude => true,
         Kind::Codex => true,
     }
@@ -228,13 +233,23 @@ impl HttpProvider {
         let default = match kind {
             Kind::OpenAi if responses => "https://api.openai.com/v1/responses",
             Kind::OpenAi => "https://api.openai.com/v1/chat/completions",
+            Kind::OpenAiCompatible => endpoint.ok_or_else(|| {
+                ModelError::Invalid("OpenAI-compatible endpoint is required".into())
+            })?,
             Kind::Anthropic | Kind::Claude => "https://api.anthropic.com/v1/messages",
             Kind::Codex => "https://chatgpt.com/backend-api/codex/responses",
             Kind::OpenCode => "https://opencode.ai/inference/openai/v1/chat/completions",
             Kind::OpenCodeGo => "https://opencode.ai/inference/go/openai/v1/chat/completions",
         };
-        let endpoint = Url::parse(endpoint.unwrap_or(default))
+        let mut endpoint = Url::parse(endpoint.unwrap_or(default))
             .map_err(|_| ModelError::Invalid("invalid provider endpoint".into()))?;
+        if kind == Kind::OpenAiCompatible {
+            let path = endpoint.path().trim_end_matches('/');
+            if !path.ends_with("/chat/completions") {
+                let prefix = if path.is_empty() { "/v1" } else { path };
+                endpoint.set_path(&format!("{prefix}/chat/completions"));
+            }
+        }
         let local = endpoint.host_str().is_some_and(|host| {
             host == "localhost"
                 || host
@@ -422,13 +437,17 @@ impl HttpProvider {
             ));
         }
         match self.kind {
-            Kind::OpenAi | Kind::OpenCode | Kind::OpenCodeGo if !self.responses => {
+            Kind::OpenAi | Kind::OpenAiCompatible | Kind::OpenCode | Kind::OpenCodeGo
+                if !self.responses =>
+            {
                 Ok(self.chat_payload(request))
             }
             Kind::Anthropic | Kind::Claude => Ok(self.anthropic_payload(request)),
-            Kind::Codex | Kind::OpenAi | Kind::OpenCode | Kind::OpenCodeGo => {
-                self.responses_payload(request)
-            }
+            Kind::Codex
+            | Kind::OpenAi
+            | Kind::OpenAiCompatible
+            | Kind::OpenCode
+            | Kind::OpenCodeGo => self.responses_payload(request),
         }
     }
     fn chat_message(&self, message: &crate::Message) -> Value {
@@ -741,7 +760,10 @@ impl HttpProvider {
         request: &Request,
     ) -> Result<reqwest::RequestBuilder, ModelError> {
         Ok(match self.kind {
-            Kind::OpenAi | Kind::OpenCode => outgoing.bearer_auth(self.token.expose()),
+            Kind::OpenAiCompatible if self.token.expose().is_empty() => outgoing,
+            Kind::OpenAi | Kind::OpenAiCompatible | Kind::OpenCode => {
+                outgoing.bearer_auth(self.token.expose())
+            }
             Kind::OpenCodeGo => {
                 let mut outgoing = outgoing
                     .bearer_auth(self.token.expose())
@@ -1060,7 +1082,7 @@ impl Accumulator {
         }
         let mut update = Update::default();
         match kind {
-            Kind::OpenAi | Kind::OpenCode | Kind::OpenCodeGo => {
+            Kind::OpenAi | Kind::OpenAiCompatible | Kind::OpenCode | Kind::OpenCodeGo => {
                 self.accept_chat(value, request, &mut update)?
             }
             Kind::Anthropic | Kind::Claude => self.accept_anthropic(value, request, &mut update)?,

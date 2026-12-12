@@ -30,6 +30,120 @@ async fn open(root: &std::path::Path, workspace: &str) -> Application {
 }
 
 #[tokio::test]
+async fn compatible_login_configures_endpoint_with_an_empty_key() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let root = tempfile::tempdir().unwrap();
+    let mut app = open(root.path(), "compatible").await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = [0; 4096];
+        let read = socket.read(&mut buf).await.unwrap();
+        let request = String::from_utf8_lossy(&buf[..read]).to_lowercase();
+        assert!(request.starts_with("get /v1/models "));
+        assert!(!request.contains("authorization:"));
+        let body = r#"{"data":[{"id":"local-model"}]}"#;
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+    });
+    assert_eq!(
+        app.begin_login("openai-compatible").await.unwrap()["method"],
+        "compatible_endpoint"
+    );
+    app.finish_login(&endpoint, CancellationToken::new())
+        .await
+        .unwrap();
+    app.cancel_login().await;
+    assert_ne!(app.config.provider, Some(Kind::OpenAiCompatible));
+    app.begin_login("openai-compatible").await.unwrap();
+    assert!(
+        app.finish_login("http://example.com/v1", CancellationToken::new())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        app.finish_login(&endpoint, CancellationToken::new())
+            .await
+            .unwrap()["method"],
+        "compatible_key"
+    );
+    app.finish_login("", CancellationToken::new())
+        .await
+        .unwrap();
+    server.await.unwrap();
+    assert_eq!(app.config.endpoint.as_deref(), Some(endpoint.as_str()));
+    assert_eq!(app.config.provider, Some(Kind::OpenAiCompatible));
+    assert_eq!(app.config.model_id(), "local-model");
+    let saved = std::fs::read_to_string(root.path().join("state/config.yml")).unwrap();
+    assert!(saved.contains(&endpoint));
+    assert!(saved.contains("local-model"));
+    let key = spore_harness::model_discovery::credential(
+        Kind::OpenAiCompatible,
+        &app.config.state_dir,
+        Some("other-env-key".into()),
+    )
+    .unwrap();
+    assert_eq!(key.expose(), "");
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn compatible_login_sends_and_stores_an_optional_key() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let root = tempfile::tempdir().unwrap();
+    let mut app = open(root.path(), "with-key").await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = [0; 4096];
+        let read = socket.read(&mut buf).await.unwrap();
+        let request = String::from_utf8_lossy(&buf[..read]).to_lowercase();
+        assert!(request.contains("authorization: bearer fixture-key"));
+        let body = r#"{"data":[{"id":"local-model"}]}"#;
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+    });
+    app.begin_login("openai-compatible").await.unwrap();
+    app.finish_login(&endpoint, CancellationToken::new())
+        .await
+        .unwrap();
+    app.finish_login("fixture-key", CancellationToken::new())
+        .await
+        .unwrap();
+    server.await.unwrap();
+    let saved = std::fs::read_to_string(root.path().join("state/config.yml")).unwrap();
+    assert!(!saved.contains("fixture-key"));
+    let key = spore_harness::model_discovery::credential(
+        Kind::OpenAiCompatible,
+        &app.config.state_dir,
+        Some("other-env-key".into()),
+    )
+    .unwrap();
+    assert_eq!(key.expose(), "fixture-key");
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn session_listing_is_workspace_scoped_and_current_session_can_be_selected() {
     let root = tempfile::tempdir().unwrap();
     let mut app = open(root.path(), "one").await;

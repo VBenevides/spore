@@ -65,6 +65,102 @@ fn state_dir() -> tempfile::TempDir {
     root
 }
 
+#[tokio::test]
+async fn compatible_endpoints_discover_models_without_cross_endpoint_cache() {
+    let root = state_dir();
+    let (first, server1) = endpoint(200, r#"{"data":[{"id":"first"}]}"#.into(), 1).await;
+    let (second, server2) = endpoint(200, r#"{"data":[{"id":"second"}]}"#.into(), 1).await;
+    for (url, expected) in [(&first, "first"), (&second, "second")] {
+        let report = model_discovery::list(
+            Kind::OpenAiCompatible,
+            root.path(),
+            None,
+            Some(url),
+            false,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(!report.from_cache);
+        assert_eq!(report.models[0].id, expected);
+    }
+    assert_eq!(server1.await.unwrap(), ["/v1/models"]);
+    assert_eq!(server2.await.unwrap(), ["/v1/models"]);
+    assert!(
+        model_discovery::list(
+            Kind::OpenAiCompatible,
+            root.path(),
+            None,
+            None,
+            false,
+            CancellationToken::new()
+        )
+        .await
+        .is_err()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compatible_models_appear_in_the_application_picker_without_a_key() {
+    let root = state_dir();
+    let workspace = tempfile::tempdir().unwrap();
+    let (url, server) = endpoint(200, r#"{"data":[{"id":"local-model"}]}"#.into(), 1).await;
+    let config = spore_harness::config::Config {
+        provider: Some(Kind::OpenAiCompatible),
+        endpoint: Some(url),
+        model: Some("local-model".into()),
+        state_dir: root.path().into(),
+        workspace: workspace.path().into(),
+        ..Default::default()
+    };
+    let models = tokio::task::spawn_blocking(move || {
+        spore_harness::application::Application::list_models_at(&config, "local-model")
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        models
+            .iter()
+            .any(|row| row["provider"] == "openai-compatible"
+                && row["id"] == "local-model"
+                && row["configured"] == true)
+    );
+    assert_eq!(server.await.unwrap(), ["/v1/models"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compatible_models_remain_discoverable_when_another_provider_is_active() {
+    let root = state_dir();
+    let workspace = tempfile::tempdir().unwrap();
+    let (url, server) = endpoint(200, r#"{"data":[{"id":"swift-local"}]}"#.into(), 1).await;
+    let saved = spore_harness::config::Config {
+        provider: Some(Kind::OpenAiCompatible),
+        endpoint: Some(url),
+        model: Some("swift-local".into()),
+        state_dir: root.path().into(),
+        workspace: workspace.path().into(),
+        ..Default::default()
+    };
+    saved
+        .save_yaml(&spore_harness::state::config_path(root.path()))
+        .unwrap();
+    let mut active = saved;
+    active.provider = Some(Kind::OpenAi);
+    active.endpoint = None;
+    active.model = Some("gpt-4.1".into());
+    let rows = tokio::task::spawn_blocking(move || {
+        spore_harness::application::Application::list_models_at(&active, "gpt-4.1")
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(rows.iter().any(|row| row["provider"] == "openai-compatible"
+        && row["id"] == "swift-local"
+        && row["configured"] == true));
+    assert_eq!(server.await.unwrap(), ["/v1/models"]);
+}
+
 fn body() -> String {
     serde_json::json!({"data":[
         {"id":"gpt-reviewed","created":1700000000},

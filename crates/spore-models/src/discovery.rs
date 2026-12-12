@@ -27,6 +27,9 @@ pub struct RemoteModel {
     /// Maximum output tokens reported by the provider, when it is plausible.
     #[serde(default)]
     pub output_tokens: Option<usize>,
+    /// Image input support when the endpoint explicitly lists input modalities.
+    #[serde(default)]
+    pub supports_images: Option<bool>,
     /// `Some` only for reasoning models. An empty list means reasoning is
     /// supported without an effort ladder; `None` means no reasoning support.
     #[serde(default)]
@@ -40,7 +43,7 @@ pub struct RemoteModel {
 pub fn supported(kind: Kind) -> bool {
     matches!(
         kind,
-        Kind::OpenAi | Kind::Anthropic | Kind::OpenCode | Kind::OpenCodeGo
+        Kind::OpenAi | Kind::OpenAiCompatible | Kind::Anthropic | Kind::OpenCode | Kind::OpenCodeGo
     )
 }
 
@@ -56,6 +59,11 @@ fn default_endpoint(kind: Kind) -> &'static str {
 /// Derive the model-list endpoint from a configured request endpoint.
 fn endpoint_for(kind: Kind, endpoint: Option<&str>) -> Result<reqwest::Url, ModelError> {
     let url = match endpoint {
+        None if kind == Kind::OpenAiCompatible => {
+            return Err(ModelError::Invalid(
+                "OpenAI-compatible endpoint is required".into(),
+            ));
+        }
         None => reqwest::Url::parse(default_endpoint(kind))
             .map_err(|_| ModelError::Invalid("invalid provider endpoint".into()))?,
         Some(endpoint) => {
@@ -71,6 +79,9 @@ fn endpoint_for(kind: Kind, endpoint: Option<&str>) -> Result<reqwest::Url, Mode
                 if segments.last() == Some(&"chat") {
                     segments.pop();
                 }
+            }
+            if kind == Kind::OpenAiCompatible && segments.is_empty() {
+                segments.push("v1");
             }
             url.set_path(&format!("/{}/models", segments.join("/")));
             url
@@ -93,6 +104,21 @@ fn parse_tokens(value: Option<&serde_json::Value>) -> Option<usize> {
         .and_then(serde_json::Value::as_u64)
         .and_then(|value| usize::try_from(value).ok())
         .filter(|value| (MIN_LIMIT_TOKENS..=MAX_LIMIT_TOKENS).contains(value))
+}
+
+fn parse_image_support(entry: &serde_json::Value) -> Option<bool> {
+    let modalities = entry
+        .get("architecture")?
+        .get("input_modalities")?
+        .as_array()?;
+    if modalities.is_empty()
+        || modalities
+            .iter()
+            .any(|item| item.as_str().is_none_or(str::is_empty))
+    {
+        return None;
+    }
+    Some(modalities.iter().any(|item| item.as_str() == Some("image")))
 }
 
 fn parse_reasoning_efforts(entry: &serde_json::Value) -> Option<Vec<String>> {
@@ -167,6 +193,7 @@ fn parse(body: &[u8], kind: Kind) -> Result<Vec<RemoteModel>, ModelError> {
             created: entry["created_at"].as_u64().or(entry["created"].as_u64()),
             context_tokens: parse_tokens(limit.and_then(|limit| limit.get("context"))),
             output_tokens: parse_tokens(limit.and_then(|limit| limit.get("output"))),
+            supports_images: parse_image_support(entry),
             reasoning_efforts: parse_reasoning_efforts(entry),
             reasoning_field: parse_reasoning_field(entry),
         });
@@ -201,6 +228,7 @@ pub async fn fetch(
         Kind::Anthropic => request
             .header("x-api-key", token.expose())
             .header("anthropic-version", "2023-06-01"),
+        Kind::OpenAiCompatible if token.expose().is_empty() => request,
         _ => request.bearer_auth(token.expose()),
     };
     let response = tokio::select! {
@@ -242,6 +270,30 @@ pub async fn fetch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn image_input_requires_explicit_valid_modalities() {
+        let body = serde_json::json!({"data": [
+            {"id":"text", "architecture":{"input_modalities":["text"]}},
+            {"id":"vision", "architecture":{"input_modalities":["text","image"]}},
+            {"id":"empty", "architecture":{"input_modalities":[]}},
+            {"id":"malformed", "architecture":{"input_modalities":["text",null]}},
+            {"id":"missing"}
+        ]})
+        .to_string();
+        let models = parse(body.as_bytes(), Kind::OpenAiCompatible).unwrap();
+        assert_eq!(
+            models.iter().map(|m| m.supports_images).collect::<Vec<_>>(),
+            [Some(false), Some(true), None, None, None]
+        );
+        let old = serde_json::json!({"id":"old", "created":null});
+        assert_eq!(
+            serde_json::from_value::<RemoteModel>(old)
+                .unwrap()
+                .supports_images,
+            None
+        );
+    }
+
     #[test]
     fn unsafe_identities_are_rejected_and_duplicates_are_removed() {
         let body = serde_json::to_vec(&serde_json::json!({"data": [

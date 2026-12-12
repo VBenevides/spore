@@ -1016,7 +1016,13 @@ fn draw_mode_body(
                 "Esc back",
             )
         }
-        Mode::Login { url, .. } => {
+        Mode::Login {
+            provider,
+            url,
+            automatic,
+            ..
+        } => {
+            let visible_endpoint = provider == "openai-compatible" && *automatic && url.is_none();
             let instructions = interaction.instructions();
             frame.render_widget(
                 Paragraph::new(login_instruction_lines(&instructions, rows[0].width, theme)),
@@ -1029,10 +1035,12 @@ fn draw_mode_body(
                 "Enter submits · Esc cancel"
             };
             interaction.add_login_hits(login_hint_hits(rows[3], hint));
-            (
-                format!("> {}", "*".repeat(editor.text().chars().count().min(128))),
-                hint,
-            )
+            let input = if visible_endpoint {
+                sanitize(&editor.text())
+            } else {
+                "*".repeat(editor.text().chars().count().min(128))
+            };
+            (format!("> {input}"), hint)
         }
         _ => {
             frame.render_widget(
@@ -1060,6 +1068,12 @@ fn draw_mode_cursor(frame: &mut Frame, interaction: &Interaction, editor: &Edito
     use unicode_width::UnicodeWidthStr;
     let cursor = match &interaction.mode {
         Mode::Picker(p) if p.searching => Some(8 + p.filter.width()),
+        Mode::Login {
+            provider,
+            url: None,
+            automatic: true,
+            ..
+        } if provider == "openai-compatible" => Some(2 + editor.before_cursor().width()),
         Mode::Login { .. } => Some(2 + editor.before_cursor().chars().count().min(128)),
         Mode::ModelInput { .. } => Some(2 + editor.before_cursor().width()),
         _ => None,

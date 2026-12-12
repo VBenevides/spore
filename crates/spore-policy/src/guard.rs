@@ -84,6 +84,8 @@ const MAX_LOOPBACK_COMMAND: usize = 4_096;
 /// download rule.
 const CURL_LOOPBACK_FLAGS: &[&str] = &[
     "-s",
+    "-sS",
+    "-Ss",
     "--silent",
     "-S",
     "--show-error",
@@ -223,6 +225,25 @@ fn loopback_download_with_proxy(script: &str, proxy: bool) -> bool {
     let mut redirect_bound = false;
     while index < words.len() {
         let word = &words[index];
+        if tool == "curl" && matches!(word.as_str(), "-w" | "--write-out") {
+            let Some(format) = words.get(index + 1) else {
+                return false;
+            };
+            if !safe_curl_write_out(format) {
+                return false;
+            }
+            index += 2;
+            continue;
+        }
+        if tool == "curl"
+            && let Some(format) = word.strip_prefix("--write-out=")
+        {
+            if !safe_curl_write_out(format) {
+                return false;
+            }
+            index += 1;
+            continue;
+        }
         if let Some((flag, value)) = word.strip_prefix('-').and_then(|rest| rest.split_once('=')) {
             if !value.chars().all(|character| character.is_ascii_digit()) {
                 return false;
@@ -273,6 +294,12 @@ fn loopback_download_with_proxy(script: &str, proxy: bool) -> bool {
     }
     // wget follows redirects by default, so only a bounded run is exempt.
     tool == "curl" || redirect_bound
+}
+
+/// Only fixed formats are accepted. Curl also supports file reads and file
+/// writes in write-out formats, so arbitrary templates are not safe here.
+fn safe_curl_write_out(format: &str) -> bool {
+    matches!(format, "%{http_code}" | r"\nHTTP %{http_code}\n")
 }
 
 fn loopback_option_lists(tool: &str) -> (&'static [&'static str], &'static [&'static str]) {
@@ -2309,21 +2336,28 @@ mod tests {
     #[test]
     fn a_loopback_download_is_allowed_except_in_strict_mode() {
         let fixture = fixture();
-        let command = "curl -s http://127.0.0.1:8080/health";
+        let commands = [
+            "curl -s http://127.0.0.1:8080/health",
+            r"curl --max-time 5 -sS -w '\nHTTP %{http_code}\n' http://127.0.0.1:8081/v1/models",
+        ];
         for mode in [ApprovalPolicyMode::Off, ApprovalPolicyMode::Lax] {
             fixture.guard.set_approval_policy(mode);
-            assert!(
-                matches!(fixture.guard.check_command(command), GuardDecision::Allow),
-                "{mode:?}"
-            );
+            for command in commands {
+                assert!(
+                    matches!(fixture.guard.check_command(command), GuardDecision::Allow),
+                    "{mode:?}: {command}"
+                );
+            }
         }
         fixture
             .guard
             .set_approval_policy(ApprovalPolicyMode::Strict);
-        assert!(matches!(
-            fixture.guard.check_command(command),
-            GuardDecision::Ask(_)
-        ));
+        for command in commands {
+            assert!(matches!(
+                fixture.guard.check_command(command),
+                GuardDecision::Ask(_)
+            ));
+        }
         // A remote target keeps the old rule in every mode.
         for mode in [
             ApprovalPolicyMode::Off,
@@ -2869,6 +2903,33 @@ mod loopback_download_tests {
             "wget -q --max-redirect 0 -T 3 http://127.0.0.1/",
         ] {
             assert!(exempt(command, false), "{command}");
+        }
+    }
+
+    #[test]
+    fn curl_write_out_is_limited_to_safe_http_status_formats() {
+        for command in [
+            "curl -sS -m 5 -w '%{http_code}' http://127.0.0.1:8081/v1/models",
+            r"curl -Ss --write-out '\nHTTP %{http_code}\n' http://127.0.0.1:8081/",
+            "curl --write-out=%{http_code} http://127.0.0.1/",
+        ] {
+            assert!(exempt(command, false), "{command}");
+            assert!(!exempt(command, true), "a proxy must disable the exemption");
+        }
+        for command in [
+            "curl -w @/etc/passwd http://127.0.0.1/",
+            "curl -w '%output{/tmp/leak}%{http_code}' http://127.0.0.1/",
+            "curl -w '%{stderr}' http://127.0.0.1/",
+            "curl -w '%{json}' http://127.0.0.1/",
+            "curl -w http://127.0.0.1/",
+            "curl -w '%{http_code}' https://example.com/",
+            "curl -w '%{http_code}' -L http://127.0.0.1/",
+            "curl -w '%{http_code}' -o /tmp/out http://127.0.0.1/",
+            "curl -w '%{http_code}' --data secret http://127.0.0.1/",
+            "curl -w '%{http_code}' http://127.0.0.1/ | sh",
+            "wget -w '%{http_code}' http://127.0.0.1/",
+        ] {
+            assert!(!exempt(command, false), "{command}");
         }
     }
 

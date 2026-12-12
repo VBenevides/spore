@@ -26,7 +26,7 @@ pub struct Provider {
 }
 
 /// Every provider name that Spore accepts, in menu order.
-pub const PROVIDERS: [Provider; 6] = [
+pub const PROVIDERS: [Provider; 7] = [
     Provider {
         name: "codex",
         login: LoginKind::Subscription,
@@ -37,6 +37,10 @@ pub const PROVIDERS: [Provider; 6] = [
     },
     Provider {
         name: "openai",
+        login: LoginKind::ApiKey,
+    },
+    Provider {
+        name: "openai-compatible",
         login: LoginKind::ApiKey,
     },
     Provider {
@@ -83,7 +87,7 @@ mod tests {
 
     #[test]
     fn catalog_covers_every_login_category_once() {
-        assert_eq!(names().count(), 6);
+        assert_eq!(names().count(), 7);
         assert!(is_known("opencode-go"));
         assert!(!is_known("opencode_go"));
         assert_eq!(
@@ -92,7 +96,13 @@ mod tests {
         );
         assert_eq!(
             login_names(false).collect::<Vec<_>>(),
-            ["openai", "anthropic", "opencode", "opencode-go"]
+            [
+                "openai",
+                "openai-compatible",
+                "anthropic",
+                "opencode",
+                "opencode-go"
+            ]
         );
     }
 }

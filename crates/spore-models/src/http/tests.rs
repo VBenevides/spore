@@ -22,6 +22,76 @@ fn provider(kind: Kind, model: &str) -> HttpProvider {
 }
 
 #[test]
+fn compatible_endpoint_requires_a_url_and_uses_chat_completions() {
+    assert!(
+        HttpProvider::new(
+            Kind::OpenAiCompatible,
+            "local-model",
+            Secret::new(String::new()),
+            None,
+            None
+        )
+        .is_err()
+    );
+    for base in [
+        "http://127.0.0.1:8080",
+        "http://127.0.0.1:8080/v1/",
+        "http://127.0.0.1:8080/v1/chat/completions",
+    ] {
+        let provider = HttpProvider::new(
+            Kind::OpenAiCompatible,
+            "local-model",
+            Secret::new(String::new()),
+            Some(base),
+            None,
+        )
+        .unwrap();
+        assert_eq!(provider.endpoint.path(), "/v1/chat/completions");
+        assert_eq!(
+            provider.payload(&fixture_request(64)).unwrap()["model"],
+            "local-model"
+        );
+    }
+    assert!(
+        HttpProvider::new(
+            Kind::OpenAiCompatible,
+            "model",
+            Secret::new(String::new()),
+            Some("http://example.com/v1"),
+            None
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn compatible_endpoint_uses_optional_bearer_auth() {
+    for (key, expected) in [("", None), ("test-key", Some("Bearer test-key"))] {
+        let provider = HttpProvider::new(
+            Kind::OpenAiCompatible,
+            "model",
+            Secret::new(key),
+            Some("http://127.0.0.1:8080/v1"),
+            None,
+        )
+        .unwrap();
+        let outgoing = provider.client.post(provider.endpoint.clone());
+        let request = provider
+            .authorize(outgoing, &fixture_request(64))
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(
+            request
+                .headers()
+                .get(reqwest::header::AUTHORIZATION)
+                .map(|value| value.to_str().unwrap()),
+            expected
+        );
+    }
+}
+
+#[test]
 fn anthropic_and_claude_cache_the_system_and_latest_content() {
     for kind in [Kind::Anthropic, Kind::Claude] {
         let mut request = fixture_request(64);

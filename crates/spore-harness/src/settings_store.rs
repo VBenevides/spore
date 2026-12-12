@@ -219,6 +219,51 @@ impl Store {
         config.validate().map_err(|message| invalid(&message))?;
         config.save_yaml(&self.config_path()?)
     }
+    /// Save an endpoint only through the explicit compatible-provider login flow.
+    pub(crate) fn configure_compatible(&self, endpoint: &str, model: &str) -> io::Result<()> {
+        spore_models::http::HttpProvider::new(
+            spore_models::http::Kind::OpenAiCompatible,
+            model,
+            spore_models::auth::Secret::new(String::new()),
+            Some(endpoint),
+            None,
+        )
+        .map_err(|error| invalid(&error.to_string()))?;
+        let changes = BTreeMap::from([
+            ("provider".into(), Value::String("openai-compatible".into())),
+            ("model".into(), Value::String(model.into())),
+        ]);
+        let _lock = self.lock()?;
+        let mut saved = self.read()?;
+        Update {
+            revision: saved.revision,
+            changes: changes.clone(),
+        }
+        .validate()
+        .map_err(invalid)?;
+        let mut changes = changes;
+        changes.insert("endpoint".into(), Value::String(endpoint.into()));
+        let persisted = self.persisted_config()?;
+        self.save_general(
+            &Update {
+                revision: saved.revision,
+                changes,
+            },
+            persisted.as_ref(),
+        )?;
+        saved.values.retain(|key, _| key.starts_with("interface."));
+        saved.revision = saved
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| invalid("settings revision exhausted"))?;
+        let mut temporary = tempfile::NamedTempFile::new_in(self.parent()?)?;
+        temporary.write_all(
+            &serde_json::to_vec(&saved).map_err(|_| invalid("settings serialization failed"))?,
+        )?;
+        temporary.as_file().sync_all()?;
+        temporary.persist(&self.path).map_err(|error| error.error)?;
+        File::open(self.parent()?)?.sync_all()
+    }
     pub fn apply(&self, update: &Update) -> io::Result<Saved> {
         let _lock = self.lock()?;
         let mut saved = self.read()?;
@@ -298,6 +343,11 @@ impl Store {
             ("codex", "codex", None),
             ("claude", "claude", None),
             ("openai", "openai-api", Some("OPENAI_API_KEY")),
+            (
+                "openai-compatible",
+                "openai-compatible",
+                Some("OPENAI_COMPATIBLE_API_KEY"),
+            ),
             ("anthropic", "anthropic-api", Some("ANTHROPIC_API_KEY")),
             ("opencode", "opencode", Some("OPENCODE_API_KEY")),
             ("opencode-go", "opencode-go", Some("OPENCODE_GO_API_KEY")),
@@ -310,10 +360,22 @@ impl Store {
             snapshot.entries.push(spore_protocol::settings::Setting {
                 key: format!("auth.{route}"),
                 group: spore_protocol::settings::GROUP_AUTH.into(),
-                value: Value::String(format!(
-                    "{count} account{} configured",
-                    if count == 1 { "" } else { "s" }
-                )),
+                value: Value::String(
+                    if route == "openai-compatible"
+                        && config.provider == Some(spore_models::http::Kind::OpenAiCompatible)
+                        && config.endpoint.is_some()
+                    {
+                        format!(
+                            "endpoint configured; {count} account{} configured",
+                            if count == 1 { "" } else { "s" }
+                        )
+                    } else {
+                        format!(
+                            "{count} account{} configured",
+                            if count == 1 { "" } else { "s" }
+                        )
+                    },
+                ),
                 saved: None,
                 source: "credential service".into(),
                 scope: "user credential".into(),
