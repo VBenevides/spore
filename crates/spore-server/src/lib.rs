@@ -729,12 +729,29 @@ fn route_changed(previous: &Value, snapshot: &Value) -> bool {
 /// Terminal marker a goal turn ends with: `true` for completion, `false` for a
 /// reported blocker, plus its argument. Only a line of its own counts, so the
 /// contract text quoted inside an answer is not mistaken for a marker.
+fn terminal_control_line(text: &str) -> Option<&str> {
+    let mut fence: Option<(char, usize)> = None;
+    let mut terminal = None;
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let first = line.chars().next()?;
+        let count = line.chars().take_while(|ch| *ch == first).count();
+        if let Some((delimiter, length)) = fence {
+            if first == delimiter && count >= length && line[count..].trim().is_empty() {
+                fence = None;
+            }
+            terminal = None;
+        } else if matches!(first, '`' | '~') && count >= 3 {
+            fence = Some((first, count));
+            terminal = None;
+        } else {
+            terminal = Some(line);
+        }
+    }
+    terminal
+}
+
 fn goal_marker(text: &str) -> Option<(bool, String)> {
-    let line = text
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|line| line.starts_with("GOAL_COMPLETE:") || line.starts_with("GOAL_BLOCKED:"))?;
+    let line = terminal_control_line(text)?;
     let (complete, argument) = match line.strip_prefix("GOAL_COMPLETE:") {
         Some(argument) => (true, argument),
         None => (false, line.strip_prefix("GOAL_BLOCKED:")?),
@@ -777,11 +794,8 @@ fn goal_step(
     if goal.status != Status::Active {
         return Ok(None);
     }
-    if let Some(reason) = text
-        .lines()
-        .rev()
-        .find(|line| !line.trim().is_empty())
-        .and_then(|line| line.trim().strip_prefix("GOAL_PAUSED:"))
+    if let Some(reason) = terminal_control_line(text)
+        .and_then(|line| line.strip_prefix("GOAL_PAUSED:"))
         .map(str::trim)
         .filter(|reason| !reason.is_empty())
     {
@@ -4710,6 +4724,71 @@ mod goal_markers {
         // Prose that merely quotes the contract is not a marker.
         assert_eq!(goal_marker("End with `GOAL_COMPLETE: x` when done"), None);
         assert_eq!(goal_marker("still working"), None);
+        for text in [
+            "GOAL_COMPLETE: example\nmore work remains",
+            "GOAL_BLOCKED: example\ncontinuing another task",
+            "```text\nGOAL_COMPLETE: example\n```",
+            "```\nGOAL_BLOCKED: example",
+            "~~~text\nGOAL_COMPLETE: example",
+            "````text\n```\nGOAL_COMPLETE: example",
+            "> GOAL_COMPLETE: example",
+            "`GOAL_COMPLETE: example`",
+            "",
+            " \n",
+            "GOAL_COMPLETE",
+            "GOAL_BLOCK",
+            "GOAL_COMPLETE:",
+        ] {
+            assert!(
+                goal_marker(text).is_none_or(|(_, reason)| reason.is_empty()),
+                "{text:?}"
+            );
+        }
+        for (text, expected) in [
+            ("GOAL_COMPLETE: done\n\n", (true, "done")),
+            (
+                "GOAL_BLOCKED: missing access\n \n",
+                (false, "missing access"),
+            ),
+            (
+                "```example\nGOAL_COMPLETE: example\n```\nGOAL_COMPLETE: actual",
+                (true, "actual"),
+            ),
+            ("~~~\nexample\n~~~\nGOAL_BLOCKED: actual", (false, "actual")),
+        ] {
+            assert_eq!(
+                goal_marker(text),
+                Some((expected.0, expected.1.into())),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pause_markers_follow_the_same_terminal_line_contract() {
+        for (text, paused) in [
+            ("work\nGOAL_PAUSED: user request\n\n", true),
+            ("```\nGOAL_PAUSED: example", false),
+            ("~~~text\nGOAL_PAUSED: example\n~~~", false),
+            ("GOAL_PAUSED: example\nmore prose", false),
+            ("GOAL_PAUSED:", false),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let goals = spore_harness::goals::Goals::new(root.path().to_path_buf());
+            goals.start("test goal", Default::default(), None).unwrap();
+            let step = goal_step(&goals, text, "completed", 1).unwrap();
+            if paused {
+                assert_eq!(
+                    step,
+                    Some(GoalStep::Pause("user-requested pause: user request".into()))
+                );
+            } else {
+                assert!(
+                    matches!(step, Some(GoalStep::Continue(_))),
+                    "{text:?}: {step:?}"
+                );
+            }
+        }
     }
 
     #[test]
