@@ -350,7 +350,18 @@ impl CodeSession for Worker {
                         }
                     )));
                 };
-                if line.trim_end() == marker {
+                // The marker can follow output that has no final newline, so match it as
+                // the end of the line and keep the bytes before it exactly.
+                if let Some(head) = line.trim_end_matches('\n').strip_suffix(marker.as_str()) {
+                    if collected.len() + head.len() > MAX_OUTPUT_BYTES {
+                        let room = MAX_OUTPUT_BYTES.saturating_sub(collected.len());
+                        let mut cut = head.to_owned();
+                        crate::stream::truncate_at_boundary(&mut cut, room);
+                        collected.push_str(&cut);
+                        truncated = true;
+                    } else {
+                        collected.push_str(head);
+                    }
                     break;
                 }
                 if over || collected.len() + line.len() > MAX_OUTPUT_BYTES {
