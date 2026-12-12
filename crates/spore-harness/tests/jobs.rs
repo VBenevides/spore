@@ -1047,3 +1047,154 @@ async fn sbx05_the_tool_accepts_the_schema_range_and_names_it_on_rejection() {
     manager.shutdown().await.unwrap();
     env.shutdown().await.unwrap();
 }
+
+async fn run_jobs(handle: &jobs::Handle, session: &str, from: usize, to: usize) {
+    for index in from..to {
+        let id = format!("job-{index}");
+        handle.start(session, &id, "true", 5000).await.unwrap();
+        handle
+            .wait(session, &id, 5000, CancellationToken::new())
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_129th_job_starts_after_settled_completions_are_consumed() {
+    let (_work, state, env) = setup().await;
+    let manager = Manager::open(state.path().into(), "cap", env.clone()).unwrap();
+    let handle = manager.handle();
+    run_jobs(&handle, "cap", 0, 128).await;
+    // Unconsumed completions are protected, so the store stays full.
+    let error = handle
+        .start("cap", "job-128", "true", 5000)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("resource limit"), "{error}");
+    assert_eq!(handle.claim_completions("cap").await.unwrap().len(), 128);
+    // The oldest settled record gives way. The new job runs.
+    handle.start("cap", "job-128", "true", 5000).await.unwrap();
+    assert_eq!(
+        handle
+            .wait("cap", "job-128", 5000, CancellationToken::new())
+            .await
+            .unwrap()
+            .status,
+        JobStatus::Succeeded
+    );
+    assert!(
+        handle.output("cap", "job-0").await.is_err(),
+        "oldest evicted"
+    );
+    assert!(handle.output("cap", "job-1").await.is_ok());
+    manager.shutdown().await.unwrap();
+    env.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn active_jobs_are_never_evicted_to_free_capacity() {
+    let (_work, state, env) = setup().await;
+    let manager = Manager::open(state.path().into(), "busy", env.clone()).unwrap();
+    let handle = manager.handle();
+    handle
+        .start("busy", "long", "sleep 5", 20_000)
+        .await
+        .unwrap();
+    run_jobs(&handle, "busy", 0, 127).await;
+    handle.claim_completions("busy").await.unwrap();
+    handle.start("busy", "extra", "true", 5000).await.unwrap();
+    assert_eq!(
+        handle.output("busy", "long").await.unwrap()["job"]["status"],
+        "running"
+    );
+    handle.cancel("busy", "long").await.unwrap();
+    manager.shutdown().await.unwrap();
+    env.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn reopening_an_overfull_store_prunes_settled_records_and_keeps_the_rest() {
+    let (_work, state, env) = setup().await;
+    let manager = Manager::open(state.path().into(), "reopen", env.clone()).unwrap();
+    let handle = manager.handle();
+    run_jobs(&handle, "reopen", 0, 128).await;
+    handle.claim_completions("reopen").await.unwrap();
+    manager.shutdown().await.unwrap();
+    drop(handle);
+    drop(manager);
+    let directory = state.path().join("jobs/reopen");
+    let template = std::fs::read(directory.join("job-5.json")).unwrap();
+    for extra in 0..2u64 {
+        let mut value: serde_json::Value = serde_json::from_slice(&template).unwrap();
+        let id = format!("extra-{extra}");
+        value["id"] = json!(id);
+        value["sequence"] = json!(1000 + extra);
+        if value["delivery"] != "none" {
+            value["event"] = json!("");
+        }
+        let path = directory.join(format!("{id}.json"));
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+    let manager = Manager::open(state.path().into(), "reopen", env.clone()).unwrap();
+    let handle = manager.handle();
+    let remaining = std::fs::read_dir(&directory)
+        .unwrap()
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "json")
+        })
+        .count();
+    assert_eq!(remaining, 128);
+    handle.start("reopen", "after", "true", 5000).await.unwrap();
+    manager.shutdown().await.unwrap();
+    env.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_store_full_of_unconsumed_records_fails_closed_with_a_named_error() {
+    let (_work, state, env) = setup().await;
+    let manager = Manager::open(state.path().into(), "stuck", env.clone()).unwrap();
+    let handle = manager.handle();
+    run_jobs(&handle, "stuck", 0, 128).await;
+    manager.shutdown().await.unwrap();
+    drop(handle);
+    drop(manager);
+    let directory = state.path().join("jobs/stuck");
+    let template = std::fs::read(directory.join("job-5.json")).unwrap();
+    let mut value: serde_json::Value = serde_json::from_slice(&template).unwrap();
+    value["id"] = json!("extra");
+    value["sequence"] = json!(5000);
+    let path = directory.join("extra.json");
+    std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let error = Manager::open(state.path().into(), "stuck", env.clone())
+        .err()
+        .expect("unconsumed records are not evicted");
+    assert!(error.to_string().contains("job count exceeds"), "{error}");
+    let kept = std::fs::read_dir(&directory)
+        .unwrap()
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "json")
+        })
+        .count();
+    assert_eq!(kept, 129, "nothing was deleted");
+    env.shutdown().await.unwrap();
+}

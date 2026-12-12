@@ -108,8 +108,10 @@ fn read_records(root: &Path, session: &str) -> io::Result<Vec<Record>> {
         if path.extension().is_none_or(|extension| extension != "json") {
             continue;
         }
-        if records.len() >= 128 {
-            return Err(invalid("job count exceeds 128"));
+        // The entry bound above also caps this. A store above the admission limit is
+        // pruned of reclaimable records when it opens.
+        if records.len() >= 255 {
+            return Err(invalid("job count exceeds the storage limit"));
         }
         let record = read_record(&path)?;
         if record.sequence != 0 && !sequences.insert(record.sequence) {
@@ -181,6 +183,35 @@ impl Store {
             File::open(&self.root)?.sync_all()?;
         }
         Ok(kept)
+    }
+    /// Remove one record and its live output.
+    pub(super) fn remove(&self, id: &str) -> io::Result<()> {
+        self.clear_live(id);
+        match fs::remove_file(self.root.join(format!("{id}.json"))) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        File::open(&self.root)?.sync_all()
+    }
+    /// Bring a reopened store within the admission limit by evicting the oldest
+    /// reclaimable records. Active and unconsumed records stay, and an over-full store of
+    /// those fails with a named error.
+    pub(super) fn make_room(&self, mut records: Vec<Record>) -> io::Result<Vec<Record>> {
+        while records.len() > super::MAX_JOB_RECORDS {
+            let Some(index) = records
+                .iter()
+                .enumerate()
+                .filter(|(_, record)| record.reclaimable())
+                .min_by_key(|(_, record)| (record.finished_at, record.sequence))
+                .map(|(index, _)| index)
+            else {
+                return Err(invalid("job count exceeds 128"));
+            };
+            let victim = records.remove(index);
+            self.remove(&victim.id)?;
+        }
+        Ok(records)
     }
     pub(super) fn restore(&self, records: &mut [Record]) -> io::Result<u64> {
         let mut sequence = records

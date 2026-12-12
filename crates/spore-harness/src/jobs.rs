@@ -148,8 +148,10 @@ pub struct Continuation {
     /// a blocker even when the process exited zero.
     pub missing_artifacts: Vec<String>,
 }
+/// Records one session may hold. Settled finished records give way to new work.
+pub(crate) const MAX_JOB_RECORDS: usize = 128;
 /// Finished jobs older than this are deleted and never announced.
-pub const JOB_RETENTION_SECONDS: u64 = 24 * 60 * 60;
+const JOB_RETENTION_SECONDS: u64 = 24 * 60 * 60;
 /// Pending completions one session may hold. Registration fails first, so the
 /// inbox can never overflow.
 pub const MAX_PENDING_EVENTS: usize = 64;
@@ -411,6 +413,13 @@ impl Record {
             && !matches!(self.delivery, Delivery::Pending | Delivery::Claimed)
             && now.saturating_sub(self.finished_at) > JOB_RETENTION_SECONDS
     }
+    /// A finished job whose outcome was announced and whose continuation is settled.
+    /// Only such a record may be evicted to make room before its retention ends.
+    fn reclaimable(&self) -> bool {
+        self.status != Status::Running
+            && self.notified
+            && matches!(self.delivery, Delivery::None | Delivery::Acknowledged)
+    }
     fn continuation(&self) -> Option<Continuation> {
         let intent = self.intent.clone()?;
         Some(Continuation {
@@ -482,6 +491,7 @@ impl SessionJobs {
         let (store, mut records) = store::Store::open(root, id)?;
         let sequence = store.restore(&mut records)?;
         records = store.prune(records, unix_seconds())?;
+        records = store.make_room(records)?;
         let stop = CancellationToken::new();
         let entries = records
             .into_iter()
@@ -1013,7 +1023,21 @@ impl Handle {
         if selected.stop.is_cancelled() {
             return Err(invalid("job session is stopping"));
         }
-        if state.entries.len() >= 128
+        if state.entries.len() >= MAX_JOB_RECORDS {
+            // Finished, announced, settled records give way to new work. Active jobs and
+            // unconsumed completions are never evicted.
+            let victim = state
+                .entries
+                .values()
+                .filter(|entry| entry.record.reclaimable())
+                .min_by_key(|entry| (entry.record.finished_at, entry.record.sequence))
+                .map(|entry| entry.record.id.clone());
+            if let Some(victim) = victim {
+                selected.store.remove(&victim)?;
+                state.entries.remove(&victim);
+            }
+        }
+        if state.entries.len() >= MAX_JOB_RECORDS
             || state
                 .entries
                 .values()
