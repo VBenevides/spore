@@ -98,8 +98,13 @@ async fn pdf_unicode_pages_layout_warning_and_source_identity() {
 
 #[tokio::test]
 async fn blank_and_image_only_pages_report_no_ocr() {
-    // An image drawing operator has no text operators. The image is not decoded.
-    let bytes = pdf(&[b"", b"q 100 0 0 100 0 0 cm Q"], false);
+    let bytes = pdf(
+        &[
+            b"",
+            b"q BI /W 1 /H 1 /BPC 8 /CS /DeviceRGB ID \x01\x02\x03 EI Q",
+        ],
+        false,
+    );
     let output = read(bytes, 1, 200).await.unwrap();
     assert!(
         output
@@ -111,6 +116,14 @@ async fn blank_and_image_only_pages_report_no_ocr() {
             .stdout
             .contains("[page 2] No extractable text. OCR is disabled.")
     );
+}
+
+#[tokio::test]
+async fn one_page_unicode_keeps_its_original_page_reference() {
+    let bytes = pdf(&[b"BT /F1 12 Tf (Caf\xE9 \x80) Tj ET"], false);
+    let output = read(bytes, 1, 200).await.unwrap();
+    assert!(output.stdout.contains("[page 1] Café Ω"));
+    assert!(!output.stdout.contains("[page 2]"));
 }
 
 #[tokio::test]
