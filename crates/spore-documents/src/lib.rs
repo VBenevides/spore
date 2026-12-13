@@ -15,11 +15,13 @@ pub const WORKER_SECONDS: u64 = 30;
 /// Maximum concurrent parser workers.
 pub const MAX_WORKERS: usize = 2;
 
+mod docx;
 mod package;
 mod pdf;
 mod render;
 mod spreadsheet;
 pub mod worker;
+mod xml;
 
 pub use render::{Lines, render};
 
@@ -46,6 +48,8 @@ pub enum Error {
     InvalidPdf,
     #[error("spreadsheet is encrypted, malformed, or unsupported")]
     InvalidSpreadsheet,
+    #[error("DOCX has invalid or missing textual parts or relationships")]
+    InvalidDocx,
     #[error("document parser is not available for this format")]
     ParserUnavailable,
     #[error("document parser failed or exceeded its memory budget")]

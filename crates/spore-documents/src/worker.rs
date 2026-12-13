@@ -178,7 +178,7 @@ pub fn main() {
         let format = crate::detect(&bytes)?;
         let mut lines = match format {
             crate::Format::Pdf => crate::pdf::extract(&bytes)?,
-            crate::Format::Docx => return Err(Error::ParserUnavailable),
+            crate::Format::Docx => crate::docx::extract(&bytes)?,
             other => crate::spreadsheet::extract(&bytes, other)?,
         };
         let extension = std::path::Path::new(path_hint)
