@@ -191,6 +191,53 @@ async fn corrupt_encrypted_and_eager_expansion_inputs_fail_in_the_worker() {
 }
 
 #[tokio::test]
+async fn spreadsheet_pagination_crosses_sheets_and_cancellation_stops_the_worker() {
+    let bytes = support::xlsx(SHEET, &[("First", "visible"), ("Second", "hidden")], false);
+    let full = read(bytes.clone(), "two.xlsx", 1, 200).await.unwrap();
+    let second: usize = full
+        .stdout
+        .lines()
+        .find(|line| line.contains("## Sheet: \"Second\""))
+        .unwrap()
+        .split_once(':')
+        .unwrap()
+        .0
+        .parse()
+        .unwrap();
+    let window = read(bytes.clone(), "two.xlsx", second - 1, 2)
+        .await
+        .unwrap();
+    assert!(window.stdout.contains("[sheet 1 A1]"));
+    assert!(window.stdout.contains("[sheet 2] ## Sheet: \"Second\""));
+    assert!(window.truncated);
+    let cancel = CancellationToken::new();
+    let work = worker::run(
+        std::path::Path::new(env!("CARGO_BIN_EXE_spore-document-worker")),
+        bytes,
+        "two.xlsx",
+        1,
+        200,
+        cancel.clone(),
+    );
+    let trigger = async {
+        tokio::task::yield_now().await;
+        cancel.cancel();
+    };
+    let (result, _) = tokio::join!(work, trigger);
+    assert_eq!(result.unwrap_err(), Error::Cancelled);
+    let ods = support::ods(
+        "<table:table table:name='Data'><table:table-row><table:table-cell office:value-type='float' office:value='1'/></table:table-row></table:table>",
+    );
+    assert!(
+        read(ods, "one.ods", 1, 200)
+            .await
+            .unwrap()
+            .stdout
+            .contains("merged-range metadata is unavailable")
+    );
+}
+
+#[tokio::test]
 async fn macros_and_external_relationships_remain_inert() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
