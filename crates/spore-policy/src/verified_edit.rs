@@ -122,6 +122,11 @@ fn open_verified(
     let lock = Unlock(file.try_clone()?);
     let mut original = String::new();
     file.read_to_string(&mut original)?;
+    if spore_documents::looks_like_document(original.as_bytes(), path) {
+        return Err(denied(
+            "extracted documents do not authorize verified edits; use an explicitly authorized whole-file write",
+        ));
+    }
     if format!("{:x}", Sha256::digest(original.as_bytes())) != expected {
         return Err(denied(&format!(
             "file version changed; reread {path:?} before editing"

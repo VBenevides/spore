@@ -469,6 +469,12 @@ fn read_file(
     // Hash and validate the entire file, even when only a tail window is shown.
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
+    if spore_documents::looks_like_document(&bytes, &path.to_string_lossy()) {
+        return Err(ExecutionError::Denied(
+            "document reads require the supervised parser path and cannot issue edit receipts"
+                .into(),
+        ));
+    }
     if bytes.contains(&0) {
         return Err(ExecutionError::Denied(
             "binary files are not supported".into(),

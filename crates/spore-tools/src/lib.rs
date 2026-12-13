@@ -677,6 +677,9 @@ async fn internal_read_receipt(
             &format!("automatic read exited with code {}", output.exit_code),
         ));
     }
+    if output.stdout.starts_with("Document-Format: ") {
+        return Err(ExecutionError::Denied("extracted documents do not authorize verified edits; use an explicitly authorized whole-file write".into()));
+    }
     let receipt = parse_read_receipt(&output.stdout).ok_or_else(|| {
         missing_receipt_error(
             path,
@@ -1340,6 +1343,16 @@ impl Builtin {
         stdout: &str,
         event: u64,
     ) -> Result<(), ExecutionError> {
+        if stdout.starts_with("Document-Format: ") {
+            let mut book = self
+                .1
+                .lock()
+                .map_err(|_| ExecutionError::Denied("read receipt lock failed".into()))?;
+            if book.events.get(receipt_path).copied().unwrap_or(0) == event {
+                let _ = book.begin_mutation(receipt_path);
+            }
+            return Ok(());
+        }
         let Some(receipt) = parse_read_receipt(stdout) else {
             return Ok(());
         };

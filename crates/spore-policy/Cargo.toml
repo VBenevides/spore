@@ -13,6 +13,7 @@ name = "bubblewrap"
 required-features = ["sandbox-tests"]
 
 [dependencies]
+spore-documents = { path = "../spore-documents" }
 libc.workspace = true
 async-trait.workspace = true
 globset.workspace = true
