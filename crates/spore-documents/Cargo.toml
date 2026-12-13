@@ -1,0 +1,13 @@
+[package]
+name = "spore-documents"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+pdf-extract = "=0.12.1"
+calamine = { version = "=0.40.0", default-features = false, features = ["dates"] }
+quick-xml = { version = "=0.42.0", default-features = false }
+zip = { version = "=9.1.0", default-features = false, features = ["deflate"] }
+sha2.workspace = true
