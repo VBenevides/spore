@@ -14,7 +14,6 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 
 pub const VERSION: u32 = 1;
-pub const MAX_FRAME_BYTES: usize = 1_048_576;
 pub const EVENT_QUEUE_CAPACITY: usize = 64;
 
 #[derive(Debug, thiserror::Error)]
@@ -512,9 +511,6 @@ fn valid_account_id(id: &str) -> bool {
 }
 
 pub fn decode_request(frame: &[u8]) -> Result<Request, ProtocolError> {
-    if frame.len() > MAX_FRAME_BYTES {
-        return Err(ProtocolError::Invalid("frame exceeds size limit".into()));
-    }
     let request: Request = serde_json::from_slice(frame)?;
     if request.jsonrpc != "2.0" || request.id.is_empty() || request.id.len() > 128 {
         return Err(ProtocolError::Invalid(

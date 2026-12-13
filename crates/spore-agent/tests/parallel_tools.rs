@@ -359,6 +359,7 @@ struct EarlyProvider {
     call: ToolCall,
     started: Arc<Notify>,
     requests: AtomicUsize,
+    truncated: bool,
 }
 #[async_trait]
 impl Provider for EarlyProvider {
@@ -388,20 +389,21 @@ impl Provider for EarlyProvider {
             .map_err(|_| ModelError::Cancelled)?;
         tokio::select! {
             _ = cancel.cancelled() => return Err(ModelError::Cancelled),
-            _ = self.started.notified() => {}
-            _ = tokio::time::sleep(Duration::from_secs(2)) => {
-                return Err(ModelError::Invalid("early tool did not start".into()));
+            _ = self.started.notified() => {
+                return Err(ModelError::Invalid("tool started before the final stop reason".into()));
             }
+            _ = tokio::time::sleep(Duration::from_millis(30)) => {}
         }
         Ok(Reply {
             tool_calls: vec![self.call.clone()],
+            truncated: self.truncated,
             ..Default::default()
         })
     }
 }
 
 #[tokio::test]
-async fn eligible_tool_starts_while_the_response_streams_and_is_adopted_once() {
+async fn eligible_tool_waits_for_the_final_stop_reason_and_runs_once() {
     let started = Arc::new(Notify::new());
     let executed = Arc::new(AtomicUsize::new(0));
     let tool = Arc::new(EarlyTool {
@@ -412,6 +414,7 @@ async fn eligible_tool_starts_while_the_response_streams_and_is_adopted_once() {
         call: call("early", "search"),
         started,
         requests: AtomicUsize::new(0),
+        truncated: false,
     });
     let agent = Agent::new(
         provider,
@@ -449,6 +452,59 @@ async fn eligible_tool_starts_while_the_response_streams_and_is_adopted_once() {
             .as_str()
             .unwrap()
             .contains("early result")
+    );
+}
+
+#[tokio::test]
+async fn truncated_stream_never_starts_a_ready_read_only_tool() {
+    let started = Arc::new(Notify::new());
+    let executed = Arc::new(AtomicUsize::new(0));
+    let provider = Arc::new(EarlyProvider {
+        call: call("truncated", "search"),
+        started: started.clone(),
+        requests: AtomicUsize::new(0),
+        truncated: true,
+    });
+    let agent = Agent::new(
+        provider,
+        vec![Arc::new(EarlyTool {
+            started,
+            executed: executed.clone(),
+        })],
+        Arc::new(FakeEnvironment::default()),
+        ToolPolicy::new(Mode::Act, ["search"]),
+    )
+    .unwrap();
+    let (tx, _rx) = mpsc::channel(128);
+    let mut history = vec![];
+    let mut store = Memory::default();
+    let result = agent
+        .run(
+            Turn {
+                system: "fixture",
+                prompt: "work",
+                history: &mut history,
+                store: &mut store,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result, "done");
+    assert_eq!(executed.load(Ordering::SeqCst), 0);
+    assert!(!store.0.iter().any(|record| record["type"] == "tool_intent"));
+    let outcome = store
+        .0
+        .iter()
+        .find(|record| record["type"] == "tool_outcome")
+        .unwrap();
+    assert_eq!(outcome["message"]["is_error"], true);
+    assert!(
+        outcome["message"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("arguments may be truncated")
     );
 }
 
@@ -1028,7 +1084,8 @@ impl Provider for MixedProvider {
             .map_err(|_| ModelError::Cancelled)?;
         tokio::select! {
             _ = cancel.cancelled() => return Err(ModelError::Cancelled),
-            _ = self.started.notified() => {}
+            _ = self.started.notified() => return Err(ModelError::Invalid("tool started before final reply".into())),
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {}
         }
         Ok(Reply {
             tool_calls: self.calls.clone(),

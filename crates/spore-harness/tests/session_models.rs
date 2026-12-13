@@ -136,6 +136,72 @@ async fn compatible_model_never_reuses_another_providers_saved_endpoint() {
 }
 
 #[tokio::test]
+async fn identical_model_ids_require_explicit_provider_selection_and_resume_the_exact_pair() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("work");
+    std::fs::create_dir(&workspace).unwrap();
+    let route = |provider| DefaultModel {
+        provider,
+        model: "gpt-4.1".into(),
+        thinking: None,
+    };
+    let config = Config {
+        workspace,
+        state_dir: root.path().join("state"),
+        backend: "none".into(),
+        delegation_enabled: false,
+        default_models: Some(DefaultModels {
+            primary: Some(route(Kind::OpenAi)),
+            secondary: Some(route(Kind::OpenCodeGo)),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    spore_harness::state::ensure_private_dir(&config.state_dir).unwrap();
+    for provider in [Kind::OpenAi, Kind::OpenCodeGo] {
+        spore_harness::state::credential_store(&config.state_dir)
+            .add_account(
+                provider.credential_id(),
+                Credential::api_key("fixture"),
+                None,
+            )
+            .unwrap();
+    }
+    let mut app = Application::open(config.clone(), std::env::current_exe().unwrap(), None)
+        .await
+        .unwrap();
+    let session = app.session_id().to_owned();
+    for (name, provider) in [("openai", Kind::OpenAi), ("opencode-go", Kind::OpenCodeGo)] {
+        app.select_model(name, "gpt-4.1").unwrap();
+        let (events, _receiver) = tokio::sync::mpsc::channel(64);
+        app.prepare_route(&events).await;
+        assert_eq!(app.config.provider, Some(provider));
+        assert_eq!(app.config.model_id(), "gpt-4.1");
+        assert_eq!(app.snapshot()["provider"], name);
+        assert_eq!(app.snapshot()["model"], "gpt-4.1");
+        let pin = app.config.pinned_model.as_ref().unwrap();
+        assert_eq!(pin.provider, provider);
+        assert_eq!(pin.model, "gpt-4.1");
+    }
+    app.switch_session(None).await.unwrap();
+    assert_eq!(app.config.provider, Some(Kind::OpenAi));
+    app.switch_session(Some(&session)).await.unwrap();
+    assert_eq!(app.config.provider, Some(Kind::OpenCodeGo));
+    assert_eq!(app.config.model_id(), "gpt-4.1");
+    app.shutdown().await.unwrap();
+    drop(app);
+    let mut resumed = Application::open(config, std::env::current_exe().unwrap(), Some(&session))
+        .await
+        .unwrap();
+    assert_eq!(resumed.config.provider, Some(Kind::OpenCodeGo));
+    assert_eq!(
+        resumed.config.pinned_model.as_ref().unwrap().label(),
+        "opencode-go/gpt-4.1"
+    );
+    resumed.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn each_session_keeps_its_own_mode() {
     use spore_policy::Mode;
     let root = tempfile::tempdir().unwrap();

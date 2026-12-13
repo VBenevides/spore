@@ -6,9 +6,6 @@ use std::{
     path::Path,
 };
 
-const MAX_EDIT_BYTES: usize = 1_048_576;
-const MAX_BATCH_EDITS: usize = 64;
-
 struct Unlock(fs::File);
 impl Drop for Unlock {
     fn drop(&mut self) {
@@ -109,8 +106,8 @@ fn open_verified(
     let mut file = options.open(&resolved)?;
     crate::direct::deny_opened(&file, profile, true)?;
     let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.len() > MAX_EDIT_BYTES as u64 {
-        return Err(denied("verified edit requires a bounded regular file"));
+    if !metadata.is_file() {
+        return Err(denied("verified edit requires a regular file"));
     }
     #[cfg(unix)]
     {
@@ -123,13 +120,9 @@ fn open_verified(
         .map_err(|_| denied("file is busy; reread before editing"))?;
     // Explicit unlock also releases a briefly inherited fork descriptor's lock.
     let lock = Unlock(file.try_clone()?);
-    let mut original = String::with_capacity(metadata.len().min(MAX_EDIT_BYTES as u64) as usize);
-    std::io::Read::by_ref(&mut file)
-        .take(MAX_EDIT_BYTES.saturating_add(1) as u64)
-        .read_to_string(&mut original)?;
-    if original.len() > MAX_EDIT_BYTES
-        || format!("{:x}", Sha256::digest(original.as_bytes())) != expected
-    {
+    let mut original = String::new();
+    file.read_to_string(&mut original)?;
+    if format!("{:x}", Sha256::digest(original.as_bytes())) != expected {
         return Err(denied(&format!(
             "file version changed; reread {path:?} before editing"
         )));
@@ -160,9 +153,7 @@ impl VerifiedFile {
         }
         self.file.seek(SeekFrom::Start(0))?;
         let mut check = String::with_capacity(self.original.len());
-        std::io::Read::by_ref(&mut self.file)
-            .take(MAX_EDIT_BYTES.saturating_add(1) as u64)
-            .read_to_string(&mut check)?;
+        self.file.read_to_string(&mut check)?;
         if check != self.original {
             return Err(denied("file changed during edit validation"));
         }
@@ -222,9 +213,7 @@ impl VerifiedFile {
         self.file.sync_all()?;
         self.file.seek(SeekFrom::Start(0))?;
         let mut check = Vec::with_capacity(self.original.len());
-        std::io::Read::by_ref(&mut self.file)
-            .take(MAX_EDIT_BYTES.saturating_add(1) as u64)
-            .read_to_end(&mut check)?;
+        self.file.read_to_end(&mut check)?;
         if check != self.original.as_bytes() {
             return Err(std::io::Error::other("restored bytes differ"));
         }
@@ -293,9 +282,6 @@ pub(crate) fn apply(
     end: usize,
     ranges: &[ReadRange],
 ) -> Result<(usize, usize), ExecutionError> {
-    if old.len().saturating_add(new.len()) > MAX_EDIT_BYTES {
-        return Err(denied("invalid verified edit or read range"));
-    }
     validate_version_and_range(expected, start, end, ranges)?;
     let mut verified = open_verified(profile, path, expected)?;
     let original = &verified.original;
@@ -329,9 +315,6 @@ pub(crate) fn apply(
     edited.push_str(&original[..index]);
     edited.push_str(new);
     edited.push_str(&original[match_end..]);
-    if edited.len() > MAX_EDIT_BYTES {
-        return Err(denied("edited file exceeds 1 MiB"));
-    }
     verified.recheck()?;
     verified.commit(&edited)?;
     Ok(span)
@@ -342,12 +325,6 @@ fn check_batch_size(edits: &[VerifiedEditEntry]) -> Result<(), ExecutionError> {
     if count == 0 {
         return Err(denied("a verified edit batch requires at least one edit"));
     }
-    if count > MAX_BATCH_EDITS {
-        return Err(denied(&format!(
-            "verified edit batch has {count} edits; the maximum is {MAX_BATCH_EDITS}"
-        )));
-    }
-    let mut total = 0usize;
     for (index, edit) in edits.iter().enumerate() {
         if edit.old_text.is_empty() {
             return Err(denied(&format!(
@@ -355,14 +332,6 @@ fn check_batch_size(edits: &[VerifiedEditEntry]) -> Result<(), ExecutionError> {
                 index + 1
             )));
         }
-        total = total
-            .saturating_add(edit.old_text.len())
-            .saturating_add(edit.new_text.len());
-    }
-    if total > MAX_EDIT_BYTES {
-        return Err(denied(&format!(
-            "verified edit batch text is {total} bytes; total old and new text is limited to 1 MiB"
-        )));
     }
     Ok(())
 }
@@ -482,9 +451,6 @@ pub(crate) fn apply_batch(
         cursor = match_end;
     }
     edited.push_str(&original[cursor..]);
-    if edited.len() > MAX_EDIT_BYTES {
-        return Err(denied("edited file exceeds 1 MiB"));
-    }
     let mut spans = matches
         .iter()
         .map(|entry| (entry.2, (entry.3, entry.4)))
@@ -535,6 +501,64 @@ mod lock_tests {
         let digest = format!("{:x}", Sha256::digest(content.as_bytes()));
         let verified = open_verified(&profile, "file", &digest).unwrap();
         (root, path, verified)
+    }
+
+    #[test]
+    fn edits_can_exceed_the_former_file_and_text_limits() {
+        let (root, path, verified) = open_fixture("old");
+        drop(verified);
+        let profile = ExecutionProfile {
+            workspace: root.path().into(),
+            ..Default::default()
+        };
+        let large = "x".repeat(16 * 1024 * 1024 + 1);
+        let digest = format!("{:x}", Sha256::digest(b"old"));
+        apply(&profile, "file", "old", &large, &digest, 1, 1, &[]).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), large);
+        let digest = format!("{:x}", Sha256::digest(large.as_bytes()));
+        let mut verified = open_verified(&profile, "file", &digest).unwrap();
+        verified.recheck().unwrap();
+        let error = verified
+            .commit_with("short", |file, bytes| {
+                file.write_all(bytes)?;
+                Err(std::io::Error::from_raw_os_error(libc::ENOSPC))
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("original file was restored"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), large);
+        assert!(!root.path().join(".file.spore-edit-backup").exists());
+    }
+
+    #[test]
+    fn batches_can_exceed_the_former_count_and_text_limits() {
+        let original = (0..65).map(|i| format!("line {i}\n")).collect::<String>();
+        let (root, path, verified) = open_fixture(&original);
+        drop(verified);
+        let profile = ExecutionProfile {
+            workspace: root.path().into(),
+            ..Default::default()
+        };
+        let edits = (0..65)
+            .map(|i| VerifiedEditEntry {
+                old_text: format!("line {i}\n"),
+                new_text: "x".repeat(17 * 1024),
+            })
+            .collect::<Vec<_>>();
+        let digest = format!("{:x}", Sha256::digest(original.as_bytes()));
+        let spans = apply_batch(&profile, "file", &edits, &digest, 1, 65, &[]).unwrap();
+        assert_eq!(spans.len(), 65);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "x".repeat(65 * 17 * 1024)
+        );
+        assert!(check_batch_size(&[]).is_err());
+        assert!(
+            check_batch_size(&[VerifiedEditEntry {
+                old_text: String::new(),
+                new_text: "new".into(),
+            }])
+            .is_err()
+        );
     }
 
     #[test]

@@ -300,10 +300,12 @@ async fn capture<R: AsyncRead + Unpin>(
     job: bool,
     head_tail: bool,
     follow: bool,
+    shell_output: bool,
 ) -> Result<(String, bool), ExecutionError> {
     let mut log = tokio::fs::File::create(path).await?;
     let mut shell = head_tail.then(|| HeadTailCapture::new(visible_limit));
     let mut visible = Vec::new();
+    let mut tail = Vec::new();
     let mut total = 0usize;
     let mut buffer = [0u8; 8192];
     loop {
@@ -313,7 +315,7 @@ async fn capture<R: AsyncRead + Unpin>(
         }
         let chunk_start = total;
         total += count;
-        if total > 8 * 1024 * 1024 {
+        if !shell_output && total > 8 * 1024 * 1024 {
             stop.cancel();
             return over_limit(job, shell, &visible, chunk_start);
         }
@@ -321,7 +323,9 @@ async fn capture<R: AsyncRead + Unpin>(
         if follow {
             log.flush().await?;
         }
-        if let Some(shell) = shell.as_mut() {
+        if shell_output {
+            push_tail(&mut tail, &buffer[..count], visible_limit);
+        } else if let Some(shell) = shell.as_mut() {
             shell.push(&buffer[..count], chunk_start);
         } else {
             let keep = count.min(visible_limit.saturating_sub(visible.len()));
@@ -329,6 +333,27 @@ async fn capture<R: AsyncRead + Unpin>(
         }
     }
     log.flush().await?;
+    if shell_output {
+        let mut start = 0;
+        while tail.get(start).is_some_and(|byte| byte & 0xc0 == 0x80) {
+            start += 1;
+        }
+        let text = clean_shell_output(&tail[start..]);
+        let line_start = text
+            .strip_suffix('\n')
+            .unwrap_or(&text)
+            .match_indices('\n')
+            .rev()
+            .nth(1999)
+            .map_or(0, |(index, _)| index + 1);
+        let mut byte_start = text.len().saturating_sub(visible_limit);
+        while !text.is_char_boundary(byte_start) {
+            byte_start += 1;
+        }
+        let from = line_start.max(byte_start);
+        let truncated = total > tail.len() || start > 0 || from > 0;
+        return Ok((text[from..].into(), truncated));
+    }
     if let Some(shell) = shell {
         return Ok(shell.finish(total));
     }
@@ -421,6 +446,8 @@ struct Supervision {
     ceiling_job: bool,
     /// Session-owned storage for recovery logs, when available.
     capture_root: Option<PathBuf>,
+    /// Shell output uses a bounded tail while the complete streams stay on disk.
+    shell_output: bool,
 }
 
 /// Name the program and the directory of a command that did not start. The
@@ -462,14 +489,19 @@ async fn supervise_inner(
         limits,
         ceiling_job,
         capture_root,
+        shell_output,
     } = options;
-    // Managed jobs may run for a day; synchronous shells stop at one hour.
-    let ceiling = if job || ceiling_job {
+    let ceiling = if ceiling_job {
+        crate::MAX_SHELL_TIMEOUT_MS + 4000
+    } else if job {
         86_400_000
+    } else if shell_output {
+        crate::MAX_SHELL_TIMEOUT_MS
     } else {
         crate::MAX_COMMAND_TIMEOUT_MS
     };
-    if !(1..=ceiling).contains(&timeout_ms) {
+    let no_deadline = timeout_ms == 0 && (ceiling_job || (shell_output && !job));
+    if !no_deadline && !(1..=ceiling).contains(&timeout_ms) {
         return Err(ExecutionError::Denied(format!(
             "timeout must be 1..{ceiling} milliseconds"
         )));
@@ -502,6 +534,7 @@ async fn supervise_inner(
         job,
         head_tail,
         live.is_some(),
+        shell_output,
     ));
     let mut stderr = tokio::spawn(capture_owned(
         child.stderr.take().expect("piped stderr"),
@@ -511,12 +544,16 @@ async fn supervise_inner(
         job,
         head_tail,
         live.is_some(),
+        shell_output,
     ));
     let status = tokio::select! {
         _ = cancel.cancelled() => Err(ExecutionError::Cancelled),
         _ = lifetime.cancelled() => Err(ExecutionError::Cancelled),
         _ = stop.cancelled() => Err(ExecutionError::Failed("output capture limit exceeded".into())),
-        _ = tokio::time::sleep(Duration::from_millis(timeout_ms)) => Err(ExecutionError::Failed("command deadline exceeded".into())),
+        _ = async {
+            if no_deadline { std::future::pending::<()>().await; }
+            else { tokio::time::sleep(Duration::from_millis(timeout_ms)).await; }
+        } => Err(ExecutionError::Failed("command deadline exceeded".into())),
         result = child.wait() => result.map_err(ExecutionError::Io),
     };
     drop(group);
@@ -598,8 +635,19 @@ async fn capture_owned<R: AsyncRead + Unpin>(
     job: bool,
     head_tail: bool,
     follow: bool,
+    shell_output: bool,
 ) -> Result<(String, bool), ExecutionError> {
-    capture(reader, &path, stop, visible_limit, job, head_tail, follow).await
+    capture(
+        reader,
+        &path,
+        stop,
+        visible_limit,
+        job,
+        head_tail,
+        follow,
+        shell_output,
+    )
+    .await
 }
 
 pub(crate) fn live_path(live: &Option<PathBuf>, stream: &str) -> Option<PathBuf> {
@@ -672,7 +720,7 @@ pub(crate) async fn shell_mode(
         timeout_ms,
         cancel,
         lifetime,
-        if job { 32_768 } else { 65_536 },
+        if job { 32_768 } else { 50 * 1024 },
         Supervision {
             job,
             head_tail: true,
@@ -680,6 +728,7 @@ pub(crate) async fn shell_mode(
             limits: profile.limits.clone(),
             ceiling_job: false,
             capture_root: profile.scratch.clone(),
+            shell_output: !job,
         },
     )
     .await

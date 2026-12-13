@@ -1,5 +1,5 @@
 use serde_json::Value;
-use spore_protocol::{Command, MAX_FRAME_BYTES, Request};
+use spore_protocol::{Command, Request};
 use std::{
     collections::VecDeque,
     io,
@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     process::{Child, Command as Process},
     sync::mpsc,
     task::JoinHandle,
@@ -84,9 +84,6 @@ async fn frame<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::Result<Option<Vec
         }
         let end = bytes.iter().position(|b| *b == b'\n');
         let count = end.map_or(bytes.len(), |i| i + 1);
-        if result.len() + count > MAX_FRAME_BYTES {
-            return Err(io::Error::other("server frame exceeds size limit"));
-        }
         result.extend_from_slice(&bytes[..count]);
         reader.consume(count);
         if end.is_some() {
@@ -163,17 +160,14 @@ async fn read_diagnostics<R: AsyncBufRead + Unpin>(
     }
 }
 
-async fn write_requests(
-    mut input: tokio::process::ChildStdin,
+async fn write_requests<W: AsyncWrite + Unpin>(
+    mut input: W,
     mut outgoing: mpsc::Receiver<Value>,
     events: mpsc::Sender<ServerMessage>,
 ) -> io::Result<()> {
     while let Some(value) = outgoing.recv().await {
         let mut bytes = serde_json::to_vec(&value).map_err(io::Error::other)?;
         bytes.push(b'\n');
-        if bytes.len() > MAX_FRAME_BYTES {
-            return Err(io::Error::other("client request exceeds size limit"));
-        }
         let result = tokio::time::timeout(Duration::from_secs(3), async {
             input.write_all(&bytes).await?;
             input.flush().await
@@ -424,6 +418,69 @@ mod tests {
         assert!(
             matches!(rx.recv().await, Some(ServerMessage::Closed(reason)) if reason == "invalid JSON from server")
         );
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn server_reader_accepts_large_unicode_json_and_preserves_frames() {
+        let value = serde_json::json!({"text": "🦀é".repeat(200_000)});
+        let mut bytes = serde_json::to_vec(&value).unwrap();
+        assert!(bytes.len() > 1024 * 1024);
+        bytes.extend_from_slice(b"\n{}\n");
+        let (tx, mut rx) = mpsc::channel(4);
+        let startup = Arc::new(Mutex::new((false, String::new())));
+        read_server(
+            BufReader::with_capacity(7, bytes.as_slice()),
+            tx,
+            startup.clone(),
+        )
+        .await;
+        assert!(startup.lock().unwrap().0);
+        assert!(matches!(rx.recv().await, Some(ServerMessage::Frame(actual)) if actual == value));
+        assert!(
+            matches!(rx.recv().await, Some(ServerMessage::Frame(actual)) if actual == serde_json::json!({}))
+        );
+        assert!(
+            matches!(rx.recv().await, Some(ServerMessage::Closed(reason)) if reason == "server exited")
+        );
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn server_reader_rejects_unterminated_json() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let startup = Arc::new(Mutex::new((false, String::new())));
+        read_server(&b"{\"ready\":true}"[..], tx, startup.clone()).await;
+        assert!(!startup.lock().unwrap().0);
+        assert!(
+            matches!(rx.recv().await, Some(ServerMessage::Closed(reason)) if reason == "incomplete server frame")
+        );
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn request_writer_accepts_large_unicode_json_and_preserves_frames() {
+        let value = serde_json::json!({"text": "🦀é".repeat(200_000)});
+        let mut expected = serde_json::to_vec(&value).unwrap();
+        assert!(expected.len() > 1024 * 1024);
+        expected.extend_from_slice(b"\n{}\n");
+        let (tx, outgoing) = mpsc::channel(2);
+        tx.send(value).await.unwrap();
+        tx.send(serde_json::json!({})).await.unwrap();
+        drop(tx);
+        let (events, mut rx) = mpsc::channel(4);
+        let (input, mut output) = tokio::io::duplex(127);
+        let writer = tokio::spawn(write_requests(input, outgoing, events));
+        let mut actual = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::io::AsyncReadExt::read_to_end(&mut output, &mut actual)
+                .await
+                .unwrap();
+            writer.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(actual, expected);
         assert!(rx.recv().await.is_none());
     }
 

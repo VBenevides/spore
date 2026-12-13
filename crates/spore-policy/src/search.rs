@@ -15,15 +15,11 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 const ENTRY_LIMIT: usize = 20_000;
-const BYTE_LIMIT: usize = 16 * 1024 * 1024;
-const FILE_LIMIT: usize = 1024 * 1024;
-const OUTPUT_LIMIT: usize = 40_000;
+const OUTPUT_LIMIT: usize = 50 * 1024;
 const MAX_DEPTH: usize = 64;
-const SEARCH_DEADLINE: Duration = Duration::from_secs(2);
 const REGEX_SIZE_LIMIT: usize = 1024 * 1024;
 const REGEX_DFA_SIZE_LIMIT: usize = 1024 * 1024;
-const MATCH_PREVIEW_LIMIT: usize = 512;
-const MATCH_PREVIEW_CONTEXT: usize = 96;
+const MATCH_PREVIEW_LIMIT: usize = 500;
 const CACHE_FILE_LIMIT: usize = 512 * 1024;
 const CACHE_BYTE_LIMIT: usize = 64 * 1024 * 1024;
 const CACHE_ENTRY_LIMIT: usize = 4_096;
@@ -209,10 +205,10 @@ fn read_cacheable_text(path: &Path, length: u64) -> Option<Arc<str>> {
         return None;
     }
     let mut bytes = Vec::with_capacity(length.min(CACHE_FILE_LIMIT as u64) as usize);
-    file.take((FILE_LIMIT + 1) as u64)
+    file.take((CACHE_FILE_LIMIT + 1) as u64)
         .read_to_end(&mut bytes)
         .ok()?;
-    if bytes.len() > FILE_LIMIT || bytes.contains(&0) {
+    if bytes.len() > CACHE_FILE_LIMIT || bytes.contains(&0) {
         return None;
     }
     String::from_utf8(bytes).ok().map(Arc::from)
@@ -345,33 +341,11 @@ fn find_match(
         .map(|start| (start, start + needle.len()))
 }
 
-fn bounded_preview(line: &str, start: usize, end: usize) -> String {
-    if line.len() <= MATCH_PREVIEW_LIMIT {
-        return line.into();
+fn bounded_preview(line: &str, _start: usize, _end: usize) -> String {
+    match line.char_indices().nth(MATCH_PREVIEW_LIMIT) {
+        Some((end, _)) => format!("{}... [truncated]", &line[..end]),
+        None => line.into(),
     }
-    let mut from = start.saturating_sub(MATCH_PREVIEW_CONTEXT).min(line.len());
-    while from > 0 && !line.is_char_boundary(from) {
-        from -= 1;
-    }
-    let mut to = end
-        .saturating_add(MATCH_PREVIEW_CONTEXT)
-        .min(from.saturating_add(MATCH_PREVIEW_LIMIT))
-        .min(line.len());
-    while to < line.len() && !line.is_char_boundary(to) {
-        to += 1;
-    }
-    if to <= from {
-        return String::new();
-    }
-    let mut preview = String::with_capacity(to - from + 6);
-    if from > 0 {
-        preview.push('…');
-    }
-    preview.push_str(&line[from..to]);
-    if to < line.len() {
-        preview.push('…');
-    }
-    preview
 }
 
 fn walker(root: &Path, base: &Path, exclusions: &[PathBuf]) -> WalkBuilder {
@@ -409,13 +383,7 @@ pub(crate) fn run(
     cancel: &CancellationToken,
     lifetime: &CancellationToken,
 ) -> Result<ExecutionOutput, ExecutionError> {
-    run_until(
-        profile,
-        request,
-        cancel,
-        lifetime,
-        Instant::now() + SEARCH_DEADLINE,
-    )
+    run_until(profile, request, cancel, lifetime, None)
 }
 
 /// Whether the walk goes on after one step.
@@ -428,11 +396,10 @@ enum Flow {
 enum Loaded {
     Text(Arc<str>),
     Skip,
-    Stop,
 }
 
 fn validate_request(request: &Request) -> Result<Vec<PathBuf>, ExecutionError> {
-    if !(1..=200).contains(&request.limit)
+    if request.limit == 0
         || request.query.len() > 1024
         || request.query.contains(['\n', '\r', '\0'])
         || (!matches!(request.kind, SearchKind::Files) && request.query.is_empty())
@@ -503,7 +470,7 @@ struct Search<'a> {
     request: &'a Request,
     cancel: &'a CancellationToken,
     lifetime: &'a CancellationToken,
-    deadline: Instant,
+    deadline: Option<Instant>,
     base: PathBuf,
     exclusions: Vec<PathBuf>,
     regex: Option<regex::Regex>,
@@ -511,7 +478,6 @@ struct Search<'a> {
     simd_literal: bool,
     results: Results,
     entries: usize,
-    bytes_read: usize,
     output_size: usize,
 }
 
@@ -522,7 +488,9 @@ impl Search<'_> {
     }
 
     fn timed_out(&mut self) -> Option<Flow> {
-        (Instant::now() >= self.deadline).then(|| self.stop("time_limit"))
+        self.deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+            .then(|| self.stop("time_limit"))
     }
 
     fn find(&self, text: &str) -> Option<(usize, usize)> {
@@ -634,30 +602,32 @@ impl Search<'_> {
         Ok(Flow::Next)
     }
 
-    /// Read a file body, from the cache when possible. The byte budget is the
-    /// same whether content came from the cache or a direct read.
+    /// Read a regular UTF-8 file, using the bounded cache when possible.
+    /// File size does not limit search. Cancellation remains active during reads.
     fn load(&mut self, path: &Path, size: u64) -> Result<Loaded, ExecutionError> {
         if let Some(text) = cached_text(path) {
-            self.bytes_read += text.len();
-            if self.bytes_read > BYTE_LIMIT {
-                self.stop("byte_limit");
-                return Ok(Loaded::Stop);
-            }
             return Ok(Loaded::Text(text));
         }
-        let file = open_search_file(path)?;
+        let mut file = open_search_file(path)?;
         if !file.metadata()?.is_file() {
             self.results.skipped_files += 1;
             return Ok(Loaded::Skip);
         }
-        let mut bytes = Vec::with_capacity(size.min((FILE_LIMIT + 1) as u64) as usize);
-        file.take((FILE_LIMIT + 1) as u64).read_to_end(&mut bytes)?;
-        self.bytes_read += bytes.len();
-        if self.bytes_read > BYTE_LIMIT {
-            self.stop("byte_limit");
-            return Ok(Loaded::Stop);
+        let mut bytes = Vec::with_capacity(size.min(64 * 1024) as usize);
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            check_cancel(self.cancel, self.lifetime)?;
+            let count = file.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            if buffer[..count].contains(&0) {
+                self.results.skipped_files += 1;
+                return Ok(Loaded::Skip);
+            }
+            bytes.extend_from_slice(&buffer[..count]);
         }
-        if bytes.len() > FILE_LIMIT || bytes.contains(&0) {
+        if bytes.contains(&0) {
             self.results.skipped_files += 1;
             return Ok(Loaded::Skip);
         }
@@ -676,14 +646,9 @@ impl Search<'_> {
         relative: &Path,
         metadata: &fs::Metadata,
     ) -> Result<Flow, ExecutionError> {
-        if metadata.len() > FILE_LIMIT as u64 {
-            self.results.skipped_files += 1;
-            return Ok(Flow::Next);
-        }
         match self.load(path, metadata.len())? {
             Loaded::Text(text) => self.search_lines(&text, relative),
             Loaded::Skip => Ok(Flow::Next),
-            Loaded::Stop => Ok(Flow::Stop),
         }
     }
 
@@ -702,11 +667,7 @@ impl Search<'_> {
             let result = Match {
                 path: relative.into(),
                 line: Some(index + 1),
-                text: Some(if self.regex.is_some() {
-                    bounded_preview(line, start, end)
-                } else {
-                    line.into()
-                }),
+                text: Some(bounded_preview(line, start, end)),
             };
             let size = serde_json::to_vec(&result)
                 .map_err(|error| ExecutionError::Failed(error.to_string()))?
@@ -729,7 +690,7 @@ fn run_until(
     request: Request,
     cancel: &CancellationToken,
     lifetime: &CancellationToken,
-    deadline: Instant,
+    deadline: impl Into<Option<Instant>>,
 ) -> Result<ExecutionOutput, ExecutionError> {
     check_cancel(cancel, lifetime)?;
     let exclusions = validate_request(&request)?;
@@ -761,7 +722,7 @@ fn run_until(
         request: &request,
         cancel,
         lifetime,
-        deadline,
+        deadline: deadline.into(),
         base,
         exclusions,
         regex,
@@ -769,7 +730,6 @@ fn run_until(
         simd_literal,
         results,
         entries: 0,
-        bytes_read: 0,
         output_size: 0,
     };
     for entry in walk {
@@ -784,9 +744,17 @@ fn run_until(
     check_cancel(cancel, lifetime)?;
     let mut results = search.results;
     results.truncated = results.stop_reason.is_some();
+    let mut stdout = serde_json::to_string(&results)
+        .map_err(|error| ExecutionError::Failed(error.to_string()))?;
+    while stdout.len() > OUTPUT_LIMIT && !results.matches.is_empty() {
+        results.matches.pop();
+        results.truncated = true;
+        results.stop_reason = Some("output_limit");
+        stdout = serde_json::to_string(&results)
+            .map_err(|error| ExecutionError::Failed(error.to_string()))?;
+    }
     Ok(ExecutionOutput {
-        stdout: serde_json::to_string(&results)
-            .map_err(|error| ExecutionError::Failed(error.to_string()))?,
+        stdout,
         stderr: String::new(),
         exit_code: 0,
         truncated: results.truncated,
@@ -810,13 +778,11 @@ mod tests {
     }
 
     #[test]
-    fn regex_preview_is_bounded_and_centered_on_the_match() {
-        let line = format!("{}needle{}", "x".repeat(5_000), "y".repeat(5_000));
-        let preview = bounded_preview(&line, 5_000, 5_006);
-        assert!(preview.contains("needle"));
-        assert!(preview.starts_with('…'));
-        assert!(preview.ends_with('…'));
-        assert!(preview.len() <= MATCH_PREVIEW_LIMIT + 8);
+    fn match_preview_keeps_the_first_500_characters_like_pi() {
+        let line = format!("{}needle", "β".repeat(5_000));
+        let preview = bounded_preview(&line, 10_000, 10_006);
+        assert_eq!(preview, format!("{}... [truncated]", "β".repeat(500)));
+        assert!(!preview.contains("needle"));
     }
 
     #[test]
@@ -998,9 +964,7 @@ mod tests {
         assert!(line.is_char_boundary(start) && line.is_char_boundary(end));
         assert_eq!(&line[start..end], "café");
         let preview = bounded_preview(&line, start, end);
-        assert!(preview.contains("café"));
-        assert!(preview.starts_with('…'));
-        assert!(preview.ends_with('…'));
+        assert_eq!(preview, format!("{}... [truncated]", "é".repeat(500)));
     }
 }
 

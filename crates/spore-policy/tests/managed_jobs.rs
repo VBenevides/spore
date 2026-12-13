@@ -105,7 +105,7 @@ async fn managed_shell_allows_a_day_and_rejects_longer() {
 }
 
 #[tokio::test]
-async fn normal_shell_keeps_the_two_minute_ceiling() {
+async fn normal_shell_accepts_the_pi_timer_ceiling() {
     let workspace = tempfile::tempdir().unwrap();
     let env = select_backend("none")
         .unwrap()
@@ -119,7 +119,7 @@ async fn normal_shell_keeps_the_two_minute_ceiling() {
         .execute(
             Operation::Shell {
                 command: "true".into(),
-                timeout_ms: MAX_COMMAND_TIMEOUT_MS,
+                timeout_ms: MAX_SHELL_TIMEOUT_MS,
             },
             CancellationToken::new(),
         )
@@ -130,14 +130,14 @@ async fn normal_shell_keeps_the_two_minute_ceiling() {
         .execute(
             Operation::Shell {
                 command: "true".into(),
-                timeout_ms: MAX_COMMAND_TIMEOUT_MS + 1,
+                timeout_ms: MAX_SHELL_TIMEOUT_MS + 1,
             },
             CancellationToken::new(),
         )
         .await
         .unwrap_err();
     assert!(
-        matches!(error, ExecutionError::Denied(ref message) if message.contains("1..3600000")),
+        matches!(error, ExecutionError::Denied(ref message) if message.contains("1..2147483647")),
         "{error}"
     );
     env.shutdown().await.unwrap();

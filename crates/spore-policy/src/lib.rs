@@ -1,7 +1,11 @@
 //! Authorization and execution boundaries.
 
-/// Upper bound on the run time of a single command: one hour.
+/// Upper bound for non-shell process integrations: one hour.
 pub const MAX_COMMAND_TIMEOUT_MS: u64 = 3_600_000;
+
+/// Explicit shell deadline, matching Pi's maximum Node timer duration.
+/// A shell operation with timeout_ms = 0 has no deadline.
+pub const MAX_SHELL_TIMEOUT_MS: u64 = 2_147_483_647;
 
 pub mod approval_policy;
 pub mod approval_profile;

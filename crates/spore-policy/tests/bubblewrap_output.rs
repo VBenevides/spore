@@ -54,7 +54,8 @@ async fn truncated_stdout_and_stderr_are_readable_after_the_worker_exits() {
         .unwrap();
     assert!(output.truncated);
     assert_eq!(output.exit_code, 7);
-    assert!(!output.stdout.contains("stdout-1500\n"));
+    assert!(!output.stdout.contains("stdout-500\n"));
+    assert!(output.stdout.contains("stdout-3000\n"));
     let path = capture_path(&output.stderr);
     assert!(path.starts_with("/output/spore-output-"), "{path}");
     let listing = read(env.as_ref(), &path, 1).await;
@@ -187,6 +188,85 @@ async fn captures_do_not_open_other_sessions_host_tmp_or_file_tool_writes() {
             )
             .await
             .is_err()
+    );
+}
+
+#[tokio::test]
+async fn large_file_requests_and_shell_captures_cross_the_worker_boundary() {
+    let workspace = tempfile::tempdir().unwrap();
+    let env = environment(workspace.path()).await;
+    let content = format!("{}\nneedle\n", "padding\n".repeat(400_000));
+    assert!(content.len() > 2 * 1024 * 1024);
+    env.execute(
+        Operation::Write {
+            path: "large.md".into(),
+            content: content.clone(),
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(workspace.path().join("large.md")).unwrap(),
+        content
+    );
+    let read = env
+        .execute(
+            Operation::Read {
+                path: "large.md".into(),
+                offset: 400_002,
+                limit: 1,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(read.stdout.ends_with("400002: needle\n"));
+    let version = read
+        .stdout
+        .lines()
+        .next()
+        .unwrap()
+        .strip_prefix("Version: ")
+        .unwrap();
+    env.execute(
+        Operation::VerifiedEdit {
+            path: "large.md".into(),
+            old_text: "needle".into(),
+            new_text: "x".repeat(2 * 1024 * 1024 + 1),
+            expected_sha256: version.into(),
+            read_start: 400_002,
+            read_end: 400_002,
+            read_ranges: vec![],
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        std::fs::metadata(workspace.path().join("large.md"))
+            .unwrap()
+            .len()
+            > content.len() as u64
+    );
+    let output = env.execute(Operation::Shell {
+        command: "head -c 9437184 /dev/zero | tr '\\000' x; printf '\\nfinished\\n'; printf once > marker".into(), timeout_ms: 0,
+    }, CancellationToken::new()).await.unwrap();
+    assert_eq!(output.exit_code, 0);
+    assert!(output.stdout.ends_with("finished\n"));
+    assert!(output.truncated);
+    assert_eq!(
+        std::fs::read_to_string(workspace.path().join("marker")).unwrap(),
+        "once"
+    );
+    let capture = capture_path(&output.stderr);
+    let (host, visible) = env.capture_directory().unwrap();
+    let host_capture = host.join(Path::new(&capture).strip_prefix(visible).unwrap());
+    assert!(
+        std::fs::metadata(host_capture.join("stdout"))
+            .unwrap()
+            .len()
+            > 8 * 1024 * 1024
     );
 }
 

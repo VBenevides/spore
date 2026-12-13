@@ -212,7 +212,16 @@ impl Runtime {
             )?;
         }
         command.arg(image).arg("--execution-worker");
-        let result = crate::process::supervise(command, timeout, cancel, lifetime, 1_048_576).await;
+        let result = crate::process::supervise_with_ceiling(
+            command,
+            timeout,
+            cancel,
+            lifetime,
+            1_048_576,
+            crate::limits::Limits::default(),
+            true,
+        )
+        .await;
         let mut cleanup = self.command();
         cleanup.args(["rm", "--force", &name]);
         let removed = crate::process::supervise(

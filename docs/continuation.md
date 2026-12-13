@@ -12,11 +12,14 @@ The stream adapter records the condition in the typed `Reply.truncated` flag whi
 
 ## Agent behavior
 
+Main provider replies have no fixed 1 MiB text ceiling or 16-tool-call ceiling in the agent. The request still uses the model's output-token limit. Tool authorization, cancellation, transport limits, and separate side-completion budgets remain unchanged. Only explicitly parallel-safe read-only tools can run concurrently. Larger replies and tool-call groups can use more memory and other resources.
+
 - At most two continuation requests are made per user turn, so one user prompt can produce three provider calls including the original completion. This bound is a constant, not a user-facing setting.
 - Before each continuation, the agent adds an ephemeral assistant message containing the text accepted so far and a short user instruction to continue exactly where the answer stopped. These messages exist only in that request. The saved session receives one combined assistant message, so visible history never contains the continuation instruction.
 - Usage is recorded and emitted for every provider attempt. Session totals therefore include the original completion and all continuations.
-- Empty replies with no tool calls use the normal request retry budget. Repeated segments and response-size limits still stop continuation safely.
-- A truncated turn that contains tool calls is not continued. Tool authorization and execution proceed normally. If a continuation attempt itself returns tool calls, the tool turn is handled normally and no further text continuation is requested.
+- Empty replies with no tool calls use the normal request retry budget. Empty or repeated segments stop continuation safely.
+- A truncated reply that contains tool calls does not execute any of them. Each call receives an error result that asks the model to send complete arguments. The next model request can reissue the calls. The agent does not request text continuation for that reply. This also applies when a continuation attempt returns truncated tool calls.
+- Tools wait for the final stop reason, including read-only tools that support early starts. Parseable streamed arguments do not prove that a token-limited response contains complete arguments. Non-truncated replies retain ordered results and parallel-safe execution.
 - Cancellation is checked before each continuation and is passed to every provider request.
 - If the answer is still truncated when the budget is exhausted or no progress is possible, the harness appends one metadata record:
 

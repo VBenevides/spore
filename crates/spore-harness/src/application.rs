@@ -988,7 +988,11 @@ impl Application {
         let primary_model = first
             .map(|route| route.model.clone())
             .or_else(|| config.provider.map(|_| config.model_id().to_owned()));
-        let primary_endpoint = config.endpoint.clone();
+        // The first default may belong to a different provider than the
+        // configured endpoint. Never restore that endpoint onto the default.
+        let primary_endpoint = (primary_provider == config.provider)
+            .then(|| config.endpoint.clone())
+            .flatten();
         if let Some(pinned) = &config.pinned_model {
             if config.provider != Some(pinned.provider) {
                 config.endpoint = None;
@@ -1781,22 +1785,17 @@ impl Application {
         Ok(())
     }
 
-    /// The next default route that can serve. A pinned session starts at the
-    /// first slot, because the pinned route does not need a slot.
+    /// The next default route that can serve. Explicit provider/model
+    /// selections never advance automatically to another route.
     fn next_default_route(&self) -> Option<crate::default_models::DefaultModel> {
-        if self.config.script.is_some() {
+        if self.config.script.is_some() || self.config.pinned_model.is_some() {
             return None;
         }
         let defaults = self.config.effective_default_models();
         let routes: Vec<_> = defaults.routes().map(|(_, route)| route).collect();
-        let skip = if self.config.pinned_model.is_some() {
-            0
-        } else {
-            routes.iter().position(|route| {
-                self.config.provider == Some(route.provider)
-                    && self.config.model_id() == route.model
-            })? + 1
-        };
+        let skip = routes.iter().position(|route| {
+            self.config.provider == Some(route.provider) && self.config.model_id() == route.model
+        })? + 1;
         routes
             .into_iter()
             .skip(skip)
@@ -1808,18 +1807,12 @@ impl Application {
             .cloned()
     }
 
-    /// Move to the next default route. A pinned session drops its pin for the
-    /// rest of the session only. The saved setting stays unchanged.
+    /// Move an unpinned session to the next default route.
     fn switch_to_fallback(&mut self) -> bool {
         let Some(route) = self.next_default_route() else {
             return false;
         };
-        let pinned = self.config.pinned_model.take();
-        if self.select_default_route(&route).is_ok() {
-            return true;
-        }
-        self.config.pinned_model = pinned;
-        false
+        self.select_default_route(&route).is_ok()
     }
 
     /// Move back to a higher-priority route once it has quota again. Every turn
@@ -2313,7 +2306,12 @@ impl Application {
             ),
             self.config.model_id()
         );
-        let message = if self.switch_to_fallback() {
+        let message = if self.config.pinned_model.is_some() {
+            reset_quota_fallback(&self.fallback_used);
+            format!(
+                "Quota ended for {ended}. The selected provider/model remains pinned. Select another provider/model explicitly to switch."
+            )
+        } else if self.switch_to_fallback() {
             format!(
                 "Quota ended for {ended}. Switched to {}/{} for the next turn and the rest of this session.",
                 interaction::route_name(

@@ -5,7 +5,8 @@ use serde_json::{Value, json};
 use spore_agent::Tool;
 use spore_models::ToolDefinition;
 use spore_policy::{
-    ExecutionEnvironment, ExecutionError, MAX_COMMAND_TIMEOUT_MS, Operation, inspection::Inspection,
+    ExecutionEnvironment, ExecutionError, MAX_COMMAND_TIMEOUT_MS, MAX_SHELL_TIMEOUT_MS, Operation,
+    inspection::Inspection,
 };
 use std::{
     collections::BTreeMap,
@@ -818,12 +819,6 @@ fn validate_edit_arguments(map: &serde_json::Map<String, Value>) -> Result<bool,
     if edits.is_empty() {
         return Err(ExecutionError::Denied("edits must not be empty".into()));
     }
-    if edits.len() > 64 {
-        return Err(ExecutionError::Denied(format!(
-            "edits has {} entries; the maximum is 64",
-            edits.len()
-        )));
-    }
     for (index, edit) in edits.iter().enumerate() {
         validate_edit_entry(index, edit)?;
     }
@@ -995,8 +990,8 @@ impl Tool for Builtin {
                 vec!["path", "pattern", "language"],
             ),
             "search" => (
-                "Search files, literal text, regular expressions, or declaration-prefix heuristics. Not AST search. Exclusions are relative path prefixes. Results and work are bounded. Workspace-local .gitignore, .ignore, and .git/info/exclude rules are honored.",
-                json!({"path":{"type":"string"},"query":{"type":"string","maxLength":1024},"kind":{"type":"string","enum":["files","text","declarations"]},"limit":{"type":"integer","minimum":1,"maximum":200},"exclude":{"type":"array","maxItems":64,"items":{"type":"string"}},"regex":{"type":"boolean","description":"Interpret query as a bounded regular expression. Default false."},"case_insensitive":{"type":"boolean","description":"Match without case sensitivity. Default false."}}),
+                "Search files, literal text, regular expressions, or declaration-prefix heuristics. Not AST search. Exclusions are relative path prefixes. Output is bounded to 50 KiB; the result limit defaults to 100. Workspace-local .gitignore, .ignore, and .git/info/exclude rules are honored.",
+                json!({"path":{"type":"string"},"query":{"type":"string","maxLength":1024},"kind":{"type":"string","enum":["files","text","declarations"]},"limit":{"type":"integer","minimum":1},"exclude":{"type":"array","maxItems":64,"items":{"type":"string"}},"regex":{"type":"boolean","description":"Interpret query as a bounded regular expression. Default false."},"case_insensitive":{"type":"boolean","description":"Match without case sensitivity. Default false."}}),
                 vec!["path", "query"],
             ),
             "write" => (
@@ -1005,13 +1000,13 @@ impl Tool for Builtin {
                 vec!["path", "content"],
             ),
             "edit" => (
-                "Edit one unique exact match with old_text/new_text, or make one atomic multi-hunk edit with edits[] (up to 64 non-overlapping {old_text,new_text} entries). Every match must be inside a read range recorded for that exact file version. Use one edits[] call for multiple regions of the same file; separate edit calls change the version and require new reads. Read the affected path first. Every edit attempt consumes the recorded ranges by default: a successful edit always consumes them, and a failed edit restores them only while they are still the newest activity for that path. Read the file again after any edit attempt unless the error says the same range is retryable. A verified empty file can be filled by passing old_text \"\" after a read reports Read-Range: 1-0; empty old_text is rejected for non-empty files and batch entries. Stale versions, ambiguous matches, overlaps, and wrong ranges are rejected and leave the file unchanged.",
-                json!({"path":{"type":"string"},"old_text":{"type":"string","description":"Exact text to replace. Use this single-edit form together with new_text; empty is allowed only for a verified empty file whose read reported Read-Range: 1-0."},"new_text":{"type":"string","description":"Replacement for the single old_text match."},"edits":{"type":"array","maxItems":64,"description":"Alternative multi-hunk form: non-overlapping exact replacements applied atomically in one call. Do not combine with old_text or new_text.","items":{"type":"object","properties":{"old_text":{"type":"string","description":"Exact text to replace; must occur exactly once and must not be empty."},"new_text":{"type":"string","description":"Replacement text."}},"required":["old_text","new_text"],"additionalProperties":false}}}),
+                "Edit one unique exact match with old_text/new_text, or make one atomic multi-hunk edit with edits[] (non-overlapping {old_text,new_text} entries). Every match must be inside a read range recorded for that exact file version. Use one edits[] call for multiple regions of the same file; separate edit calls change the version and require new reads. Read the affected path first. Every edit attempt consumes the recorded ranges by default: a successful edit always consumes them, and a failed edit restores them only while they are still the newest activity for that path. Read the file again after any edit attempt unless the error says the same range is retryable. A verified empty file can be filled by passing old_text \"\" after a read reports Read-Range: 1-0; empty old_text is rejected for non-empty files and batch entries. Stale versions, ambiguous matches, overlaps, and wrong ranges are rejected and leave the file unchanged.",
+                json!({"path":{"type":"string"},"old_text":{"type":"string","description":"Exact text to replace. Use this single-edit form together with new_text; empty is allowed only for a verified empty file whose read reported Read-Range: 1-0."},"new_text":{"type":"string","description":"Replacement for the single old_text match."},"edits":{"type":"array","minItems":1,"description":"Alternative multi-hunk form: non-overlapping exact replacements applied atomically in one call. Do not combine with old_text or new_text.","items":{"type":"object","properties":{"old_text":{"type":"string","description":"Exact text to replace; must occur exactly once and must not be empty."},"new_text":{"type":"string","description":"Replacement text."}},"required":["old_text","new_text"],"additionalProperties":false}}}),
                 vec!["path"],
             ),
             _ => (
-                "Run a shell command in the selected execution environment. Prefer `read` for file contents and this tool for searches, builds, tests, and filesystem work. timeout_ms defaults to 120000 and may not exceed 3600000 (one hour). A background '&' process is not a managed job: its process group is killed when the call returns. Use the jobs tool for longer commands. When /bin/bash is available, commands run with pipefail so a failing pipeline stage is not hidden by head/tail; otherwise pipeline status is the last command. Results start with status: ok|no_match|sigpipe|failed; a search with no matches exits 1 but is reported as no_match. Bounded reduction is automatic for recognized test/build commands and creates a private raw capture; set reduce_output:false to keep raw output.",
-                json!({"command":{"type":"string"},"timeout_ms":{"type":"integer","minimum":1,"maximum":MAX_COMMAND_TIMEOUT_MS,"default":120000,"description":"Command deadline. Defaults to 120000 ms; use jobs for longer work."},"reduce_output":{"type":"boolean","description":"Default true for recognized single test/build/list/search commands; bounded reduction creates a private raw capture. Set false to keep raw output. Unknown, compound, and pipeline commands stay raw."}}),
+                "Run a shell command in the selected execution environment. Prefer `read` for file contents and this tool for searches, builds, tests, and filesystem work. Omit timeout_ms for no deadline, or set 1 through 2147483647 ms. Prefer ripgrep (`rg`) over grep when available. A background '&' process is not a managed job: its process group is killed when the call returns. Use the jobs tool for longer commands. When /bin/bash is available, commands run with pipefail so a failing pipeline stage is not hidden by head/tail; otherwise pipeline status is the last command. Results start with status: ok|no_match|sigpipe|failed; a search with no matches exits 1 but is reported as no_match. Bounded reduction is automatic for recognized test/build commands and creates a private raw capture; set reduce_output:false to keep raw output.",
+                json!({"command":{"type":"string"},"timeout_ms":{"type":"integer","minimum":1,"maximum":MAX_SHELL_TIMEOUT_MS,"description":"Optional command deadline in milliseconds. No deadline when omitted."},"reduce_output":{"type":"boolean","description":"Default true for recognized single test/build/list/search commands; bounded reduction creates a private raw capture. Set false to keep raw output. Unknown, compound, and pipeline commands stay raw."}}),
                 vec!["command"],
             ),
         };
@@ -1045,10 +1040,10 @@ impl Tool for Builtin {
             }
             "write" => "Create or fully replace a UTF-8 file.",
             "edit" => {
-                "Edit old_text/new_text in any recorded read range, or use edits[] (max 64) for one atomic multi-hunk edit at that version. Use one edits[] call for multiple regions; separate edits change the version. Read first. A successful or failed edit consumes the receipt, so read again after any edit attempt unless retry is allowed. Empty old_text only for Read-Range: 1-0."
+                "Edit old_text/new_text in any recorded read range, or use a non-empty edits[] array for one atomic multi-hunk edit at that version. Use one edits[] call for multiple regions; separate edits change the version. Read first. A successful or failed edit consumes the receipt, so read again after any edit attempt unless retry is allowed. Empty old_text only for Read-Range: 1-0."
             }
             "bash" => {
-                "Run shell searches, builds, tests, and filesystem work; timeout_ms defaults to 120000. Use read for file contents. Background '&' processes die with the call; use jobs for longer commands. Reduced output keeps a private raw capture."
+                "Run shell searches, builds, tests, and filesystem work. Prefer rg over grep when available. Omit timeout_ms for no deadline. Use read for file contents. Background '&' processes die with the call; use jobs for longer commands. Reduced output keeps a private raw capture."
             }
             "search" => "Search files, text, regexes, or declarations.",
             "ast_search" => "Parser-backed AST pattern search through installed ast-grep.",
@@ -1209,9 +1204,30 @@ impl Builtin {
         environment: &dyn ExecutionEnvironment,
         cancel: &CancellationToken,
     ) -> Result<Rendered, ExecutionError> {
+        if self.0 == "read" {
+            // The backend bounds complete lines. Do not shorten the visible
+            // range after its receipt has been recorded.
+            return Ok(Rendered {
+                text: format!(
+                    "exit_code: {}\n{}{}",
+                    output.exit_code,
+                    if output.truncated {
+                        "truncated: true\n"
+                    } else {
+                        ""
+                    },
+                    output.stdout
+                ),
+                failed: output.exit_code != 0,
+            });
+        }
         // Keep stderr and its recovery reference before the bounded stdout preview.
-        let truncated =
-            output.truncated || output.stdout.len() > 48_000 || output.stderr.len() > 12_000;
+        let truncated = output.truncated
+            || if shell_command.is_some() {
+                shell_tail_start(&shell_body(output)) > 0
+            } else {
+                output.stdout.len() > 48_000 || output.stderr.len() > 12_000
+            };
         let mut receipt_notes = Vec::new();
         if output.exit_code == 0
             && let Some(reads) = shell_reads
@@ -1250,15 +1266,23 @@ impl Builtin {
         if self.0 != "bash" {
             return Ok((None, None));
         }
-        map.entry("timeout_ms").or_insert(json!(120_000));
-        // A negative integer cannot become an unsigned one. Map it to zero, so the
-        // range check refuses it with the message that names the range.
+        if map.get("timeout_ms").and_then(Value::as_u64) == Some(0) {
+            return Err(ExecutionError::Denied(format!(
+                "shell timeout_ms must be between 1 and {MAX_SHELL_TIMEOUT_MS}; omit it for no deadline"
+            )));
+        }
+        // Zero is an internal sentinel, never an accepted explicit tool argument.
+        map.entry("timeout_ms").or_insert(json!(0));
+        // Reject negative values before unsigned deserialization, with a
+        // diagnostic that names the accepted explicit range.
         if map
             .get("timeout_ms")
             .and_then(Value::as_i64)
             .is_some_and(|value| value < 0)
         {
-            map.insert("timeout_ms".into(), json!(0));
+            return Err(ExecutionError::Denied(format!(
+                "shell timeout_ms must be between 1 and {MAX_SHELL_TIMEOUT_MS}"
+            )));
         }
         let reduce_output = take_reduce_output(map)?;
         let command = map.get("command").and_then(Value::as_str);
@@ -1353,7 +1377,11 @@ fn classify_inspection(operation: Operation) -> Operation {
     match spore_policy::inspection::classify(&command) {
         Some(command) => Operation::Inspect {
             command,
-            timeout_ms,
+            timeout_ms: if timeout_ms == 0 {
+                10_000
+            } else {
+                timeout_ms.min(MAX_COMMAND_TIMEOUT_MS)
+            },
         },
         None => Operation::Shell {
             command,
@@ -1490,12 +1518,44 @@ fn validate_shell_request(command: &str, timeout_ms: u64) -> Result<(), Executio
     if sleep_polling_denied(command) {
         return Err(ExecutionError::Denied(SLEEP_POLLING_MESSAGE.into()));
     }
-    if !(1..=MAX_COMMAND_TIMEOUT_MS).contains(&timeout_ms) {
+    if timeout_ms > MAX_SHELL_TIMEOUT_MS {
         return Err(ExecutionError::Denied(format!(
-            "shell timeout_ms must be between 1 and {MAX_COMMAND_TIMEOUT_MS}; got {timeout_ms}. Use jobs for commands that need longer than {MAX_COMMAND_TIMEOUT_MS} ms."
+            "shell timeout_ms must be between 1 and {MAX_SHELL_TIMEOUT_MS}; got {timeout_ms}. Omit it for no deadline."
         )));
     }
     Ok(())
+}
+
+fn shell_body(output: &spore_policy::ExecutionOutput) -> String {
+    let mut body = String::new();
+    if !output.stderr.trim().is_empty() {
+        body.push_str("stderr:\n");
+        body.push_str(&output.stderr);
+        if !body.ends_with('\n') {
+            body.push('\n');
+        }
+    }
+    if !output.stdout.trim().is_empty() {
+        body.push_str("stdout:\n");
+        body.push_str(&output.stdout);
+    }
+    body
+}
+
+/// Pi's shell preview keeps the last 2,000 lines or 50 KiB.
+fn shell_tail_start(text: &str) -> usize {
+    let mut start = text.len().saturating_sub(50 * 1024);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    let line_start = text
+        .strip_suffix('\n')
+        .unwrap_or(text)
+        .match_indices('\n')
+        .rev()
+        .nth(1999)
+        .map_or(0, |(index, _)| index + 1);
+    start.max(line_start)
 }
 
 /// Render the model-visible text of one tool result.
@@ -1536,6 +1596,23 @@ fn render_output(
     writeln!(rendered, "exit_code: {}", output.exit_code).expect("writing to a String cannot fail");
     if truncated {
         rendered.push_str("truncated: true\n");
+    }
+    if shell_command.is_some() {
+        let body = shell_body(output);
+        let start = shell_tail_start(&body);
+        if start > 0 || output.truncated {
+            if let Some(reference) = output
+                .stderr
+                .lines()
+                .rev()
+                .find(|line| line.starts_with("Full output: "))
+            {
+                push_preview(&mut rendered, reference, 1024);
+                rendered.push('\n');
+            }
+        }
+        rendered.push_str(&body[start..]);
+        return rendered;
     }
     let has_stderr = !output.stderr.trim().is_empty();
     if has_stderr {

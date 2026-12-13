@@ -51,16 +51,36 @@ async fn slow_protocol_consumers_have_a_bounded_deadline() {
     );
 }
 #[tokio::test]
-async fn framing_rejects_unterminated_and_oversized_input() {
-    assert!(
-        read_frame(&mut BufReader::new(&b"unfinished"[..]))
-            .await
-            .is_err()
+async fn framing_accepts_large_input_but_rejects_unterminated_input() {
+    for size in [10, 1_048_577] {
+        let bytes = vec![b'x'; size];
+        assert_eq!(
+            read_frame(&mut BufReader::new(bytes.as_slice()))
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof,
+        );
+    }
+    let text = "ação 🦀\n\"quoted\"\\".repeat(100_000);
+    let mut bytes = serde_json::to_vec(&serde_json::json!({
+        "jsonrpc":"2.0", "id":"large", "method":"prompt", "params":{"text":text}
+    }))
+    .unwrap();
+    bytes.push(b'\n');
+    assert!(bytes.len() > 1_048_576);
+    let first = bytes.clone();
+    bytes.extend_from_slice(b"{\"next\":true}\n");
+    let mut reader = BufReader::with_capacity(127, bytes.as_slice());
+    let received = read_frame(&mut reader).await.unwrap().unwrap();
+    assert_eq!(received, first);
+    match spore_protocol::decode_request(&received).unwrap().command {
+        spore_protocol::Command::Prompt { text: actual, .. } => assert_eq!(actual, text),
+        _ => panic!("expected prompt"),
+    }
+    assert_eq!(
+        read_frame(&mut reader).await.unwrap().unwrap(),
+        b"{\"next\":true}\n"
     );
-    let bytes = vec![b'x'; spore_protocol::MAX_FRAME_BYTES + 1];
-    assert!(
-        read_frame(&mut BufReader::new(bytes.as_slice()))
-            .await
-            .is_err()
-    );
+    assert!(read_frame(&mut reader).await.unwrap().is_none());
 }

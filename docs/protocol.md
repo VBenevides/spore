@@ -1,6 +1,6 @@
 # Protocol version 1
 
-Use JSON-RPC 2.0 over newline-delimited UTF-8 JSON. Each request needs a nonempty string identifier of at most 128 bytes. Frames are limited to 1 MiB. The TUI client keeps an ordered staging queue of at most 64 requests that the writer has not accepted yet. Sending appends to that queue and then drains it without waiting, so a slow or stalled server cannot block drawing or key handling. Order is preserved because a new request never bypasses an earlier staged one. A further request fails with `client request queue is full`, and a closed writer fails with `server input disconnected`.
+Use JSON-RPC 2.0 over newline-delimited UTF-8 JSON. Each request needs a nonempty string identifier of at most 128 bytes. Protocol frames have no fixed byte-size ceiling. Readers retain each complete newline-delimited frame before JSON decoding. Available memory still limits message size. JSON validation, command-specific limits, queue bounds, cancellation, and stalled-writer deadlines remain active. The TUI client keeps an ordered staging queue of at most 64 requests that the writer has not accepted yet. Sending appends to that queue and then drains it without waiting, so a slow or stalled server cannot block drawing or key handling. Order is preserved because a new request never bypasses an earlier staged one. A further request fails with `client request queue is full`, and a closed writer fails with `server input disconnected`.
 
 Initialize before other commands:
 

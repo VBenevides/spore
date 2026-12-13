@@ -108,6 +108,37 @@ fn model_selection_still_dispatches_the_same_command() {
 }
 
 #[test]
+fn identical_model_ids_keep_distinct_providers_through_selection_and_refresh() {
+    let (mut ui, mut state) = open(json!([
+        {"provider":"openai","id":"shared","label":"OpenAI shared","current":true},
+        {"provider":"opencode-go","id":"shared","label":"OpenCode Go shared"}
+    ]));
+    assert_eq!(picker(&ui).visible().len(), 2);
+    ui.move_selection(1);
+    let selected = Some(("opencode-go".to_owned(), "shared".to_owned()));
+    assert_eq!(picker(&ui).selected_model(), selected);
+    ui.picker_text('/');
+    assert_eq!(picker(&ui).selected_model(), selected);
+    assert!(ui.back());
+    ui.track("refresh".into(), Pending::Models);
+    ui.receive(
+        &json!({"id":"refresh","result":{"models":[
+            {"provider":"opencode-go","id":"shared","label":"OpenCode Go shared"},
+            {"provider":"openai","id":"shared","label":"OpenAI shared","current":true}
+        ]}}),
+        &mut state,
+    );
+    assert_eq!(picker(&ui).selected_model(), selected);
+    let action = ui.choose().unwrap();
+    assert!(matches!(
+        action.command,
+        Command::SelectModel { provider, model }
+            if provider == "opencode-go" && model == "shared"
+    ));
+    assert!(matches!(action.pending, Pending::Model));
+}
+
+#[test]
 fn search_spans_providers_and_clearing_restores_the_rail_filter() {
     let (mut ui, _) = open(sample());
     ui.toggle_focus();

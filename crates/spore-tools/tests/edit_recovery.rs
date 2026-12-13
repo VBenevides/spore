@@ -745,7 +745,7 @@ async fn complete_sed_ranges_authorize_edits_inside_the_range() {
 
 #[tokio::test]
 async fn truncated_shell_reads_keep_output_but_require_a_valid_read_before_editing() {
-    let content: String = (1..=2200)
+    let content: String = (1..=3200)
         .map(|line| format!("row-{line:04}-{}\n", "x".repeat(80)))
         .collect();
     let fixture = Fixture::new(&content).await;

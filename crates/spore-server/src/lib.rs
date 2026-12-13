@@ -6,8 +6,8 @@ use spore_agent::AgentEvent;
 use spore_harness::application::{AppError, Application, CompactionOutcome};
 use spore_harness::config::Config;
 use spore_protocol::{
-    Command, EVENT_QUEUE_CAPACITY, Event, EventKind, FavoriteUpdate, MAX_FRAME_BYTES, Page,
-    RequestIds, VERSION, decode_request, notification, result,
+    Command, EVENT_QUEUE_CAPACITY, Event, EventKind, FavoriteUpdate, Page, RequestIds, VERSION,
+    decode_request, notification, result,
 };
 use std::{future::Future, io, panic::AssertUnwindSafe, path::PathBuf, pin::Pin, time::Duration};
 use tokio::{
@@ -98,12 +98,6 @@ pub async fn read_frame<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::Result<O
         }
         let end = available.iter().position(|b| *b == b'\n');
         let count = end.map_or(available.len(), |i| i + 1);
-        if frame.len() + count > MAX_FRAME_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "protocol frame exceeds size limit",
-            ));
-        }
         frame.extend_from_slice(&available[..count]);
         reader.consume(count);
         if end.is_some() {
@@ -1535,12 +1529,6 @@ async fn write_frames<W: AsyncWrite + Unpin>(
         let Frame { value, flushed } = queued;
         let mut frame = serde_json::to_vec(&value).map_err(io::Error::other)?;
         frame.push(b'\n');
-        if frame.len() > MAX_FRAME_BYTES {
-            stop.cancel();
-            return Err(io::Error::other(
-                "outgoing protocol frame exceeds size limit",
-            ));
-        }
         let result = tokio::time::timeout(Duration::from_secs(3), async {
             output.write_all(&frame).await?;
             output.flush().await
@@ -1560,6 +1548,60 @@ async fn write_frames<W: AsyncWrite + Unpin>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod frame_size_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn large_final_events_are_written_in_full_and_acknowledged() {
+        let text = "ação 🦀\n\"quoted\"\\".repeat(100_000);
+        let value = notification(&Event {
+            sequence: 1,
+            turn_id: Some("large".into()),
+            kind: EventKind::TurnFinished {
+                text: text.clone(),
+                status: "completed".into(),
+                prompt_id: None,
+                elapsed_ms: None,
+            },
+        });
+        let mut expected = serde_json::to_vec(&value).unwrap();
+        expected.push(b'\n');
+        assert!(expected.len() > 1_048_576);
+        let (writer, reader) = tokio::io::duplex(1024);
+        let (tx, rx) = mpsc::channel(2);
+        let (ack_tx, ack_rx) = oneshot::channel();
+        tx.send(Frame {
+            value,
+            flushed: Some(ack_tx),
+        })
+        .await
+        .unwrap();
+        tx.send(Frame {
+            value: json!({"next":true}),
+            flushed: None,
+        })
+        .await
+        .unwrap();
+        drop(tx);
+        let stop = CancellationToken::new();
+        let written = write_frames(writer, rx, stop.clone());
+        let received = async {
+            let mut reader = BufReader::with_capacity(127, reader);
+            assert_eq!(read_frame(&mut reader).await.unwrap().unwrap(), expected);
+            assert_eq!(
+                read_frame(&mut reader).await.unwrap().unwrap(),
+                b"{\"next\":true}\n"
+            );
+            assert!(read_frame(&mut reader).await.unwrap().is_none());
+        };
+        let (result, ()) = tokio::join!(written, received);
+        result.unwrap();
+        ack_rx.await.unwrap();
+        assert!(!stop.is_cancelled());
+    }
 }
 
 /// Cancel one background task and take its application back within three seconds.

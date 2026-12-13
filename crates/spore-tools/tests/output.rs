@@ -4,7 +4,7 @@ use spore_tools::builtins;
 use tokio_util::sync::CancellationToken;
 
 #[test]
-fn bash_schema_bounds_timeout_at_one_hour_and_points_long_commands_to_jobs() {
+fn bash_schema_has_an_optional_pi_timer_and_points_long_commands_to_jobs() {
     let tool = builtins()
         .into_iter()
         .find(|tool| tool.definition().name == "bash")
@@ -12,12 +12,15 @@ fn bash_schema_bounds_timeout_at_one_hour_and_points_long_commands_to_jobs() {
     let definition = tool.definition();
     assert_eq!(
         definition.parameters["properties"]["timeout_ms"]["maximum"],
-        json!(spore_policy::MAX_COMMAND_TIMEOUT_MS)
+        json!(spore_policy::MAX_SHELL_TIMEOUT_MS)
     );
-    assert_eq!(
-        definition.parameters["properties"]["timeout_ms"]["default"],
-        json!(120_000)
+    assert!(
+        definition.parameters["properties"]["timeout_ms"]
+            .get("default")
+            .is_none()
     );
+    assert!(definition.description.contains("ripgrep"));
+    assert!(definition.description.contains("when available"));
     assert!(definition.description.contains("jobs"));
     assert!(tool.prompt_snippet().unwrap().contains("jobs"));
     assert!(definition.description.contains("background"));
@@ -32,14 +35,14 @@ async fn shell_validation_names_the_failed_field() {
     let environment = FakeEnvironment::with_outputs(vec![]);
     let timeout = tool
         .execute(
-            json!({"command":"true","timeout_ms":spore_policy::MAX_COMMAND_TIMEOUT_MS + 1}),
+            json!({"command":"true","timeout_ms":spore_policy::MAX_SHELL_TIMEOUT_MS + 1}),
             &environment,
             CancellationToken::new(),
         )
         .await
         .unwrap_err()
         .to_string();
-    assert!(timeout.contains("between 1 and 3600000"), "{timeout}");
+    assert!(timeout.contains("between 1 and 2147483647"), "{timeout}");
     let empty = tool
         .execute(
             json!({"command":""}),
@@ -409,7 +412,9 @@ async fn long_bash_output_keeps_the_tail_and_marks_the_omission() {
         .await
         .unwrap();
     assert!(text.contains("THE_END"), "{text:.200}");
-    assert!(text.contains("[preview truncated: first"), "{text:.200}");
+    assert!(text.contains("truncated: true"), "{text:.200}");
+    assert!(text.ends_with("THE_END"));
+    assert!(text.len() <= 50 * 1024 + 1024);
 }
 
 #[tokio::test]
@@ -525,15 +530,15 @@ async fn truncated_shell_file_reads_keep_success_output_and_exact_read_calls() {
                 true,
             ),
             (
-                format!("{}VISIBLE-SHELL-OUTPUT", "x".repeat(48_001)),
+                format!("{}VISIBLE-SHELL-OUTPUT", "x".repeat(51_201)),
                 "Full output: /private/raw-capture (private directory)".into(),
                 false,
             ),
             (
                 "VISIBLE-SHELL-OUTPUT".into(),
                 format!(
-                    "{}Full output: /private/raw-capture (private directory)",
-                    "x".repeat(12_001)
+                    "{}\nFull output: /private/raw-capture (private directory)",
+                    "x".repeat(51_201)
                 ),
                 false,
             ),
@@ -747,6 +752,6 @@ async fn sbx05_the_shell_names_its_range_for_zero_and_negative_timeouts() {
             .await
             .unwrap_err()
             .to_string();
-        assert!(text.contains("between 1 and 3600000"), "{value}: {text}");
+        assert!(text.contains("between 1 and 2147483647"), "{value}: {text}");
     }
 }

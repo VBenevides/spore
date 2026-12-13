@@ -1113,9 +1113,15 @@ impl ExecutionEnvironment for BubblewrapEnvironment {
         }
         let timeout = match &operation {
             Operation::Inspect { timeout_ms, .. } => timeout_ms.min(&10_000).saturating_add(2000),
+            Operation::Shell { timeout_ms: 0, .. }
+            | Operation::Read { .. }
+            | Operation::Write { .. }
+            | Operation::VerifiedEdit { .. }
+            | Operation::VerifiedEditBatch { .. }
+            | Operation::Search { .. } => 0,
             Operation::Shell { timeout_ms, .. } => timeout_ms
                 .saturating_add(2000)
-                .min(crate::MAX_COMMAND_TIMEOUT_MS + 2000),
+                .min(crate::MAX_SHELL_TIMEOUT_MS + 2000),
             Operation::ManagedShell { timeout_ms, .. } => {
                 timeout_ms.saturating_add(4000).min(86_400_000)
             }
@@ -1193,11 +1199,6 @@ impl ExecutionEnvironment for BubblewrapEnvironment {
         let request_path = request_dir.path().join("request.json");
         let bytes =
             serde_json::to_vec(&request).map_err(|e| ExecutionError::Failed(e.to_string()))?;
-        if bytes.len() > 2 * 1024 * 1024 {
-            return Err(ExecutionError::Denied(
-                "worker request exceeds 2 MiB".into(),
-            ));
-        }
         fs::File::create(&request_path)?.write_all(&bytes)?;
         let empty = crate::process::private_directory("spore-empty-")?;
         let mut command = self.sandbox_command(empty.path())?;
@@ -1295,14 +1296,9 @@ struct WorkerResponse {
 pub async fn worker_main() -> Result<(), ExecutionError> {
     use std::io::Read;
     let mut bytes = vec![];
-    fs::File::open("/run/spore-request.json")?
-        .take(2 * 1024 * 1024 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > 2 * 1024 * 1024 {
-        return Err(ExecutionError::Denied(
-            "worker request exceeds size limit".into(),
-        ));
-    }
+    // The host owns this read-only request file. File writes and edits have
+    // no fixed payload ceiling; do not reintroduce one in worker transport.
+    fs::File::open("/run/spore-request.json")?.read_to_end(&mut bytes)?;
     let request: WorkerRequest = serde_json::from_slice(&bytes)
         .map_err(|_| ExecutionError::Denied("invalid worker request".into()))?;
     let environment = crate::direct::DirectBackend.create(request.profile).await?;

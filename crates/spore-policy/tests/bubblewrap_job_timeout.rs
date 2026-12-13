@@ -58,13 +58,13 @@ async fn e2_e3_a_value_outside_the_range_names_the_real_maximum() {
 }
 
 #[tokio::test]
-async fn a_synchronous_shell_keeps_its_one_hour_maximum_through_bubblewrap() {
+async fn a_synchronous_shell_accepts_pi_deadlines_through_bubblewrap() {
     let environment = sandbox().await;
     let accepted = environment
         .execute(
             Operation::Shell {
                 command: "echo ran".into(),
-                timeout_ms: 3_600_000,
+                timeout_ms: spore_policy::MAX_SHELL_TIMEOUT_MS,
             },
             CancellationToken::new(),
         )
@@ -75,13 +75,24 @@ async fn a_synchronous_shell_keeps_its_one_hour_maximum_through_bubblewrap() {
         .execute(
             Operation::Shell {
                 command: "echo ran".into(),
-                timeout_ms: 3_600_001,
+                timeout_ms: spore_policy::MAX_SHELL_TIMEOUT_MS + 1,
             },
             CancellationToken::new(),
         )
         .await
-        .expect_err("a shell may not pass one hour");
-    assert!(error.to_string().contains("1..3600000"), "{error}");
+        .expect_err("a shell may not pass the Pi timer maximum");
+    assert!(error.to_string().contains("1..2147483647"), "{error}");
+    let output = environment
+        .execute(
+            Operation::Shell {
+                command: "echo no-deadline".into(),
+                timeout_ms: 0,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(output.stdout.trim(), "no-deadline");
 }
 
 async fn direct(

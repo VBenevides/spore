@@ -406,7 +406,7 @@ async fn responses_max_output_tokens_gets_one_continuation() {
 }
 
 #[tokio::test]
-async fn truncated_tool_call_is_not_continued() {
+async fn truncated_tool_call_is_rejected_without_text_continuation() {
     let count = Arc::new(AtomicUsize::new(0));
     let server = serve(vec![
         stream(&sse(&[
@@ -438,7 +438,7 @@ async fn truncated_tool_call_is_not_continued() {
     )
     .await;
     assert_eq!(result.unwrap(), "done");
-    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert_eq!(count.load(Ordering::SeqCst), 0);
     assert_eq!(server.calls(), 2);
     let after_tool = server.request_json(1);
     assert!(
@@ -450,7 +450,12 @@ async fn truncated_tool_call_is_not_continued() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|message| { message["role"] == "tool" && message["content"] == json!("done") })
+            .any(|message| {
+                message["role"] == "tool"
+                    && message["content"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("arguments may be truncated"))
+            })
     );
     assert_eq!(messages(&store, "assistant"), vec!["plan", "done"]);
     let truncated = truncated_records(&store);

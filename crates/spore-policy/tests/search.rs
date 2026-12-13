@@ -116,7 +116,6 @@ async fn invalid_arguments_cancellation_and_shutdown_are_denied() {
     for operation in [
         request(SearchKind::Text, "", 10, vec![]),
         request(SearchKind::Text, "x", 0, vec![]),
-        request(SearchKind::Text, "x", 201, vec![]),
         request(SearchKind::Text, "x", 10, vec!["../escape".into()]),
         Operation::Search {
             path: "missing".into(),
@@ -153,12 +152,20 @@ async fn invalid_arguments_cancellation_and_shutdown_are_denied() {
 }
 
 #[tokio::test]
-async fn binary_large_files_and_long_output_are_bounded() {
+async fn binary_files_are_skipped_but_large_files_and_unicode_heads_are_searched() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("binary"), b"needle\0").unwrap();
-    std::fs::write(root.path().join("large"), vec![b'x'; 1_048_577]).unwrap();
+    std::fs::write(
+        root.path().join("large"),
+        format!("{}\nneedle at the tail\n", "x".repeat(1_048_577)),
+    )
+    .unwrap();
     std::fs::write(root.path().join("utf8"), [0xff]).unwrap();
-    std::fs::write(root.path().join("long"), "needle".repeat(10_000)).unwrap();
+    std::fs::write(
+        root.path().join("long"),
+        format!("{}needle", "🦀".repeat(501)),
+    )
+    .unwrap();
     let env = environment(root.path()).await;
     let output = env
         .execute(
@@ -168,7 +175,7 @@ async fn binary_large_files_and_long_output_are_bounded() {
         .await
         .unwrap();
     let result: Value = serde_json::from_str(&output.stdout).unwrap();
-    assert_eq!(result["skipped_files"], 3);
+    assert_eq!(result["skipped_files"], 2);
     assert!(result["matches"].as_array().unwrap().is_empty());
     let output = env
         .execute(
@@ -178,8 +185,47 @@ async fn binary_large_files_and_long_output_are_bounded() {
         .await
         .unwrap();
     let result: Value = serde_json::from_str(&output.stdout).unwrap();
-    assert_eq!(result["stop_reason"], "output_limit");
-    assert!(output.stdout.len() < 41_000);
+    assert_eq!(result["stop_reason"], Value::Null);
+    assert!(!output.truncated);
+    assert_eq!(result["matches"].as_array().unwrap().len(), 2);
+    assert_eq!(result["matches"][0]["path"], "large");
+    assert_eq!(result["matches"][0]["line"], 2);
+    assert_eq!(result["matches"][0]["text"], "needle at the tail");
+    assert_eq!(result["matches"][1]["path"], "long");
+    assert_eq!(
+        result["matches"][1]["text"],
+        format!("{}... [truncated]", "🦀".repeat(500))
+    );
+    assert!(output.stdout.len() <= 50 * 1024);
+    env.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn caller_limits_above_200_are_honored() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("text"), "needle\n".repeat(350)).unwrap();
+    let env = environment(root.path()).await;
+    for (limit, expected_count, truncated) in [(300, 300, true), (usize::MAX, 350, false)] {
+        let output = env
+            .execute(
+                request(SearchKind::Text, "needle", limit, vec![]),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let result: Value = serde_json::from_str(&output.stdout).unwrap();
+        assert_eq!(result["matches"].as_array().unwrap().len(), expected_count);
+        assert_eq!(output.truncated, truncated);
+        assert_eq!(
+            result["stop_reason"],
+            if truncated {
+                Value::from("result_limit")
+            } else {
+                Value::Null
+            }
+        );
+        assert!(output.stdout.len() <= 50 * 1024);
+    }
     env.shutdown().await.unwrap();
 }
 
@@ -199,26 +245,34 @@ async fn large_directory_scan_stops_at_the_entry_budget() {
         .unwrap();
     let result: Value = serde_json::from_str(&output.stdout).unwrap();
     assert!(output.truncated);
-    assert!(["entry_limit", "time_limit"].contains(&result["stop_reason"].as_str().unwrap()));
+    assert_eq!(result["stop_reason"], "entry_limit");
     env.shutdown().await.unwrap();
 }
 
 #[tokio::test]
-async fn byte_and_depth_budgets_stop_work() {
+async fn aggregate_bytes_are_unlimited_but_depth_is_bounded() {
     let root = tempfile::tempdir().unwrap();
     for index in 0..17 {
-        std::fs::write(root.path().join(index.to_string()), vec![b'x'; 1_048_576]).unwrap();
+        std::fs::write(
+            root.path().join(index.to_string()),
+            format!("{}\nneedle\n", "x".repeat(1_048_576 - 8)),
+        )
+        .unwrap();
     }
     let env = environment(root.path()).await;
     let output = env
         .execute(
-            request(SearchKind::Text, "absent", 100, vec![]),
+            request(SearchKind::Text, "needle", 100, vec![]),
             CancellationToken::new(),
         )
         .await
         .unwrap();
     let result: Value = serde_json::from_str(&output.stdout).unwrap();
-    assert_eq!(result["stop_reason"], "byte_limit");
+    assert_eq!(result["stop_reason"], Value::Null);
+    assert_eq!(result["matches"].as_array().unwrap().len(), 17);
+    assert_eq!(result["skipped_files"], 0);
+    assert!(!output.truncated);
+    assert!(matching_lines(&output.stdout).iter().all(|line| *line == 2));
     env.shutdown().await.unwrap();
 
     let root = tempfile::tempdir().unwrap();
@@ -423,35 +477,49 @@ async fn invalid_and_oversized_regexes_fail_without_echoing_the_pattern() {
 }
 
 #[tokio::test]
-async fn regex_preview_and_output_are_bounded() {
+async fn literal_and_regex_head_previews_and_complete_json_are_bounded() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(
         root.path().join("long"),
-        format!("{}needle{}\n", "x".repeat(5_000), "y".repeat(5_000)),
+        format!("{}needle{}\n", "🦀".repeat(5_000), "y".repeat(5_000)),
     )
     .unwrap();
     let mut wide = String::new();
     for _ in 0..200 {
-        wide.push_str(&format!("{} needle\n", "z".repeat(500)));
+        wide.push_str(&format!("{} needle\n", "\"\\".repeat(250)));
     }
     std::fs::write(root.path().join("wide"), wide).unwrap();
     let env = environment(root.path()).await;
-    let output = env
-        .execute(regex_request("needle", false), CancellationToken::new())
-        .await
-        .unwrap();
-    let result: Value = serde_json::from_str(&output.stdout).unwrap();
-    assert_eq!(result["stop_reason"], "output_limit");
-    assert!(output.stdout.len() < 41_000);
-    let long = result["matches"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|matched| matched["path"] == "long")
-        .unwrap();
-    let preview = long["text"].as_str().unwrap();
-    assert!(preview.contains("needle"));
-    assert!(preview.len() < 600);
+    for operation in [
+        request(SearchKind::Text, "needle", 1_000, vec![]),
+        regex_request("needle", false),
+    ] {
+        let output = env
+            .execute(operation, CancellationToken::new())
+            .await
+            .unwrap();
+        // Parse the entire response: the cap must not cut JSON mid-string, and
+        // must account for metadata, UTF-8 bytes, and JSON escaping.
+        assert!(output.stdout.len() <= 50 * 1024);
+        let result: Value = serde_json::from_str(&output.stdout).unwrap();
+        assert_eq!(result["stop_reason"], "output_limit");
+        assert_eq!(result["truncated"], true);
+        assert!(output.truncated);
+        let matches = result["matches"].as_array().unwrap();
+        assert!(!matches.is_empty());
+        let long = matches
+            .iter()
+            .find(|matched| matched["path"] == "long")
+            .unwrap();
+        assert_eq!(long["text"], format!("{}... [truncated]", "🦀".repeat(500)));
+        assert!(matches.iter().any(|matched| matched["path"] == "wide"));
+        for matched in matches.iter().filter(|matched| matched["path"] == "wide") {
+            assert_eq!(
+                matched["text"],
+                format!("{}... [truncated]", "\"\\".repeat(250))
+            );
+        }
+    }
     env.shutdown().await.unwrap();
 }
 

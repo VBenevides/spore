@@ -403,6 +403,7 @@ const CONTEXT_COMPACTING_NOTICE: &str =
 const CONTEXT_CONTINUED_NOTICE: &str = "Context compacted; continuing the interrupted work.";
 const CONTEXT_SETTLE_FAILED_NOTICE: &str =
     "Context compaction failed; the interaction finished with the current context.";
+// Separate budget for side completions. Main replies use the model's output limit.
 const MAX_REPLY_BYTES: usize = 1_048_576;
 
 /// One ephemeral nudge after the directly affected checks pass. It is appended
@@ -749,10 +750,9 @@ impl Agent {
         self.provider = provider;
         self.context = Some(context);
     }
-    /// Start a provider-declared complete call before the response ends when
-    /// it is an explicitly parallel-safe read-only tool and passes the same
-    /// policy checks as normal execution. This is speculative: adoption still
-    /// repeats preflight and requires byte-identical arguments.
+    /// Prepare an explicitly parallel-safe read-only call after the response
+    /// ends without truncation. Adoption repeats the normal policy checks and
+    /// requires byte-identical arguments.
     fn start_early_tool(
         &self,
         call: &ToolCall,
@@ -823,7 +823,6 @@ impl Agent {
         request_id: u64,
         started: Instant,
         first_response_ms: &mut Option<u64>,
-        streamed_bytes: &mut usize,
         early: &mut EarlyStarts,
         cancel: &CancellationToken,
         partial: &mut PartialReply,
@@ -901,12 +900,6 @@ impl Agent {
             }
             ModelEvent::TextDelta(text) => {
                 partial.thinking = false;
-                *streamed_bytes = streamed_bytes.saturating_add(text.len());
-                if *streamed_bytes > MAX_REPLY_BYTES
-                    || partial.text.len().saturating_add(text.len()) > MAX_REPLY_BYTES
-                {
-                    return Err(AgentError::Stopped("provider output limit exceeded".into()));
-                }
                 partial.text.push_str(&text);
                 emit(events, AgentEvent::Delta { text }).await?;
             }
@@ -926,11 +919,11 @@ impl Agent {
                     emit(events, AgentEvent::ReasoningDelta { text }).await?;
                 }
             }
-            // A complete call is safe to start speculatively only for tools
-            // that opted into parallel-safe read-only execution. The final
-            // reply still decides whether it is adopted.
-            ModelEvent::ToolCallReady(call) => {
-                self.start_early_tool(&call, early, cancel);
+            // Even parseable arguments can be incomplete when the response
+            // reaches its token limit. Wait for the final stop reason before
+            // starting any tool, including read-only tools.
+            ModelEvent::ToolCallReady(_) => {
+                let _ = (early, cancel);
             }
         }
         Ok(())
@@ -1153,7 +1146,6 @@ impl Agent {
         partial: &mut PartialReply,
     ) -> Result<spore_models::Reply, AgentError> {
         let (tx, mut rx) = mpsc::channel(32);
-        let mut streamed_bytes = 0usize;
         // Final safety net for compaction, side completions, and any harness
         // path that did not already omit unsupported history images.
         if !self.provider.supports_images() {
@@ -1176,7 +1168,6 @@ impl Agent {
                             request_id,
                             started,
                             first_response_ms,
-                            &mut streamed_bytes,
                             early,
                             cancel,
                             partial,
@@ -1187,9 +1178,7 @@ impl Agent {
                         persist_partial(store, partial, purpose)?;
                     }
                     let reply = result?;
-                    if reply.text.len() <= MAX_REPLY_BYTES
-                        && reply.tool_calls.is_empty()
-                        && reply.text.trim().is_empty()
+                    if reply.tool_calls.is_empty() && reply.text.trim().is_empty()
                     {
                         // An empty success is not evidence of task completion.
                         // Keep billed usage, but retry before admitting an empty
@@ -1208,7 +1197,6 @@ impl Agent {
                         request_id,
                         started,
                         first_response_ms,
-                        &mut streamed_bytes,
                         early,
                         cancel,
                         partial,
@@ -1242,8 +1230,8 @@ impl Agent {
         continuations: &mut usize,
         cancel: &CancellationToken,
     ) -> Result<bool, AgentError> {
-        if segment_stalls(&segment, segments, accumulated.text.len()) {
-            // Empty, repeated, or oversized output ends the loop.
+        if segment_stalls(&segment, segments) {
+            // Empty or repeated output ends the loop.
             return Ok(true);
         }
         accumulated.text.push_str(&segment);
@@ -1290,9 +1278,14 @@ impl Agent {
             } else {
                 "continuation"
             };
-            let (reply, reply_early) = self
+            let (reply, mut reply_early) = self
                 .stream_reply(attempt, events, cancel, purpose, store)
                 .await?;
+            if !reply.truncated {
+                for call in &reply.tool_calls {
+                    self.start_early_tool(call, &mut reply_early, cancel);
+                }
+            }
             self.record_reply(&reply, &mut accumulated, purpose, store, events)
                 .await?;
             let has_tools = !reply.tool_calls.is_empty();
@@ -1320,7 +1313,7 @@ impl Agent {
         accumulated.truncated = exhausted || accumulated.truncated;
         Ok((accumulated, exhausted, early))
     }
-    /// Validate one streamed reply, then record its reasoning and usage.
+    /// Record one streamed reply's reasoning and usage.
     async fn record_reply(
         &self,
         reply: &spore_models::Reply,
@@ -1335,11 +1328,6 @@ impl Agent {
                 "purpose":purpose,
                 "text":reply.reasoning,
             }))?;
-        }
-        if reply.text.len() > MAX_REPLY_BYTES || reply.tool_calls.len() > 16 {
-            return Err(AgentError::Stopped(
-                "provider response limits exceeded".into(),
-            ));
         }
         add_usage(&mut accumulated.usage, &reply.usage);
         accumulated.stop_reason = reply.stop_reason.clone();
@@ -2308,6 +2296,43 @@ impl Agent {
                     .await?;
                 return Ok(reply.text);
             }
+            if reply.truncated {
+                // Match Pi: return an error for every truncated call so the
+                // model can reissue it, without approvals, hooks, or execution.
+                let mut recorded = HashSet::new();
+                for call in &reply.tool_calls {
+                    if call.id.is_empty() || !recorded.insert(&call.id) {
+                        continue;
+                    }
+                    let output = format!(
+                        "Tool call {:?} was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.",
+                        call.name
+                    );
+                    let message = Message::tool(&call.id, &output, true);
+                    turn.store
+                        .append(json!({"type":"tool_outcome","id":call.id,"message":message}))?;
+                    turn.history.push(message);
+                    emit(
+                        events,
+                        AgentEvent::ToolStarted {
+                            id: call.id.clone(),
+                            name: call.name.clone(),
+                            arguments: call.arguments.clone(),
+                        },
+                    )
+                    .await?;
+                    emit(
+                        events,
+                        AgentEvent::ToolFinished {
+                            id: call.id.clone(),
+                            output,
+                            is_error: true,
+                        },
+                    )
+                    .await?;
+                }
+                continue;
+            }
             progress.early = early;
             let context = ToolRun {
                 tools: &tools,
@@ -2515,11 +2540,9 @@ fn continuation_attempt(
     Some(attempt)
 }
 
-/// Whether a continuation segment makes no progress or would exceed the reply limit.
-fn segment_stalls(segment: &str, segments: &[String], accumulated_len: usize) -> bool {
-    segment.is_empty()
-        || segments.iter().any(|previous| previous == segment)
-        || accumulated_len.saturating_add(segment.len()) > MAX_REPLY_BYTES
+/// Whether a continuation segment makes no progress.
+fn segment_stalls(segment: &str, segments: &[String]) -> bool {
+    segment.is_empty() || segments.iter().any(|previous| previous == segment)
 }
 
 fn add_usage(total: &mut spore_models::Usage, usage: &spore_models::Usage) {

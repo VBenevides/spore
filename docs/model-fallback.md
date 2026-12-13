@@ -39,6 +39,16 @@ Credentials remain separate and must be connected through `/login`.
 
 ## Session selection and quota order
 
+An explicit `/model` selection pins the complete `provider/model` pair for that
+session. Another provider that offers the same model is a separate selection.
+Quota exhaustion, missing credentials, or provider errors do not clear the pin
+or select another route. Select another pair explicitly to switch, or clear
+Pinned Model in `/settings` to restore automatic default routing. Resume restores
+the pinned pair. A new session does not inherit it.
+
+The automatic route order below applies only when the session is not pinned.
+Account rotation within the selected provider does not change the pinned pair.
+
 1. A fresh launch and `/new` use the configured default routes in order.
    `/new` does not inherit a manual pin. If no routes are configured, no model
    is selected. Resuming restores the recorded model and thinking level,

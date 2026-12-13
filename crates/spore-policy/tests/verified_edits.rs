@@ -263,7 +263,7 @@ async fn batch_edits_reject_stale_versions() {
 }
 
 #[tokio::test]
-async fn batch_edits_enforce_count_and_size_limits() {
+async fn batch_edits_reject_empty_batches_and_empty_old_text() {
     let fixture = batch_fixture("alpha\nbeta\n").await;
     let before = std::fs::read(&fixture.path).unwrap();
 
@@ -278,21 +278,6 @@ async fn batch_edits_enforce_count_and_size_limits() {
     let reason = denied_reason(error);
     assert!(reason.contains("at least one edit"), "{reason}");
 
-    let too_many = (0..65)
-        .map(|_| batch_entry("alpha", "A"))
-        .collect::<Vec<_>>();
-    let error = fixture
-        .env
-        .execute(
-            batch("file", &fixture.version, 1, 2, too_many),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap_err();
-    let reason = denied_reason(error);
-    assert!(reason.contains("65 edits"), "{reason}");
-    assert!(reason.contains("maximum is 64"), "{reason}");
-
     let error = fixture
         .env
         .execute(
@@ -304,36 +289,21 @@ async fn batch_edits_enforce_count_and_size_limits() {
     let reason = denied_reason(error);
     assert!(reason.contains("empty old_text"), "{reason}");
 
-    let error = fixture
-        .env
-        .execute(
-            batch(
-                "file",
-                &fixture.version,
-                1,
-                2,
-                vec![batch_entry("alpha", "x".repeat(1_048_576))],
-            ),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap_err();
-    let reason = denied_reason(error);
-    assert!(
-        reason.contains("total old and new text is limited to 1 MiB"),
-        "{reason}"
-    );
     assert_eq!(std::fs::read(&fixture.path).unwrap(), before);
     fixture.env.shutdown().await.unwrap();
 }
 
 #[tokio::test]
-async fn batch_edits_reject_oversized_results() {
-    let original = format!("{}needle{}", "x".repeat(1_048_550), "y".repeat(10));
-    assert!(original.len() <= 1_048_576);
+async fn batch_edits_accept_results_over_16_mib() {
+    let original = format!(
+        "{}needle{}",
+        "x".repeat(16 * 1024 * 1024 - 26),
+        "y".repeat(10)
+    );
+    assert!(original.len() <= 16 * 1024 * 1024);
     let fixture = batch_fixture(&original).await;
-    let before = std::fs::read(&fixture.path).unwrap();
-    let error = fixture
+    let replacement = "z".repeat(30);
+    fixture
         .env
         .execute(
             batch(
@@ -341,15 +311,205 @@ async fn batch_edits_reject_oversized_results() {
                 &fixture.version,
                 1,
                 1,
-                vec![batch_entry("needle", "z".repeat(30))],
+                vec![batch_entry("needle", &replacement)],
             ),
             CancellationToken::new(),
         )
         .await
-        .unwrap_err();
-    let reason = denied_reason(error);
-    assert!(reason.contains("edited file exceeds 1 MiB"), "{reason}");
-    assert_eq!(std::fs::read(&fixture.path).unwrap(), before);
+        .unwrap();
+    let expected = original.replacen("needle", &replacement, 1);
+    assert!(expected.len() > 16 * 1024 * 1024);
+    assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), expected);
+    fixture.env.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn verified_edits_accept_large_files_without_a_fixed_cap() {
+    for size in [1024 * 1024 + 1, 16 * 1024 * 1024, 17 * 1024 * 1024] {
+        for is_batch in [false, true] {
+            let original = format!("needle!{}tail!", "x".repeat(size - 12));
+            assert_eq!(original.len(), size);
+            let fixture = batch_fixture(&original).await;
+            let operation = if is_batch {
+                batch(
+                    "file",
+                    &fixture.version,
+                    1,
+                    1,
+                    vec![
+                        batch_entry("needle!", "changed"),
+                        batch_entry("tail!", "TAIL!"),
+                    ],
+                )
+            } else {
+                edit(&fixture.version, 1, 1, "needle!")
+            };
+            fixture
+                .env
+                .execute(operation, CancellationToken::new())
+                .await
+                .unwrap();
+            let expected = original.replacen("needle!", "changed", 1);
+            let expected = if is_batch {
+                expected.replacen("tail!", "TAIL!", 1)
+            } else {
+                expected
+            };
+            assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), expected);
+            fixture.env.shutdown().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn verified_edits_accept_inputs_straddling_the_former_utf8_byte_cap() {
+    // The final UTF-8 character straddles the former 16 MiB byte cap.
+    let original = format!("needle{}é", "x".repeat(16 * 1024 * 1024 - 7));
+    assert_eq!(original.len(), 16 * 1024 * 1024 + 1);
+    for is_batch in [false, true] {
+        let fixture = batch_fixture(&original).await;
+        let operation = if is_batch {
+            batch(
+                "file",
+                &fixture.version,
+                1,
+                1,
+                vec![batch_entry("needle", "changed")],
+            )
+        } else {
+            edit(&fixture.version, 1, 1, "needle")
+        };
+        fixture
+            .env
+            .execute(operation, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&fixture.path).unwrap(),
+            original.replacen("needle", "changed", 1)
+        );
+        fixture.env.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn verified_edits_accept_outputs_at_and_beyond_the_former_utf8_byte_cap() {
+    let cap = 16 * 1024 * 1024;
+    let original = format!("needle{}tail", "x".repeat(cap - 11));
+    assert_eq!(original.len(), cap - 1);
+    for is_batch in [false, true] {
+        for exceeds_cap in [false, true] {
+            let fixture = batch_fixture(&original).await;
+            let replacement = if exceeds_cap { "needlé!" } else { "needlé" };
+            let operation = if is_batch {
+                batch(
+                    "file",
+                    &fixture.version,
+                    1,
+                    1,
+                    vec![
+                        batch_entry("needle", replacement),
+                        batch_entry("tail", "TAIL"),
+                    ],
+                )
+            } else {
+                let mut operation = edit(&fixture.version, 1, 1, "needle");
+                if let Operation::VerifiedEdit { new_text, .. } = &mut operation {
+                    *new_text = replacement.into();
+                }
+                operation
+            };
+            fixture
+                .env
+                .execute(operation, CancellationToken::new())
+                .await
+                .unwrap();
+            let expected = original.replacen("needle", replacement, 1);
+            let expected = if is_batch {
+                expected.replacen("tail", "TAIL", 1)
+            } else {
+                expected
+            };
+            assert_eq!(expected.len(), cap + usize::from(exceeds_cap));
+            assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), expected);
+            fixture.env.shutdown().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn batch_edits_accept_more_than_64_unique_hunks() {
+    let original = (0..65)
+        .map(|index| format!("entry-{index:03}\n"))
+        .collect::<String>();
+    let expected = original.replace("entry-", "changed-");
+    let fixture = batch_fixture(&original).await;
+    let edits = (0..65)
+        .map(|index| batch_entry(format!("entry-{index:03}"), format!("changed-{index:03}")))
+        .collect();
+    fixture
+        .env
+        .execute(
+            batch("file", &fixture.version, 1, 65, edits),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), expected);
+    fixture.env.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn verified_edits_accept_old_and_new_text_over_1_mib() {
+    let original = "x".repeat(1024 * 1024 + 1);
+    let replacement = format!("{}é", "y".repeat(1024 * 1024));
+    for is_batch in [false, true] {
+        let fixture = batch_fixture(&original).await;
+        let operation = if is_batch {
+            batch(
+                "file",
+                &fixture.version,
+                1,
+                1,
+                vec![batch_entry(&original, &replacement)],
+            )
+        } else {
+            Operation::VerifiedEdit {
+                path: "file".into(),
+                old_text: original.clone(),
+                new_text: replacement.clone(),
+                expected_sha256: fixture.version.clone(),
+                read_start: 1,
+                read_end: 1,
+                read_ranges: vec![],
+            }
+        };
+        fixture
+            .env
+            .execute(operation, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), replacement);
+        fixture.env.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn writes_accept_content_over_1_mib() {
+    let fixture = batch_fixture("").await;
+    let content = format!("{}é", "x".repeat(1024 * 1024));
+    fixture
+        .env
+        .execute(
+            Operation::Write {
+                path: "file".into(),
+                content: content.clone(),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), content);
     fixture.env.shutdown().await.unwrap();
 }
 

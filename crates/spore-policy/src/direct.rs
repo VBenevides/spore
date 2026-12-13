@@ -456,7 +456,7 @@ fn read_file(
         ));
     }
     let path = resolve_path(profile, path, false)?;
-    let file = open_for_read(profile, &path)?;
+    let mut file = open_for_read(profile, &path)?;
     let metadata = file.metadata()?;
     if metadata.is_dir() {
         return read_directory(&path, offset, limit).map(FileRead::Directory);
@@ -466,10 +466,9 @@ fn read_file(
             "read requires a regular file or directory".into(),
         ));
     }
-    let mut bytes = Vec::with_capacity(metadata.len().min(1_048_577) as usize);
-    file.take(1_048_577).read_to_end(&mut bytes)?;
-    let mut cut = bytes.len() > 1_048_576;
-    bytes.truncate(1_048_576);
+    // Hash and validate the entire file, even when only a tail window is shown.
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
     if bytes.contains(&0) {
         return Err(ExecutionError::Denied(
             "binary files are not supported".into(),
@@ -478,19 +477,19 @@ fn read_file(
     let digest = format!("{:x}", Sha256::digest(&bytes));
     let text =
         String::from_utf8(bytes).map_err(|_| ExecutionError::Denied("file is not UTF-8".into()))?;
-    let (rows, end, rows_cut) = numbered_rows(&text, offset, limit);
-    cut |= rows_cut;
+    let (rows, end, cut) = numbered_rows(&text, offset, limit);
     Ok(FileRead::Text {
         body: format!("Version: {digest}\nRead-Range: {offset}-{end}\n{rows}"),
         cut,
     })
 }
 
-/// Number the lines from `offset`. The body is capped at 32 KiB, so the
-/// reservation is bounded even for a full 1 MiB input. Returns the body, the
-/// last line shown, and whether a limit cut the window.
+/// Number the lines from `offset`. The body is capped at 50 KiB, keeping
+/// only whole lines. Returns the body, the last line shown, and whether a
+/// limit cut the window.
 fn numbered_rows(text: &str, offset: usize, limit: usize) -> (String, usize, bool) {
-    let mut body = String::with_capacity(text.len().min(32_000));
+    const MAX_BYTES: usize = 50 * 1024;
+    let mut body = String::with_capacity(text.len().min(MAX_BYTES));
     let mut end = 0;
     let last_index = (offset - 1).saturating_add(limit);
     let mut number = offset;
@@ -500,7 +499,7 @@ fn numbered_rows(text: &str, offset: usize, limit: usize) -> (String, usize, boo
         .unwrap_or(usize::MAX);
     for (index, line) in text.lines().enumerate().skip(offset - 1) {
         let rendered_len = number_width + line.len() + 3;
-        if index >= last_index || body.len() + rendered_len > 32_000 {
+        if index >= last_index || body.len() + rendered_len > MAX_BYTES {
             return (body, end, true);
         }
         push_decimal(&mut body, number);
@@ -583,9 +582,6 @@ pub(crate) fn perform_file_operation(
             )
         }
         Operation::Write { path, content } => {
-            if content.len() > 1_048_576 {
-                return Err(ExecutionError::Denied("write exceeds 1 MiB".into()));
-            }
             let path = resolve_path(profile, &path, true)?;
             write_verified(profile, &path, &content)?;
             "file written".into()
@@ -739,6 +735,144 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn read_receipts_cover_large_files_and_authorize_tail_edits() {
+        use sha2::{Digest, Sha256};
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("large.md");
+        let profile = ExecutionProfile {
+            workspace: root.path().into(),
+            ..Default::default()
+        };
+        for size in [1_048_577, 16 * 1024 * 1024, 16 * 1024 * 1024 + 2048] {
+            let tail = "needle\nβ\n";
+            let padding = size - tail.len();
+            let full_lines = padding / 1024;
+            let mut original = format!("{}\n", "x".repeat(1023)).repeat(full_lines);
+            original.push_str(&"x".repeat(padding % 1024));
+            original.push_str(tail);
+            assert_eq!(original.len(), size);
+            let first = full_lines + 1;
+            let version = format!("{:x}", Sha256::digest(original.as_bytes()));
+            for batch in [false, true] {
+                fs::write(&path, &original).unwrap();
+                let output = perform_file_operation(
+                    &profile,
+                    Operation::Read {
+                        path: "large.md".into(),
+                        offset: first,
+                        limit: 2,
+                    },
+                )
+                .unwrap();
+                assert!(output.stdout.starts_with(&format!(
+                    "Version: {version}\nRead-Range: {first}-{}\n",
+                    first + 1
+                )));
+                assert!(output.stdout.contains("needle\n"));
+                assert!(output.stdout.ends_with(&format!("{}: β\n", first + 1)));
+                assert!(!output.truncated);
+                let operation = if batch {
+                    Operation::VerifiedEditBatch {
+                        path: "large.md".into(),
+                        edits: vec![crate::VerifiedEditEntry {
+                            old_text: "needle".into(),
+                            new_text: "change".into(),
+                        }],
+                        expected_sha256: version.clone(),
+                        read_start: first,
+                        read_end: first + 1,
+                        read_ranges: vec![],
+                    }
+                } else {
+                    Operation::VerifiedEdit {
+                        path: "large.md".into(),
+                        old_text: "needle".into(),
+                        new_text: "change".into(),
+                        expected_sha256: version.clone(),
+                        read_start: first,
+                        read_end: first + 1,
+                        read_ranges: vec![],
+                    }
+                };
+                perform_file_operation(&profile, operation).unwrap();
+                assert_eq!(
+                    fs::read_to_string(&path).unwrap(),
+                    original.replace("needle", "change")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn writes_accept_content_larger_than_one_mib() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = ExecutionProfile {
+            workspace: root.path().into(),
+            ..Default::default()
+        };
+        let content = "x".repeat(1_048_577);
+        perform_file_operation(
+            &profile,
+            Operation::Write {
+                path: "large.txt".into(),
+                content: content.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(root.path().join("large.txt")).unwrap(),
+            content
+        );
+    }
+
+    #[test]
+    fn numbered_read_output_allows_51200_bytes_and_keeps_whole_lines() {
+        let line = "β".repeat((51_200 - 4) / 2);
+        let text = format!("{line}\nnext\n");
+        let (body, end, cut) = numbered_rows(&text, 1, 2);
+        assert_eq!(body.len(), 51_200);
+        assert_eq!(body, format!("1: {line}\n"));
+        assert_eq!(end, 1);
+        assert!(cut);
+
+        let (body, end, cut) = numbered_rows(&format!("{line}x\n"), 1, 1);
+        assert!(body.is_empty());
+        assert_eq!(end, 0);
+        assert!(cut);
+
+        let (body, end, cut) = numbered_rows(&text, 2, 1);
+        assert_eq!(body, "2: next\n");
+        assert_eq!(end, 2);
+        assert!(!cut);
+    }
+
+    #[test]
+    fn read_validates_bytes_beyond_sixteen_mib() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = ExecutionProfile {
+            workspace: root.path().into(),
+            ..Default::default()
+        };
+        let mut bytes = vec![b'x'; 16 * 1024 * 1024];
+        for (invalid, message) in [(0, "binary files"), (0xff, "not UTF-8")] {
+            bytes.push(invalid);
+            fs::write(root.path().join("invalid.txt"), &bytes).unwrap();
+            let error = perform_file_operation(
+                &profile,
+                Operation::Read {
+                    path: "invalid.txt".into(),
+                    offset: 1,
+                    limit: 1,
+                },
+            )
+            .unwrap_err();
+            assert!(matches!(error, ExecutionError::Denied(reason) if reason.contains(message)));
+            bytes.pop();
+        }
     }
 
     #[test]
