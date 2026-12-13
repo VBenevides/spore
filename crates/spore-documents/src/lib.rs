@@ -18,6 +18,7 @@ pub const MAX_WORKERS: usize = 2;
 mod package;
 mod pdf;
 mod render;
+mod spreadsheet;
 pub mod worker;
 
 pub use render::{Lines, render};
@@ -43,6 +44,8 @@ pub enum Error {
     InvalidRange,
     #[error("PDF is encrypted, malformed, or unsupported")]
     InvalidPdf,
+    #[error("spreadsheet is encrypted, malformed, or unsupported")]
+    InvalidSpreadsheet,
     #[error("document parser is not available for this format")]
     ParserUnavailable,
     #[error("document parser failed or exceeded its memory budget")]

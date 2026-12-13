@@ -1,0 +1,227 @@
+mod support;
+use spore_documents::{Error, worker};
+use tokio_util::sync::CancellationToken;
+
+async fn read(
+    bytes: Vec<u8>,
+    path: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<worker::Output, Error> {
+    worker::run(
+        std::path::Path::new(env!("CARGO_BIN_EXE_spore-document-worker")),
+        bytes,
+        path,
+        offset,
+        limit,
+        CancellationToken::new(),
+    )
+    .await
+}
+const SHEET: &str = "<worksheet xmlns='http://schemas.openxmlformats.org/spreadsheetml/2006/main'><sheetData><row r='1'><c r='A1'><v>42</v></c></row></sheetData></worksheet>";
+
+#[tokio::test]
+async fn every_calamine_extension_reads_its_container_without_external_tools() {
+    for extension in ["xlsx", "xlsm", "xlam", "xls", "xla", "xlsb", "ods"] {
+        let bytes = match extension {
+            "xls" | "xla" => support::xls(false),
+            "xlsb" => support::xlsb(),
+            "ods" => support::ods(
+                "<table:table table:name='Data'><table:table-row><table:table-cell office:value-type='float' office:value='42'/></table:table-row></table:table>",
+            ),
+            _ => support::xlsx(SHEET, &[("Data", "visible")], false),
+        };
+        let before = bytes.clone();
+        let output = read(bytes.clone(), &format!("fixture.{extension}"), 1, 200)
+            .await
+            .unwrap_or_else(|e| panic!("{extension}: {e}"));
+        assert!(
+            output.stdout.contains("visibility: visible"),
+            "{}",
+            output.stdout
+        );
+        assert!(
+            output.stdout.contains("A1] number: 42"),
+            "{}",
+            output.stdout
+        );
+        assert_eq!(bytes, before);
+        assert_eq!(
+            output.stdout,
+            read(bytes, &format!("fixture.{extension}"), 1, 200)
+                .await
+                .unwrap()
+                .stdout
+        );
+    }
+}
+
+#[tokio::test]
+async fn all_visibility_states_sparse_coordinates_formulas_and_merges_are_preserved() {
+    let sheet = "<worksheet xmlns='http://schemas.openxmlformats.org/spreadsheetml/2006/main'><dimension ref='A1:XFD1048576'/><sheetData><row r='1'><c r='A1' t='inlineStr'><is><t>é&#9;line&#10;|</t></is></c><c r='B1'><f>1+1</f><v>99</v></c><c r='C1'><f>2+2</f></c><c r='D1' t='b'><v>1</v></c><c r='E1' t='e'><v>#DIV/0!</v></c></row><row r='1048576'><c r='XFD1048576'><v>7</v></c></row></sheetData><mergeCells count='1'><mergeCell ref='A2:B2'/></mergeCells></worksheet>";
+    let bytes = support::xlsx(
+        sheet,
+        &[
+            ("Visible", "visible"),
+            ("Hidden", "hidden"),
+            ("Secret", "veryHidden"),
+        ],
+        false,
+    );
+    let output = read(bytes.clone(), "sheets.xlsx", 1, 2000).await.unwrap();
+    for state in ["visible", "hidden", "veryHidden"] {
+        assert!(output.stdout.contains(&format!("visibility: {state}")));
+    }
+    for text in [
+        "Sheet: \"Visible\"",
+        "Sheet: \"Hidden\"",
+        "Sheet: \"Secret\"",
+        "XFD1048576] number: 7",
+        "Merged range: A2:B2",
+        "formula: \"1+1\" | cached value (not recalculated): number: 99",
+        "formula: \"2+2\" | cached value (not recalculated): unavailable",
+        "boolean: true",
+        "error: #DIV/0!",
+        "é\\tline\\n\\|",
+    ] {
+        assert!(
+            output.stdout.contains(text),
+            "missing {text}: {}",
+            output.stdout
+        );
+    }
+    assert!(
+        output.stdout.len() < 10000,
+        "sparse coordinates must not expand the empty rectangle"
+    );
+    let window = read(bytes, "sheets.xlsx", 4, 2).await.unwrap();
+    assert!(window.truncated);
+    assert!(window.stdout.contains("Next-Offset: 6"));
+}
+
+#[tokio::test]
+async fn empty_sheets_and_worksheet_free_addins_have_explicit_results() {
+    let empty = support::xlsx(
+        "<worksheet xmlns='http://schemas.openxmlformats.org/spreadsheetml/2006/main'><sheetData/></worksheet>",
+        &[("Empty", "visible")],
+        false,
+    );
+    assert!(
+        read(empty, "empty.xlsx", 1, 200)
+            .await
+            .unwrap()
+            .stdout
+            .contains("Empty sheet")
+    );
+    for (extension, bytes) in [
+        ("xlam", support::xlsx(SHEET, &[], false)),
+        ("xla", support::xls(true)),
+    ] {
+        assert!(
+            read(bytes, &format!("empty.{extension}"), 1, 200)
+                .await
+                .unwrap()
+                .stdout
+                .contains("No worksheets")
+        );
+    }
+}
+
+#[tokio::test]
+async fn excel_epochs_and_ods_iso_dates_are_preserved() {
+    let sheet = "<worksheet xmlns='http://schemas.openxmlformats.org/spreadsheetml/2006/main'><sheetData><row r='1'><c r='A1' s='1'><v>1</v></c></row></sheetData></worksheet>";
+    for (epoch, expected) in [(false, "1900-01-01"), (true, "1904-01-02")] {
+        assert!(
+            read(
+                support::xlsx(sheet, &[("Dates", "visible")], epoch),
+                "dates.xlsx",
+                1,
+                200
+            )
+            .await
+            .unwrap()
+            .stdout
+            .contains(expected)
+        );
+    }
+    let bytes = support::ods(
+        "<table:table table:name='Dates'><table:table-row><table:table-cell office:value-type='date' office:date-value='2026-01-02T03:04:05'/></table:table-row></table:table>",
+    );
+    assert!(
+        read(bytes, "dates.ods", 1, 200)
+            .await
+            .unwrap()
+            .stdout
+            .contains("2026-01-02T03:04:05")
+    );
+}
+
+#[tokio::test]
+async fn corrupt_encrypted_and_eager_expansion_inputs_fail_in_the_worker() {
+    for (path, bytes) in [
+        (
+            "bad.xls",
+            vec![0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1],
+        ),
+        ("bad.ods", b"PK\x03\x04invalid".to_vec()),
+        (
+            "bad.xlsx",
+            support::zip(&[
+                ("EncryptionInfo", b"encrypted"),
+                ("EncryptedPackage", b"secret"),
+            ]),
+        ),
+    ] {
+        assert!(read(bytes, path, 1, 200).await.is_err());
+    }
+    let bomb = support::ods(
+        "<table:table table:name='Huge'><table:table-row table:number-rows-repeated='1048576'><table:table-cell table:number-columns-repeated='16384' office:value-type='float' office:value='1'/></table:table-row></table:table>",
+    );
+    let result = read(bomb, "huge.ods", 1, 200).await;
+    assert!(
+        matches!(result, Err(Error::WorkerFailed | Error::InvalidSpreadsheet)),
+        "{result:?}"
+    );
+    let legacy = support::xls_with_distant_cell(false, Some((u16::MAX, u16::MAX)));
+    let result = read(legacy, "huge.xls", 1, 200).await;
+    assert!(
+        matches!(result, Err(Error::WorkerFailed | Error::InvalidSpreadsheet)),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn macros_and_external_relationships_remain_inert() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let marker = scratch.path().join("executed");
+    let base = support::xlsx(SHEET, &[("Data", "visible")], false);
+    let mut package = spore_documents::Package::open(&base).unwrap();
+    let rel = format!(
+        "<Relationships><Relationship Target='http://{}/secret' TargetMode='External'/><Relationship Target='file:///private' TargetMode='External'/></Relationships>",
+        listener.local_addr().unwrap()
+    );
+    package.members.insert(
+        "xl/externalLinks/_rels/externalLink1.xml.rels".into(),
+        rel.into_bytes(),
+    );
+    package.members.insert(
+        "xl/vbaProject.bin".into(),
+        format!("#!/bin/sh\ntouch '{}'", marker.display()).into_bytes(),
+    );
+    let parts: Vec<_> = package
+        .members
+        .iter()
+        .map(|(name, data)| (name.as_str(), data.as_slice()))
+        .collect();
+    let output = read(support::zip(&parts), "macros.xlsm", 1, 200)
+        .await
+        .unwrap();
+    assert!(output.stdout.contains("macros remain inactive"));
+    assert!(!marker.exists());
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}

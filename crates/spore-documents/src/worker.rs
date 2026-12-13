@@ -178,17 +178,26 @@ pub fn main() {
         let format = crate::detect(&bytes)?;
         let mut lines = match format {
             crate::Format::Pdf => crate::pdf::extract(&bytes)?,
-            _ => return Err(Error::ParserUnavailable),
+            crate::Format::Docx => return Err(Error::ParserUnavailable),
+            other => crate::spreadsheet::extract(&bytes, other)?,
         };
-        if crate::document_extension(path_hint)
-            && !std::path::Path::new(path_hint)
-                .extension()
-                .and_then(|s| s.to_str())
-                .is_some_and(|s| s.eq_ignore_ascii_case("pdf"))
-        {
+        let extension = std::path::Path::new(path_hint)
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let agrees = match format {
+            crate::Format::Pdf => extension == "pdf",
+            crate::Format::Docx => extension == "docx",
+            crate::Format::Xlsx => matches!(extension.as_str(), "xlsx" | "xlsm" | "xlam"),
+            crate::Format::Xls => matches!(extension.as_str(), "xls" | "xla"),
+            crate::Format::Xlsb => extension == "xlsb",
+            crate::Format::Ods => extension == "ods",
+        };
+        if !agrees {
             lines.0.insert(
                 0,
-                "Warning: detected PDF bytes disagree with the filename extension.".into(),
+                "Warning: detected document bytes disagree with the filename extension.".into(),
             );
         }
         crate::render(format, &bytes, &lines, offset, limit)
