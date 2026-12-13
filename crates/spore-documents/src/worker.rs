@@ -4,7 +4,8 @@ use std::{path::Path, process::Stdio, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
-const MAX_RESPONSE: u64 = 64 * 1024;
+// JSON can expand control characters to six bytes. This is transport, not preview.
+const MAX_RESPONSE: u64 = 512 * 1024;
 /// Bound eager readers and malformed parser allocations independently of ZIP sizes.
 pub const MEMORY_BYTES: u64 = 1024 * 1024 * 1024;
 static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_WORKERS);
@@ -164,8 +165,33 @@ pub fn main() {
             .read_to_end(&mut bytes)
             .map_err(|_| Error::WorkerFailed)?;
         crate::check_input_size(bytes.len() as u64)?;
-        let _format = crate::detect(&bytes)?;
-        Err::<Output, Error>(Error::ParserUnavailable)
+        let args: Vec<_> = std::env::args().collect();
+        let path_hint = args.get(2).ok_or(Error::InvalidRange)?;
+        let offset = args
+            .get(3)
+            .and_then(|v| v.parse().ok())
+            .ok_or(Error::InvalidRange)?;
+        let limit = args
+            .get(4)
+            .and_then(|v| v.parse().ok())
+            .ok_or(Error::InvalidRange)?;
+        let format = crate::detect(&bytes)?;
+        let mut lines = match format {
+            crate::Format::Pdf => crate::pdf::extract(&bytes)?,
+            _ => return Err(Error::ParserUnavailable),
+        };
+        if crate::document_extension(path_hint)
+            && !std::path::Path::new(path_hint)
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("pdf"))
+        {
+            lines.0.insert(
+                0,
+                "Warning: detected PDF bytes disagree with the filename extension.".into(),
+            );
+        }
+        crate::render(format, &bytes, &lines, offset, limit)
     })
     .unwrap_or(Err(Error::WorkerFailed));
     // Never print parser errors or panic payloads. The parent discards stderr.
@@ -232,7 +258,10 @@ mod tests {
                 "printf 'private password document text'",
                 Error::WorkerFailed,
             ),
-            ("exec /usr/bin/head -c 70000 /dev/zero", Error::OutputBudget),
+            (
+                "exec /usr/bin/head -c 600000 /dev/zero",
+                Error::OutputBudget,
+            ),
         ] {
             let (_dir, p) = script(body);
             let result = run_with_deadline(

@@ -16,7 +16,11 @@ pub const WORKER_SECONDS: u64 = 30;
 pub const MAX_WORKERS: usize = 2;
 
 mod package;
+mod pdf;
+mod render;
 pub mod worker;
+
+pub use render::{Lines, render};
 
 pub use package::{Format, Package, detect, document_extension, looks_like_document};
 
@@ -35,6 +39,10 @@ pub enum Error {
     InvalidPackage,
     #[error("document XML is invalid or contains a forbidden DTD or entity")]
     InvalidXml,
+    #[error("offset must be positive; limit must be 1..2000")]
+    InvalidRange,
+    #[error("PDF is encrypted, malformed, or unsupported")]
+    InvalidPdf,
     #[error("document parser is not available for this format")]
     ParserUnavailable,
     #[error("document parser failed or exceeded its memory budget")]
