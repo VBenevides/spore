@@ -778,3 +778,110 @@ async fn cancelling_idle_recovery_preserves_partial_text_without_another_request
     assert_eq!(partials.len(), 1);
     assert_eq!(partials[0]["message"]["text"], "failed answer 🦀");
 }
+
+#[tokio::test]
+async fn empty_replies_and_final_failures_leave_diagnostic_records() {
+    let (agent, _) = fixture(
+        vec![
+            Ok(Reply {
+                stop_reason: "refusal".into(),
+                ..Default::default()
+            }),
+            Ok(Reply::default()),
+            Ok(Reply::default()),
+        ],
+        false,
+    );
+    let (tx, _rx) = mpsc::channel(128);
+    let mut history = vec![];
+    let mut store = Memory::default();
+    let result = agent
+        .run(
+            Turn {
+                system: "",
+                prompt: "work",
+                history: &mut history,
+                store: &mut store,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(result.is_err());
+    let kinds: Vec<_> = store
+        .0
+        .iter()
+        .filter_map(|record| record["type"].as_str())
+        .collect();
+    let position = |name: &str| kinds.iter().position(|kind| *kind == name).unwrap();
+    assert!(position("turn_failure") < position("interaction_timing"));
+    let empties: Vec<_> = store
+        .0
+        .iter()
+        .filter(|record| record["type"] == "empty_reply")
+        .collect();
+    assert_eq!(empties.len(), 3);
+    assert_eq!(empties[0]["stop_reason"], "refusal");
+    let failures: Vec<_> = store
+        .0
+        .iter()
+        .filter(|record| record["type"] == "provider_failure")
+        .collect();
+    assert_eq!(failures.len(), 3);
+    assert_eq!(failures[0]["attempt"], 1);
+    assert_eq!(failures[0]["will_retry"], true);
+    assert_eq!(failures[0]["error"]["kind"], "empty_reply");
+    assert_eq!(failures[2]["will_retry"], false);
+    let terminal = store
+        .0
+        .iter()
+        .find(|record| record["type"] == "turn_failure")
+        .unwrap();
+    assert_eq!(terminal["error"]["kind"], "retry_exhausted");
+    assert_eq!(terminal["error"]["attempts"], 3);
+    assert_eq!(terminal["error"]["source"]["kind"], "empty_reply");
+}
+
+#[tokio::test]
+async fn rejected_requests_record_status_without_retrying() {
+    let (agent, _) = fixture(
+        vec![Err(ModelError::ProviderRejected {
+            status: 400,
+            message: "Claude subscription HTTP 400: invalid request".into(),
+            retry_after: None,
+        })],
+        false,
+    );
+    let (tx, _rx) = mpsc::channel(128);
+    let mut history = vec![];
+    let mut store = Memory::default();
+    assert!(
+        agent
+            .run(
+                Turn {
+                    system: "",
+                    prompt: "work",
+                    history: &mut history,
+                    store: &mut store,
+                },
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .is_err()
+    );
+    let failure = store
+        .0
+        .iter()
+        .find(|record| record["type"] == "provider_failure")
+        .unwrap();
+    assert_eq!(failure["will_retry"], false);
+    assert_eq!(failure["error"]["kind"], "provider_rejected");
+    assert_eq!(failure["error"]["http_status"], 400);
+    assert!(
+        failure["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("invalid request")
+    );
+}

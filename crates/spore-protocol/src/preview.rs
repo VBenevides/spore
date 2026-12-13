@@ -269,11 +269,10 @@ pub fn delegate_result(output: &str) -> Option<String> {
         lines.push(agent_line(&value["event"]));
     } else if value["discarded"].as_bool() == Some(true) {
         lines.push(format!("discarded {}", value["id"].as_str().unwrap_or("?")));
-    } else if let Some(id) = value["id"].as_str() {
+    } else {
+        let id = value["id"].as_str()?;
         let status = value["status"].as_str().unwrap_or("done");
         lines.push(format!("{id} {status}"));
-    } else {
-        return None;
     }
     if let Some(changes) = value["changes"].as_array() {
         let applied = value["applied"].as_bool() == Some(true);

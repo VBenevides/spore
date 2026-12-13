@@ -292,16 +292,28 @@ fn over_limit(
     Ok((visible, true))
 }
 
+/// How one output stream is captured and previewed.
+#[derive(Clone, Copy)]
+struct CaptureMode {
+    job: bool,
+    head_tail: bool,
+    follow: bool,
+    shell_output: bool,
+}
+
 async fn capture<R: AsyncRead + Unpin>(
     mut reader: R,
     path: &Path,
     stop: CancellationToken,
     visible_limit: usize,
-    job: bool,
-    head_tail: bool,
-    follow: bool,
-    shell_output: bool,
+    mode: CaptureMode,
 ) -> Result<(String, bool), ExecutionError> {
+    let CaptureMode {
+        job,
+        head_tail,
+        follow,
+        shell_output,
+    } = mode;
     let mut log = tokio::fs::File::create(path).await?;
     let mut shell = head_tail.then(|| HeadTailCapture::new(visible_limit));
     let mut visible = Vec::new();
@@ -526,25 +538,25 @@ async fn supervise_inner(
             .id()
             .ok_or_else(|| ExecutionError::Failed("child has no process id".into()))?,
     );
+    let mode = CaptureMode {
+        job,
+        head_tail,
+        follow: live.is_some(),
+        shell_output,
+    };
     let mut stdout = tokio::spawn(capture_owned(
         child.stdout.take().expect("piped stdout"),
         live_path(&live, "stdout").unwrap_or_else(|| logs.path().join("stdout")),
         stop.clone(),
         visible_limit,
-        job,
-        head_tail,
-        live.is_some(),
-        shell_output,
+        mode,
     ));
     let mut stderr = tokio::spawn(capture_owned(
         child.stderr.take().expect("piped stderr"),
         live_path(&live, "stderr").unwrap_or_else(|| logs.path().join("stderr")),
         stop.clone(),
         visible_limit,
-        job,
-        head_tail,
-        live.is_some(),
-        shell_output,
+        mode,
     ));
     let status = tokio::select! {
         _ = cancel.cancelled() => Err(ExecutionError::Cancelled),
@@ -632,22 +644,9 @@ async fn capture_owned<R: AsyncRead + Unpin>(
     path: PathBuf,
     stop: CancellationToken,
     visible_limit: usize,
-    job: bool,
-    head_tail: bool,
-    follow: bool,
-    shell_output: bool,
+    mode: CaptureMode,
 ) -> Result<(String, bool), ExecutionError> {
-    capture(
-        reader,
-        &path,
-        stop,
-        visible_limit,
-        job,
-        head_tail,
-        follow,
-        shell_output,
-    )
-    .await
+    capture(reader, &path, stop, visible_limit, mode).await
 }
 
 pub(crate) fn live_path(live: &Option<PathBuf>, stream: &str) -> Option<PathBuf> {

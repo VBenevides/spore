@@ -593,6 +593,30 @@ struct PartialReply {
     text: String,
     reasoning: String,
     thinking: bool,
+    /// Last response status and allowlisted headers, for failure diagnostics.
+    status: Option<u16>,
+    headers: BTreeMap<String, String>,
+}
+
+/// Secret-free description of an agent failure for the session journal.
+fn error_diagnostic(error: &AgentError) -> Value {
+    match error {
+        AgentError::Model(error) => error.diagnostic(),
+        AgentError::Stopped(message) => json!({"kind":"stopped","message":message}),
+        AgentError::Execution(error) => json!({"kind":"execution","message":error.to_string()}),
+        AgentError::Storage(error) => {
+            json!({"kind":"storage","io_kind":format!("{:?}", error.kind())})
+        }
+        AgentError::IncompleteResponse => json!({"kind":"incomplete_response"}),
+        AgentError::ContextLimit => json!({"kind":"context_limit"}),
+        AgentError::ContextRecovery { reason } => {
+            json!({"kind":"context_recovery","reason":reason})
+        }
+        AgentError::Finalization { prior, .. } => json!({
+            "kind":"finalization",
+            "prior":prior.as_deref().map(error_diagnostic),
+        }),
+    }
 }
 
 fn persist_partial(
@@ -873,6 +897,8 @@ impl Agent {
                 retries,
                 headers,
             } => {
+                partial.status = Some(status);
+                partial.headers = headers.clone();
                 emit(
                     events,
                     AgentEvent::RequestHeaders {
@@ -978,6 +1004,22 @@ impl Agent {
                 }
                 _ => None,
             };
+            if let Err(error) = &result
+                && !cancel.is_cancelled()
+            {
+                // Best effort: a journal failure must not mask the provider error.
+                let _ = store.append(json!({
+                    "type":"provider_failure",
+                    "request_id":request_id,
+                    "purpose":purpose,
+                    "attempt":attempt + 1,
+                    "will_retry":delay.is_some() && attempt < self.retries,
+                    "elapsed_ms":u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    "http_status":partial.status,
+                    "headers":partial.headers,
+                    "error":error_diagnostic(error),
+                }));
+            }
             if let Ok(reply) = &mut result {
                 reply.text.insert_str(0, &kept_text);
                 reply.reasoning.insert_str(0, &kept_reasoning);
@@ -1061,11 +1103,13 @@ impl Agent {
                 partial = PartialReply {
                     text: kept_text.clone(),
                     reasoning: kept_reasoning.clone(),
-                    thinking: false,
+                    ..Default::default()
                 };
             }
             early = EarlyStarts::new();
             partial.thinking = false;
+            partial.status = None;
+            partial.headers.clear();
             emit(
                 events,
                 AgentEvent::RequestActivity {
@@ -1184,6 +1228,18 @@ impl Agent {
                         // Keep billed usage, but retry before admitting an empty
                         // assistant message or reporting a successful turn.
                         store.append(json!({"type":"usage","usage":reply.usage}))?;
+                        store.append(json!({
+                            "type":"empty_reply",
+                            "request_id":request_id,
+                            "purpose":purpose,
+                            "stop_reason":reply.stop_reason,
+                            "truncated":reply.truncated,
+                            "output_tokens":reply.usage.output_tokens,
+                            "reasoning_bytes":reply.reasoning.len(),
+                            "has_provider_data":reply.provider_data.is_some(),
+                            "http_status":partial.status,
+                            "headers":partial.headers,
+                        }))?;
                         emit(events, AgentEvent::Usage(reply.usage.clone())).await?;
                         if let Some(context) = &self.context { context.observe(&reply.usage); }
                         return Err(ModelError::EmptyReply.into());
@@ -2074,6 +2130,16 @@ impl Agent {
         } else {
             "failed"
         };
+        if let Err(error) = &result
+            && original_status == "failed"
+        {
+            // Best effort and before `interaction_timing`, which closes the turn.
+            let _ = turn.store.append(json!({
+                "type":"turn_failure",
+                "error":error_diagnostic(error),
+                "display":error.to_string(),
+            }));
+        }
         let prompt_id = turn
             .store
             .records()

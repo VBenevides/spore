@@ -96,22 +96,16 @@ async fn large_output_has_a_private_recovery_log() {
         .unwrap();
     assert!(output.truncated);
     assert!(
-        output.stdout.starts_with("HEAD-MARK\n"),
-        "{:?}",
-        output.stdout
+        !output.stdout.contains("HEAD-MARK"),
+        "foreground output keeps only the tail"
     );
     assert!(
         output.stdout.ends_with("TAIL-MARK-END\n"),
         "{:?}",
-        output.stdout
+        output.stdout.len()
     );
     assert!(
-        output.stdout.contains("[output truncated:"),
-        "{:?}",
-        output.stdout
-    );
-    assert!(
-        output.stdout.len() <= 65_536 + 128,
+        output.stdout.len() <= 50 * 1024,
         "visible output exceeded its budget: {}",
         output.stdout.len()
     );
@@ -318,7 +312,7 @@ async fn large_shell_output_keeps_the_first_lines_and_final_summary() {
     let output = env
         .execute(
             Operation::Shell {
-                command: "printf 'HEAD-MARK\\n'; seq 1 500; printf 'MIDDLE MARKER\\n'; seq 501 2000; printf 'TAIL-MARK-END\\n'".into(),
+                command: "printf 'HEAD-MARK\\n'; seq 1 500; printf 'MIDDLE MARKER\\n'; seq 501 20000; printf 'TAIL-MARK-END\\n'".into(),
                 timeout_ms: 5000,
             },
             CancellationToken::new(),
@@ -327,11 +321,9 @@ async fn large_shell_output_keeps_the_first_lines_and_final_summary() {
         .unwrap();
     assert_eq!(output.exit_code, 0);
     assert!(output.truncated);
-    assert!(output.stdout.starts_with("HEAD-MARK\n"));
+    assert!(!output.stdout.contains("HEAD-MARK"));
     assert!(output.stdout.ends_with("TAIL-MARK-END\n"));
-    assert!(output.stdout.contains("[output truncated: first"));
-    assert!(output.stdout.contains("/ last"));
-    assert!(output.stdout.len() <= 65_536 + 128);
+    assert!(output.stdout.len() <= 50 * 1024);
     assert!(!output.stdout.contains("MIDDLE MARKER"));
 }
 
@@ -349,7 +341,7 @@ async fn failing_command_tail_is_visible() {
     let output = env
         .execute(
             Operation::Shell {
-                command: "seq 1 1000 >&2; printf 'final failure reason\\n' >&2; exit 9".into(),
+                command: "seq 1 20000 >&2; printf 'final failure reason\\n' >&2; exit 9".into(),
                 timeout_ms: 5000,
             },
             CancellationToken::new(),
@@ -358,10 +350,9 @@ async fn failing_command_tail_is_visible() {
         .unwrap();
     assert_eq!(output.exit_code, 9);
     assert!(output.truncated);
-    assert!(output.stderr.starts_with("1\n2\n"));
+    assert!(!output.stderr.starts_with("1\n2\n"));
     assert!(output.stderr.contains("final failure reason\n"));
-    assert!(output.stderr.contains("[output truncated: first"));
-    assert!(output.stderr.len() <= 65_536 + 128);
+    assert!(output.stderr.len() <= 50 * 1024);
 }
 
 #[tokio::test]
@@ -378,7 +369,7 @@ async fn ansi_and_progress_output_is_cleaned_only_from_the_visible_result() {
     let output = env
         .execute(
             Operation::Shell {
-                command: "printf '\\033[31mred\\033[0m\\rprogress 1\\033[K\\rprogress 2\\033[K\\n'; seq 1 1000; printf '\\033[32mFINAL\\033[0m summary\\n'".into(),
+                command: "printf '\\033[31mred\\033[0m\\rprogress 1\\033[K\\rprogress 2\\033[K\\n'; seq 1 20000; printf '\\033[32mFINAL\\033[0m summary\\n'".into(),
                 timeout_ms: 5000,
             },
             CancellationToken::new(),
@@ -387,10 +378,9 @@ async fn ansi_and_progress_output_is_cleaned_only_from_the_visible_result() {
         .unwrap();
     assert_eq!(output.exit_code, 0);
     assert!(output.truncated);
-    assert!(output.stdout.starts_with("progress 2\n"));
+    assert!(!output.stdout.contains("progress"));
     assert!(output.stdout.ends_with("FINAL summary\n"));
-    assert!(output.stdout.contains("[output truncated: first"));
-    assert!(output.stdout.len() <= 65_536 + 128);
+    assert!(output.stdout.len() <= 50 * 1024);
     assert!(!output.stdout.contains('\r'));
     assert!(!output.stdout.contains('\u{1b}'));
     let path = output

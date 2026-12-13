@@ -38,8 +38,14 @@ fn a_running_spawn_shows_the_task_text() {
         },
     );
     let text = spawn_block(&state);
-    assert!(text.starts_with("delegate spawn"), "unexpected header: {text}");
-    assert!(text.contains("Read the parser."), "task line missing: {text}");
+    assert!(
+        text.starts_with("delegate spawn"),
+        "unexpected header: {text}"
+    );
+    assert!(
+        text.contains("Read the parser."),
+        "task line missing: {text}"
+    );
     assert!(
         text.contains("Report line numbers."),
         "task tail missing: {text}"

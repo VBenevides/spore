@@ -34,6 +34,31 @@ async fn omitted_shell_deadline_is_not_an_implicit_two_minute_timer() {
 }
 
 #[tokio::test]
+async fn structured_stdout_up_to_fifty_kib_is_rendered_without_another_cut() {
+    let tool = builtins()
+        .into_iter()
+        .find(|tool| tool.definition().name == "search")
+        .unwrap();
+    let stdout = "x".repeat(50 * 1024);
+    let environment = FakeEnvironment::with_outputs(vec![ExecutionOutput {
+        stdout: stdout.clone(),
+        stderr: String::new(),
+        exit_code: 0,
+        truncated: false,
+    }]);
+    let output = tool
+        .execute(
+            json!({"path":".","query":"x"}),
+            &environment,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(output.ends_with(&stdout), "search output was cut again");
+    assert!(!output.contains("preview truncated"));
+}
+
+#[tokio::test]
 async fn batch_tool_accepts_sixty_five_hunks_and_read_keeps_its_full_visible_receipt() {
     let root = tempfile::tempdir().unwrap();
     let content = (0..65)

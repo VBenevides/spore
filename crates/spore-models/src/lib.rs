@@ -28,6 +28,79 @@ pub const SUBSCRIPTION_ROUTE: &str =
 /// Admission failure raised when a route cannot list the models it serves.
 pub const NO_MODEL_LIST: &str = "subscription route does not publish a model list";
 
+/// Longest single cause text kept in a diagnostic record.
+const DIAGNOSTIC_TEXT_CHARS: usize = 240;
+/// Deepest error source chain kept in a diagnostic record.
+const DIAGNOSTIC_CHAIN_DEPTH: usize = 6;
+
+fn bounded(text: &str) -> String {
+    text.chars().take(DIAGNOSTIC_TEXT_CHARS).collect()
+}
+
+impl ModelError {
+    /// Structured, secret-free description for the session journal. It keeps the
+    /// error class, HTTP status, retry hint, and transport cause chain. Request
+    /// URLs, credentials, and provider response bodies never appear here.
+    pub fn diagnostic(&self) -> Value {
+        use serde_json::json;
+        match self {
+            Self::ProviderRejected {
+                status,
+                message,
+                retry_after,
+            } => json!({
+                "kind":"provider_rejected",
+                "http_status":status,
+                "message":bounded(message),
+                "retry_after_ms":retry_after.map(|delay| delay.as_millis() as u64),
+            }),
+            Self::Transport { message, source } => {
+                let url = source.url().map(|url| url.as_str().to_owned());
+                let scrub = |text: String| match &url {
+                    Some(url) => bounded(&text.replace(url.as_str(), "[url]")),
+                    None => bounded(&text),
+                };
+                let mut chain = Vec::new();
+                let mut next = std::error::Error::source(source);
+                while let Some(cause) = next {
+                    if chain.len() == DIAGNOSTIC_CHAIN_DEPTH {
+                        break;
+                    }
+                    chain.push(scrub(cause.to_string()));
+                    next = cause.source();
+                }
+                json!({
+                    "kind":"transport",
+                    "message":message,
+                    "detail":scrub(source.to_string()),
+                    "causes":chain,
+                    "is_timeout":source.is_timeout(),
+                    "is_connect":source.is_connect(),
+                    "is_request":source.is_request(),
+                    "is_body":source.is_body(),
+                    "is_decode":source.is_decode(),
+                    "is_builder":source.is_builder(),
+                    "http_status":source.status().map(|status| status.as_u16()),
+                })
+            }
+            Self::RetryExhausted { attempts, source } => json!({
+                "kind":"retry_exhausted",
+                "attempts":attempts,
+                "source":source.diagnostic(),
+            }),
+            Self::Invalid(message) => json!({"kind":"invalid","message":bounded(message)}),
+            Self::Provider(message) => json!({"kind":"provider","message":bounded(message)}),
+            Self::StreamIdleTimeout => json!({"kind":"stream_idle_timeout"}),
+            Self::CredentialStoreBusy => json!({"kind":"credential_store_busy"}),
+            Self::EmptyReply => json!({"kind":"empty_reply"}),
+            Self::Cancelled => json!({"kind":"cancelled"}),
+            Self::Quota => json!({"kind":"quota"}),
+            Self::ContextLimit => json!({"kind":"context_limit"}),
+            Self::Io(error) => json!({"kind":"io","io_kind":format!("{:?}", error.kind())}),
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ModelError {
     #[error("invalid model request: {0}")]
@@ -621,6 +694,31 @@ pub trait Provider: Send + Sync {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn transport_diagnostic_keeps_the_cause_chain_without_the_request_url() {
+        let source = reqwest::Client::new()
+            .get("http://127.0.0.1:9/secret-path?token=abc123")
+            .send()
+            .await
+            .unwrap_err();
+        let diagnostic = ModelError::RetryExhausted {
+            attempts: 3,
+            source: Box::new(ModelError::Transport {
+                message: "connection failed",
+                source,
+            }),
+        }
+        .diagnostic();
+        let text = diagnostic.to_string();
+        assert!(!text.contains("abc123"), "{text}");
+        assert!(!text.contains("secret-path"), "{text}");
+        assert_eq!(diagnostic["kind"], "retry_exhausted");
+        let inner = &diagnostic["source"];
+        assert_eq!(inner["kind"], "transport");
+        assert_eq!(inner["is_connect"], true);
+        assert!(!inner["causes"].as_array().unwrap().is_empty(), "{text}");
+    }
 
     fn reply(reasoning: &str, provider_data: Option<Value>) -> Reply {
         Reply {

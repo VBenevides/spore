@@ -133,7 +133,7 @@ Bubblewrap is the default backend. It runs each operation in fresh Linux namespa
 
 Known secret paths are masked when the environment is created. This is startup masking, not continuous filename filtering: newly created secret files and copies under other names can remain readable. Keep secrets outside all mounted roots.
 
-`--backend none` explicitly selects unsandboxed host-user execution. It offers no OS isolation. Delegation is off by default. With `--delegate`, children also run with host-user privileges and no OS isolation. Private workspace copies are not a security sandbox. Docker and Podman are optional container backends that require an explicit local image; Spore never pulls an image. Docker is tested on this host. Podman is implemented but unverified because Podman is not installed here. A backend failure never silently falls back to a weaker one.
+`--backend none` explicitly selects unsandboxed host-user execution. It offers no OS isolation. Delegation is off by default. With `--delegate`, children also run with host-user privileges and no OS isolation. Children share the parent workspace and edit it directly by default. Set `isolated: true` on `delegate` spawn for a private copy requiring review and apply. Private workspace copies are not a security sandbox. Docker and Podman are optional container backends that require an explicit local image; Spore never pulls an image. Docker is tested on this host. Podman is implemented but unverified because Podman is not installed here. A backend failure never silently falls back to a weaker one.
 
 ### Sessions and context
 

@@ -113,7 +113,7 @@ fn long_running_policy(config: &Config) -> &'static str {
 pub const ADHD_RULES: &str = "ADHD-friendly output is enabled. Apply these presentation rules: state the result or immediate action first; number real multi-step procedures; keep paragraphs focused and lists short; suppress tangents and duplicate cautions; in longer work say briefly what is complete, what remains, and where to resume; report milestones and blockers matter-of-factly; use exact paths, commands, expected results, and actionable diagnostics; state failures directly and never imply verification that was not performed; recommend one default option with one tradeoff; end with one next action only when useful, otherwise stop. These rules control presentation only and never override safety, project instructions, or tool contracts.\n";
 
 /// Directives appended only to delegated child agents.
-pub const CHILD_DIRECTIVES: &str = "You are a delegated child agent. Work only on the supplied task in your isolated workspace. Do not delegate, obtain credentials, or change host policy. Report changed paths, checks actually run, failures, and remaining risks. Your completion report will be reviewed by the orchestrator.\n";
+pub const CHILD_DIRECTIVES: &str = "You are a delegated child agent. Work only on the supplied task and assigned paths in the provided workspace. Follow the workspace mode supplied by the host. Do not delegate, obtain credentials, or change host policy. Report changed paths, checks actually run, failures, and remaining risks. Your completion report will be reviewed by the orchestrator.\n";
 
 /// Fixed paragraph appended only in forced host-inspection mode. The reason
 /// suffix is filled from [`Config::read_only_reason`].

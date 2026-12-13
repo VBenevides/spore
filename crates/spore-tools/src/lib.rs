@@ -17,6 +17,8 @@ use tokio_util::sync::CancellationToken;
 
 /// Enough room for the longest marker (`usize` digits plus fixed text).
 const PREVIEW_MARKER_RESERVE: usize = 64;
+/// Native search serializes at most 50 KiB; the renderer must not cut it again.
+const STRUCTURED_STDOUT_LIMIT: usize = 50 * 1024;
 
 fn push_preview(out: &mut String, text: &str, limit: usize) {
     if text.len() <= limit {
@@ -1226,7 +1228,7 @@ impl Builtin {
             || if shell_command.is_some() {
                 shell_tail_start(&shell_body(output)) > 0
             } else {
-                output.stdout.len() > 48_000 || output.stderr.len() > 12_000
+                output.stdout.len() > STRUCTURED_STDOUT_LIMIT || output.stderr.len() > 12_000
             };
         let mut receipt_notes = Vec::new();
         if output.exit_code == 0
@@ -1568,7 +1570,7 @@ fn render_output(
     truncated: bool,
 ) -> String {
     let mut rendered = String::with_capacity(
-        64 + output.stderr.len().min(12_000) + output.stdout.len().min(48_000),
+        64 + output.stderr.len().min(12_000) + output.stdout.len().min(STRUCTURED_STDOUT_LIMIT),
     );
     if let (Some(command), Some(status)) = (shell_command, status) {
         push_shell_status(
@@ -1600,16 +1602,15 @@ fn render_output(
     if shell_command.is_some() {
         let body = shell_body(output);
         let start = shell_tail_start(&body);
-        if start > 0 || output.truncated {
-            if let Some(reference) = output
+        if (start > 0 || output.truncated)
+            && let Some(reference) = output
                 .stderr
                 .lines()
                 .rev()
                 .find(|line| line.starts_with("Full output: "))
-            {
-                push_preview(&mut rendered, reference, 1024);
-                rendered.push('\n');
-            }
+        {
+            push_preview(&mut rendered, reference, 1024);
+            rendered.push('\n');
         }
         rendered.push_str(&body[start..]);
         return rendered;
@@ -1624,7 +1625,7 @@ fn render_output(
             rendered.push('\n');
         }
         rendered.push_str("stdout:\n");
-        push_preview(&mut rendered, &output.stdout, 48_000);
+        push_preview(&mut rendered, &output.stdout, STRUCTURED_STDOUT_LIMIT);
     }
     rendered
 }
