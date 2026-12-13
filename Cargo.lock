@@ -2542,9 +2542,17 @@ name = "spore-documents"
 version = "0.1.4"
 dependencies = [
  "calamine",
+ "cfb",
+ "libc",
  "pdf-extract",
  "quick-xml",
+ "serde",
+ "serde_json",
  "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
  "zip",
 ]
 

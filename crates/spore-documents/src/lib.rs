@@ -14,3 +14,46 @@ pub const MAX_MEMBERS: usize = 10_000;
 pub const WORKER_SECONDS: u64 = 30;
 /// Maximum concurrent parser workers.
 pub const MAX_WORKERS: usize = 2;
+
+mod package;
+pub mod worker;
+
+pub use package::{Format, Package, detect, document_extension, looks_like_document};
+
+/// Stable diagnostics never contain untrusted parser messages or source content.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error)]
+pub enum Error {
+    #[error("document input exceeds 64 MiB")]
+    InputBudget,
+    #[error("document expanded data exceeds 256 MiB")]
+    ExpansionBudget,
+    #[error("document ZIP member exceeds 32 MiB")]
+    MemberBudget,
+    #[error("document ZIP member count exceeds 10000")]
+    MemberCount,
+    #[error("document package is invalid, encrypted, ambiguous, or unsupported")]
+    InvalidPackage,
+    #[error("document XML is invalid or contains a forbidden DTD or entity")]
+    InvalidXml,
+    #[error("document parser is not available for this format")]
+    ParserUnavailable,
+    #[error("document parser failed or exceeded its memory budget")]
+    WorkerFailed,
+    #[error("document parser exceeded its 30-second deadline")]
+    Deadline,
+    #[error("document read was cancelled")]
+    Cancelled,
+    #[error("document worker is unavailable")]
+    WorkerUnavailable,
+    #[error("document worker output exceeds its budget")]
+    OutputBudget,
+}
+
+/// Validate a size before allocating its contents. Equality is allowed.
+pub fn check_input_size(bytes: u64) -> Result<(), Error> {
+    if bytes > MAX_INPUT_BYTES {
+        Err(Error::InputBudget)
+    } else {
+        Ok(())
+    }
+}
