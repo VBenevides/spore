@@ -1,4 +1,5 @@
 pub mod api_proxy;
+mod extensions;
 mod history;
 pub mod opencode_go_login;
 use serde_json::{Value, json};
@@ -314,6 +315,16 @@ fn apply_saved_settings(
     }
     app.apply_compaction_settings(changes);
     app.apply_storage_settings(changes);
+    for name in spore_protocol::extensions::NAMES {
+        if let Some(value) = changes.get(&format!("extensions.{name}")) {
+            let enabled = value.as_bool().unwrap_or(true);
+            match name {
+                "typst" => app.config.extensions.typst = enabled,
+                "ouro" => app.config.extensions.ouro = enabled,
+                _ => unreachable!("closed extension catalog"),
+            }
+        }
+    }
     // A pin lives in the session journal too. Drop the session pin here, or the
     // resumed session puts the cleared model back.
     if let Some(value) = changes.get("pinned_model") {
@@ -2265,6 +2276,35 @@ where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
+    serve_inner(application, input, output, stop, false).await
+}
+
+/// Executable-host entry point. Provision missing enabled extensions in the
+/// background. Embedded clients retain an explicit opt-in for host mutation.
+pub async fn serve_with_extensions<R, W>(
+    application: Application,
+    input: R,
+    output: W,
+    stop: CancellationToken,
+) -> io::Result<Option<String>>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    serve_inner(application, input, output, stop, true).await
+}
+
+async fn serve_inner<R, W>(
+    application: Application,
+    input: R,
+    output: W,
+    stop: CancellationToken,
+    provision_extensions: bool,
+) -> io::Result<Option<String>>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
     let environment = application.environment.clone();
     let (out_tx, out_rx) = mpsc::channel::<Frame>(EVENT_QUEUE_CAPACITY);
     let writer = tokio::spawn(write_frames(output, out_rx, stop.clone()));
@@ -2301,6 +2341,10 @@ where
             .state_dir
             .join("settings.json"),
     );
+    let mut extensions = extensions::Control::default();
+    if provision_extensions {
+        extensions.startup(&state.application().expect("application").config);
+    }
     let mut api_proxy =
         api_proxy::control::Control::new(&state.application().expect("application").config);
     let mut settings_snapshot = settings_store
@@ -2401,6 +2445,30 @@ where
                 && state.authenticating.is_none()
                 && state.application().and_then(idle_goal_prompt).is_some();
             tokio::select!{
+                Some(done)=extensions.next(), if initialized && extensions.pending()=>{
+                    let config=state.application().map(|app|&app.config).unwrap_or(&state.side_config);
+                    let message=match &done.result {
+                        Ok(())=>format!("{} installed. Add ~/.local/bin to PATH if needed. Tool permissions are unchanged.",done.name),
+                        Err(error)=>format!("{} installation failed: {error}",done.name),
+                    };
+                    if let Some(id)=done.request {
+                        match done.result {
+                            Ok(())=>match settings_store.snapshot(config) {
+                                Ok(mut settings)=>{
+                                    api_proxy.annotate(&mut settings);
+                                    settings_snapshot=settings;
+                                    let mut reply=serde_json::to_value(&settings_snapshot).expect("settings snapshot");
+                                    reply["message"]=json!(message);
+                                    send(&out_tx,result(&id,reply)).await?;
+                                }
+                                Err(error)=>send(&out_tx,spore_protocol::error(Some(&id),-32000,&error.to_string())).await?,
+                            },
+                            Err(_)=>send(&out_tx,spore_protocol::error(Some(&id),-32000,&message)).await?,
+                        }
+                    } else {
+                        notify(&out_tx,&mut sequence,EventKind::Notice{message}).await?;
+                    }
+                }
                 // Jobs can finish while the client sends no requests.
                 _restart_tick=async {
                     if pending_restart.is_none() { std::future::pending::<()>().await; }
@@ -2837,6 +2905,12 @@ where
                             send(&out_tx,match reply {Ok(value)=>result(&request.id,value),Err(reason)=>spore_protocol::error(Some(&request.id),-32000,&reason)}).await?;
                         }
                         Command::GetSettings=>{if let Some(app)=state.application(){match settings_store.snapshot(&app.config){Ok(mut state)=>{api_proxy.annotate(&mut state);settings_snapshot=state},Err(e)=>{send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&e.to_string())).await?;continue;}}}send(&out_tx,result(&request.id,serde_json::to_value(&settings_snapshot).expect("settings snapshot"))).await?;}
+                        Command::InstallExtension{name}=>{
+                            let config=state.application().map(|app|&app.config).unwrap_or(&state.side_config);
+                            if let Err(reason)=extensions.start(config,&name,Some(request.id.clone())) {
+                                send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&reason)).await?;
+                            }
+                        }
                         Command::CleanStorage=>{
                             // Journals with a live owner stay. Project temporary files
                             // expire by modification time, independently of session ownership.
@@ -2859,6 +2933,7 @@ where
                             if let Err(reason)=spore_harness::settings::authorize(&update,settings_snapshot.revision,true){send(&out_tx,spore_protocol::error(Some(&request.id),-32000,reason)).await?;continue;}
                             match settings_store.apply(&update) {
                                 Ok(_)=>{
+                                    extensions.cancel_disabled(&update.changes);
                                     // A turn or a compaction owns the application. The
                                     // save is durable now and reaches the agent before
                                     // the next prompt, so nothing is blocked and the
@@ -3779,6 +3854,7 @@ where
         }
         Ok(())
     }.await;
+    extensions.stop().await;
     api_proxy.stop().await;
     cleanup_stop.cancel();
     exec_cancel.cancel();

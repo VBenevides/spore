@@ -26,6 +26,7 @@ const COMMANDS: &[&str] = &[
     "clippy-driver",
     "cargo-audit",
     "ouro",
+    "typst",
     "node",
     "nodejs",
     "npm",
@@ -641,6 +642,26 @@ mod tests {
                 .iter()
                 .any(|(source, _)| Some(source.as_path()) == ouro.parent())
         );
+    }
+
+    #[test]
+    fn typst_is_exposed_as_a_single_read_only_executable() {
+        let fixture = tempfile::tempdir().unwrap();
+        let home = fixture.path().join("home");
+        let bin = home.join(".local/bin");
+        let typst = bin.join("typst");
+        executable(&typst);
+        executable(&bin.join("unrelated"));
+        let tools = Toolchains::from_environment(
+            &fixture.path().join("workspace"),
+            &[],
+            &environment(&home, &bin),
+        )
+        .unwrap();
+        assert_eq!(tools.aliases.get("typst"), Some(&typst));
+        assert!(tools.mounts.iter().any(|(source, _)| source == &typst));
+        assert!(!tools.mounts.iter().any(|(source, _)| source == &bin));
+        assert!(!tools.aliases.contains_key("unrelated"));
     }
 
     #[test]

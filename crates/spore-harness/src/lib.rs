@@ -18,6 +18,7 @@ pub mod diagnostics;
 pub mod discovery;
 pub mod downloads;
 pub mod exec;
+pub mod extensions;
 pub mod git_identity;
 pub mod goals;
 pub mod instructions;

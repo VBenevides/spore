@@ -1698,6 +1698,7 @@ async fn run_interactive(
                         match window.key(*key) {
                             spore_tui::settings::Effect::Close=>{interaction.settings=None;},
                             spore_tui::settings::Effect::Apply(update)=>{dispatch(Action{command:Command::ApplySettings(update),pending:spore_tui::commands::Pending::Settings},&mut state,&mut interaction,connection).await?;},
+                            spore_tui::settings::Effect::InstallExtension(name)=>{dispatch(Action{command:Command::InstallExtension{name},pending:spore_tui::commands::Pending::Settings},&mut state,&mut interaction,connection).await?;},
                             effect @ (spore_tui::settings::Effect::Models|spore_tui::settings::Effect::Login|spore_tui::settings::Effect::Accounts(_))=>{
                                 let command=match effect {spore_tui::settings::Effect::Models=>"/model".to_owned(),spore_tui::settings::Effect::Accounts(provider)=>format!("/accounts {provider}"),_=>"/login".to_owned()};
                                 match interaction.submit(&command,&mut state){Ok(Some(action))=>dispatch(action,&mut state,&mut interaction,connection).await?,Ok(None)=>{},Err(error)=>state.note(error)}
@@ -2115,6 +2116,9 @@ async fn run_interactive(
                         repaint |= !matches!(effect, spore_tui::settings::Effect::None);
                         match effect {
                             spore_tui::settings::Effect::Close => { interaction.settings = None; }
+                            spore_tui::settings::Effect::InstallExtension(name) => {
+                                dispatch(Action { command: Command::InstallExtension { name }, pending: spore_tui::commands::Pending::Settings }, &mut state, &mut interaction, connection).await?;
+                            }
                             spore_tui::settings::Effect::Apply(update) => {
                                 dispatch(
                                     Action {

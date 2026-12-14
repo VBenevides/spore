@@ -17,17 +17,19 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 mod catalog;
 mod editors;
+mod extensions;
 mod store;
 
 use editors::draw_editor;
 
 /// Display tabs are independent of the stable protocol groups.
-pub const TAB_LABELS: [&str; 5] = [
+pub const TAB_LABELS: [&str; 6] = [
     "General",
     "Auth & Models",
     "AI Capabilities",
     "Sandbox",
     "API Proxy",
+    "Extensions",
 ];
 /// General contains the Interface section and its live preview.
 pub const TAB_INTERFACE: usize = 0;
@@ -39,6 +41,7 @@ pub const TAB_CAPABILITIES: usize = 2;
 /// Sandbox owns the execution backend and its mounts.
 pub const TAB_SANDBOX: usize = 3;
 pub const TAB_API_PROXY: usize = 4;
+pub const TAB_EXTENSIONS: usize = 5;
 
 #[derive(Clone)]
 pub struct Preferences {
@@ -270,6 +273,9 @@ fn key_tab(key: &str) -> usize {
 /// presentation merges: Interface joins General, Compaction joins AI
 /// Capabilities, and every other group owns its own tab.
 fn ui_group(group: &str) -> Option<usize> {
+    if group == "Extensions" {
+        return Some(TAB_EXTENSIONS);
+    }
     GROUPS.iter().position(|candidate| *candidate == group)?;
     Some(match group {
         "General" | "Interface" => TAB_INTERFACE,
@@ -290,6 +296,7 @@ fn section(key: &str) -> &'static str {
         "adhd" => "Interface",
         k if k.starts_with("git.") => "Git",
         k if k.starts_with("api_proxy.") => "API Proxy",
+        k if k.starts_with("extensions.") => "Extensions",
         k if k.starts_with("auth.") => "Providers",
         k if k.starts_with("skills.") => "Skills",
         k if k.starts_with("compact_") => "Compaction",
@@ -889,6 +896,8 @@ pub enum Effect {
     None,
     Close,
     Apply(Update),
+    /// Ask the server to install a known extension, then refresh the snapshot.
+    InstallExtension(String),
     Models,
     Goals,
     /// Open the permission menu on one list, named by the row.
@@ -1014,6 +1023,9 @@ impl Window {
             .unwrap_or(256)
     }
     fn field_visible(&self, entry: &Setting) -> bool {
+        if entry.key.starts_with("extensions.") && !extensions::KEYS.contains(&entry.key.as_str()) {
+            return false;
+        }
         if entry.key == "quota" {
             return false;
         }
@@ -1044,6 +1056,12 @@ impl Window {
             .filter(|entry| self.field_visible(entry) && tab_of(entry) == group)
             .collect::<Vec<_>>();
         entries.sort_by(|a, b| {
+            if group == TAB_EXTENSIONS {
+                return extensions::KEYS
+                    .iter()
+                    .position(|key| *key == a.key)
+                    .cmp(&extensions::KEYS.iter().position(|key| *key == b.key));
+            }
             (section(&a.key), auth_rank(&a.key), a.order, &a.key).cmp(&(
                 section(&b.key),
                 auth_rank(&b.key),
@@ -1057,6 +1075,9 @@ impl Window {
     pub fn sections(&self) -> Vec<&'static str> {
         if self.search.is_some() {
             return Vec::new();
+        }
+        if self.group == TAB_EXTENSIONS {
+            return vec!["Extensions"];
         }
         if self.group == TAB_AUTH {
             let mut sections: Vec<&'static str> = Vec::new();
@@ -1472,6 +1493,9 @@ impl Window {
         if let Some(index) = hit_at(&self.field_hits, column, row) {
             self.selected = index;
             self.focus = Focus::Fields;
+            if self.extensions_visible() {
+                return Effect::None;
+            }
             return self.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         }
         Effect::None
@@ -1976,6 +2000,9 @@ impl Window {
     }
 
     fn browse_key(&mut self, key: KeyEvent) -> Effect {
+        if let Some(effect) = self.extensions_key(key) {
+            return effect;
+        }
         if let Some(effect) = self.catalog_key(key) {
             return effect;
         }
@@ -2349,7 +2376,9 @@ fn draw_action_hint(frame: &mut Frame, window: &Window, theme: Theme, area: Rect
                 },
             ),
             Span::styled(
-                if window.auth_usage_visible() {
+                if window.extensions_visible() {
+                    " · i Install · t Toggle"
+                } else if window.auth_usage_visible() {
                     " · r Refresh · Space account details"
                 } else if window.catalog_visible() && window.active_section() == Some("Skills") {
                     " · Space Details · ←/→ Checkbox · Enter Toggle"
@@ -2487,6 +2516,10 @@ fn draw_fields(
     entries: &[&Setting],
 ) {
     window.field_hits.borrow_mut().clear();
+    if window.extensions_visible() {
+        extensions::draw(frame, window, theme, area);
+        return;
+    }
     if window.catalog_visible() {
         catalog::draw(frame, window, theme, area);
         return;

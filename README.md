@@ -94,6 +94,16 @@ To update only the Ouro-owned skill, use `make install-ouro-skill`. This target 
 
 Ensure `~/.local/bin` is on `PATH`, then run `spore`.
 
+### Optional executables
+
+Settings → Extensions lists Typst and Ouro with `Name | Description | Default | Installed | Enabled` columns. Both default to enabled. Select a row with the arrow keys, press `i` to install, or press `t` to toggle Enabled. Installed is a read-only indicator.
+
+`make install` does not bundle or install these executables. At normal server startup, Spore installs missing enabled extensions in the background under `~/.local/bin`. It detects existing executables without running them and never replaces an existing installation. Download or build failures appear as notices and do not block startup. Use `i` to retry.
+
+Typst uses a pinned official release with SHA-256 verification on Linux x86_64 and ARM64. Ouro uses the official [VBenevides/Ouro](https://github.com/VBenevides/Ouro) source at a pinned commit because that repository has no binary releases. Ouro installation requires Git and Go 1.23 or later. Spore does not install these prerequisites or execute a remote installer script.
+
+Enabled controls automatic provisioning, not shell permissions. Disabling an extension does not remove its executable or block an existing system command. ASK, read-only, scripted, and web-network-disabled sessions do not install extensions. Installation does not enable network access or grant tool permissions. A new server process detects newly installed executables for Bubblewrap. Docker and Podman still require tools in their images. The Ouro skill export remains a separate action.
+
 ## Quick start
 
 1. Run `spore` in the project directory you want the agent to work on.
@@ -167,7 +177,7 @@ The kind is detected from the request wording, collisions gain `-2`, `-3`, and s
 
 The terminal client provides a full-screen conversation view, colored prompt/tool/error/skill sections, live working status, and a width-aware footer. The footer shows the workspace and branch, the primary or fallback route, context and usage details, and ACT/ASK plus delegation status.
 
-`/settings` opens a modal over the conversation with General, Model, Auth, Tools, Execution, Interface, Compaction, and API Proxy tabs. Model, session, account, and login pickers support search and keyboard navigation. The client supports mouse-wheel scrolling, drag-to-select text with clipboard copy, Ctrl+V image attachment (falling back to clipboard text when no image is present), and Ctrl+O/Ctrl+X authorization URL controls during login. Kitty-compatible terminals receive native greeting and attachment previews; other terminals use half-block or ASCII fallbacks.
+`/settings` opens a modal over the conversation with General, Auth & Models, AI Capabilities, Sandbox, API Proxy, and Extensions tabs. Model, session, account, and login pickers support search and keyboard navigation. The client supports mouse-wheel scrolling, drag-to-select text with clipboard copy, Ctrl+V image attachment (falling back to clipboard text when no image is present), and Ctrl+O/Ctrl+X authorization URL controls during login. Kitty-compatible terminals receive native greeting and attachment previews; other terminals use half-block or ASCII fallbacks.
 
 ## Slash commands
 

@@ -1016,8 +1016,13 @@ async fn run() -> Result<(), BoxError> {
         &cli,
         (configuration_ms, preparation_ms, fallback_ms),
     );
-    let result =
-        spore_server::serve(application, tokio::io::stdin(), tokio::io::stdout(), stop).await;
+    let result = spore_server::serve_with_extensions(
+        application,
+        tokio::io::stdin(),
+        tokio::io::stdout(),
+        stop,
+    )
+    .await;
     handler.abort();
     if let Some(session) = result? {
         // Settings that are only read at launch need a fresh process. Keeping

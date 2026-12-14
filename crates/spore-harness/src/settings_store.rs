@@ -58,6 +58,15 @@ fn apply_change(
                 .expect("serializable skill preference")
             });
         preference[field] = value.clone();
+    } else if let Some(name) = key.strip_prefix("extensions.") {
+        if !spore_protocol::extensions::NAMES.contains(&name) {
+            return Err(invalid("unknown extension"));
+        }
+        fields["extensions"][name] = if value.is_null() {
+            defaults["extensions"][name].clone()
+        } else {
+            value.clone()
+        };
     } else if let Some(field) = key.strip_prefix("api_proxy.") {
         fields["api_proxy"][field] = if value.is_null() {
             defaults["api_proxy"][field].clone()
@@ -438,6 +447,12 @@ fn saved_general_values(config: &Config) -> BTreeMap<String, Value> {
     for key in spore_protocol::api_proxy::KEYS {
         let field = key.strip_prefix("api_proxy.").expect("proxy key");
         values.insert(key.into(), raw["api_proxy"][field].clone());
+    }
+    for name in spore_protocol::extensions::NAMES {
+        values.insert(
+            format!("extensions.{name}"),
+            raw["extensions"][name].clone(),
+        );
     }
     for (field, value) in [("name", &config.git.name), ("email", &config.git.email)] {
         if let Some(value) = value {

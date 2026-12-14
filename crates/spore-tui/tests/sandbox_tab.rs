@@ -139,7 +139,8 @@ fn render(window: &Window, width: u16, height: u16) -> String {
 
 #[test]
 fn sandbox_has_its_own_tab_after_the_ai_capabilities_tab() {
-    assert_eq!(TAB_LABELS.len(), 5);
+    assert_eq!(TAB_LABELS.len(), 6);
+    assert_eq!(TAB_LABELS[5], "Extensions");
     assert_eq!(TAB_LABELS[2], "AI Capabilities");
     assert_eq!(TAB_LABELS[TAB_SANDBOX], "Sandbox");
     assert_eq!(TAB_LABELS[4], "API Proxy");

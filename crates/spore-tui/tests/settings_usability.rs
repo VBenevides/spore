@@ -2,7 +2,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend};
 use serde_json::{Value, json};
 use spore_protocol::settings::{
-    GROUP_API_PROXY, GROUP_COMPACTION, GROUP_INTERFACE, GROUP_SANDBOX, GROUPS, Setting, Snapshot,
+    GROUP_API_PROXY, GROUP_COMPACTION, GROUP_EXTENSIONS, GROUP_INTERFACE, GROUP_SANDBOX, GROUPS,
+    Setting, Snapshot,
 };
 use spore_tui::settings::{Effect, Focus, Window};
 use spore_tui::settings::{TAB_LABELS, TAB_SANDBOX};
@@ -138,6 +139,13 @@ fn all_groups() -> Vec<Setting> {
             json!(9001),
             json!(9001),
         ),
+        setting(
+            "extensions.typst",
+            GROUP_EXTENSIONS,
+            "boolean",
+            json!(true),
+            json!(true),
+        ),
     ]
 }
 
@@ -155,6 +163,7 @@ fn tab_bar_uses_short_labels_and_left_right_switch_tabs() {
         GROUPS[2],
         GROUP_SANDBOX,
         GROUP_API_PROXY,
+        GROUP_EXTENSIONS,
     ]
     .iter()
     .enumerate()

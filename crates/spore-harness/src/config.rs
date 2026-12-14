@@ -439,6 +439,9 @@ pub struct Config {
     /// Per-skill availability. Frontmatter can only restrict these preferences.
     #[serde(default)]
     pub skills: BTreeMap<String, crate::resources::SkillPreference>,
+    /// Optional host executable provisioning. This does not grant tool permissions.
+    #[serde(default)]
+    pub extensions: spore_protocol::extensions::Preferences,
     pub model: Option<String>,
     /// Explicit provider/model routes for named model roles.
     pub roles: BTreeMap<String, crate::roles::RoleRoute>,
@@ -562,6 +565,7 @@ impl Default for Config {
             tool_approvals: false,
             resources: vec![],
             skills: BTreeMap::new(),
+            extensions: spore_protocol::extensions::Preferences::default(),
             model: None,
             roles: BTreeMap::new(),
             prewalk: crate::roles::Prewalk::Off,

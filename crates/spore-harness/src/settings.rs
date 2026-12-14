@@ -552,6 +552,35 @@ pub fn inventory(config: &Config) -> Snapshot {
     push_skills(config, &mut entries);
     push_interface(&mut entries);
     push_path_permissions(config, &mut entries);
+    for (order, name) in spore_protocol::extensions::NAMES.into_iter().enumerate() {
+        let key = format!("extensions.{name}");
+        let enabled = Setting {
+            group: settings::GROUP_EXTENSIONS.into(),
+            value: Value::Bool(config.extensions.enabled(name)),
+            saved: None,
+            source: "active configuration".into(),
+            scope: "user default".into(),
+            application: "applies now; automatic installation runs at startup".into(),
+            restriction: None,
+            choices: vec![],
+            confirmation: None,
+            kind: "boolean".into(),
+            description: spore_protocol::extensions::description(name).into(),
+            default: Value::Bool(true),
+            max_length: 0,
+            order: order as u32,
+            key: key.clone(),
+        };
+        entries.push(Setting {
+            key: format!("{key}.installed"),
+            value: Value::Bool(crate::extensions::installed(name, &config.workspace)),
+            kind: "status".into(),
+            restriction: Some("Installation status is read-only. Use i to install.".into()),
+            default: Value::Null,
+            ..enabled.clone()
+        });
+        entries.push(enabled);
+    }
     Snapshot {
         revision: 0,
         entries,

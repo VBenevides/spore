@@ -88,7 +88,7 @@ fn mcp_tool(name: &str) -> bool {
 /// Settings tabs, in display order. The new `Sandbox` tab owns the execution
 /// backend and its mounts, so a reader does not look for them under the model
 /// capabilities.
-pub const GROUPS: [&str; 7] = [
+pub const GROUPS: [&str; 8] = [
     "General",
     "Auth & Models",
     "AI Capabilities",
@@ -96,6 +96,7 @@ pub const GROUPS: [&str; 7] = [
     "Interface",
     "Compaction",
     "API Proxy",
+    "Extensions",
 ];
 pub const GROUP_GENERAL: &str = GROUPS[0];
 pub const GROUP_AUTH: &str = GROUPS[1];
@@ -104,7 +105,10 @@ pub const GROUP_SANDBOX: &str = GROUPS[3];
 pub const GROUP_INTERFACE: &str = GROUPS[4];
 pub const GROUP_COMPACTION: &str = GROUPS[5];
 pub const GROUP_API_PROXY: &str = GROUPS[6];
-pub const RESETTABLE: [&str; 58] = [
+pub const GROUP_EXTENSIONS: &str = GROUPS[7];
+pub const RESETTABLE: [&str; 60] = [
+    "extensions.typst",
+    "extensions.ouro",
     "interface.composer_mode",
     "interface.composer_line_numbers",
     "pinned_model",
@@ -432,7 +436,7 @@ impl Update {
                 "reasoning_effort" => value.as_str().is_some_and(|level| {
                     ["none", "minimal", "low", "medium", "high", "xhigh", "max"].contains(&level)
                 }),
-                "adhd" => value.is_boolean(),
+                "extensions.typst" | "extensions.ouro" | "adhd" => value.is_boolean(),
                 "backend" => value
                     .as_str()
                     .is_some_and(|v| ["none", "bubblewrap", "docker", "podman"].contains(&v)),
@@ -698,6 +702,7 @@ pub fn display_value(value: &Value) -> String {
 
 pub fn kind(key: &str) -> &'static str {
     match key {
+        "extensions.typst" | "extensions.ouro" => "boolean",
         "api_proxy.port" => "number",
         "api_proxy.provider_model" | "pinned_model" => "model-route",
         "api_proxy.compatibility" | "api_proxy.reasoning_level" => "enum",
@@ -902,6 +907,8 @@ pub fn description(key: &str) -> &'static str {
 
 pub fn title(key: &str) -> String {
     let known = match key {
+        "extensions.typst" => Some("Typst"),
+        "extensions.ouro" => Some("Ouro"),
         "auth.codex" => Some("Codex"),
         "auth.claude" => Some("Claude"),
         "auth.openai" => Some("OpenAI"),
@@ -1042,7 +1049,7 @@ pub fn default_value(key: &str) -> Value {
         | "auto_resume"
         | "adhd"
         | "compact_background" => Value::Bool(false),
-        "sandbox_network" => Value::Bool(true),
+        "extensions.typst" | "extensions.ouro" | "sandbox_network" => Value::Bool(true),
         "web_network" => Value::Bool(true),
         "delegation_enabled" => Value::Bool(false),
         "sandbox_read_only_home" => Value::Bool(false),
@@ -1121,6 +1128,7 @@ pub struct Snapshot {
 
 pub fn group(key: &str) -> &'static str {
     match key {
+        k if k.starts_with("extensions.") => GROUP_EXTENSIONS,
         k if k.starts_with("skills.") => GROUPS[2],
         k if k.starts_with("api_proxy.") => GROUP_API_PROXY,
         k if STORAGE_KEYS.contains(&k) => GROUP_GENERAL,

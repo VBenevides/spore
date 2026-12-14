@@ -10,8 +10,8 @@ fn inventory_covers_every_config_field_and_six_groups() {
     let fields = value.as_object().unwrap();
     assert_eq!(
         fields.len(),
-        CONFIG_KEYS.len() + 2,
-        "permissions, api_proxy, skills, and git are nested configuration"
+        CONFIG_KEYS.len() + 3,
+        "permissions, api_proxy, skills, git, and extensions are nested configuration"
     );
     for key in fields.keys() {
         assert!(
@@ -19,7 +19,8 @@ fn inventory_covers_every_config_field_and_six_groups() {
                 || key == "permissions"
                 || key == "api_proxy"
                 || key == "skills"
-                || key == "git",
+                || key == "git"
+                || key == "extensions",
             "{key}"
         );
     }
@@ -40,7 +41,8 @@ fn inventory_covers_every_config_field_and_six_groups() {
         assert!(spore_protocol::api_proxy::KEYS.contains(&key.as_str()));
         assert!(inventory.entries.iter().any(|entry| entry.key == key));
     }
-    assert_eq!(GROUPS.len(), 7);
+    assert_eq!(GROUPS.len(), 8);
+    assert_eq!(GROUPS[7], "Extensions");
     assert_eq!(GROUPS[0], "General");
     assert_eq!(GROUPS[1], "Auth & Models", "model and auth share one tab");
     assert_eq!(GROUPS[2], "AI Capabilities", "one tab owns tools");

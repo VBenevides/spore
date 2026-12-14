@@ -1,6 +1,7 @@
 //! Versioned wire contracts for Spore clients.
 
 pub mod api_proxy;
+pub mod extensions;
 /// Display-only write/edit preview rendering shared by clients. These helpers
 /// never produce wire data.
 pub mod preview;
@@ -243,6 +244,10 @@ pub enum Command {
         delta: i8,
     },
     GetSettings,
+    /// Install one executable from the closed catalog through the trusted UI.
+    InstallExtension {
+        name: String,
+    },
     /// Delete idle sessions and prune archived tool output text now. The
     /// automatic pass runs when the server starts.
     CleanStorage,
@@ -528,6 +533,11 @@ pub fn decode_request(frame: &[u8]) -> Result<Request, ProtocolError> {
         update
             .validate()
             .map_err(|e| ProtocolError::Invalid(e.into()))?;
+    }
+    if let Command::InstallExtension { name } = &request.command
+        && !extensions::NAMES.contains(&name.as_str())
+    {
+        return Err(ProtocolError::Invalid("unknown extension".into()));
     }
     validate_input_command(&request.command)?;
     validate_listing_command(&request.command)?;
