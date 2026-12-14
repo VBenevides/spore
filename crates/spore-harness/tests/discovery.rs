@@ -347,6 +347,70 @@ async fn explicit_resource_opt_out_stays_out_of_discovery_and_policy() {
 }
 
 #[tokio::test]
+async fn discovery_guides_web_research_and_loads_only_enabled_web_schemas() {
+    let names = ["web_search".to_string(), "url_context".to_string()];
+    let tools = discovery::configure(
+        names
+            .iter()
+            .map(|name| Arc::new(Named(name.clone())) as Arc<dyn Tool>)
+            .collect(),
+        &names,
+    )
+    .unwrap();
+    let discover = tools
+        .iter()
+        .find(|tool| tool.definition().name == "discover_tools")
+        .unwrap();
+    let description = discover.definition().description;
+    for instruction in [
+        "prefer enabled web_search and url_context over shell HTTP commands such as curl",
+        "search for web_search or url_context, then load the exact name",
+        "before calling it or declaring web research unavailable",
+        "Discovery never grants execution permission or bypasses a network restriction",
+        "If a web tool is disabled or denied, report the limitation",
+    ] {
+        assert!(
+            description.contains(instruction),
+            "missing guidance: {instruction}"
+        );
+    }
+    let environment = FakeEnvironment::default();
+    for name in &names {
+        let tool = tools
+            .iter()
+            .find(|tool| tool.definition().name == *name)
+            .unwrap();
+        assert!(!tool.exposed());
+        let result = discover
+            .execute(
+                json!({"query":name}),
+                &environment,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let result: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(result["results"][0]["name"], name.as_str());
+        assert!(!tool.exposed(), "search must not load a schema");
+        discover
+            .execute(json!({"load":name}), &environment, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(tool.exposed());
+    }
+    assert!(
+        discover
+            .execute(
+                json!({"load":"disabled_web_tool"}),
+                &environment,
+                CancellationToken::new()
+            )
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn default_config_hides_optional_schemas_and_advertises_discovery() {
     let config = Config {
         mode: Mode::Act,

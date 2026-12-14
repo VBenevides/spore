@@ -78,6 +78,25 @@ fn prompt_default_view_contains_fixed_base_only() {
 }
 
 #[test]
+fn web_research_guidance_discovers_tools_without_bypassing_network_policy() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    let view = prompt::view(&config).unwrap();
+    for system in [&view.system, &view.child_system] {
+        for instruction in [
+            "For web research, prefer web tools; use `discover_tools` for missing schemas.",
+            "Use only the tools and declared schemas actually advertised for this turn",
+            "Preserve user changes, permissions, and security controls",
+        ] {
+            assert!(
+                system.contains(instruction),
+                "missing guidance: {instruction}"
+            );
+        }
+    }
+}
+
+#[test]
 fn long_running_policy_depends_on_jobs_availability() {
     let root = tempfile::tempdir().unwrap();
     let config = config(root.path());

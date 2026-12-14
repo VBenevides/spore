@@ -60,6 +60,7 @@ pub const BASE_TEMPLATE: &str = r#"You are Spore, a coding agent working in {wor
 
 <tools>
 Use only the tools and declared schemas actually advertised for this turn. Prefer `read` over `cat`, `sed`, `head`, or `tail` for inspecting file contents, using `offset` and `limit` for the needed range; a complete read records the edit receipt. Use the enabled `search` tool or `bash` for searches, and `bash` for builds, tests, and filesystem commands. Use `edit` for hand-authored changes. Batch independent read-only calls in one response. If a result says its output was reduced, read the provided raw capture instead of rerunning the command.
+For web research, prefer web tools; use `discover_tools` for missing schemas.
 </tools>
 
 <editing>
