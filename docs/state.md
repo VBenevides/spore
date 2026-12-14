@@ -72,7 +72,11 @@ Startup runs storage cleanup asynchronously. `/storage clean` runs the same poli
 
 Set a bound to `0` to disable it. Favorite pages do not protect their session. Open journals and the current session are kept. Shared caches such as `shell/.cargo` are not removed. Old `shell/spore-*` directories and expired session scratch roots without journals are eligible for cleanup. Arbitrary copied repositories are not automatically session-owned.
 
-The independent image-age and image-size cleanup described above still applies. Disabling session retention does not disable that image cleanup.
+Storage cleanup also runs every 30 minutes while the server is active. Each pass checks `<host tmp>/spore/sandbox_*` across all sessions and `<state>/shell/tmp/sandbox_*`. Live owners and the current session stay protected. A dead owner's directory is eligible immediately. A directory without a known owner expires after 12 hours. Other names in `<host tmp>/spore` stay untouched.
+
+Each startup, periodic, or `/storage clean` pass also checks `.agent-work/tmp` in the current workspace, when that directory exists. Files of any name, including hidden files and nested files, expire when their modification time is at least 12 hours old. Directories and newer files remain. This project temporary area has no session-owner protection. Do not store durable reports, checkpoints, or long-lived inputs there. Cleanup does not follow symbolic links or change permissions. Old links are unlinked without touching their targets. The rest of `.agent-work` stays untouched.
+
+The independent image-age and image-size cleanup described above still applies. Disabling session retention does not disable image cleanup or temporary-file cleanup.
 
 `/session delete` soft-deletes the current session using a private `trash/<session>.json` tombstone and switches to a fresh session. The journal and session-owned payloads stay in place, excluded from normal retention and image pruning while in trash. `/session trash` lists restorable sessions from the current project; selecting one removes its tombstone and refreshes journal idle retention without switching sessions. Deleted sessions cannot be explicitly or automatically resumed until restored. The restore window ends exactly seven days after deletion. The next startup or `/storage clean` pass permanently removes expired journals (including shadowed legacy copies), images, saved jobs, and scratch, even if normal session retention is disabled. Locked journals are deferred until a later pass.
 

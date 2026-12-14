@@ -42,6 +42,7 @@ pub struct Report {
     /// Sessions kept because a process still has them open.
     pub live_skipped: usize,
     pub shell_entries_deleted: usize,
+    pub project_tmp_entries_deleted: usize,
     pub tools_pruned: usize,
     pub bytes_freed: u64,
     pub errors: usize,
@@ -62,6 +63,7 @@ impl Report {
             || self.shell_entries_deleted > 0
             || self.tools_pruned > 0
             || self.scratch_abandoned > 0
+            || self.project_tmp_entries_deleted > 0
     }
 }
 
@@ -101,6 +103,121 @@ pub fn clean(state_dir: &Path, policy: &Policy, keep_session: Option<&str>) -> R
         prune_archived_tools(state_dir, limit, keep_session, &mut report);
     }
     report
+}
+
+/// Remove stale files of any name inside the current project's `.agent-work/tmp`.
+/// Keep directories and recent files. Project scratch has no session owner, so
+/// its files expire by modification time even while the server remains active.
+/// Open each directory without following links and retain its descriptor during
+/// traversal. Descriptor-relative paths prevent a replaced parent from escaping
+/// the temporary tree. Spore's execution environment provides Linux procfs.
+pub fn clean_project_tmp(workspace: &Path, report: &mut Report) {
+    clean_project_tmp_at(workspace, SystemTime::now(), report);
+}
+
+fn clean_project_tmp_at(workspace: &Path, now: SystemTime, report: &mut Report) {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    fn open_directory(path: &Path) -> io::Result<fs::File> {
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)
+    }
+    fn descriptor_path(file: &fs::File) -> std::path::PathBuf {
+        std::path::PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+    }
+    fn record_error(error: &io::Error, report: &mut Report) {
+        if error.kind() != io::ErrorKind::NotFound {
+            report.errors += 1;
+        }
+    }
+
+    let root = match open_directory(workspace) {
+        Ok(root) => root,
+        Err(error) => {
+            record_error(&error, report);
+            return;
+        }
+    };
+    let mut directory = root;
+    for name in [".agent-work", "tmp"] {
+        let path = descriptor_path(&directory).join(name);
+        // A link or non-directory in place of the temporary root is not scratch.
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.is_dir() => return,
+            Ok(_) => {}
+            Err(error) => {
+                record_error(&error, report);
+                return;
+            }
+        }
+        directory = match open_directory(&path) {
+            Ok(child) => child,
+            Err(error) => {
+                record_error(&error, report);
+                return;
+            }
+        };
+    }
+    let max_age = Duration::from_secs(ABANDONED_SCRATCH_HOURS * 3_600);
+    let entries = match fs::read_dir(descriptor_path(&directory)) {
+        Ok(entries) => entries,
+        Err(error) => {
+            record_error(&error, report);
+            return;
+        }
+    };
+    // Depth-first traversal keeps handles for ancestors, not every sibling.
+    let mut pending = vec![(directory, entries)];
+    while let Some((directory, mut entries)) = pending.pop() {
+        if let Some(entry) = entries.next() {
+            pending.push((directory, entries));
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    record_error(&error, report);
+                    continue;
+                }
+            };
+            let path = entry.path();
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(error) => {
+                    record_error(&error, report);
+                    continue;
+                }
+            };
+            if meta.is_dir() {
+                match open_directory(&path) {
+                    Ok(child) => match fs::read_dir(descriptor_path(&child)) {
+                        Ok(entries) => pending.push((child, entries)),
+                        Err(error) => record_error(&error, report),
+                    },
+                    Err(error) => record_error(&error, report),
+                }
+                continue;
+            }
+            let old_enough = meta
+                .modified()
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age >= max_age);
+            if !old_enough {
+                continue;
+            }
+            match fs::remove_file(&path) {
+                Ok(()) => {
+                    report.project_tmp_entries_deleted += 1;
+                    if meta.is_file() {
+                        report.bytes_freed = report.bytes_freed.saturating_add(meta.len());
+                    }
+                }
+                Err(error) => record_error(&error, report),
+            }
+        }
+    }
 }
 
 fn delete_idle_sessions(
@@ -438,6 +555,12 @@ pub fn summary(report: &Report) -> String {
             report.scratch_abandoned
         ));
     }
+    if report.project_tmp_entries_deleted > 0 {
+        parts.push(format!(
+            "{} project temporary file(s)",
+            report.project_tmp_entries_deleted
+        ));
+    }
     let mut line = format!(
         "Storage clean: {} freed with {}.",
         bytes(report.bytes_freed),
@@ -463,6 +586,7 @@ pub const CLEANUP_INTERVAL: Duration = Duration::from_secs(30 * 60);
 /// live tree.
 pub async fn run_periodic_cleanup(
     state_dir: std::path::PathBuf,
+    workspace: std::path::PathBuf,
     policy: Policy,
     current: tokio::sync::watch::Receiver<String>,
     interval: Duration,
@@ -484,18 +608,19 @@ pub async fn run_periodic_cleanup(
             continue;
         }
         let directory = state_dir.clone();
+        let workspace = workspace.clone();
         let session = current.borrow().clone();
         let sink = std::sync::Arc::clone(&report);
         running = Some(tokio::task::spawn_blocking(move || {
             let keep = (!session.is_empty()).then_some(session.as_str());
-            let result = clean(&directory, &policy, keep);
+            let mut result = clean(&directory, &policy, keep);
+            clean_project_tmp(&workspace, &mut result);
             if result.changed() || live_scratch_notice(&result).is_some() {
                 sink(&result);
             }
         }));
     }
-    // A pass that already started finishes on its own. It only touches data that
-    // no live process owns, so it needs no cancellation.
+    // A pass that already started finishes before the cleanup task exits.
     if let Some(task) = running {
         let _ = task.await;
     }
@@ -963,6 +1088,7 @@ mod tests {
         let counter = std::sync::Arc::clone(count);
         let task = tokio::spawn(run_periodic_cleanup(
             state_dir.to_path_buf(),
+            state_dir.parent().unwrap().to_path_buf(),
             old_policy(),
             receiver,
             Duration::from_secs(60),
@@ -1060,6 +1186,7 @@ mod tests {
         );
         let task = tokio::spawn(run_periodic_cleanup(
             state_dir.clone(),
+            state_dir.parent().unwrap().to_path_buf(),
             old_policy(),
             receiver,
             Duration::from_secs(60),
@@ -1193,6 +1320,133 @@ mod tests {
             victim.join("obj.o").is_file(),
             "the link target is untouched"
         );
+    }
+
+    #[test]
+    fn project_tmp_removes_old_files_of_any_name_but_keeps_recent_files() {
+        let root = tempfile::tempdir().unwrap();
+        let tmp = root.path().join(".agent-work/tmp");
+        fs::create_dir_all(tmp.join("nested")).unwrap();
+        for name in ["report.txt", ".hidden", "nested/build.o"] {
+            fs::write(tmp.join(name), "old").unwrap();
+            age(&tmp.join(name), 1);
+        }
+        fs::write(tmp.join("nested/recent"), "new").unwrap();
+        fs::write(root.path().join(".agent-work/checkpoint"), "keep").unwrap();
+        let mut report = Report::default();
+        clean_project_tmp(root.path(), &mut report);
+        assert!(!tmp.join("report.txt").exists());
+        assert!(!tmp.join(".hidden").exists());
+        assert!(!tmp.join("nested/build.o").exists());
+        assert!(tmp.join("nested/recent").is_file());
+        assert!(root.path().join(".agent-work/checkpoint").is_file());
+        assert!(tmp.is_dir());
+        assert_eq!(report.project_tmp_entries_deleted, 3);
+        assert_eq!(report.bytes_freed, 9);
+        assert!(report.changed());
+        assert!(summary(&report).contains("project temporary"));
+        assert_eq!(report.errors, 0);
+    }
+
+    #[test]
+    fn project_tmp_expires_at_twelve_hours_and_ignores_future_times() {
+        let root = tempfile::tempdir().unwrap();
+        let tmp = root.path().join(".agent-work/tmp");
+        fs::create_dir_all(&tmp).unwrap();
+        let now = UNIX_EPOCH + Duration::from_secs(2_000_000_000);
+        for (name, modified, removed) in [
+            ("boundary", now - Duration::from_secs(12 * 3_600), true),
+            ("recent", now - Duration::from_secs(12 * 3_600 - 1), false),
+            ("future", now + Duration::from_secs(1), false),
+        ] {
+            let path = tmp.join(name);
+            fs::write(&path, "x").unwrap();
+            fs::File::open(&path)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(modified))
+                .unwrap();
+            let mut report = Report::default();
+            clean_project_tmp_at(root.path(), now, &mut report);
+            assert_eq!(!path.exists(), removed, "{name}");
+            assert_eq!(report.errors, 0);
+        }
+        let mut report = Report::default();
+        clean_project_tmp_at(root.path(), now, &mut report);
+        assert!(!report.changed(), "repeating cleanup is harmless");
+    }
+
+    #[tokio::test(start_paused = true, flavor = "current_thread")]
+    async fn project_tmp_is_cleaned_by_the_periodic_timer() {
+        let (root, state_dir, count) = timer_fixture();
+        let tmp = root.path().join(".agent-work/tmp");
+        fs::create_dir_all(&tmp).unwrap();
+        let file = tmp.join("arbitrary.log");
+        fs::write(&file, "old").unwrap();
+        age(&file, 1);
+        let (task, stop, _sender) = start_timer(&state_dir, &count, "Mine1111");
+        tick().await;
+        assert!(!file.exists());
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        stop.cancel();
+        task.await.unwrap();
+    }
+
+    #[test]
+    fn project_tmp_unlinks_old_and_dangling_links_without_touching_targets() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let tmp = root.path().join(".agent-work/tmp");
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(outside.path().join("keep"), "keep").unwrap();
+        for target in [outside.path().to_path_buf(), outside.path().join("missing")] {
+            let link = tmp.join("link");
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            // A future sweep ages the link without changing its target's timestamps.
+            let mut report = Report::default();
+            clean_project_tmp_at(
+                root.path(),
+                SystemTime::now() + Duration::from_secs(86_400),
+                &mut report,
+            );
+            assert!(fs::symlink_metadata(&link).is_err());
+            assert_eq!(report.project_tmp_entries_deleted, 1);
+            assert_eq!(report.bytes_freed, 0);
+            assert_eq!(report.errors, 0);
+            assert_eq!(
+                fs::read_to_string(outside.path().join("keep")).unwrap(),
+                "keep"
+            );
+        }
+    }
+
+    #[test]
+    fn project_tmp_missing_paths_are_not_created() {
+        let root = tempfile::tempdir().unwrap();
+        let mut report = Report::default();
+        clean_project_tmp(root.path(), &mut report);
+        assert!(!root.path().join(".agent-work").exists());
+        assert!(!report.changed());
+        assert_eq!(report.errors, 0);
+    }
+
+    #[test]
+    fn project_tmp_does_not_follow_links_at_any_level() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("victim");
+        fs::write(&victim, "keep").unwrap();
+        age(&victim, 1);
+        for level in [".agent-work", ".agent-work/tmp", ".agent-work/tmp/link"] {
+            let root = tempfile::tempdir().unwrap();
+            let link = root.path().join(level);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            symlink(outside.path(), &link).unwrap();
+            // Link timestamps are not needed: even an old target must stay intact.
+            let mut report = Report::default();
+            clean_project_tmp(root.path(), &mut report);
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
+            assert_eq!(report.errors, 0);
+        }
     }
 
     #[test]

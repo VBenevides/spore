@@ -1660,8 +1660,10 @@ async fn read_frames<R: AsyncRead + Unpin>(
 fn spawn_storage_cleanup(app: &Application, state_dir: PathBuf) {
     let policy = spore_harness::storage::Policy::from_config(&app.config);
     let current = app.session_id().to_owned();
+    let workspace = app.config.workspace.clone();
     tokio::task::spawn_blocking(move || {
-        let report = spore_harness::storage::clean(&state_dir, &policy, Some(&current));
+        let mut report = spore_harness::storage::clean(&state_dir, &policy, Some(&current));
+        spore_harness::storage::clean_project_tmp(&workspace, &mut report);
         print_storage_report(&report);
     });
 }
@@ -1687,6 +1689,7 @@ fn spawn_periodic_storage_cleanup(
     let (sender, receiver) = tokio::sync::watch::channel(app.session_id().to_owned());
     tokio::spawn(spore_harness::storage::run_periodic_cleanup(
         state_dir,
+        app.config.workspace.clone(),
         policy,
         receiver,
         spore_harness::storage::CLEANUP_INTERVAL,
@@ -2835,12 +2838,17 @@ where
                         }
                         Command::GetSettings=>{if let Some(app)=state.application(){match settings_store.snapshot(&app.config){Ok(mut state)=>{api_proxy.annotate(&mut state);settings_snapshot=state},Err(e)=>{send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&e.to_string())).await?;continue;}}}send(&out_tx,result(&request.id,serde_json::to_value(&settings_snapshot).expect("settings snapshot"))).await?;}
                         Command::CleanStorage=>{
-                            // Only journals no process holds open are removed, so this
-                            // never disturbs the session or a delegated agent.
+                            // Journals with a live owner stay. Project temporary files
+                            // expire by modification time, independently of session ownership.
                             let policy=spore_harness::storage::Policy::from_config(match state.application(){Some(app)=>&app.config,None=>&state.side_config});
                             let directory=state_dir.clone();
+                            let workspace=match state.application(){Some(app)=>&app.config.workspace,None=>&state.side_config.workspace}.clone();
                             let current=snapshot["session"].as_str().filter(|session|!session.is_empty()).map(str::to_owned);
-                            let report=tokio::task::spawn_blocking(move||spore_harness::storage::clean(&directory,&policy,current.as_deref())).await;
+                            let report=tokio::task::spawn_blocking(move||{
+                                let mut report=spore_harness::storage::clean(&directory,&policy,current.as_deref());
+                                spore_harness::storage::clean_project_tmp(&workspace,&mut report);
+                                report
+                            }).await;
                             match report {
                                 Ok(report)=>send(&out_tx,result(&request.id,report.to_json())).await?,
                                 Err(error)=>send(&out_tx,spore_protocol::error(Some(&request.id),-32000,&format!("storage cleanup failed: {error}"))).await?,
