@@ -198,6 +198,30 @@ async fn real_extraction_tool_reads_never_authorize_edits_and_keep_text_workflow
     env.shutdown().await.unwrap();
 }
 
+#[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
+#[tokio::test]
+async fn sandbox_worker_startup_failure_never_falls_back_to_host_parsing() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("failed-worker");
+    std::fs::write(&path, "#!/bin/sh\nexit 7\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let source = pdf();
+    std::fs::write(root.path().join("file.pdf"), &source).unwrap();
+    let result = select_backend_with_worker("bubblewrap", path)
+        .unwrap()
+        .create(ExecutionProfile {
+            workspace: root.path().into(),
+            ..Default::default()
+        })
+        .await;
+    let Err(error) = result else {
+        panic!("failed sandbox worker must prevent environment creation")
+    };
+    assert!(error.to_string().contains("sandbox worker failed"));
+    assert_eq!(std::fs::read(root.path().join("file.pdf")).unwrap(), source);
+}
+
 #[tokio::test]
 async fn missing_worker_fails_closed_without_affecting_text_reads() {
     let root = tempfile::tempdir().unwrap();
