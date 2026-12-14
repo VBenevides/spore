@@ -47,8 +47,6 @@ pub enum Kind {
 /// Read the filesystem type of `path` with `statfs`.
 pub fn filesystem_kind(path: &Path) -> Kind {
     use std::os::unix::ffi::OsStrExt;
-    const TMPFS_MAGIC: i64 = 0x0102_1994;
-    const RAMFS_MAGIC: i64 = 0x8584_58f6;
     let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
         return Kind::Unknown;
     };
@@ -61,9 +59,16 @@ pub fn filesystem_kind(path: &Path) -> Kind {
     }
     // SAFETY: `statfs` returned 0, so it filled the buffer.
     let found = unsafe { buffer.assume_init() };
-    // `f_type` is `i64` on x86_64 Linux. Both magic numbers fit in 32 bits, so
-    // the comparison holds on a target where the field is narrower too.
-    match found.f_type {
+    // libc varies the width and signedness of `f_type` across targets.
+    // Linux filesystem magic numbers use 32 bits. Preserve those bits even
+    // when a signed field sign-extends RAMFS_MAGIC.
+    kind_from_magic(found.f_type as u32)
+}
+
+fn kind_from_magic(magic: u32) -> Kind {
+    const TMPFS_MAGIC: u32 = 0x0102_1994;
+    const RAMFS_MAGIC: u32 = 0x8584_58f6;
+    match magic {
         TMPFS_MAGIC | RAMFS_MAGIC => Kind::Ram,
         _ => Kind::Disk,
     }
@@ -360,6 +365,20 @@ mod tests {
         }
         let names = fs::read_dir(base.join(BASE_NAME)).unwrap().count();
         assert_eq!(names, 8);
+    }
+
+    #[test]
+    fn filesystem_magic_preserves_signed_and_unsigned_values() {
+        for (magic, expected) in [
+            (0x0102_1994_u32, Kind::Ram),
+            (0x8584_58f6_u32, Kind::Ram),
+            (0xef53_u32, Kind::Disk),
+            (0_u32, Kind::Disk),
+        ] {
+            assert_eq!(kind_from_magic(magic), expected);
+            assert_eq!(kind_from_magic(u64::from(magic) as u32), expected);
+            assert_eq!(kind_from_magic(i64::from(magic as i32) as u32), expected);
+        }
     }
 
     #[test]
