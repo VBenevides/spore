@@ -979,7 +979,27 @@ async fn job_follow(app: &Application, chain: usize) -> io::Result<Option<JobFol
     // A completion the journal already acknowledges was consumed once. The job
     // store can be reset, copied, or rebound to another session, so the journal
     // is the record that stops it acting twice.
-    let acknowledged = spore_harness::acks::job_events(app.display_records());
+    let mut acknowledged: std::collections::BTreeSet<String> =
+        spore_harness::acks::job_events(app.display_records())
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+    acknowledged.extend(spore_harness::acks::observed_job_events(
+        app.display_records(),
+        &session,
+    ));
+    // Reconcile before ASK/chain/off-mode decisions as well. Older wait/output
+    // results consumed completions without closing their store inbox entries.
+    // Persist a journal ack so later context pruning cannot revive those jobs.
+    for job in jobs.pending_events(&session).await? {
+        if acknowledged.contains(job.event.as_str()) {
+            app.journal_handle()
+                .append(spore_harness::acks::job_record(
+                    &session, &job.id, &job.event,
+                ))?;
+            jobs.acknowledge_continuation(&session, &job.event).await?;
+        }
+    }
     // A read-only host cannot run anything, so off-mode presentation applies.
     let automatic = app.config.automatic_job_response && !app.config.read_only_host;
     if automatic {
@@ -5104,6 +5124,81 @@ mod job_follow_up {
         )
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn resumed_legacy_wait_results_do_not_restart_completed_work() {
+        for action in ["wait", "output"] {
+            let root = tempfile::tempdir().unwrap();
+            let (mut app, _scratch) = app(root.path(), true).await;
+            finished_job(&app, "consumed", "finished work").await;
+            finished_job(&app, "unread", "pending work").await;
+            let session = app.session_id().to_owned();
+            let jobs = app.job_handle().unwrap();
+            let summary =
+                serde_json::to_value(jobs.status(&session, "consumed").await.unwrap()).unwrap();
+            let result = if action == "output" {
+                json!({"job":summary})
+            } else {
+                summary
+            };
+            // Simulate the old journal: the model already read the terminal
+            // result, but the completion inbox was never acknowledged.
+            let journal = app.journal_handle();
+            journal
+                .append(json!({"type":"message","message":{
+                    "role":"user","text":"Run the checks"
+                }}))
+                .unwrap();
+            journal
+                .append(json!({"type":"message","message":{
+                    "role":"assistant","text":"","tool_calls":[{
+                        "id":"read-job","name":"jobs","arguments":{"action":action,"id":"consumed"}
+                    }]
+                }}))
+                .unwrap();
+            journal.append(json!({"type":"tool_outcome","id":"read-job","message":{
+                "role":"tool","tool_call_id":"read-job","is_error":false,"text":result.to_string()
+            }})).unwrap();
+            journal
+                .append(json!({"type":"message","message":{
+                    "role":"assistant","text":"Checks reviewed; work complete."
+                }}))
+                .unwrap();
+            let config = app.config.clone();
+            app.shutdown().await.unwrap();
+            drop(journal);
+            drop(jobs);
+            drop(app);
+            let mut resumed =
+                Application::open(config, std::env::current_exe().unwrap(), Some(&session))
+                    .await
+                    .unwrap();
+            resumed.config.mode = spore_policy::Mode::Act;
+            let Some(JobFollow::Turn { events, prompt }) = job_follow(&resumed, 0).await.unwrap()
+            else {
+                panic!("only the unread completion should start a turn")
+            };
+            assert_eq!(events.len(), 1);
+            assert!(events[0].contains(":unread:"));
+            assert!(!prompt.contains("finished work"));
+            acknowledge_jobs(&resumed, &session, &events);
+            let event = format!("{session}:consumed:1");
+            // Reconciliation writes a durable ack, not only an in-memory filter.
+            resumed.shutdown().await.unwrap();
+            let config = resumed.config.clone();
+            drop(resumed);
+            let mut reopened =
+                Application::open(config, std::env::current_exe().unwrap(), Some(&session))
+                    .await
+                    .unwrap();
+            assert!(
+                spore_harness::acks::job_events(reopened.display_records())
+                    .contains(event.as_str())
+            );
+            assert!(job_follow(&reopened, 0).await.unwrap().is_none());
+            reopened.shutdown().await.unwrap();
+        }
     }
 
     #[tokio::test]

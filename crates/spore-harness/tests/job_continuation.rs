@@ -2,6 +2,7 @@
 //! contract. Every case uses the real store; none of them replays a command.
 
 use serde_json::json;
+use spore_agent::Tool;
 use spore_harness::{
     config::Config,
     jobs::{
@@ -9,7 +10,7 @@ use spore_harness::{
         resolve_artifact,
     },
 };
-use spore_policy::{ExecutionEnvironment, ExecutionProfile, select_backend};
+use spore_policy::{ExecutionEnvironment, ExecutionProfile, Mode, ToolPolicy, select_backend};
 use std::{
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     sync::Arc,
@@ -86,6 +87,99 @@ fn saved_event(session: &str, id: &str, sequence: u64) -> serde_json::Value {
         "output": {"stdout": "", "stderr": "", "exit_code": 0, "truncated": false},
         "error": null
     })
+}
+
+#[tokio::test]
+async fn terminal_tool_results_stay_consumed_on_resume_but_unread_jobs_stay_pending() {
+    for action in ["wait", "output"] {
+        let (_work, state, env) = setup().await;
+        let manager = Manager::open(state.path().into(), "session-one", env.clone()).unwrap();
+        let handle = manager.handle();
+        for id in ["consumed", "unread"] {
+            handle
+                .start_with_intent("session-one", id, "exit 1", 5_000, Some(intent("test")))
+                .await
+                .unwrap();
+            // Internal waits only synchronize the fixture; they are not model delivery.
+            handle
+                .wait("session-one", id, 5_000, CancellationToken::new())
+                .await
+                .unwrap();
+        }
+        let tool = jobs::JobTool::new(handle.clone(), ToolPolicy::new(Mode::Act, ["jobs", "bash"]));
+        for _ in 0..2 {
+            tool.execute(
+                json!({"action":action,"id":"consumed"}),
+                env.as_ref(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            handle.pending_continuations("session-one").await.unwrap(),
+            1
+        );
+        // Reading a result must not swallow its independent UI notification.
+        assert_eq!(
+            handle.claim_completions("session-one").await.unwrap().len(),
+            2
+        );
+        manager.shutdown().await.unwrap();
+        drop(tool);
+        drop(handle);
+        drop(manager);
+        let resumed = Manager::open(state.path().into(), "session-one", env).unwrap();
+        let events = resumed
+            .handle()
+            .claim_continuations("session-one", 64)
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].id, "unread");
+        resumed.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn running_tool_results_do_not_consume_a_future_completion() {
+    let (_work, state, env) = setup().await;
+    let manager = Manager::open(state.path().into(), "session-one", env.clone()).unwrap();
+    let handle = manager.handle();
+    handle
+        .start_with_intent(
+            "session-one",
+            "running",
+            "sleep 30",
+            60_000,
+            Some(intent("test")),
+        )
+        .await
+        .unwrap();
+    let tool = jobs::JobTool::new(handle.clone(), ToolPolicy::new(Mode::Act, ["jobs", "bash"]));
+    for action in ["wait", "output"] {
+        let mut arguments = json!({"action":action,"id":"running"});
+        if action == "wait" {
+            arguments["wait_ms"] = json!(0);
+        }
+        tool.execute(arguments, env.as_ref(), CancellationToken::new())
+            .await
+            .unwrap();
+    }
+    handle.cancel("session-one", "running").await.unwrap();
+    handle
+        .wait("session-one", "running", 5_000, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        handle
+            .claim_continuations("session-one", 64)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    manager.shutdown().await.unwrap();
 }
 
 #[tokio::test]

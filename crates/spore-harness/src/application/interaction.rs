@@ -1401,7 +1401,7 @@ impl Application {
     }
 }
 
-fn session_page_count(path: &std::path::Path) -> std::io::Result<usize> {
+fn session_page_count(path: &std::path::Path, preview: &mut String) -> std::io::Result<usize> {
     use std::io::BufRead;
 
     let file = super::open_session_readonly(path)?;
@@ -1422,6 +1422,16 @@ fn session_page_count(path: &std::path::Path) -> std::io::Result<usize> {
             continue;
         };
         let entry = record.get("entry").unwrap_or(&record);
+        if entry["type"] == "message" && entry["message"]["role"] == "user" {
+            // Reuse the complete-record scan: the last prompt may be outside
+            // both bounded windows, or include large image attachments.
+            *preview = entry["message"]["text"]
+                .as_str()
+                .unwrap_or("")
+                .chars()
+                .take(80)
+                .collect();
+        }
         if let Some(next_detached) = crate::pages::is_page_start(entry) {
             if !detached || !next_detached {
                 pages += 1;
@@ -1433,7 +1443,7 @@ fn session_page_count(path: &std::path::Path) -> std::io::Result<usize> {
 }
 
 /// List sessions for one workspace without taking a writer lock or owning the
-/// application. Preview reads are bounded; page counts scan complete records.
+/// application. Page counts and the last user preview scan complete records.
 pub fn list_sessions_at(config: &Config, session_id: &str) -> Result<Vec<Value>, AppError> {
     list_session_menu(config, session_id, false)
 }
@@ -1546,36 +1556,19 @@ fn list_session_menu(
             .skip(1)
             .filter_map(session_record)
             .collect();
-        let preview = records
-            .iter()
-            .find_map(|record| {
-                let message = if record["entry"]["type"] == "message" {
-                    &record["entry"]["message"]
-                } else {
-                    &record["message"]
-                };
-                (message["role"] == "user").then(|| {
-                    message["text"]
-                        .as_str()
-                        .unwrap_or("")
-                        .chars()
-                        .take(80)
-                        .collect::<String>()
-                })
-            })
-            .unwrap_or_default();
+        let mut preview = String::new();
         let messages = records.iter().filter(|record| is_message(record)).count();
         if messages == 0 && !trash {
             // Nothing to resume: an empty session never appears in the list.
             continue;
         }
+        let Ok(pages) = session_page_count(&candidate.path, &mut preview) else {
+            continue;
+        };
         let label = if preview.is_empty() {
             candidate.id.clone()
         } else {
             preview.clone()
-        };
-        let Ok(pages) = session_page_count(&candidate.path) else {
-            continue;
         };
         // Only an accepted prompt moves a session in the resume list. Opening
         // it, compacting it, or resuming it writes no such record.

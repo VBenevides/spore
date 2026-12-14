@@ -854,9 +854,6 @@ impl FramePainter<'_> {
         anchor: Option<(u16, usize)>,
         pointer: (u16, u16),
     ) -> io::Result<()> {
-        if !interaction.is_chat() {
-            self.graphics.hide(&mut io::stdout())?;
-        }
         if !interaction.is_chat() || state.question.is_some() {
             self.attachments.clear(&mut io::stdout())?;
         }
@@ -1208,10 +1205,8 @@ async fn run_interactive(
                 if timing.enabled() && matches!(event, InputEvent::Key(_)) {
                     key_pressed = Some(std::time::Instant::now());
                 }
-                if matches!(event, InputEvent::Resize(..)) {
-                    graphics.invalidate(&mut io::stdout())?;
-                    attachment_graphics.invalidate(&mut io::stdout())?;
-                }
+                // FramePainter compares the actual dimensions before invalidating
+                // graphics. A redundant resize notification must not delete images.
                 if let InputEvent::Key(key) = &event {
                     trace_key(key, interaction.masked());
                     if key.kind==KeyEventKind::Release{continue;}

@@ -289,8 +289,8 @@ async fn session_listing_skips_bad_files_sorts_newest_and_reports_metadata() {
         newer["path"],
         state.join("message-new.jsonl").display().to_string()
     );
-    assert_eq!(newer["label"], "newest prompt");
-    assert_eq!(newer["preview"], "newest prompt");
+    assert_eq!(newer["label"], "follow-up");
+    assert_eq!(newer["preview"], "follow-up");
     assert_eq!(newer["messages"], 2);
     assert_eq!(newer["pages"], 2);
     assert_eq!(newer["current"], false);
@@ -336,6 +336,72 @@ async fn session_listing_counts_pages_past_preview_and_groups_detached_threads()
     let sessions = app.list_sessions().unwrap();
     let listed = sessions.iter().find(|s| s["id"] == "pages").unwrap();
     assert_eq!(listed["pages"], 4);
+    assert_eq!(listed["preview"], "second");
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn session_listing_previews_last_user_text_with_images_past_both_windows() {
+    use std::io::Write;
+
+    let root = tempfile::tempdir().unwrap();
+    let mut app = open(root.path(), "work").await;
+    let workspace = root.path().join("work").canonicalize().unwrap();
+    let path = root.path().join("state/multipart.jsonl");
+    let mut session = Session::create_new(&path).unwrap();
+    session
+        .append(json!({"type":"session","workspace":workspace,"page_context_version":1}))
+        .unwrap();
+    let text = "最新の依頼".repeat(20);
+    for message in [
+        json!({"role":"user","text":"first prompt"}),
+        json!({"role":"assistant","text":"x".repeat(70_000)}),
+        json!({"role":"user","text":text,"images":[
+            {"media_type":"image/png","data":"a".repeat(70_000),"source":"first.png"},
+            {"media_type":"image/png","data":"b".repeat(70_000),"source":"second.png"}
+        ]}),
+        json!({"role":"assistant","text":"y".repeat(70_000)}),
+        json!({"role":"tool","text":"not the user prompt"}),
+    ] {
+        session
+            .append(json!({"type":"message","message":message}))
+            .unwrap();
+    }
+    drop(session);
+    // A partially written final prompt must not replace the last sent message.
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(
+            b"{\"type\":\"message\",\"message\":{\"role\":\"user\",\"text\":\"unfinished\"}}",
+        )
+        .unwrap();
+
+    let sessions = app.list_sessions().unwrap();
+    let listed = sessions.iter().find(|s| s["id"] == "multipart").unwrap();
+    let expected: String = text.chars().take(80).collect();
+    assert_eq!(listed["preview"], expected);
+    assert_eq!(listed["label"], expected);
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn session_listing_empty_last_user_text_does_not_reuse_first_prompt() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = open(root.path(), "work").await;
+    let workspace = root.path().join("work").canonicalize().unwrap();
+    write_session(
+        &root.path().join("state"),
+        "empty-text",
+        &workspace,
+        &["first prompt", ""],
+        SystemTime::now(),
+    );
+    let sessions = app.list_sessions().unwrap();
+    let listed = sessions.iter().find(|s| s["id"] == "empty-text").unwrap();
+    assert_eq!(listed["preview"], "");
+    assert_eq!(listed["label"], "empty-text");
     app.shutdown().await.unwrap();
 }
 

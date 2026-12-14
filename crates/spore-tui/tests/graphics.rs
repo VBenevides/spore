@@ -3,6 +3,7 @@ use ratatui::{Terminal, backend::TestBackend, layout::Rect};
 use spore_tui::{
     ClientState, Editor,
     commands::Interaction,
+    completion::{Completion, popup_rect},
     graphics::{Graphics, compatible},
     settings::Window,
 };
@@ -177,6 +178,67 @@ fn fallback_never_sends_graphics_and_modal_panels_keep_the_native_greeting() {
     assert!(placement.is_none());
 }
 #[test]
+fn settings_and_resume_redraws_keep_the_existing_native_placement() {
+    let mut state = ClientState::default();
+    let editor = Editor::default();
+    let mut ui = Interaction::default();
+    let mut terminal = Terminal::new(TestBackend::new(100, 50)).unwrap();
+    let mut graphics = Graphics::new(true);
+    let mut out = Vec::new();
+    let mut initial = None;
+    for panel in 0..3 {
+        if panel == 1 {
+            ui.settings = Some(Window::default());
+        } else if panel == 2 {
+            ui.settings = None;
+            ui.submit("/resume", &mut state).unwrap().unwrap();
+            ui.track("list".into(), spore_tui::commands::Pending::Sessions);
+            ui.receive(
+                &serde_json::json!({"id":"list","result":{"sessions":[
+                    {"id":"previous","preview":"Latest prompt","messages":4,"pages":1}
+                ]}}),
+                &mut state,
+            );
+        }
+        for _ in 0..3 {
+            let mut placement = None;
+            terminal
+                .draw(|f| {
+                    placement = spore_tui::ui::draw_with_graphics(f, &state, &editor, 0, &ui, true);
+                    graphics
+                        .prepare_frame(&mut out, f.buffer_mut(), placement)
+                        .unwrap();
+                })
+                .unwrap();
+            graphics.show(&mut out, placement).unwrap();
+            if initial.is_none() {
+                initial = placement;
+                assert!(initial.is_some());
+            } else {
+                assert_eq!(placement, initial, "panels leave the greeting in place");
+                assert!(out.is_empty(), "redraw must not hide or re-place the logo");
+            }
+            out.clear();
+        }
+    }
+    state.preferences.colors = false;
+    terminal
+        .draw(|f| {
+            let placement = spore_tui::ui::draw_with_graphics(f, &state, &editor, 0, &ui, true);
+            assert!(placement.is_none());
+            graphics
+                .prepare_frame(&mut out, f.buffer_mut(), placement)
+                .unwrap();
+            assert!(
+                !graphics.visible(),
+                "hide before the text diff covers the logo"
+            );
+        })
+        .unwrap();
+    assert!(String::from_utf8_lossy(&out).contains("a=d,d=i"));
+}
+
+#[test]
 fn empty_chat_text_is_below_the_greeter_not_under_the_native_image() {
     let state = ClientState::default();
     let editor = Editor::default();
@@ -263,6 +325,94 @@ fn wrapped_help_stays_above_the_prompt_and_notes_stay_below_the_greeting() {
         assert!(help < prompt);
     }
 }
+#[test]
+fn command_completion_hides_only_overlapping_native_greetings_and_restores_them() {
+    for transcript in [false, true] {
+        for height in [20, 50] {
+            let mut state = ClientState::default();
+            if transcript {
+                state.accept_snapshot(serde_json::json!({
+                    "session": "completion-regression",
+                    "messages": [{"role": "user", "text": "Hello"}]
+                }));
+                assert!(
+                    !state.entries.is_empty(),
+                    "exercise the transcript renderer"
+                );
+                assert!(spore_tui::greeting::first_page(&state));
+            }
+            let mut editor = Editor::default();
+            editor.insert('/');
+            let interaction = Interaction::default();
+            let mut completion = Completion::default();
+            let mut terminal = Terminal::new(TestBackend::new(100, height)).unwrap();
+            // Keep the first-page transcript at its top even on a short terminal.
+            let mut draw = |completion: &Completion| {
+                let mut overlays = None;
+                terminal
+                    .draw(|frame| {
+                        overlays = Some(spore_tui::ui::draw_with_completion_native(
+                            frame,
+                            &state,
+                            &editor,
+                            u16::MAX,
+                            &interaction,
+                            completion,
+                            true,
+                        ));
+                    })
+                    .unwrap();
+                if completion.is_open() {
+                    let text = terminal
+                        .backend()
+                        .buffer()
+                        .content
+                        .iter()
+                        .map(|cell| cell.symbol())
+                        .collect::<String>();
+                    assert!(text.contains("Commands"), "command popup must be rendered");
+                }
+                overlays.unwrap()
+            };
+            let initial = draw(&completion)
+                .greeting
+                .expect("native greeting is visible before completion opens");
+            completion.refresh(&editor, true, &[]);
+            assert!(completion.is_open());
+            let open = draw(&completion).greeting;
+            // A single-line editor has a three-row composer. The recorded input
+            // area is inside its border; popup_rect needs the outer composer.
+            let input = state.composer_area.get().expect("composer was drawn");
+            let composer = Rect::new(0, input.y - 1, 100, 3);
+            let popup = popup_rect(
+                Rect::new(0, 0, 100, height),
+                composer,
+                completion.popup_height(),
+            );
+            assert_eq!(
+                initial.intersects(popup),
+                height == 20,
+                "fixture must overlap only on the short terminal: transcript={transcript}, logo={initial:?}, popup={popup:?}"
+            );
+            if height == 20 {
+                assert!(
+                    open.is_none(),
+                    "completion must suppress the overlapping native logo: transcript={transcript}, logo={open:?}, popup={popup:?}"
+                );
+            } else {
+                assert_eq!(open, Some(initial), "a disjoint popup must keep the logo");
+            }
+            completion.dismiss(&editor);
+            assert!(!completion.is_open());
+            assert_eq!(
+                draw(&completion).greeting,
+                Some(initial),
+                "closing completion restores the native logo: transcript={transcript}, height={height}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_terminal_too_short_for_native_uses_the_simplified_layout() {
     let native = spore_tui::greeting::placement_with_graphics(Rect::new(0, 0, 80, 8), true, true);

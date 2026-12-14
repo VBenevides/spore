@@ -653,7 +653,6 @@ fn render(
     state.link_hits.borrow_mut().clear();
     let mut image = None;
     let mut attachments = Vec::new();
-    let mut composer_rect = None;
     let theme = crate::theme::Theme::current(state.preferences.colors);
     let plan = layout_plan(state, interaction, completion, editor, frame.area());
     let preview_area = plan.preview_area;
@@ -661,6 +660,11 @@ fn render(
     let transcript_frame = plan.transcript_area;
     let status_area = plan.status_area;
     let composer_area = plan.composer_area;
+    let composer_rect = (state.question.is_none()
+        && !interaction.mode_panel_visible()
+        && interaction.settings.is_none()
+        && interaction.agent_view.is_none())
+    .then(|| crate::theme::composer(composer_area));
     let footer_area = plan.footer_area;
     let hint_area = plan.hint_area;
     let native_attachments = native && !plan.overlay_active;
@@ -718,7 +722,16 @@ fn render(
     // Keep the greeting as the background unless the delegated-agent detail
     // replaces the transcript.
     let show_greeter = !show_transcript && !alternate_view;
-    let panels = overlay_panels(frame.area(), interaction, state);
+    let mut panels = overlay_panels(frame.area(), interaction, state);
+    if let Some(completion) = completion.filter(|completion| completion.is_open())
+        && let Some(composer) = composer_rect
+    {
+        panels.push(completion::popup_rect(
+            frame.area(),
+            composer,
+            completion.popup_height(),
+        ));
+    }
     let native_logo = native
         && !alternate_view
         && crate::greeting::native_logo(transcript_area, state)
@@ -761,13 +774,7 @@ fn render(
     );
     draw_status_strip(frame, state, status_area, theme);
 
-    if state.question.is_none()
-        && !interaction.mode_panel_visible()
-        && interaction.settings.is_none()
-        && interaction.agent_view.is_none()
-    {
-        let composer = crate::theme::composer(composer_area);
-        composer_rect = Some(composer);
+    if let Some(composer) = composer_rect {
         draw_composer(frame, state, editor, composer, theme);
     }
     draw_footer_rows(frame, state, footer_area, theme);

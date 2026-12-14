@@ -178,6 +178,10 @@ impl Graphics {
             if let Some(area) = self.area.filter(|_| self.visible) {
                 render_placeholders(buffer, area, self.id);
             }
+        } else if self.area != area {
+            // Hide only when the layout removes or moves the logo, before the
+            // text diff paints over it. Menus can keep the same greeting.
+            self.hide(output)?;
         }
         Ok(())
     }

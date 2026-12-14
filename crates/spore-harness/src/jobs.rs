@@ -1128,6 +1128,32 @@ impl Handle {
             json!({"job":entry.record.summary(entry.cancel.is_cancelled()),"output":entry.record.output,"error":entry.record.error}),
         )
     }
+    /// A model tool result has consumed this exact completion. Internal status,
+    /// output and wait calls (including UI reads) do not consume follow-ups.
+    async fn consume_result(&self, summary: &JobSummary) -> io::Result<()> {
+        if summary.status == Status::Running {
+            return Ok(());
+        }
+        let selected = self.selected(&summary.session_id)?;
+        let mut state = selected.state.lock().await;
+        SessionJobs::healthy(&state)?;
+        let entry = state
+            .entries
+            .get_mut(&summary.id)
+            .ok_or_else(|| missing_job(&summary.session_id, &summary.id))?;
+        if entry.record.sequence == summary.sequence
+            && matches!(
+                entry.record.delivery,
+                Delivery::Pending | Delivery::Claimed | Delivery::Paused
+            )
+        {
+            let mut marked = entry.record.clone();
+            marked.delivery = Delivery::Acknowledged;
+            selected.store.save(&marked)?;
+            entry.record = marked;
+        }
+        Ok(())
+    }
     pub async fn cancel(&self, session: &str, id: &str) -> io::Result<JobSummary> {
         let selected = self.selected(session)?;
         let state = selected.state.lock().await;
@@ -1563,6 +1589,20 @@ impl Tool for JobTool {
             ),
             _ => unreachable!("action was validated above"),
         };
+        // Returning a terminal result to the active model turn is delivery too:
+        // it must not later become a second automatic continuation on resume.
+        if matches!(action, "wait" | "output") {
+            let summary: JobSummary = serde_json::from_value(
+                if action == "output" {
+                    &value["job"]
+                } else {
+                    &value
+                }
+                .clone(),
+            )
+            .map_err(|error| ExecutionError::Failed(error.to_string()))?;
+            self.handle.consume_result(&summary).await?;
+        }
         Ok(value.to_string())
     }
 }
