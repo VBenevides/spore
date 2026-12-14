@@ -646,6 +646,7 @@ fn login_offers_two_categories_with_disjoint_provider_lists() {
         labels(&ui),
         [
             "OpenAI · API key (API billing)",
+            "OpenAI-compatible Endpoint · API key (optional)",
             "Anthropic · API key (API billing)",
             "opencode · API key",
             "opencode-go · API key",
@@ -672,6 +673,7 @@ fn login_offers_two_categories_with_disjoint_provider_lists() {
             "Codex · subscription",
             "Claude · subscription",
             "OpenAI · API billing",
+            "OpenAI-compatible Endpoint",
             "Anthropic · API billing",
             "opencode",
             "opencode-go",

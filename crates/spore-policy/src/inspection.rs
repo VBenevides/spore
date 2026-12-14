@@ -329,7 +329,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let denied = root.path().join("inaccessible");
             std::fs::create_dir(&denied).unwrap();
-            std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0)).unwrap();
+            std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0o0)).unwrap();
             let error = open_list_directory(&denied).unwrap_err();
             std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0o700)).unwrap();
             assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);

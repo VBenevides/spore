@@ -161,7 +161,8 @@ async fn compatible_reasoning_is_scoped_to_selected_credential() {
         for effort in ["low", "high"] {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut buffer = [0; 4096];
-            socket.read(&mut buffer).await.unwrap();
+            let count = socket.read(&mut buffer).await.unwrap();
+            assert!(String::from_utf8_lossy(&buffer[..count]).starts_with("GET /v1/models "));
             let body = format!(
                 r#"{{"data":[{{"id":"same","supported_reasoning_efforts":["{effort}"]}}]}}"#
             );

@@ -47,12 +47,13 @@ pub fn observed_job_events(records: &[Value], session: &str) -> BTreeSet<String>
     let mut calls = BTreeMap::new();
     let mut events = BTreeSet::new();
     for record in records {
-        if record["type"] == "message" && record["message"]["role"] == "assistant" {
-            if let Some(tool_calls) = record["message"]["tool_calls"].as_array() {
-                for call in tool_calls {
-                    if let Some(id) = call["id"].as_str() {
-                        calls.insert(id, call);
-                    }
+        if record["type"] == "message"
+            && record["message"]["role"] == "assistant"
+            && let Some(tool_calls) = record["message"]["tool_calls"].as_array()
+        {
+            for call in tool_calls {
+                if let Some(id) = call["id"].as_str() {
+                    calls.insert(id, call);
                 }
             }
         }

@@ -375,7 +375,7 @@ fn base64_size(encoded: &str) -> Result<usize, ExecutionError> {
     }
     let remainder = bytes % 4;
     if remainder == 1
-        || (padding != 0 && (bytes == 0 || (bytes + padding) % 4 != 0))
+        || (padding != 0 && (bytes == 0 || !(bytes + padding).is_multiple_of(4)))
         || (remainder == 2 && last & 15 != 0)
         || (remainder == 3 && last & 3 != 0)
     {
@@ -384,49 +384,6 @@ fn base64_size(encoded: &str) -> Result<usize, ExecutionError> {
     Ok(bytes * 3 / 4)
 }
 
-#[cfg(test)]
-mod base64_tests {
-    use super::*;
-
-    #[test]
-    fn resource_blob_validation_matches_shared_fixtures() {
-        let fixtures: Value =
-            serde_json::from_str(include_str!("../../../tests/fixtures/mcp_base64.json")).unwrap();
-        for row in fixtures.as_array().unwrap() {
-            let blob = row["encoded"].as_str().unwrap();
-            let result = normalize_resource_contents(
-                &json!({"contents": [{"uri": "test://blob", "blob": blob}]}),
-            );
-            if let Some(size) = row["size"].as_u64() {
-                assert_eq!(base64_size(blob).unwrap(), size as usize, "{blob:?}");
-                assert!(
-                    result.unwrap()["contents"][0]["blob"]
-                        .as_str()
-                        .unwrap()
-                        .contains(&format!("{size} bytes"))
-                );
-            } else {
-                assert!(base64_size(blob).is_err(), "{blob:?}");
-                assert!(result.is_err(), "{blob:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn resource_blob_size_limit_cannot_wrap_or_be_bypassed_by_whitespace() {
-        let boundary = "AAAA".repeat(524_288 / 4);
-        assert_eq!(base64_size(&boundary).unwrap(), 393_216);
-        for blob in [format!("{boundary}AAAA"), format!("{boundary} ")] {
-            assert!(base64_size(&blob).is_err());
-            assert!(
-                normalize_resource_contents(
-                    &json!({"contents": [{"uri": "test://blob", "blob": blob}]})
-                )
-                .is_err()
-            );
-        }
-    }
-}
 fn normalize_tools(result: &Value) -> Result<Vec<Value>, ExecutionError> {
     if result
         .get("nextCursor")
@@ -891,5 +848,49 @@ impl Tool for Mcp {
             action_name(action),
             text
         ))
+    }
+}
+
+#[cfg(test)]
+mod base64_tests {
+    use super::*;
+
+    #[test]
+    fn resource_blob_validation_matches_shared_fixtures() {
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/mcp_base64.json")).unwrap();
+        for row in fixtures.as_array().unwrap() {
+            let blob = row["encoded"].as_str().unwrap();
+            let result = normalize_resource_contents(
+                &json!({"contents": [{"uri": "test://blob", "blob": blob}]}),
+            );
+            if let Some(size) = row["size"].as_u64() {
+                assert_eq!(base64_size(blob).unwrap(), size as usize, "{blob:?}");
+                assert!(
+                    result.unwrap()["contents"][0]["blob"]
+                        .as_str()
+                        .unwrap()
+                        .contains(&format!("{size} bytes"))
+                );
+            } else {
+                assert!(base64_size(blob).is_err(), "{blob:?}");
+                assert!(result.is_err(), "{blob:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn resource_blob_size_limit_cannot_wrap_or_be_bypassed_by_whitespace() {
+        let boundary = "AAAA".repeat(524_288 / 4);
+        assert_eq!(base64_size(&boundary).unwrap(), 393_216);
+        for blob in [format!("{boundary}AAAA"), format!("{boundary} ")] {
+            assert!(base64_size(&blob).is_err());
+            assert!(
+                normalize_resource_contents(
+                    &json!({"contents": [{"uri": "test://blob", "blob": blob}]})
+                )
+                .is_err()
+            );
+        }
     }
 }

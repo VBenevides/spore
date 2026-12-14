@@ -173,8 +173,23 @@ fn prompt_resource_and_failed_loads_stay_tool_or_error_blocks() {
         ]);
         assert_eq!(state.entries[0].role, "tool", "{kind} stays a tool");
         assert_eq!(state.sections()[0].kind, Kind::Tool);
-        assert!(state.entries[0].text.contains("completed"));
-        assert!(state.entries[0].text.contains(&output));
+        // Successful resources results use the normal readable JSON formatter,
+        // not the skill-only name/body projection or the raw wire JSON.
+        let expected = format!(
+            "authority: authority-leak\n\
+             frontmatter\n    description: frontmatter-leak\n    name: demo\n\
+             invocation: model\n\
+             kind: {kind}\n\
+             model_invocable: true\n\
+             name: demo\n\
+             sha256: sha-leak-000000000000000000000000000000000000000000000000000000000000\n\
+             text: template text\n\
+             untrusted_reference_text: true"
+        );
+        let (header, body) = state.entries[0].text.split_once('\n').unwrap();
+        assert!(header.ends_with(" · completed"));
+        assert_eq!(body, expected, "{kind} retains its normalized payload");
+        assert_eq!(state.status, "Tool completed");
     }
 
     let output = skill_output("demo", "body", "skill");
@@ -185,6 +200,9 @@ fn prompt_resource_and_failed_loads_stay_tool_or_error_blocks() {
     assert_eq!(state.entries[0].role, "error");
     assert_eq!(state.sections()[0].kind, Kind::Error);
     assert_eq!(state.status, "Tool failed");
+    let (header, body) = state.entries[0].text.split_once('\n').unwrap();
+    assert!(header.ends_with(" · failed"));
+    assert_eq!(body, output, "failed loads retain their raw error payload");
 }
 
 #[test]

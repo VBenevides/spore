@@ -45,6 +45,8 @@ class KittyGreeting(unittest.TestCase):
             "SPORE_ASCII",
             "SPORE_NO_IMAGES",
             "TERM_PROGRAM",
+            "KITTY_WINDOW_ID",
+            "KITTY_PID",
         ]:
             env.pop(key, None)
         env.update(TERM=term, COLORTERM="truecolor")
@@ -80,20 +82,13 @@ class KittyGreeting(unittest.TestCase):
                 )
                 data = bytearray()
 
-                def wait_for(token, start=0, data=data, master=master):
-                    deadline = time.monotonic() + 10
-                    while time.monotonic() < deadline:
-                        if token in data[start:]:
-                            return
-                        if select.select([master], [], [], 0.05)[0]:
-                            data.extend(os.read(master, 65536))
-                    self.fail(f"PTY did not emit expected lifecycle token {token!r}")
-
                 try:
                     self.check_initial(native, data, master)
                     self.check_settings_page(native, data, master)
                     self.check_resize(native, data, master, slave, child)
-                    self.check_shutdown(native, data, master, child, slave, original)
+                    self.check_shutdown(
+                        native, data, master, child, slave, original, uploads=2
+                    )
                 finally:
                     if child.poll() is None:
                         child.kill()
@@ -156,7 +151,9 @@ class KittyGreeting(unittest.TestCase):
                 data.extend(os.read(master, 65536))
 
     def check_initial(self, native, data, master):
-        self.wait_for(data, master, b"Ready")
+        self.wait_for(data, master, b"UNSANDBOXED")
+        # Let startup finish before sending commands (including cursor queries).
+        self.collect_for(data, master, 0.5)
         if not native:
             self.assertNotIn(b"\x1b_G", data)
             return
@@ -183,7 +180,8 @@ class KittyGreeting(unittest.TestCase):
         start = len(data)
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 35, 120, 0, 0))
         os.kill(child.pid, signal.SIGWINCH)
-        self.wait_for(data, master, DELETE_PLACEMENT, start)
+        self.wait_for(data, master, b"a=d,d=I", start)
+        self.wait_for(data, master, b"a=t,f=32,s=144,v=140", start)
         self.wait_for(data, master, b"a=p", start)
 
     def check_shutdown(self, native, data, master, child, slave, original, uploads=1):

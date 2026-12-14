@@ -625,7 +625,8 @@ mod tests {
             for status in [500, 200] {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut bytes = [0; 4096];
-                socket.read(&mut bytes).await.unwrap();
+                let count = socket.read(&mut bytes).await.unwrap();
+                assert!(String::from_utf8_lossy(&bytes[..count]).starts_with("GET /v1/models "));
                 let body =
                     r#"{"data":[{"id":"text","architecture":{"input_modalities":["text"]}}]}"#;
                 socket.write_all(format!("HTTP/1.1 {status} result\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).as_bytes()).await.unwrap();

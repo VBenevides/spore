@@ -423,7 +423,10 @@ fn a_snapshot_mid_turn_keeps_the_streaming_answer_visible() {
         "the finished answer stayed hidden: {}",
         state.display()
     );
-    // Idle snapshots still rebuild the transcript from the durable history.
+    let live_display = state.display();
+    assert!(live_display.contains("THINKMARK"), "{live_display}");
+    // Same-session idle snapshots update durable history without replacing the
+    // live answer and thinking blocks that own the visible transcript.
     state
         .apply(Event {
             sequence: 7,
@@ -440,7 +443,8 @@ fn a_snapshot_mid_turn_keeps_the_streaming_answer_visible() {
             },
         })
         .unwrap();
-    assert!(state.display().contains("DURABLE"), "{}", state.display());
+    assert_eq!(state.snapshot["messages"][1]["text"], "DURABLE");
+    assert_eq!(state.display(), live_display);
 }
 
 #[test]
