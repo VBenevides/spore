@@ -1,5 +1,5 @@
 use crate::{Error, Format, Lines};
-use calamine::{Data, Reader, SheetVisible, Sheets};
+use calamine::{Data, Reader, SheetType, SheetVisible, Sheets};
 use std::{collections::BTreeMap, io::Cursor};
 
 type Cells = BTreeMap<(u32, u32), (Data, Option<String>)>;
@@ -43,6 +43,18 @@ pub(crate) fn extract(bytes: &[u8], format: Format) -> Result<Lines, Error> {
                 sheet.typ
             ),
         )?;
+        if sheet.typ != SheetType::WorkSheet {
+            // Chart, dialog, macro, and VBA sheets have no safe worksheet cell stream.
+            // Report them instead of failing the whole workbook or reading macro content.
+            lines.push(
+                &reference,
+                &format!(
+                    "Not extracted: {:?} has no worksheet cells. Macros and VBA code are not read.",
+                    sheet.typ
+                ),
+            )?;
+            continue;
+        }
         let mut cells = Cells::new();
         let merges = match &mut workbook {
             Sheets::Xlsx(w) => {

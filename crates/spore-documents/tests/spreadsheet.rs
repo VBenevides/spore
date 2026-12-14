@@ -272,3 +272,51 @@ async fn macros_and_external_relationships_remain_inert() {
         std::io::ErrorKind::WouldBlock
     );
 }
+
+#[tokio::test]
+async fn chart_sheets_are_reported_without_failing_the_workbook() {
+    let base = support::xlsx(SHEET, &[("Data", "visible")], false);
+    let mut package = spore_documents::Package::open(&base).unwrap();
+    let workbook = String::from_utf8(package.members["xl/workbook.xml"].clone())
+        .unwrap()
+        .replace(
+            "</sheets>",
+            "<sheet name='Chart' sheetId='2' r:id='chart'/></sheets>",
+        );
+    let rels = String::from_utf8(package.members["xl/_rels/workbook.xml.rels"].clone())
+        .unwrap()
+        .replace(
+            "</Relationships>",
+            "<Relationship Id='chart' Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/chartsheet' Target='chartsheets/sheet1.xml'/></Relationships>",
+        );
+    package
+        .members
+        .insert("xl/workbook.xml".into(), workbook.into_bytes());
+    package
+        .members
+        .insert("xl/_rels/workbook.xml.rels".into(), rels.into_bytes());
+    package.members.insert(
+        "xl/chartsheets/sheet1.xml".into(),
+        b"<chartsheet xmlns='http://schemas.openxmlformats.org/spreadsheetml/2006/main'/>".to_vec(),
+    );
+    let parts: Vec<_> = package
+        .members
+        .iter()
+        .map(|(name, data)| (name.as_str(), data.as_slice()))
+        .collect();
+    let output = read(support::zip(&parts), "charts.xlsx", 1, 200)
+        .await
+        .unwrap();
+    assert!(output.stdout.contains("## Sheet: \"Data\""));
+    assert!(output.stdout.contains("42"));
+    assert!(
+        output
+            .stdout
+            .contains("## Sheet: \"Chart\" | visibility: visible | type: ChartSheet")
+    );
+    assert!(
+        output
+            .stdout
+            .contains("Not extracted: ChartSheet has no worksheet cells")
+    );
+}
