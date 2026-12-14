@@ -376,15 +376,16 @@ async fn long_unicode_document_output_survives_tool_rendering_and_continuation()
         )
         .await
         .unwrap();
-    assert!(continuation.stdout.contains(&format!("{next}:")));
+    assert!(
+        continuation
+            .stdout
+            .contains(&format!("Extracted-Range: {next}-"))
+    );
     assert!(!continuation.stdout.contains("Read-Range:"));
     for rendered in [&backend.stdout, &continuation.stdout] {
-        for row in rendered.lines().filter(|row| row.contains('Ω')) {
-            assert!(
-                row.contains("[section 1 paragraph 1]"),
-                "source reference was lost"
-            );
-        }
+        assert!(rendered.contains("--- Section 1 ---"));
+        assert!(!rendered.contains("[section "));
+        assert!(!rendered.contains(&format!("\n{next}:")));
     }
     use sha2::{Digest, Sha256};
     assert!(output.contains(&format!("Source-SHA256: {:x}", Sha256::digest(&bytes))));

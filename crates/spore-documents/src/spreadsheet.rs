@@ -28,26 +28,23 @@ pub(crate) fn extract(bytes: &[u8], format: Format) -> Result<Lines, Error> {
     if metadata.is_empty() {
         lines.push("", "No worksheets.")?;
     }
-    for (index, sheet) in metadata.iter().enumerate() {
-        let reference = format!("[sheet {}] ", index + 1);
+    for sheet in &metadata {
+        let reference = "";
         let visibility = match sheet.visible {
             SheetVisible::Visible => "visible",
             SheetVisible::Hidden => "hidden",
             SheetVisible::VeryHidden => "veryHidden",
         };
-        lines.push(
-            &reference,
-            &format!(
-                "## Sheet: {} | visibility: {visibility} | type: {:?}",
-                escape(&sheet.name),
-                sheet.typ
-            ),
-        )?;
+        lines.section(&format!(
+            "## Sheet: {} | visibility: {visibility} | type: {:?}",
+            escape(&sheet.name),
+            sheet.typ
+        ))?;
         if sheet.typ != SheetType::WorkSheet {
             // Chart, dialog, macro, and VBA sheets have no safe worksheet cell stream.
             // Report them instead of failing the whole workbook or reading macro content.
             lines.push(
-                &reference,
+                reference,
                 &format!(
                     "Not extracted: {:?} has no worksheet cells. Macros and VBA code are not read.",
                     sheet.typ
@@ -122,7 +119,7 @@ pub(crate) fn extract(bytes: &[u8], format: Format) -> Result<Lines, Error> {
                         .merge_cells_by_sheet_name(&sheet.name)
                         .map_err(|_| Error::InvalidSpreadsheet)?,
                     _ => {
-                        lines.push(&reference, "Warning: merged-range metadata is unavailable through the ODS reader. Cell coordinates remain explicit.")?;
+                        lines.push(reference, "Warning: merged-range metadata is unavailable through the ODS reader. Cell coordinates remain explicit.")?;
                         Vec::new()
                     }
                 }
@@ -130,7 +127,7 @@ pub(crate) fn extract(bytes: &[u8], format: Format) -> Result<Lines, Error> {
         };
         for merged in merges {
             lines.push(
-                &reference,
+                reference,
                 &format!(
                     "Merged range: {}:{}",
                     coordinate(merged.start),
@@ -138,35 +135,120 @@ pub(crate) fn extract(bytes: &[u8], format: Format) -> Result<Lines, Error> {
                 ),
             )?;
         }
-        let mut count = 0;
-        for (position, (value, formula)) in cells {
-            if value == Data::Empty && formula.is_none() {
-                continue;
-            }
-            let text = if let Some(formula) = formula {
-                let cached = if value == Data::Empty {
-                    "unavailable".into()
-                } else {
-                    typed(&value)
-                };
-                format!(
-                    "formula: {} | cached value (not recalculated): {cached}",
-                    escape(&formula)
-                )
-            } else {
-                typed(&value)
-            };
-            lines.push(
-                &format!("[sheet {} {}] ", index + 1, coordinate(position)),
-                &text,
-            )?;
-            count += 1;
-        }
-        if count == 0 {
-            lines.push(&reference, "Empty sheet: no populated cells.")?;
-        }
+        render_cells(cells, &mut lines)?;
     }
     Ok(lines)
+}
+
+/// Render only occupied rows in eight-column bands. Sparse cells never create
+/// a dense rectangle, and long values continue in rows with the same source row.
+fn render_cells(cells: Cells, lines: &mut Lines) -> Result<(), Error> {
+    let mut bands = BTreeMap::<u32, BTreeMap<u32, BTreeMap<u32, Vec<String>>>>::new();
+    for ((row, col), (value, formula)) in cells {
+        if value == Data::Empty && formula.is_none() {
+            continue;
+        }
+        let text = if let Some(formula) = formula {
+            let cache = if value == Data::Empty {
+                "unavailable".into()
+            } else {
+                display_value(&value)
+            };
+            format!("formula: ={formula}\ncached value (not recalculated): {cache}")
+        } else {
+            display_value(&value)
+        };
+        let mut chunks = Vec::new();
+        let mut rest = text.as_str();
+        loop {
+            let mut end = rest.len().min(256);
+            while !rest.is_char_boundary(end) {
+                end -= 1;
+            }
+            chunks.push(table_escape(&rest[..end]));
+            rest = &rest[end..];
+            if rest.is_empty() {
+                break;
+            }
+        }
+        bands
+            .entry(col / 8)
+            .or_default()
+            .entry(row)
+            .or_default()
+            .insert(col, chunks);
+    }
+    if bands.is_empty() {
+        return lines.push("", "Empty sheet: no populated cells.");
+    }
+    for rows in bands.values() {
+        let first = rows
+            .values()
+            .flat_map(|cols| cols.keys())
+            .copied()
+            .min()
+            .unwrap();
+        let last = rows
+            .values()
+            .flat_map(|cols| cols.keys())
+            .copied()
+            .max()
+            .unwrap();
+        let mut header = "| Row |".to_owned();
+        let mut separator = "| --- |".to_owned();
+        for col in first..=last {
+            let cell = coordinate((0, col));
+            header.push_str(&format!(" {} |", cell.trim_end_matches('1')));
+            separator.push_str(" --- |");
+        }
+        lines.push("", " ")?;
+        lines.table_header(&header, &separator)?;
+        for (row, columns) in rows {
+            let height = columns.values().map(Vec::len).max().unwrap();
+            for part in 0..height {
+                let label = if part == 0 {
+                    (u64::from(*row) + 1).to_string()
+                } else {
+                    format!("{} (cont. {})", u64::from(*row) + 1, part + 1)
+                };
+                let mut rendered = format!("| {label} |");
+                for col in first..=last {
+                    let cell = columns
+                        .get(&col)
+                        .and_then(|chunks| chunks.get(part))
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    rendered.push_str(&format!(" {cell} |"));
+                }
+                lines.row(rendered)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn display_value(value: &Data) -> String {
+    match value {
+        Data::String(text) => text.clone(),
+        Data::Int(n) => n.to_string(),
+        Data::Float(n) => n.to_string(),
+        Data::Bool(value) => value.to_string(),
+        Data::Error(error) => error.to_string(),
+        other => typed(other),
+    }
+}
+
+fn table_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('\\', "&#92;")
+        .replace('|', "&#124;")
+        .replace('`', "&#96;")
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\n', "<br>")
+        .replace('\t', "&#9;")
 }
 
 fn escape(text: &str) -> String {

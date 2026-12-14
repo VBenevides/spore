@@ -41,7 +41,8 @@ async fn every_calamine_extension_reads_its_container_without_external_tools() {
             output.stdout
         );
         assert!(
-            output.stdout.contains("A1] number: 42"),
+            output.stdout.contains("| Row | A |")
+                && output.stdout.contains("| --- | --- |\n| 1 | 42 |"),
             "{}",
             output.stdout
         );
@@ -76,13 +77,13 @@ async fn all_visibility_states_sparse_coordinates_formulas_and_merges_are_preser
         "Sheet: \"Visible\"",
         "Sheet: \"Hidden\"",
         "Sheet: \"Secret\"",
-        "XFD1048576] number: 7",
+        "| 1048576 | 7 |",
         "Merged range: A2:B2",
-        "formula: \"1+1\" | cached value (not recalculated): number: 99",
-        "formula: \"2+2\" | cached value (not recalculated): unavailable",
-        "boolean: true",
-        "error: #DIV/0!",
-        "é\\tline\\n\\|",
+        "formula: =1+1<br>cached value (not recalculated): 99",
+        "formula: =2+2<br>cached value (not recalculated): unavailable",
+        "| true |",
+        "#DIV/0!",
+        "é&#9;line<br>&#124;",
     ] {
         assert!(
             output.stdout.contains(text),
@@ -197,18 +198,16 @@ async fn spreadsheet_pagination_crosses_sheets_and_cancellation_stops_the_worker
     let second: usize = full
         .stdout
         .lines()
-        .find(|line| line.contains("## Sheet: \"Second\""))
+        .skip_while(|line| !line.starts_with("Warning:"))
+        .position(|line| line.contains("## Sheet: \"Second\""))
         .unwrap()
-        .split_once(':')
-        .unwrap()
-        .0
-        .parse()
-        .unwrap();
+        + 1;
     let window = read(bytes.clone(), "two.xlsx", second - 1, 2)
         .await
         .unwrap();
-    assert!(window.stdout.contains("[sheet 1 A1]"));
-    assert!(window.stdout.contains("[sheet 2] ## Sheet: \"Second\""));
+    assert!(window.stdout.contains("| 1 | 42 |"));
+    assert!(window.stdout.contains("## Sheet: \"Second\""));
+    assert!(!window.stdout.contains("[sheet"));
     assert!(window.truncated);
     let cancel = CancellationToken::new();
     let work = worker::run(
@@ -235,6 +234,86 @@ async fn spreadsheet_pagination_crosses_sheets_and_cancellation_stops_the_worker
             .stdout
             .contains("merged-range metadata is unavailable")
     );
+}
+
+#[tokio::test]
+async fn markdown_tables_keep_columns_rows_and_headers_in_continuations() {
+    let sheet = "<worksheet xmlns='http://schemas.openxmlformats.org/spreadsheetml/2006/main'><sheetData><row r='1'><c r='A1' t='inlineStr'><is><t>Produto</t></is></c><c r='B1' t='inlineStr'><is><t>Preço</t></is></c><c r='J1'><v>9</v></c></row><row r='2'><c r='A2' t='inlineStr'><is><t>Café</t></is></c><c r='B2'><v>12.5</v></c></row><row r='5'><c r='B5' t='inlineStr'><is><t>&lt;b&gt;|&#10;tab&#9;end</t></is></c></row></sheetData></worksheet>";
+    let bytes = support::xlsx(sheet, &[("Data", "visible")], false);
+    let full = read(bytes.clone(), "table.xlsx", 1, 2000).await.unwrap();
+    assert!(full.stdout.contains(
+        "| Row | A | B |\n| --- | --- | --- |\n| 1 | Produto | Preço |\n| 2 | Café | 12.5 |"
+    ));
+    assert!(
+        full.stdout
+            .contains("| 5 |  | &lt;b&gt;&#124;<br>tab&#9;end |"),
+        "{}",
+        full.stdout
+    );
+    assert!(
+        full.stdout
+            .contains("| Row | J |\n| --- | --- |\n| 1 | 9 |")
+    );
+    assert!(!full.stdout.contains("| 3 |"));
+    let offset = full
+        .stdout
+        .lines()
+        .skip_while(|line| !line.starts_with("Warning:"))
+        .position(|line| line.starts_with("| 2 | Café"))
+        .unwrap()
+        + 1;
+    let window = read(bytes, "table.xlsx", offset, 1).await.unwrap();
+    assert!(window.stdout.contains("## Sheet: \"Data\""));
+    assert!(
+        window
+            .stdout
+            .contains("| Row | A | B |\n| --- | --- | --- |\n| 2 | Café | 12.5 |")
+    );
+    assert!(
+        window
+            .stdout
+            .contains(&format!("Next-Offset: {}", offset + 1))
+    );
+}
+
+#[tokio::test]
+async fn long_unicode_cells_remain_complete_atomic_markdown_rows() {
+    let value = "éΩ".repeat(20000);
+    let sheet = format!(
+        "<worksheet xmlns='http://schemas.openxmlformats.org/spreadsheetml/2006/main'><sheetData><row r='1'><c r='A1' t='inlineStr'><is><t>{value}</t></is></c></row></sheetData></worksheet>"
+    );
+    let bytes = support::xlsx(&sheet, &[("Long", "visible")], false);
+    let mut offset = 1;
+    let mut rebuilt = String::new();
+    let mut windows = 0;
+    loop {
+        let output = read(bytes.clone(), "long.xlsx", offset, 2000)
+            .await
+            .unwrap();
+        windows += 1;
+        assert!(output.stdout.len() <= 50 * 1024);
+        assert!(output.stdout.contains("| Row | A |\n| --- | --- |"));
+        for row in output.stdout.lines().filter(|row| row.starts_with("| 1")) {
+            assert!(row.ends_with(" |"));
+            let cells: Vec<_> = row.split('|').collect();
+            assert_eq!(cells.len(), 4);
+            rebuilt.push_str(cells[2].trim());
+        }
+        if !output.truncated {
+            break;
+        }
+        let next: usize = output
+            .stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("Next-Offset: "))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(next > offset);
+        offset = next;
+    }
+    assert!(windows > 1);
+    assert_eq!(rebuilt, value);
 }
 
 #[tokio::test]

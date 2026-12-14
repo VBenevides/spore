@@ -3,9 +3,54 @@ use sha2::{Digest, Sha256};
 
 /// Deterministic extracted lines with bounded line widths and preserved references.
 #[derive(Default)]
-pub struct Lines(pub(crate) Vec<String>, usize);
+pub struct Lines(
+    pub(crate) Vec<String>,
+    usize,
+    std::collections::BTreeMap<usize, Vec<String>>,
+    Vec<String>,
+);
 
 impl Lines {
+    /// Start a source section and repeat its heading in paginated windows.
+    pub fn section(&mut self, heading: &str) -> Result<(), Error> {
+        if heading.len() > 4096 {
+            return Err(Error::OutputBudget);
+        }
+        self.2.insert(self.0.len(), Vec::new());
+        self.push("", heading)?;
+        self.3 = vec![heading.to_owned()];
+        self.2.insert(self.0.len(), self.3.clone());
+        Ok(())
+    }
+
+    pub(crate) fn table_header(&mut self, header: &str, separator: &str) -> Result<(), Error> {
+        self.2.insert(self.0.len(), self.3.clone());
+        self.row(header.to_owned())?;
+        let mut context = self.3.clone();
+        context.push(header.to_owned());
+        self.2.insert(self.0.len(), context.clone());
+        self.row(separator.to_owned())?;
+        context.push(separator.to_owned());
+        self.2.insert(self.0.len(), context);
+        Ok(())
+    }
+
+    /// Preserve Markdown rows atomically instead of splitting their columns.
+    pub(crate) fn row(&mut self, row: String) -> Result<(), Error> {
+        if row.len() > 24 * 1024 || row.contains(['\n', '\r']) {
+            return Err(Error::OutputBudget);
+        }
+        self.1 = self
+            .1
+            .checked_add(row.len() + 1)
+            .ok_or(Error::OutputBudget)?;
+        if self.1 > crate::MAX_EXPANDED_BYTES as usize {
+            return Err(Error::OutputBudget);
+        }
+        self.0.push(row);
+        Ok(())
+    }
+
     pub fn push(&mut self, reference: &str, text: &str) -> Result<(), Error> {
         if reference.len() > 1024 {
             return Err(Error::OutputBudget);
@@ -20,14 +65,7 @@ impl Lines {
                     end -= 1;
                 }
                 let row = format!("{reference}{}", &rest[..end]);
-                self.1 = self
-                    .1
-                    .checked_add(row.len() + 1)
-                    .ok_or(Error::OutputBudget)?;
-                if self.1 > crate::MAX_EXPANDED_BYTES as usize {
-                    return Err(Error::OutputBudget);
-                }
-                self.0.push(row);
+                self.row(row)?;
                 rest = &rest[end..];
                 if rest.is_empty() {
                     break;
@@ -49,12 +87,21 @@ pub fn render(
         return Err(Error::InvalidRange);
     }
     let digest = format!("{:x}", Sha256::digest(bytes));
+    let start = offset - 1;
     let mut body = String::new();
-    let mut end = offset.saturating_sub(1);
+    if start < lines.0.len()
+        && let Some((_, context)) = lines.2.range(..=start).next_back()
+    {
+        for row in context {
+            body.push_str(row);
+            body.push('\n');
+        }
+    }
+    let mut end = start;
     // Reserve room for fixed metadata and continuation fields within 50 KiB.
     const BODY_BUDGET: usize = 50 * 1024 - 1024;
     for (i, line) in lines.0.iter().enumerate().skip(offset - 1).take(limit) {
-        let row = format!("{}: {line}\n", i + 1);
+        let row = format!("{line}\n");
         if body.len() + row.len() > BODY_BUDGET {
             break;
         }
@@ -62,7 +109,7 @@ pub fn render(
         end = i + 1;
     }
     let truncated = end < lines.0.len();
-    let range = if body.is_empty() {
+    let range = if end == start {
         "empty".to_owned()
     } else {
         format!("{offset}-{end}")
@@ -84,22 +131,28 @@ mod tests {
     #[test]
     fn extracted_pagination_is_deterministic_and_validates_limits() {
         let mut lines = Lines::default();
-        lines.push("[page 1] ", "a\nb").unwrap();
-        lines.push("[page 2] ", "c").unwrap();
-        let first = render(Format::Pdf, b"bytes", &lines, 2, 1).unwrap();
-        assert!(first.stdout.contains("2: [page 1] b\nNext-Offset: 3"));
+        lines.section("--- Page 1 ---").unwrap();
+        lines.push("", "a\nb").unwrap();
+        lines.section("--- Page 2 ---").unwrap();
+        lines.push("", "c").unwrap();
+        let first = render(Format::Pdf, b"bytes", &lines, 3, 1).unwrap();
+        assert!(first.stdout.contains("--- Page 1 ---\nb\nNext-Offset: 4"));
+        assert!(!first.stdout.contains("3: "));
         assert!(first.truncated);
         assert_eq!(
             first.stdout,
-            render(Format::Pdf, b"bytes", &lines, 2, 1).unwrap().stdout
+            render(Format::Pdf, b"bytes", &lines, 3, 1).unwrap().stdout
         );
         assert_ne!(
             first.stdout,
-            render(Format::Pdf, b"changed", &lines, 2, 1)
+            render(Format::Pdf, b"changed", &lines, 3, 1)
                 .unwrap()
                 .stdout
         );
-        let tail = render(Format::Pdf, b"bytes", &lines, 4, 200).unwrap();
+        let second = render(Format::Pdf, b"bytes", &lines, 4, 2).unwrap();
+        assert!(!second.stdout.contains("Page 1"));
+        assert!(second.stdout.contains("--- Page 2 ---\nc"));
+        let tail = render(Format::Pdf, b"bytes", &lines, 6, 200).unwrap();
         assert!(tail.stdout.contains("Extracted-Range: empty"));
         assert!(!tail.truncated);
         for (offset, limit) in [(0, 1), (1, 0), (1, 2001)] {
@@ -114,15 +167,17 @@ mod tests {
     #[test]
     fn long_unicode_lines_keep_references_and_preview_continuations() {
         let mut lines = Lines::default();
-        lines.push("[page 3] ", &"é🙂".repeat(30000)).unwrap();
+        lines.section("--- Page 3 ---").unwrap();
+        lines.push("", &"é🙂".repeat(30000)).unwrap();
         let mut offset = 1;
         let mut rebuilt = String::new();
         loop {
             let output = render(Format::Pdf, b"", &lines, offset, 2000).unwrap();
             assert!(output.stdout.len() <= 50 * 1024);
+            assert!(output.stdout.contains("--- Page 3 ---"));
             for line in output.stdout.lines() {
-                if let Some((_, value)) = line.split_once(": [page 3] ") {
-                    rebuilt.push_str(value);
+                if line.starts_with('é') || line.starts_with('🙂') {
+                    rebuilt.push_str(line);
                 }
             }
             if !output.truncated {

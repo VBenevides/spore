@@ -97,10 +97,10 @@ pub(crate) fn extract(bytes: &[u8]) -> Result<Lines, Error> {
             )?;
         }
         let has_pages = block_lines.0.iter().any(|line| line.contains('\u{000c}'));
-        let prefix = format!("[section {section_id}] ");
-        lines.push(&prefix, &format!("## Section {section_id}"))?;
         if !has_pages {
-            lines.push(&prefix,"Pagination unavailable or unreliable: headers and footers are listed by section and variant.")?;
+            lines.section(&format!("--- Section {section_id} ---"))?;
+            lines.push("", "\n")?;
+            lines.push("", "Pagination unavailable or unreliable: headers and footers are listed by section and variant.")?;
             for (label, variants) in [("Header", &headers), ("Footer", &footers)] {
                 for (kind, path) in variants {
                     render_part(
@@ -113,7 +113,7 @@ pub(crate) fn extract(bytes: &[u8]) -> Result<Lines, Error> {
                 }
             }
             for row in block_lines.0 {
-                lines.push("", &row)?;
+                lines.push("", &format!("{row}\n"))?;
             }
         } else {
             reported_page += 1;
@@ -128,6 +128,10 @@ pub(crate) fn extract(bytes: &[u8]) -> Result<Lines, Error> {
                 even_headers,
             )?;
             for row in block_lines.0 {
+                if row.is_empty() {
+                    lines.push("", "\n")?;
+                    continue;
+                }
                 let chunks: Vec<_> = row.split('\u{000c}').collect();
                 for (i, chunk) in chunks.iter().enumerate() {
                     if i > 0 {
@@ -154,7 +158,7 @@ pub(crate) fn extract(bytes: &[u8]) -> Result<Lines, Error> {
                         )?;
                     }
                     if !chunk.is_empty() {
-                        lines.push(&format!("[reported-page {reported_page}] "), chunk)?;
+                        lines.push("", chunk)?;
                     }
                 }
             }
@@ -196,7 +200,7 @@ pub(crate) fn extract(bytes: &[u8]) -> Result<Lines, Error> {
                 continue;
             }
             if !heading {
-                lines.push("", &format!("## {label}"))?;
+                lines.section(&format!("## {label}"))?;
                 heading = true;
             }
             used.insert(path.clone());
@@ -207,14 +211,11 @@ pub(crate) fn extract(bytes: &[u8]) -> Result<Lines, Error> {
                     entry.name,
                     entry.attr("id")
                 );
-                lines.push(
-                    "",
-                    &format!(
-                        "### {reference} | author={} | date={}",
-                        quoted(entry.attr("author")),
-                        quoted(entry.attr("date"))
-                    ),
-                )?;
+                lines.section(&format!(
+                    "### {reference} | author={} | date={}",
+                    quoted(entry.attr("author")),
+                    quoted(entry.attr("date"))
+                ))?;
                 let mut p = 0;
                 render_block(entry, &mut lines, &reference, &mut p)?;
             }
@@ -225,7 +226,7 @@ pub(crate) fn extract(bytes: &[u8]) -> Result<Lines, Error> {
         collect_revisions(node, path, &mut Vec::new(), &mut revisions);
     }
     if !revisions.is_empty() {
-        lines.push("", "## Revisions")?;
+        lines.section("## Revisions")?;
     }
     for (index, (path, source, node)) in revisions.into_iter().enumerate() {
         lines.push(
@@ -243,7 +244,7 @@ pub(crate) fn extract(bytes: &[u8]) -> Result<Lines, Error> {
         )?;
         let text = inline(node);
         lines.push(
-            &format!("[revision {}] ", index + 1),
+            "",
             if text.is_empty() {
                 "Property or structural revision. No textual payload."
             } else {
@@ -389,7 +390,6 @@ fn render_block(
     match node.name.as_str() {
         "p" => {
             *paragraph += 1;
-            let prefix = format!("[{source} paragraph {paragraph}] ");
             let mut text = inline(node);
             if node
                 .child("pPr")
@@ -399,16 +399,17 @@ fn render_block(
                 text.insert(0, '\u{000c}');
             }
             lines.push(
-                &prefix,
+                "",
                 if text.is_empty() {
                     "(empty paragraph)"
                 } else {
                     &text
                 },
             )?;
+            lines.push("", "\n")?;
         }
         "tbl" => {
-            lines.push(&format!("[{source}] "), "Table start")?;
+            lines.push("", "Table start")?;
             for (row_index, row) in node.elements().filter(|n| n.name == "tr").enumerate() {
                 for (cell_index, cell) in row.elements().filter(|n| n.name == "tc").enumerate() {
                     let cell_source = format!(
@@ -432,15 +433,19 @@ fn render_block(
                         })
                         .unwrap_or("none");
                     lines.push(
-                        &format!("[{cell_source}] "),
-                        &format!("Cell: gridSpan={span}, verticalMerge={merge}"),
+                        "",
+                        &format!(
+                            "Cell: row {}, cell {}, gridSpan={span}, verticalMerge={merge}",
+                            row_index + 1,
+                            cell_index + 1
+                        ),
                     )?;
                     for block in cell.elements().filter(|n| n.name != "tcPr") {
                         render_block(block, lines, &cell_source, paragraph)?;
                     }
                 }
             }
-            lines.push(&format!("[{source}] "), "Table end")?;
+            lines.push("", "Table end")?;
         }
         _ => {
             for child in node.elements() {
@@ -474,10 +479,8 @@ fn emit_page_headers(
     first: bool,
     even: bool,
 ) -> Result<(), Error> {
-    lines.push(
-        "",
-        &format!("## Reported page {} | section {}", page.1, page.0),
-    )?;
+    lines.section(&format!("--- Page {} ---", page.1))?;
+    lines.push("", "\n")?;
     emit_variant(headers, parts, lines, used, page, first, even, "header")
 }
 #[allow(clippy::too_many_arguments)]

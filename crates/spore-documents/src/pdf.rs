@@ -21,12 +21,14 @@ pub(crate) fn extract(bytes: &[u8]) -> Result<Lines, Error> {
         let mut output = pdf_extract::PlainTextOutput::new(&mut page);
         pdf_extract::output_doc_page(&document, &mut output, *number)
             .map_err(|_| Error::InvalidPdf)?;
-        let reference = format!("[page {number}] ");
+        lines.section(&format!("--- Page {number} ---"))?;
+        lines.push("", "\n")?;
         if page.trim().is_empty() {
-            lines.push(&reference, "No extractable text. OCR is disabled.")?;
+            lines.push("", "No extractable text. OCR is disabled.")?;
         } else {
-            lines.push(&reference, &page)?;
+            lines.push("", page.trim_matches(['\r', '\n']))?;
         }
+        lines.push("", "\n")?;
     }
     Ok(lines)
 }

@@ -23,17 +23,21 @@ Unrelated ZIP and compound files are not supported documents.
 
 Begin document responses with `Document-Format`, `Source-SHA256`, and `Extracted-Range` metadata.
 Never emit `Version` or `Read-Range` receipt headers for documents.
-Number extracted lines from 1. Apply `offset` and `limit` to these lines.
+Count extracted Markdown lines from 1 for `offset`, `limit`, and range metadata, without printing a numeric prefix on each line.
+When a window starts inside a section or table, repeat its heading and table header as context.
+Repeated context does not change extracted offsets or consume the requested line count.
 Require a positive offset and a limit from 1 through 2000.
 Keep the 50-KiB visible-output limit and valid UTF-8 boundaries.
 Include continuation information when more extracted content exists.
-Split oversized extracted lines at character boundaries so pagination cannot stall on a long line.
+Split oversized prose at character boundaries so pagination cannot stall on a long line.
+Keep Markdown table rows intact. Split long cell values into labeled continuation rows.
 An offset beyond the extracted range returns an empty window, not an extraction failure.
 An empty document reports no extractable text. It does not report a parser failure.
 Repeated reads of identical bytes produce identical lines and references.
 Hash the same input snapshot that the parser receives. Do not cache extraction in this release.
 
-PDF output labels original page numbers and follows the parser's content order.
+PDF output groups text under `--- Page 1 ---`, `--- Page 2 ---`, and subsequent page headings.
+Do not repeat page references on individual text lines. Follow the parser's content order.
 Do not claim exact column, table, or visual layout fidelity.
 Image-only pages report no extractable text. Do not run OCR or another PDF backend.
 Encrypted, malformed, and unsupported documents return bounded format errors.
@@ -42,13 +46,18 @@ Do not include raw parser errors or document content in diagnostics.
 Spreadsheet output labels every sheet with its name and visibility.
 Keep visible, hidden, and veryHidden sheets in workbook order.
 Label unavailable metadata explicitly instead of guessing.
-Preserve cell coordinates and value types without expanding empty rectangular ranges.
-Escape embedded tabs, newlines, and Markdown delimiters.
+Render worksheet data as Markdown tables, with a `Row` column and Excel column letters to preserve source coordinates.
+Keep source row 1 as data instead of assuming that every workbook has a header row.
+Split wide tables into bands of up to eight columns. Include only populated rows in each band.
+Do not expand empty rectangular ranges. Display values directly, with explicit formulas, caches, errors, and date metadata where applicable.
+Escape embedded tabs, newlines, HTML, and Markdown table delimiters.
 Show formulas separately from cached values. Never recalculate or refresh external data.
 Use locale-independent numbers and preserve the workbook's date system.
 A worksheet-free add-in reports no worksheets. Do not execute VBA or macros.
 
-DOCX output preserves paragraph and table order, including text boxes.
+DOCX output groups reported pages under `--- Page N ---`, without per-line paragraph or page prefixes.
+Without reliable page boundaries, use `--- Section N ---` and a pagination warning instead of inventing page numbers.
+Preserve paragraph and table order, including text boxes.
 Include headers, footers, footnotes, endnotes, comments, insertions, and deletions.
 Use explicit breaks and stored page markers as reported boundaries, not rendered pagination.
 Repeat applicable headers at identified boundaries. Preserve first, even, and inherited section variants.

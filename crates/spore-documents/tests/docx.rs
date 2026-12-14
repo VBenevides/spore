@@ -48,6 +48,10 @@ async fn runs_tables_text_boxes_and_unicode_keep_document_order() {
             output.stdout
         );
     }
+    assert!(output.stdout.contains("--- Section 1 ---\n\n"));
+    assert!(output.stdout.contains("Café Ω\ttab\nnext\n\nTable start"));
+    assert!(!output.stdout.contains("[section "));
+    assert!(!output.stdout.contains("paragraph 1]"));
     assert!(output.stdout.find("Café").unwrap() < output.stdout.find("table text").unwrap());
     assert!(output.stdout.find("table text").unwrap() < output.stdout.find("after table").unwrap());
     assert_eq!(bytes, before);
@@ -86,6 +90,11 @@ async fn notes_comments_duplicate_ids_and_revisions_have_end_sections_and_anchor
         "inserted",
         "deleted",
         "author=\"Ann\"",
+        "author=\"Bob\"",
+        "date=\"2026-01-01\"",
+        "id=\"4\"",
+        "footnote\n",
+        "endnote\n",
         "anchor=",
     ] {
         assert!(
@@ -94,6 +103,9 @@ async fn notes_comments_duplicate_ids_and_revisions_have_end_sections_and_anchor
             output.stdout
         );
     }
+    assert!(!output.stdout.contains("[section "));
+    assert!(!output.stdout.contains("[revision "));
+    assert!(!output.stdout.contains("paragraph 1]"));
 }
 
 #[tokio::test]
@@ -142,8 +154,15 @@ async fn headers_follow_explicit_pages_first_even_and_inherited_sections() {
             output.stdout
         );
     }
-    assert!(output.stdout.find("FIRST HEADER").unwrap() < output.stdout.find("] one").unwrap());
-    assert!(output.stdout.find("EVEN HEADER").unwrap() < output.stdout.find("] two").unwrap());
+    for page in 1..=3 {
+        let heading = format!("--- Page {page} ---\n\n");
+        assert_eq!(output.stdout.matches(&heading).count(), 1);
+    }
+    assert!(output.stdout.contains("--- Section 2 ---\n\n"));
+    assert!(!output.stdout.contains("[reported-page "));
+    assert!(!output.stdout.contains("[section "));
+    assert!(output.stdout.find("FIRST HEADER").unwrap() < output.stdout.find("\none\n").unwrap());
+    assert!(output.stdout.find("EVEN HEADER").unwrap() < output.stdout.find("\ntwo\n").unwrap());
 }
 
 #[tokio::test]
@@ -152,7 +171,8 @@ async fn empty_image_only_and_missing_boundaries_report_honest_results() {
         let output = read(document(body, &[]), 1, 200).await.unwrap();
         assert!(output.stdout.contains("no extractable text"));
         assert!(output.stdout.contains("Pagination unavailable"));
-        assert!(!output.stdout.contains("## Reported page"));
+        assert!(output.stdout.contains("--- Section 1 ---\n\n"));
+        assert!(!output.stdout.contains("--- Page "));
     }
 }
 

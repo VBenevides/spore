@@ -75,8 +75,11 @@ async fn pdf_unicode_pages_layout_warning_and_source_identity() {
     let before = Sha256::digest(&bytes);
     let result = read(bytes.clone(), 1, 2000).await.unwrap();
     assert!(result.stdout.contains("Café Ω"), "{}", result.stdout);
-    assert!(result.stdout.contains("[page 1]"));
-    assert!(result.stdout.contains("[page 2]"));
+    assert!(result.stdout.contains("--- Page 1 ---\n\nCafé Ω"));
+    assert!(result.stdout.contains("--- Page 2 ---\n\n"));
+    assert!(!result.stdout.contains("[page "));
+    assert_eq!(result.stdout.matches("--- Page 1 ---").count(), 1);
+    assert_eq!(result.stdout.matches("--- Page 2 ---").count(), 1);
     assert!(result.stdout.contains("Column A"));
     assert!(result.stdout.contains("Column B"));
     assert!(result.stdout.contains("does not reproduce visual layout"));
@@ -109,12 +112,12 @@ async fn blank_and_image_only_pages_report_no_ocr() {
     assert!(
         output
             .stdout
-            .contains("[page 1] No extractable text. OCR is disabled.")
+            .contains("--- Page 1 ---\n\nNo extractable text. OCR is disabled.")
     );
     assert!(
         output
             .stdout
-            .contains("[page 2] No extractable text. OCR is disabled.")
+            .contains("--- Page 2 ---\n\nNo extractable text. OCR is disabled.")
     );
 }
 
@@ -122,8 +125,9 @@ async fn blank_and_image_only_pages_report_no_ocr() {
 async fn one_page_unicode_keeps_its_original_page_reference() {
     let bytes = pdf(&[b"BT /F1 12 Tf (Caf\xE9 \x80) Tj ET"], false);
     let output = read(bytes, 1, 200).await.unwrap();
-    assert!(output.stdout.contains("[page 1] Café Ω"));
-    assert!(!output.stdout.contains("[page 2]"));
+    assert!(output.stdout.contains("--- Page 1 ---\n\nCafé Ω"));
+    assert!(!output.stdout.contains("--- Page 2 ---"));
+    assert!(!output.stdout.contains("[page "));
 }
 
 #[tokio::test]
