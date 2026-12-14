@@ -62,7 +62,7 @@ Images and embedded objects remain inert. Do not decode image previews.
 Select `pdf-extract = 0.12.1` for PDF and `calamine = 0.40.0` for spreadsheets.
 Pin exact releases in the implementation manifest and lockfile.
 Both published manifests declare MIT. Calamine declares Rust 1.89.
-PDF extraction exposes `extract_text_from_mem_by_pages` in this release.
+PDF extraction uses the public page-output API to retain page errors instead of silently accepting partial extraction.
 Calamine disables default features and picture extraction by default.
 Its published manifest uses quick-xml 0.42 and ZIP 9.1.
 XLS and ODS load all sheets eagerly, which requires process-level containment.
@@ -77,7 +77,7 @@ It also discards header and footer read errors through `filter_map`.
 The release exposes image-preview options, but those options do not resolve textual coverage gaps.
 Use a bounded ZIP and XML reader for DOCX textual parts instead.
 Reuse the ZIP and XML dependency families required by Calamine where possible.
-Verify all textual parts with synthetic packages before connecting this reader to `read`.
+Synthetic DOCX packages verify textual parts, section headers, page markers, notes, comments, and revisions through the parser worker.
 
 Sources:
 
@@ -100,7 +100,12 @@ Validate actual expansion, not only declared sizes.
 Reject traversal names, symlinks, duplicate names, ambiguous parts, DTDs, and external entities.
 Never fetch external relationships or run embedded code.
 Terminate stalled, cancelled, or over-budget workers and remove private temporary files.
-Apply worker memory containment to eager readers and malformed legacy workbook streams.
+Apply a 1-GiB worker address-space limit to eager readers and malformed legacy workbook streams on Unix.
+Disable core dumps and file output. Start document workers before the async runtime or host credentials load.
+Direct execution reserves parser capacity before loading full document bytes.
+Sandbox execution reserves host capacity before read-worker launch because classification occurs inside the sandbox.
+This conservative scheduling also queues sandbox text reads when both parser slots are occupied.
+Text input limits, pagination, and receipt rules stay unchanged.
 Do not change ordinary UTF-8 input limits.
 
 Document output grants no verified-edit receipt, including internal edit recovery reads.
@@ -120,4 +125,13 @@ Explicit whole-file `write` retains its independent authorization rules.
 | DOC-01 E6 | Use one byte snapshot, deterministic references, and no extraction cache. Add repeated-read and mutation tests. |
 | DOC-01 E7 | Return Markdown only. Add source-hash and no-created-file assertions during integration. |
 
-Parser implementation and behavioral verification remain pending. The dependency compatibility result above applies only to the stated target.
+## Integration checks
+
+`spore-server` and `spore-worker` support the internal `--document-worker` entry point.
+Custom hosts must pass a worker-capable executable to `select_backend_with_worker`.
+A missing worker returns an error. It does not enable in-process parsing.
+
+The integration suite covers all nine extensions through direct execution, real Bubblewrap, and Docker with the local `python:3.14-slim` image.
+Run it with `cargo test -p spore-policy --test documents --features sandbox-tests --locked`.
+Run parser and receipt regressions with `cargo test -p spore-documents -p spore-policy -p spore-tools --locked`.
+Other operating systems and unavailable container runtimes require separate verification.

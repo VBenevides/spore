@@ -46,6 +46,11 @@ pub use environment::{
 };
 pub use permission::PermissionMode;
 
+/// Run the document parser entry point before host initialization.
+pub fn document_worker_main() {
+    spore_documents::worker::main();
+}
+
 /// Selection comes from trusted host configuration, never model arguments.
 pub fn select_backend(name: &str) -> Result<Box<dyn ExecutionBackend>, ExecutionError> {
     let worker = std::env::current_exe()?.with_file_name("spore-worker");
@@ -57,7 +62,7 @@ pub fn select_backend_with_worker(
     worker: PathBuf,
 ) -> Result<Box<dyn ExecutionBackend>, ExecutionError> {
     match name {
-        "none" => Ok(Box::new(direct::DirectBackend)),
+        "none" => Ok(Box::new(direct::DirectBackendWithWorker(worker))),
         "bubblewrap" => Ok(Box::new(bubblewrap::BubblewrapBackend::new(worker))),
         _ => Err(ExecutionError::Denied(format!(
             "execution backend {name:?} is not available; no fallback was selected"

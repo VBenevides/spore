@@ -1077,6 +1077,17 @@ impl ExecutionEnvironment for BubblewrapEnvironment {
             return Err(ExecutionError::Denied("environment is closed".into()));
         }
         let _permit = self.ledger.acquire(self.quota.aggregate_processes)?;
+        // Classification occurs inside the sandbox. Reserve host parser capacity
+        // before launching any read worker, including container-backed workers.
+        let _document_permit = if matches!(operation, Operation::Read { .. }) {
+            Some(tokio::select! {
+                biased;
+                _ = self.lifetime.cancelled() => return Err(ExecutionError::Cancelled),
+                permit = spore_documents::worker::acquire(&cancel) => permit.map_err(|e| match e { spore_documents::Error::Cancelled => ExecutionError::Cancelled, other => ExecutionError::Failed(other.to_string()) })?,
+            })
+        } else {
+            None
+        };
         let _lsp = if matches!(
             operation,
             Operation::Lsp { .. }

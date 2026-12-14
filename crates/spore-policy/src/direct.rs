@@ -22,6 +22,7 @@ pub struct DirectEnvironment {
     lsp: tokio::sync::Semaphore,
     ledger: std::sync::Arc<quota::QuotaLedger>,
     quota: quota::QuotaReport,
+    document_worker: PathBuf,
 }
 
 #[async_trait]
@@ -31,36 +32,65 @@ impl ExecutionBackend for DirectBackend {
     }
     async fn create(
         &self,
-        mut profile: ExecutionProfile,
+        profile: ExecutionProfile,
     ) -> Result<Arc<dyn ExecutionEnvironment>, ExecutionError> {
-        crate::environment::validate_environment(&profile)?;
-        profile.workspace = profile.workspace.canonicalize()?;
-        if !profile.workspace.is_dir() {
-            return Err(ExecutionError::Denied(
-                "workspace is not a directory".into(),
-            ));
-        }
-        profile.read_only_roots = profile
-            .read_only_roots
-            .iter()
-            .map(|p| p.canonicalize())
-            .collect::<Result<_, _>>()?;
-        Ok(Arc::new(DirectEnvironment {
-            quota: quota::QuotaReport::refuse(
-                profile.quota,
-                "none",
-                quota::QuotaCapabilities {
-                    aggregate_processes: true,
-                    ..Default::default()
-                },
-            )
-            .map_err(ExecutionError::Denied)?,
-            profile,
-            closed: AtomicBool::new(false),
-            lifetime: CancellationToken::new(),
-            lsp: tokio::sync::Semaphore::new(1),
-            ledger: std::sync::Arc::new(quota::QuotaLedger::default()),
-        }))
+        create_with_worker(profile, std::env::current_exe()?).await
+    }
+}
+
+pub(crate) struct DirectBackendWithWorker(pub PathBuf);
+#[async_trait]
+impl ExecutionBackend for DirectBackendWithWorker {
+    fn name(&self) -> &'static str {
+        "none"
+    }
+    async fn create(
+        &self,
+        profile: ExecutionProfile,
+    ) -> Result<Arc<dyn ExecutionEnvironment>, ExecutionError> {
+        create_with_worker(profile, self.0.clone()).await
+    }
+}
+
+async fn create_with_worker(
+    mut profile: ExecutionProfile,
+    document_worker: PathBuf,
+) -> Result<Arc<dyn ExecutionEnvironment>, ExecutionError> {
+    crate::environment::validate_environment(&profile)?;
+    profile.workspace = profile.workspace.canonicalize()?;
+    if !profile.workspace.is_dir() {
+        return Err(ExecutionError::Denied(
+            "workspace is not a directory".into(),
+        ));
+    }
+    profile.read_only_roots = profile
+        .read_only_roots
+        .iter()
+        .map(|p| p.canonicalize())
+        .collect::<Result<_, _>>()?;
+    Ok(Arc::new(DirectEnvironment {
+        quota: quota::QuotaReport::refuse(
+            profile.quota,
+            "none",
+            quota::QuotaCapabilities {
+                aggregate_processes: true,
+                ..Default::default()
+            },
+        )
+        .map_err(ExecutionError::Denied)?,
+        profile,
+        document_worker,
+        closed: AtomicBool::new(false),
+        lifetime: CancellationToken::new(),
+        lsp: tokio::sync::Semaphore::new(1),
+        ledger: std::sync::Arc::new(quota::QuotaLedger::default()),
+    }))
+}
+
+fn document_error(error: spore_documents::Error) -> ExecutionError {
+    match error {
+        spore_documents::Error::Cancelled => ExecutionError::Cancelled,
+        other => ExecutionError::Failed(other.to_string()),
     }
 }
 
@@ -112,6 +142,64 @@ impl ExecutionEnvironment for DirectEnvironment {
             return Err(ExecutionError::Cancelled);
         }
         let _permit = self.ledger.acquire(self.quota.aggregate_processes)?;
+        if let Operation::Read {
+            path,
+            offset,
+            limit,
+        } = operation
+        {
+            let profile = self.profile.clone();
+            let hint = path.clone();
+            let prepared =
+                tokio::task::spawn_blocking(move || read_file(&profile, &path, offset, limit))
+                    .await
+                    .map_err(|_| ExecutionError::Failed("file read task failed".into()))??;
+            return match prepared {
+                FileRead::Directory(output) => Ok(output),
+                FileRead::Text { body, cut } => Ok(ExecutionOutput {
+                    stdout: body,
+                    stderr: String::new(),
+                    exit_code: 0,
+                    truncated: cut,
+                }),
+                FileRead::Document(snapshot) => {
+                    let permit = tokio::select! { biased; _ = self.lifetime.cancelled() => return Err(ExecutionError::Cancelled), permit = spore_documents::worker::acquire(&cancel) => permit.map_err(document_error)? };
+                    // Keep capacity reserved while the blocking source snapshot is read.
+                    let (bytes, _permit) = tokio::task::spawn_blocking(move || {
+                        snapshot.finish().map(|bytes| (bytes, permit))
+                    })
+                    .await
+                    .map_err(|_| {
+                        ExecutionError::Failed("document snapshot task failed".into())
+                    })??;
+                    let worker_cancel = cancel.child_token();
+                    let work = spore_documents::worker::run(
+                        &self.document_worker,
+                        bytes,
+                        &hint,
+                        offset,
+                        limit,
+                        worker_cancel.clone(),
+                    );
+                    tokio::pin!(work);
+                    let output = tokio::select! {
+                        biased;
+                        _ = self.lifetime.cancelled() => {
+                            worker_cancel.cancel();
+                            // Reap the worker before releasing parser capacity.
+                            work.await.map_err(document_error)?
+                        },
+                        result = &mut work => result.map_err(document_error)?,
+                    };
+                    Ok(ExecutionOutput {
+                        stdout: output.stdout,
+                        stderr: String::new(),
+                        exit_code: 0,
+                        truncated: output.truncated,
+                    })
+                }
+            };
+        }
         if let Operation::Debug { .. } = operation {
             return crate::debugger::execute(&self.profile, operation, cancel).await;
         }
@@ -441,6 +529,28 @@ fn fingerprint(profile: &ExecutionProfile, path: &str) -> Result<String, Executi
 enum FileRead {
     Directory(ExecutionOutput),
     Text { body: String, cut: bool },
+    Document(DocumentSnapshot),
+}
+
+struct DocumentSnapshot {
+    file: fs::File,
+    metadata: fs::Metadata,
+    bytes: Vec<u8>,
+}
+impl DocumentSnapshot {
+    fn finish(mut self) -> Result<Vec<u8>, ExecutionError> {
+        (&mut self.file)
+            .take(spore_documents::MAX_INPUT_BYTES + 1 - self.bytes.len() as u64)
+            .read_to_end(&mut self.bytes)?;
+        spore_documents::check_input_size(self.bytes.len() as u64).map_err(document_error)?;
+        let after = self.file.metadata()?;
+        if after.len() != self.metadata.len() || after.modified()? != self.metadata.modified()? {
+            return Err(ExecutionError::Failed(
+                "document changed during reading; retry the read".into(),
+            ));
+        }
+        Ok(self.bytes)
+    }
 }
 
 fn read_file(
@@ -466,15 +576,19 @@ fn read_file(
             "read requires a regular file or directory".into(),
         ));
     }
-    // Hash and validate the entire file, even when only a tail window is shown.
+    // Inspect a prefix before allocating the full source. Keep the same descriptor.
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    (&mut file).take(8).read_to_end(&mut bytes)?;
     if spore_documents::looks_like_document(&bytes, &path.to_string_lossy()) {
-        return Err(ExecutionError::Denied(
-            "document reads require the supervised parser path and cannot issue edit receipts"
-                .into(),
-        ));
+        spore_documents::check_input_size(metadata.len()).map_err(document_error)?;
+        return Ok(FileRead::Document(DocumentSnapshot {
+            file,
+            metadata,
+            bytes,
+        }));
     }
+    // Hash and validate all ordinary text bytes, including hidden lines.
+    file.read_to_end(&mut bytes)?;
     if bytes.contains(&0) {
         return Err(ExecutionError::Denied(
             "binary files are not supported".into(),
@@ -535,6 +649,10 @@ pub(crate) fn perform_file_operation(
             limit,
         } => match read_file(profile, &path, offset, limit)? {
             FileRead::Directory(output) => return Ok(output),
+            FileRead::Document(_) => return Err(ExecutionError::Denied(
+                "document reads require the supervised parser path and cannot issue edit receipts"
+                    .into(),
+            )),
             FileRead::Text { body, cut } => {
                 truncated = cut;
                 body
@@ -675,6 +793,37 @@ fn read_directory(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_snapshot_rejects_mutation_and_pins_the_opened_source() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("source.pdf");
+        let profile = ExecutionProfile {
+            workspace: root.path().into(),
+            ..Default::default()
+        };
+        fs::write(&path, b"%PDF-1.4\noriginal bytes").unwrap();
+        let FileRead::Document(snapshot) = read_file(&profile, "source.pdf", 1, 200).unwrap()
+        else {
+            panic!("expected snapshot")
+        };
+        fs::write(&path, b"%PDF-1.4\nmutated and longer bytes").unwrap();
+        assert!(
+            snapshot
+                .finish()
+                .unwrap_err()
+                .to_string()
+                .contains("changed during reading")
+        );
+        fs::write(&path, b"%PDF-1.4\noriginal bytes").unwrap();
+        let FileRead::Document(snapshot) = read_file(&profile, "source.pdf", 1, 200).unwrap()
+        else {
+            panic!("expected snapshot")
+        };
+        fs::rename(&path, root.path().join("moved.pdf")).unwrap();
+        fs::write(&path, b"%PDF-1.4\nreplacement bytes").unwrap();
+        assert_eq!(snapshot.finish().unwrap(), b"%PDF-1.4\noriginal bytes");
+    }
 
     #[test]
     fn read_lists_directories_with_sorted_paginated_entries() {

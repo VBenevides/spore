@@ -2604,6 +2604,7 @@ name = "spore-policy"
 version = "0.1.4"
 dependencies = [
  "async-trait",
+ "cfb",
  "globset",
  "ignore",
  "libc",
@@ -2613,12 +2614,14 @@ dependencies = [
  "serde_json",
  "sha2",
  "spore-documents",
+ "spore-tools",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "tree-sitter",
  "tree-sitter-bash",
+ "zip",
 ]
 
 [[package]]

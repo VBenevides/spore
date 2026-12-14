@@ -29,3 +29,8 @@ tokio-util.workspace = true
 tempfile.workspace = true
 tree-sitter.workspace = true
 tree-sitter-bash.workspace = true
+
+[dev-dependencies]
+spore-tools = { path = "../spore-tools" }
+zip = { version = "=9.1.0", default-features = false, features = ["deflate"] }
+cfb = "=0.17.0"

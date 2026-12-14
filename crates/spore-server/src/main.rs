@@ -241,8 +241,16 @@ fn initial_config(args: &[String]) -> Result<Config, String> {
     Ok(config)
 }
 
+fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--document-worker") {
+        spore_policy::document_worker_main();
+        return;
+    }
+    server_main();
+}
+
 #[tokio::main]
-async fn main() {
+async fn server_main() {
     if let Err(error) = run().await {
         eprintln!("spore-server: {error}");
         std::process::exit(1);

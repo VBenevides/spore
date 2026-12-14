@@ -985,7 +985,7 @@ impl Tool for Builtin {
     fn definition(&self) -> ToolDefinition {
         let (description, properties, required) = match self.0 {
             "read" => (
-                "Read bounded UTF-8 text or list a directory with 1-based entry numbers. Directory listings are non-recursive and sorted, scan at most 10000 entries, and do not issue edit receipts. Paths are relative to the workspace unless absolute. Use this instead of cat or sed for file contents. A file read issues the edit receipt for the returned Read-Range and file version; an empty file reads as Read-Range: 1-0.",
+                "Read UTF-8 text, extracted PDF/DOCX/spreadsheet Markdown, or a directory listing with 1-based line numbers. Spreadsheet formats: XLS, XLSX, XLSM, XLSB, XLA, XLAM, ODS. Document offset and limit paginate extracted lines, not source bytes. No OCR, formula recalculation, macro execution, or automatic Markdown files. Documents return source references and no edit receipts. Output is bounded to 50 KiB. Document inputs are limited to 64 MiB with a 30-second parser deadline. Directory listings are non-recursive and sorted, scan at most 10000 entries, and do not issue edit receipts. Paths are relative to the workspace unless absolute. Use this instead of cat or sed for file contents. Ordinary UTF-8 reads issue edit receipts for their Read-Range and version. An empty text file reports Read-Range: 1-0.",
                 json!({"path":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1,"maximum":2000}}),
                 vec!["path"],
             ),
@@ -1041,7 +1041,7 @@ impl Tool for Builtin {
     fn prompt_snippet(&self) -> Option<&'static str> {
         Some(match self.0 {
             "read" => {
-                "Read bounded UTF-8 text or list a directory with 1-based entries instead of cat or sed. Only file reads issue edit receipts for their Read-Range and version."
+                "Read bounded UTF-8 text, extracted PDF/DOCX/XLS/XLSX/XLSM/XLSB/XLA/XLAM/ODS Markdown, or directory entries instead of cat or sed. Document offset and limit select extracted lines. No OCR or macro execution. Only ordinary UTF-8 reads issue edit receipts. Extracted documents are read-only evidence."
             }
             "write" => "Create or fully replace a UTF-8 file.",
             "edit" => {

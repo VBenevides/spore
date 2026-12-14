@@ -13,7 +13,9 @@ impl Lines {
         for line in text.lines() {
             let mut rest = line;
             loop {
-                let mut end = rest.len().min(4096);
+                // Count the reference in the row width. A later composition
+                // pass must not split this row from its source reference.
+                let mut end = rest.len().min(4096 - reference.len());
                 while !rest.is_char_boundary(end) {
                     end -= 1;
                 }
