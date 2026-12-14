@@ -32,6 +32,85 @@ fn empty_or_older_payload_has_no_conflicts() {
 }
 
 #[test]
+fn informational_overlaps_keep_details_without_error_highlights() {
+    for kind in ["partial", "possible"] {
+        let mut menu = State::from_result(&json!({
+            "deny_write":["/project/private"], "writable_roots":["/project"],
+            "backend":"bubblewrap",
+            "conflicts":[{"winner_list":"deny_write","winner_index":0,
+                "shadowed_list":"writable_roots","shadowed_index":0,
+                "kind":kind,"message":format!("{kind} overlap: protected files remain blocked")}]
+        }));
+        for list in [List::DenyWrite, List::WritableRoots] {
+            menu.set_tab(list);
+            assert!(!menu.has_conflict(list));
+            assert!(menu.display_conflict(0).is_none());
+            assert!(menu.conflict(list, 0).is_some());
+            assert!(menu.display_rows()[0].0.contains(kind));
+        }
+    }
+}
+
+#[test]
+fn blocking_overlap_takes_priority_over_informational_overlaps() {
+    let mut menu = State::from_result(&json!({
+        "deny_write":["/project/private", "/project"], "writable_roots":["/project"],
+        "backend":"bubblewrap",
+        "conflicts":[
+            {"winner_list":"deny_write","winner_index":0,"shadowed_list":"writable_roots",
+             "shadowed_index":0,"kind":"possible","message":"possible overlap"},
+            {"winner_list":"deny_write","winner_index":1,"shadowed_list":"writable_roots",
+             "shadowed_index":0,"kind":"blocking","message":"blocked root"}
+        ]
+    }));
+    menu.set_tab(List::WritableRoots);
+    assert!(menu.has_conflict(List::WritableRoots));
+    assert_eq!(menu.display_conflict(0), Some((false, "blocked root")));
+    assert!(menu.display_rows()[0].0.contains("blocked root"));
+}
+
+#[test]
+fn informational_overlaps_render_without_red_or_yellow_backgrounds() {
+    use ratatui::{Terminal, backend::TestBackend, style::Color};
+    use spore_tui::{
+        ClientState, Editor,
+        commands::{Interaction, Pending},
+    };
+    for kind in ["partial", "possible"] {
+        let mut ui = Interaction::default();
+        ui.track("permissions".into(), Pending::PermissionList);
+        ui.receive(
+            &json!({"id":"permissions","result":{"permissions":{
+                "deny_write":["/project/private"],"writable_roots":["/project"],
+                "backend":"bubblewrap","conflicts":[{
+                    "winner_list":"deny_write","winner_index":0,
+                    "shadowed_list":"writable_roots","shadowed_index":0,
+                    "kind":kind,"message":format!("{kind} overlap")
+                }]
+            }}}),
+            &mut ClientState::default(),
+        );
+        for list in [List::DenyWrite, List::WritableRoots] {
+            ui.permissions.as_mut().unwrap().set_tab(list);
+            ui.refresh_permission_picker();
+            let mut terminal = Terminal::new(TestBackend::new(100, 18)).unwrap();
+            let mut state = ClientState::default();
+            state.preferences.colors = true;
+            terminal
+                .draw(|frame| spore_tui::components::draw(frame, &ui, &Editor::default(), &state))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            for cell in &buffer.content {
+                assert!(
+                    ![Color::Red, Color::LightRed, Color::Yellow].contains(&cell.bg),
+                    "{kind}: {list:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn conflict_backgrounds_distinguish_tabs_winners_and_shadowed_rows() {
     use ratatui::{Terminal, backend::TestBackend, style::Color};
     use spore_tui::{

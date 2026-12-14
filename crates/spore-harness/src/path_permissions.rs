@@ -258,16 +258,19 @@ pub fn conflicts(paths: &DenyPaths, home: &Path) -> serde_json::Value {
                 (List::DenyRead, &paths.deny_read),
                 (List::DenyWrite, &paths.deny_write),
             ] {
-                // Read exceptions are intentional. They never override deny_write.
-                if target_list == List::AllowExceptions && deny_list == List::DenyRead {
+                // Exceptions only lift read denials. A write denial is an
+                // independent control, not a conflicting grant of write access.
+                if target_list == List::AllowExceptions {
                     continue;
                 }
                 for (deny_index, rule) in denied.iter().enumerate() {
                     let root = literal(target);
                     let base = literal(rule);
+                    let root_denied;
                     let overlap = match (&root, &base) {
                         (Some(root), Some(base)) => {
-                            root.starts_with(base) || base.starts_with(root)
+                            root_denied = root.starts_with(base);
+                            root_denied || base.starts_with(root)
                         }
                         _ => {
                             let mut single = DenyPaths {
@@ -285,6 +288,7 @@ pub fn conflicts(paths: &DenyPaths, home: &Path) -> serde_json::Value {
                                     )
                                 })
                             });
+                            root_denied = forward;
                             single.deny_write = vec![target.clone()];
                             forward
                                 || base.as_ref().is_some_and(|base| {
@@ -325,10 +329,16 @@ pub fn conflicts(paths: &DenyPaths, home: &Path) -> serde_json::Value {
                     if !overlap && !possible {
                         continue;
                     }
-                    let partial = root
-                        .as_ref()
-                        .zip(base.as_ref())
-                        .is_none_or(|(root, base)| !root.starts_with(base));
+                    // A blocking diagnostic means the root itself is denied.
+                    // It does not assert that a glob denies every descendant.
+                    let partial = !root_denied;
+                    let kind = if possible {
+                        "possible"
+                    } else if partial {
+                        "partial"
+                    } else {
+                        "blocking"
+                    };
                     let message = format!(
                         "{}{}overlap: {} wins over {} ({rule})",
                         if possible { "possible " } else { "" },
@@ -339,7 +349,7 @@ pub fn conflicts(paths: &DenyPaths, home: &Path) -> serde_json::Value {
                     result.push(json!({
                         "winner_list": deny_list.name(), "winner_index": deny_index,
                         "shadowed_list": target_list.name(), "shadowed_index": target_index,
-                        "message": message,
+                        "message": message, "kind": kind,
                     }));
                 }
             }

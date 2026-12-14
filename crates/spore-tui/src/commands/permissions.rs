@@ -178,32 +178,50 @@ impl State {
 
     /// A conflicting row and whether its rule wins the overlap.
     pub fn conflict(&self, list: List, index: usize) -> Option<(bool, &str)> {
-        // A row can win one overlap and lose another. Show the loss first.
-        for winner in [false, true] {
-            let prefix = if winner { "winner" } else { "shadowed" };
-            if let Some(conflict) = self.conflicts.iter().find(|conflict| {
-                conflict[format!("{prefix}_list")] == list.name()
-                    && conflict[format!("{prefix}_index")].as_u64() == Some(index as u64)
-            }) {
-                return Some((
-                    winner,
-                    conflict["message"]
-                        .as_str()
-                        .unwrap_or("conflicting access rules"),
-                ));
+        self.conflict_detail(list, index, false)
+    }
+
+    fn conflict_detail(
+        &self,
+        list: List,
+        index: usize,
+        blocking_only: bool,
+    ) -> Option<(bool, &str)> {
+        // Show a blocking overlap before informational restrictions. Within
+        // each kind, show a loss before a win.
+        for kind in ["blocking", "partial", "possible"] {
+            if blocking_only && kind != "blocking" {
+                continue;
+            }
+            for winner in [false, true] {
+                let prefix = if winner { "winner" } else { "shadowed" };
+                if let Some(conflict) = self.conflicts.iter().find(|conflict| {
+                    conflict["kind"].as_str().unwrap_or("blocking") == kind
+                        && conflict[format!("{prefix}_list")] == list.name()
+                        && conflict[format!("{prefix}_index")].as_u64() == Some(index as u64)
+                }) {
+                    return Some((
+                        winner,
+                        conflict["message"]
+                            .as_str()
+                            .unwrap_or("conflicting access rules"),
+                    ));
+                }
             }
         }
         None
     }
 
     pub fn has_conflict(&self, list: List) -> bool {
-        (0..self.rows[list.index()].len()).any(|index| self.conflict(list, index).is_some())
+        (0..self.rows[list.index()].len())
+            .any(|index| self.conflict_detail(list, index, true).is_some())
     }
 
-    /// Conflict for one picker row, including the optional restriction heading.
+    /// Blocking conflict for one picker row, including the restriction heading.
+    /// Partial and possible overlaps remain visible as text without error colors.
     pub fn display_conflict(&self, index: usize) -> Option<(bool, &str)> {
         let offset = usize::from(self.restriction(self.current_list()).is_some());
-        self.conflict(self.current_list(), index.checked_sub(offset)?)
+        self.conflict_detail(self.current_list(), index.checked_sub(offset)?, true)
     }
 
     /// Why a section does not apply, or None when it applies.
