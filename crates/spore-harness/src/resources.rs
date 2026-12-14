@@ -991,6 +991,19 @@ impl Resources {
             (text, digest)
         };
         let references = self.required_references(&entry, &text)?;
+        // A skill cannot read protected host configuration from its sandbox.
+        // Supply current enablement on every load, including repeated mentions.
+        // The digest still identifies the verified source, as with workflow dependencies.
+        let text = if entry.kind == Kind::Skill && entry.name == "generate-pdf" {
+            let prerequisite = if self.config.extensions.typst {
+                "Host prerequisite status: extensions.typst=true. Typst is enabled. Before creating report files, verify that typst is available inside the active execution environment. Host installation does not prove sandbox availability."
+            } else {
+                "Host prerequisite status: extensions.typst=false. PDF generation is unavailable because the Typst extension is disabled. Inform the user that a PDF cannot be created. Ask them to enable Typst in Settings → Extensions. Do not create report files, run a compiler, install tools, or use another PDF generator."
+            };
+            format!("{prerequisite}\n\n{text}")
+        } else {
+            text
+        };
         Ok(Invocation {
             name: entry.name,
             kind: entry.kind,

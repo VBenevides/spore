@@ -1834,15 +1834,15 @@ impl Window {
         if let Some(checks) = self.checks.take() {
             return self.checks_key(checks, key);
         }
-        if key.code == KeyCode::Char('/') && key.modifiers.is_empty() && self.editing.is_none() {
-            self.begin_search(None);
-            return Effect::None;
-        }
         if let Some(menu) = self.menu.take() {
             return self.menu_key(menu, key);
         }
         if self.editing.is_some() {
             return self.editing_key(key);
+        }
+        if matches!(key.code, KeyCode::Char('f' | '\\')) && key.modifiers.is_empty() {
+            self.begin_search(None);
+            return Effect::None;
         }
         self.browse_key(key)
     }
@@ -1999,7 +1999,16 @@ impl Window {
         Effect::None
     }
 
-    fn browse_key(&mut self, key: KeyEvent) -> Effect {
+    fn browse_key(&mut self, mut key: KeyEvent) -> Effect {
+        if key.modifiers.is_empty() {
+            key.code = match key.code {
+                KeyCode::Char('h') => KeyCode::Left,
+                KeyCode::Char('j') => KeyCode::Down,
+                KeyCode::Char('k') => KeyCode::Up,
+                KeyCode::Char('l') => KeyCode::Right,
+                code => code,
+            };
+        }
         if let Some(effect) = self.extensions_key(key) {
             return effect;
         }
@@ -2014,9 +2023,6 @@ impl Window {
             KeyCode::Esc => return self.close_or_discard(),
             KeyCode::Char('m') if self.group == TAB_MODEL && key.modifiers.is_empty() => {
                 return Effect::Models;
-            }
-            KeyCode::Char('l') if self.group == TAB_MODEL && key.modifiers.is_empty() => {
-                return Effect::Login;
             }
             KeyCode::Char('d') if key.modifiers.is_empty() => {
                 self.details = !self.details;
@@ -2042,11 +2048,6 @@ impl Window {
                 if let Some(entry) = self.selected_setting().cloned() {
                     return self.activate_entry(entry);
                 }
-            }
-            KeyCode::Char(c)
-                if key.modifiers.is_empty() && !c.is_control() && !c.is_ascii_control() =>
-            {
-                self.begin_search(Some(c));
             }
             _ => {}
         }
@@ -2270,7 +2271,7 @@ pub fn draw_with_state(frame: &mut Frame, window: &Window, state: &crate::Client
         rows[5],
     );
     frame.render_widget(
-        Paragraph::new("Enter change · Tab sections · ←/→ tabs · Type to search · Esc close")
+        Paragraph::new("Enter change · Tab sections · hjkl arrows · f or \\ Search · Esc close")
             .style(theme.style(Token::Muted)),
         rows[6],
     );

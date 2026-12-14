@@ -41,7 +41,7 @@ async fn bundle_is_available_without_installation_but_hidden_from_the_agent() {
     let root = tempfile::tempdir().unwrap();
     let resources = Resources::new(config(root.path()));
     let skills = resources.skills().unwrap();
-    assert_eq!(skills.len(), 8);
+    assert_eq!(skills.len(), 9);
     assert!(
         skills
             .iter()

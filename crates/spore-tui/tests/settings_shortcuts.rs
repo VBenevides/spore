@@ -77,12 +77,16 @@ fn shortcuts_open_the_same_window_groups_and_keep_configuration_drafts() {
     ));
     assert!(matches!(
         window.key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE)),
-        Effect::Login
+        Effect::None
     ));
+    assert_eq!(
+        window.group, 2,
+        "l navigates right instead of opening Login"
+    );
 }
 
 #[test]
-fn model_shortcuts_are_tab_scoped_and_letters_search_elsewhere() {
+fn model_shortcuts_are_tab_scoped_and_letters_do_not_start_search() {
     let mut window = Window {
         group: 1,
         ..Default::default()
@@ -97,7 +101,7 @@ fn model_shortcuts_are_tab_scoped_and_letters_search_elsewhere() {
         window.key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE)),
         Effect::None
     ));
-    assert_eq!(window.search.as_deref(), Some("m"));
+    assert!(window.search.is_none());
     window.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     assert!(window.search.is_none());
 }

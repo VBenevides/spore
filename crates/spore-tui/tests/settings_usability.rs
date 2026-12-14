@@ -67,6 +67,9 @@ fn sandbox_keys_land_in_their_own_sections() {
 }
 
 fn type_query(window: &mut Window, query: &str) {
+    if window.search.is_none() {
+        window.key(key(KeyCode::Char('f')));
+    }
     for c in query.chars() {
         window.key(key(KeyCode::Char(c)));
     }
@@ -447,7 +450,7 @@ fn home_end_and_page_keys_move_in_the_focused_pane() {
 }
 
 #[test]
-fn printable_characters_start_search_counts_tab_jump_and_enter_selects() {
+fn explicit_search_counts_tab_jump_and_enter_selects() {
     let mut entries = all_groups();
     let backend = entries
         .iter_mut()
@@ -527,9 +530,9 @@ fn search_backspace_edits_the_query_and_escape_clears_it() {
 }
 
 #[test]
-fn slash_still_opens_search_and_empty_results_have_their_own_message() {
+fn backslash_opens_search_and_empty_results_have_their_own_message() {
     let mut window = load_window(all_groups());
-    window.key(key(KeyCode::Char('/')));
+    window.key(key(KeyCode::Char('\\')));
     assert_eq!(window.search.as_deref(), Some(""));
     type_query(&mut window, "zzzz");
     assert!(window.entries().is_empty());
@@ -654,7 +657,9 @@ fn footer_details_toggle_and_interface_preview() {
     window.context_used = 1_200;
     window.context_limit = 200_000;
     let text = render(&window, 120, 40);
-    assert!(text.contains("Enter change · Tab sections · ←/→ tabs · Type to search · Esc close"));
+    assert!(
+        text.contains("Enter change · Tab sections · hjkl arrows · f or \\ Search · Esc close")
+    );
     assert!(text.contains("a Save · r Default · d Details"));
     assert!(text.contains("Preview"));
     assert!(text.contains("codex/gpt-5"), "{text}");

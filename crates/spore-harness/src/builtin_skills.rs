@@ -39,6 +39,7 @@ pub const REFERENCES: &[(&str, &str)] = references![
     "engineering-audit-skill/references/time.md",
     "engineering-audit-skill/references/ui.md",
     "format-commit/references/STE_WRITING.md",
+    "generate-pdf/references/default_template.typ",
     "ste-writing/references/OUTPUT_RULES.md",
     "todo-planner/references/STE_WRITING.md",
     "todo-solver/references/commit-and-todo-format.md",
@@ -64,6 +65,10 @@ pub const SKILLS: &[(&str, &str)] = &[
     (
         "format-commit",
         include_str!("../../../skills/format-commit/SKILL.md"),
+    ),
+    (
+        "generate-pdf",
+        include_str!("../../../skills/generate-pdf/SKILL.md"),
     ),
     (
         "ste-writing",

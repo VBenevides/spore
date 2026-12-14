@@ -1,6 +1,6 @@
 # Spore default skills
 
-These eight skills are Spore-native defaults, available from the workspace `skills/` root and the binary bundle. Engineering audit consolidates the former architecture-review and code-analysis workflows.
+These nine skills are Spore-native defaults, available from the workspace `skills/` root and the binary bundle. Engineering audit consolidates the former architecture-review and code-analysis workflows.
 
 ## Skills
 
@@ -9,6 +9,7 @@ These eight skills are Spore-native defaults, available from the workspace `skil
 | [bug-analysis](bug-analysis/SKILL.md) | Model-invocable | Find the root cause of a defect and write `BUG_REPORT.md`. |
 | [engineering-audit-skill](engineering-audit-skill/SKILL.md) | Manual only | Select audit sections with `focus` and save `.agent-work/enginnering-audit/YYYY-mm-dd-XXh-yym-ENGINEERING-AUDIT-REPORT.md`. |
 | [format-commit](format-commit/SKILL.md) | Model-invocable | Format commit messages. Explicit invocation also authorizes the requested commit. |
+| [generate-pdf](generate-pdf/SKILL.md) | Manual only | Create a themed Typst source and PDF under `.agent-work/generate-report/` when Typst is enabled and available. |
 | [ste-writing](ste-writing/SKILL.md) | Model-invocable | Rewrite prose in ASD-STE100 Simplified Technical English. |
 | [todo-planner](todo-planner/SKILL.md) | Manual only | Convert a work list into a structured `TODO.md` without implementation. |
 | [todo-solver](todo-solver/SKILL.md) | Manual only | Execute actionable `TODO.md` items with tests, commits, and evidence. |

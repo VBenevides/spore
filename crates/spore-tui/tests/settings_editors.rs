@@ -302,7 +302,7 @@ fn search_filters_across_tabs_and_enter_selects_the_entry() {
         },
     ]);
     window.group = 1;
-    window.key(key(KeyCode::Char('/')));
+    window.key(key(KeyCode::Char('f')));
     for c in "max".chars() {
         window.key(key(KeyCode::Char(c)));
     }
@@ -311,7 +311,7 @@ fn search_filters_across_tabs_and_enter_selects_the_entry() {
     assert!(matches!(window.key(key(KeyCode::Enter)), Effect::None));
     assert!(window.search.is_none());
     assert_eq!(window.entries()[window.selected].key, "max_subagents");
-    window.key(key(KeyCode::Char('/')));
+    window.key(key(KeyCode::Char('f')));
     window.key(key(KeyCode::Char('z')));
     assert!(window.entries().is_empty());
     window.key(key(KeyCode::Esc));
@@ -550,7 +550,7 @@ fn search_input_supports_readline_bindings() {
         json!(2),
         1,
     )]);
-    window.key(key(KeyCode::Char('/')));
+    window.key(key(KeyCode::Char('f')));
     for c in "alpha beta".chars() {
         window.key(key(KeyCode::Char(c)));
     }

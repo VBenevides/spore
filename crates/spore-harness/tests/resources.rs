@@ -17,6 +17,7 @@ fn discovered_config(mut config: Config) -> Config {
         "bug-analysis",
         "engineering-audit-skill",
         "format-commit",
+        "generate-pdf",
         "ste-writing",
         "todo-planner",
         "todo-solver",
