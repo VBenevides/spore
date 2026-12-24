@@ -8,6 +8,7 @@ use ratatui::{
     text::{Line, Text},
     widgets::{Paragraph, Widget, Wrap},
 };
+use std::collections::BTreeMap;
 
 #[cfg(test)]
 #[path = "viewport_tests.rs"]
@@ -27,6 +28,7 @@ fn greeting_lines(
     at_top: bool,
     panels: &[Rect],
     overlays: &mut crate::ui::Overlays,
+    theme: Theme,
 ) -> Vec<Line<'static>> {
     let on_first_page = state.page_selected() || !state.entries.is_empty();
     if !(on_first_page && crate::greeting::first_page(state)) {
@@ -34,9 +36,11 @@ fn greeting_lines(
     }
     let visible = native
         && !alternate_view
-        && crate::greeting::transcript_native(area, state, true, at_top)
+        && crate::greeting::transcript_native_with_theme(area, state, true, at_top, theme)
             .is_some_and(|rect| !panels.iter().any(|panel| overlaps(rect, *panel)));
-    if let Some(rect) = crate::greeting::transcript_native(area, state, visible, at_top) {
+    if let Some(rect) =
+        crate::greeting::transcript_native_with_theme(area, state, visible, at_top, theme)
+    {
         overlays.greeting = Some(rect);
         return crate::greeting::transcript_native_lines(
             state,
@@ -232,6 +236,7 @@ pub(crate) fn draw(
         .map(std::path::Path::new);
     let images = state.session_images_dir();
     let width = area.width.clamp(1, crate::theme::MAX_CONTENT_WIDTH) as usize;
+    state.blocks.begin_layout_pass();
     let layouts: Vec<_> = blocks
         .iter()
         .map(|block| {
@@ -246,9 +251,11 @@ pub(crate) fn draw(
                 workspace,
                 images.as_deref(),
                 native_attachments,
+                theme,
             )
         })
         .collect();
+    state.blocks.end_layout_pass();
     let raw_rows: usize = layouts.iter().map(|layout| layout.rows).sum();
     let page = state.page_selected();
     let requested = scroll_back.max(requested_scroll(state, page, scroll_back));
@@ -265,6 +272,7 @@ pub(crate) fn draw(
         at_top,
         panels,
         &mut overlays,
+        theme,
     );
     if blocks.is_empty() {
         greeting.push(Line::styled(
@@ -354,7 +362,7 @@ fn paint_content(
         let expanded = state
             .blocks
             .expanded(&block.id, state.preferences.tool_details);
-        let output = state.blocks.render(
+        let output = state.blocks.render_with_theme(
             block,
             width,
             expanded,
@@ -363,6 +371,7 @@ fn paint_content(
             workspace,
             images.as_deref(),
             native_attachments,
+            theme,
         );
         let row = top.saturating_sub(scroll);
         let skipped = scroll.saturating_sub(top);
@@ -442,10 +451,27 @@ fn paint_content(
     hits
 }
 
-/// Every rendered transcript row, not only the visible window. A selection
-/// extended by scrolling can reach rows above the viewport, so copying reads
-/// them from here instead of the on-screen buffer.
-pub fn content_buffer(state: &ClientState) -> Option<ratatui::buffer::Buffer> {
+/// Rows of a copy buffer that wrapping split apart.
+#[derive(Debug, Default)]
+pub struct Wraps {
+    /// Rows that continue on the next row, with the columns their text uses.
+    pub lines: BTreeMap<u16, u16>,
+    /// Wrapped table rows by first buffer row: for each row, the first column
+    /// and text width of every cell.
+    pub tables: BTreeMap<u16, Vec<Vec<(u16, u16)>>>,
+}
+
+/// The rendered transcript rows in `selected`, including rows outside the
+/// visible window. A selection extended by scrolling can reach rows above the
+/// viewport, so copying reads them from here instead of the on-screen buffer.
+/// Row 0 of the buffer is the first selected content row. One buffer holds at
+/// most 65535 rows.
+///
+/// [`Wraps`] tells the caller which of these rows belong together.
+pub fn content_buffer(
+    state: &ClientState,
+    selected: std::ops::RangeInclusive<usize>,
+) -> Option<(ratatui::buffer::Buffer, Wraps)> {
     let area = state.transcript_area.get()?;
     if area.width == 0 || area.height == 0 {
         return None;
@@ -458,6 +484,7 @@ pub fn content_buffer(state: &ClientState) -> Option<ratatui::buffer::Buffer> {
         .map(std::path::Path::new);
     let images = state.session_images_dir();
     let native_attachments = state.transcript_native_attachments.get();
+    state.blocks.begin_layout_pass();
     let layouts: Vec<_> = blocks
         .iter()
         .map(|block| {
@@ -472,9 +499,11 @@ pub fn content_buffer(state: &ClientState) -> Option<ratatui::buffer::Buffer> {
                 workspace,
                 images.as_deref(),
                 native_attachments,
+                theme,
             )
         })
         .collect();
+    state.blocks.end_layout_pass();
     let raw_rows: usize = layouts.iter().map(|layout| layout.rows).sum();
     let mut overlays = crate::ui::Overlays::default();
     let mut greeting = greeting_lines(
@@ -486,6 +515,7 @@ pub fn content_buffer(state: &ClientState) -> Option<ratatui::buffer::Buffer> {
         true,
         &[],
         &mut overlays,
+        theme,
     );
     if blocks.is_empty() {
         greeting.push(Line::styled(
@@ -497,7 +527,10 @@ pub fn content_buffer(state: &ClientState) -> Option<ratatui::buffer::Buffer> {
     let rows = prefix_rows.saturating_add(raw_rows);
     // Columns start at zero so the copied text uses the same offsets as the
     // content cells stored by the mouse handler.
-    let buffer_area = Rect::new(0, 0, area.width, rows.min(u16::MAX as usize) as u16);
+    let first = *selected.start();
+    let end = selected.end().saturating_add(1).min(rows);
+    let height = end.saturating_sub(first).min(u16::MAX as usize) as u16;
+    let buffer_area = Rect::new(0, 0, area.width, height);
     let mut buffer = ratatui::buffer::Buffer::empty(buffer_area);
     paint_content(
         &mut buffer,
@@ -508,12 +541,60 @@ pub fn content_buffer(state: &ClientState) -> Option<ratatui::buffer::Buffer> {
         &layouts,
         &greeting,
         prefix_rows,
-        0,
+        first,
         theme,
         &[],
         native_attachments,
         &mut overlays,
         false,
     );
-    Some(buffer)
+    let mut wraps = Wraps::default();
+    let mut top = prefix_rows;
+    for (block, layout) in blocks.iter().zip(&layouts) {
+        let block_end = top.saturating_add(layout.rows);
+        if block_end > first && top < end {
+            let output = state.blocks.render_with_theme(
+                block,
+                width,
+                state
+                    .blocks
+                    .expanded(&block.id, state.preferences.tool_details),
+                state.preferences.colors,
+                theme.ascii,
+                workspace,
+                images.as_deref(),
+                native_attachments,
+                theme,
+            );
+            for &line in &output.joins {
+                // The row above the continuation holds the wrapped text.
+                let row = top + layout.starts[line] - 1;
+                if row >= first && row < end {
+                    let columns = output.lines[line - 1].width().min(usize::from(area.width));
+                    wraps.lines.insert((row - first) as u16, columns as u16);
+                }
+            }
+            for table in &output.table_rows {
+                let row = top + layout.starts[table.line];
+                let skipped = first.saturating_sub(row);
+                let cells: Vec<_> = table
+                    .cells
+                    .iter()
+                    .skip(skipped)
+                    .take(end.saturating_sub(row + skipped))
+                    .cloned()
+                    .collect();
+                // A table too wide for the view wraps again when painted.
+                // Its cell positions no longer apply then.
+                let next = table.line + table.cells.len();
+                let height = layout.starts.get(next).copied().unwrap_or(layout.rows)
+                    - layout.starts[table.line];
+                if !cells.is_empty() && height == table.cells.len() {
+                    wraps.tables.insert((row + skipped - first) as u16, cells);
+                }
+            }
+        }
+        top = block_end;
+    }
+    Some((buffer, wraps))
 }

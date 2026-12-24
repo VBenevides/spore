@@ -54,7 +54,7 @@ fn context_preparation_matrix() {
             let messages = spore_harness::pages::restore(&records).unwrap();
             let request = Request {
                 system: "System".into(),
-                messages,
+                messages: messages.into(),
                 tools: Vec::new(),
                 max_output_tokens: 100,
             };
@@ -93,4 +93,72 @@ fn configuration_load_matrix() {
             },
         );
     }
+}
+
+fn peak_rss_kb() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    status.lines().find_map(|line| {
+        line.strip_prefix("VmHWM:")
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|value| value.parse().ok())
+    })
+}
+
+#[test]
+#[ignore = "manual release-mode session listing and journal append benchmark"]
+fn critical_paths_baseline() {
+    use spore_harness::config::Config;
+    use spore_harness::sessions::Session;
+
+    let root = tempfile::tempdir().unwrap();
+    let config = Config {
+        state_dir: root.path().to_path_buf(),
+        workspace: root.path().join("workspace"),
+        ..Default::default()
+    };
+    std::fs::create_dir_all(&config.workspace).unwrap();
+    let sessions = config.sessions_dir();
+    std::fs::create_dir_all(&sessions).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    for index in 0..300 {
+        let session =
+            Session::create_new(&sessions.join(format!("session-{index:03}.jsonl"))).unwrap();
+        let handle = session.handle();
+        handle
+            .append(json!({"type":"session","workspace":config.workspace,"page_context_version":1}))
+            .unwrap();
+        for turn in 0..3 {
+            handle
+                .append(json!({"type":"message","at":1_700_000_000u64 + index as u64 * 3 + turn,"message":Message::user("Synthetic prompt with a stable payload.")}))
+                .unwrap();
+        }
+    }
+    measure("session_list count=300", || {
+        black_box(
+            spore_harness::application::interaction::list_sessions_at(
+                black_box(&config),
+                "current",
+            )
+            .unwrap(),
+        );
+    });
+
+    let journal_root = tempfile::tempdir().unwrap();
+    let journal = Session::create_new(&journal_root.path().join("journal.jsonl")).unwrap();
+    let handle = journal.handle();
+    measure("journal_append records=200", || {
+        for turn in 0..200 {
+            handle
+                .append(json!({"type":"message","at":1_700_000_000u64 + turn,"message":Message::user("Synthetic journal payload.")}))
+                .unwrap();
+        }
+    });
+    println!(
+        "peak_rss_kb={}",
+        peak_rss_kb().map_or_else(|| "unavailable".into(), |value| value.to_string())
+    );
 }

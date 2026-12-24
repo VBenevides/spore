@@ -86,6 +86,11 @@ fn secret_name(name: &str) -> bool {
         || lower == "settings.json"
 }
 
+/// Build output and host audit history are not child source inputs.
+fn generated_directory(name: &str) -> bool {
+    matches!(name, "target" | "node_modules" | ".agent-work")
+}
+
 fn relative(root: &Path, path: &Path) -> io::Result<String> {
     let relative = path
         .strip_prefix(root)
@@ -181,19 +186,10 @@ fn copy_workspace_entry(
     root: &Path,
     base: &mut BTreeMap<String, String>,
     total: &mut u64,
-    stack: &mut Vec<PathBuf>,
-    entry: fs::DirEntry,
+    path: &Path,
 ) -> io::Result<()> {
-    if secret_name(&entry.file_name().to_string_lossy()) {
-        return Ok(());
-    }
-    let path = entry.path();
-    let metadata = fs::symlink_metadata(&path)?;
+    let metadata = fs::symlink_metadata(path)?;
     if metadata.file_type().is_symlink() {
-        return Ok(());
-    }
-    if metadata.is_dir() {
-        stack.push(path);
         return Ok(());
     }
     if !metadata.is_file() {
@@ -206,7 +202,7 @@ fn copy_workspace_entry(
             "workspace exceeds the subagent copy limits; reduce the workspace",
         ));
     }
-    let (relative, digest) = copy_into(parent, &path, root)?;
+    let (relative, digest) = copy_into(parent, path, root)?;
     base.insert(relative, digest);
     Ok(())
 }
@@ -219,13 +215,34 @@ fn copy_workspace(
     base: &mut BTreeMap<String, String>,
 ) -> io::Result<()> {
     let mut total = 0u64;
-    let mut stack = vec![parent.to_path_buf()];
-    while let Some(directory) = stack.pop() {
-        for entry in fs::read_dir(&directory)? {
-            copy_workspace_entry(parent, root, base, &mut total, &mut stack, entry?)?;
+    let mut walker = ignore::WalkBuilder::new(parent);
+    walker
+        .hidden(false)
+        .parents(false)
+        .git_global(false)
+        .require_git(false)
+        .follow_links(false)
+        .filter_entry(|entry| {
+            entry.depth() == 0
+                || (!secret_name(&entry.file_name().to_string_lossy())
+                    && !(entry.file_type().is_some_and(|kind| kind.is_dir())
+                        && generated_directory(&entry.file_name().to_string_lossy())))
+        });
+    for entry in walker.build() {
+        let entry = entry.map_err(io::Error::other)?;
+        if entry.depth() == 0 {
+            continue;
         }
+        copy_workspace_entry(parent, root, base, &mut total, entry.path())?;
     }
     Ok(())
+}
+
+/// Remove the neighbour files of a copy that did not finish.
+fn discard_staged(staged: &[(PathBuf, PathBuf)]) {
+    for (temporary, _) in staged {
+        let _ = fs::remove_file(temporary);
+    }
 }
 
 impl Subagent {
@@ -273,7 +290,10 @@ impl Subagent {
                     return Err(invalid("subagent workspace contains a symbolic link"));
                 }
                 if metadata.is_dir() {
-                    stack.push(path);
+                    if !generated_directory(&path.file_name().unwrap_or_default().to_string_lossy())
+                    {
+                        stack.push(path);
+                    }
                 } else if metadata.is_file() {
                     current.insert(relative(&self.root, &path)?, digest(&path)?);
                 }
@@ -330,31 +350,44 @@ impl Subagent {
         }
     }
 
-    /// Write one change into the parent. A copy goes to a neighbour file and is
-    /// renamed, so a failure cannot leave a half file.
-    fn write_change(&self, parent: &Path, change: &Change) -> io::Result<()> {
+    /// Remove one deleted file from the parent.
+    fn remove_change(&self, parent: &Path, change: &Change) -> io::Result<()> {
         let target = parent.join(&change.path);
+        if target.exists() {
+            fs::remove_file(&target)?;
+        }
+        Ok(())
+    }
+
+    /// Copy one change to a neighbour file. Nothing in the parent changes until
+    /// the caller renames the file into place.
+    fn stage_change(
+        &self,
+        parent: &Path,
+        change: &Change,
+    ) -> io::Result<Option<(PathBuf, PathBuf)>> {
         if let ChangeKind::Deleted = change.kind {
-            if target.exists() {
-                fs::remove_file(&target)?;
-            }
-            return Ok(());
+            return Ok(None);
         }
-        if let Some(directory) = target.parent() {
-            private_directory(directory)?;
-        }
+        let target = parent.join(&change.path);
+        let Some(directory) = target.parent() else {
+            return Err(invalid("parent target has no directory"));
+        };
+        private_directory(directory)?;
         let mut input = fs::File::open(self.root.join(&change.path))?;
+        // A new file follows the umask, as before.
         let temporary = target.with_extension(format!("spore-apply-{}", std::process::id()));
         let mut output = fs::File::create(&temporary)?;
         if let Err(error) = io::copy(&mut input, &mut output).and_then(|_| output.sync_all()) {
             let _ = fs::remove_file(&temporary);
             return Err(error);
         }
-        drop(output);
-        fs::rename(&temporary, &target)
+        Ok(Some((temporary, target)))
     }
 
     /// Apply every change or none. A parent edit after the copy refuses the whole apply.
+    /// Every copy is staged before the first rename, so a copy failure leaves the
+    /// parent unchanged. A rename that still fails can leave earlier renames applied.
     pub fn apply(&mut self, parent: &Path) -> io::Result<Vec<Change>> {
         if self.applied {
             return Err(invalid("subagent changes were already applied"));
@@ -372,8 +405,30 @@ impl Subagent {
         for change in &changes {
             self.check_target(parent, change)?;
         }
+        // Stage every copy before the first rename. A staged neighbour is removed
+        // on failure, so a copy failure leaves the parent unchanged.
+        let mut staged = Vec::new();
         for change in &changes {
-            self.write_change(parent, change)?;
+            match self.stage_change(parent, change) {
+                Ok(Some(pair)) => staged.push(pair),
+                Ok(None) => {}
+                Err(error) => {
+                    discard_staged(&staged);
+                    return Err(error);
+                }
+            }
+        }
+        for (temporary, target) in &staged {
+            if let Err(error) = fs::rename(temporary, target) {
+                discard_staged(&staged);
+                return Err(error);
+            }
+        }
+        // Delete after the writes, so a failed copy keeps every old file.
+        for change in &changes {
+            if let ChangeKind::Deleted = change.kind {
+                self.remove_change(parent, change)?;
+            }
         }
         if let Some(directory) = parent.parent() {
             fs::File::open(directory)?.sync_all()?;
@@ -406,4 +461,129 @@ impl Subagent {
     pub fn discard(self) -> io::Result<()> {
         fs::remove_dir_all(&self.root)
     }
+}
+
+/// Completed and abandoned child copies and their evidence expire after this age.
+pub const RETENTION: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+const MAX_SWEEP_ENTRIES: usize = 20_000;
+
+/// Outcome of one retention sweep. Errors never stop later entries.
+#[derive(Debug, Default)]
+pub struct SweepReport {
+    pub removed: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+fn agent_name(name: &str) -> bool {
+    name.strip_prefix("agent-").is_some_and(|hex| {
+        hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+fn real_directory(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+}
+
+/// Newest modification time below a copy. Symbolic links are not followed. A copy that
+/// exceeds the walk bound or cannot be read counts as new, so it is kept.
+fn newest_activity(root: &Path, now: std::time::SystemTime) -> std::time::SystemTime {
+    let mut newest = std::time::SystemTime::UNIX_EPOCH;
+    let mut stack = vec![root.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(directory) = stack.pop() {
+        let Ok(metadata) = fs::symlink_metadata(&directory) else {
+            return now;
+        };
+        newest = newest.max(metadata.modified().unwrap_or(now));
+        let Ok(entries) = fs::read_dir(&directory) else {
+            return now;
+        };
+        for entry in entries {
+            seen += 1;
+            let Ok(entry) = entry else { return now };
+            if seen > MAX_SWEEP_ENTRIES {
+                return now;
+            }
+            let Ok(metadata) = entry.metadata() else {
+                return now;
+            };
+            newest = newest.max(metadata.modified().unwrap_or(now));
+            if metadata.is_dir() && !metadata.file_type().is_symlink() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    newest
+}
+
+fn expired(newest: std::time::SystemTime, now: std::time::SystemTime) -> bool {
+    now.duration_since(newest).is_ok_and(|age| age >= RETENTION)
+}
+
+/// Remove copies and evidence that are at least `RETENTION` old. Ids in `protected` belong to
+/// live or unapplied work and are never removed. Only well-formed names that are real
+/// directories or regular files are touched, and a symbolic link is never followed.
+pub fn sweep(
+    state_dir: &Path,
+    protected: &std::collections::HashSet<String>,
+    now: std::time::SystemTime,
+) -> SweepReport {
+    let mut report = SweepReport::default();
+    let agents = state_dir.join("agents");
+    if real_directory(&agents) {
+        match fs::read_dir(&agents) {
+            Ok(entries) => {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let path = entry.path();
+                    if !agent_name(&name) || protected.contains(&name) || !real_directory(&path) {
+                        continue;
+                    }
+                    if !expired(newest_activity(&path, now), now) {
+                        continue;
+                    }
+                    match fs::remove_dir_all(&path) {
+                        Ok(()) => report.removed.push(name),
+                        Err(error) => report.errors.push(format!("{name}: {error}")),
+                    }
+                }
+            }
+            Err(error) => report.errors.push(format!("agents: {error}")),
+        }
+    }
+    let evidence = state_dir.join("delegation");
+    if real_directory(&evidence)
+        && let Ok(sessions) = fs::read_dir(&evidence)
+    {
+        for session in sessions.flatten() {
+            let directory = session.path();
+            if !real_directory(&directory) {
+                continue;
+            }
+            let Ok(files) = fs::read_dir(&directory) else {
+                continue;
+            };
+            for file in files.flatten() {
+                let name = file.file_name().to_string_lossy().into_owned();
+                let stem = name
+                    .strip_suffix(".jsonl")
+                    .or_else(|| name.strip_suffix(".json"))
+                    .unwrap_or("");
+                if !agent_name(stem) || protected.contains(stem) {
+                    continue;
+                }
+                let Ok(metadata) = fs::symlink_metadata(file.path()) else {
+                    continue;
+                };
+                if !metadata.is_file() || !expired(metadata.modified().unwrap_or(now), now) {
+                    continue;
+                }
+                match fs::remove_file(file.path()) {
+                    Ok(()) => report.removed.push(name),
+                    Err(error) => report.errors.push(format!("{name}: {error}")),
+                }
+            }
+        }
+    }
+    report
 }

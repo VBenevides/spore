@@ -1,13 +1,23 @@
 # Authentication
 
-Version 1 separates four provider routes:
+Version 1 accepts nine provider routes. The catalog in
+`crates/spore-protocol/src/providers.rs` is the authoritative list.
+
+The table lists the four original routes:
 
 | Route | Credential | Default transport |
 |---|---|---|
-| `open_ai` | `OPENAI_API_KEY` or stored key | OpenAI chat completions |
+| `openai` | `OPENAI_API_KEY` or stored key | OpenAI chat completions |
 | `anthropic` | `ANTHROPIC_API_KEY` or stored key | Anthropic messages |
 | `codex` | ChatGPT subscription OAuth | Codex responses |
 | `claude` | Direct Pi-compatible subscription OAuth | Claude-compatible messages |
+
+The other five routes are `openai-compatible`, `commandcode`,
+`commandcode-sub`, `opencode`, and `opencode-go`. An API-key route reads a
+stored key or its provider environment variable. A subscription route uses
+browser OAuth. The environment variables are `OPENAI_COMPATIBLE_API_KEY`,
+`COMMAND_CODE_API_KEY`, `COMMAND_CODE_SUB_API_KEY`, `OPENCODE_API_KEY`, and
+`OPENCODE_GO_API_KEY`.
 
 API-key precedence is explicit host input, provider environment variable, then the selected stored key. Empty explicit values fail; they do not fall through to another credential. With explicit default model routes, an environment key's typed quota rejection can continue with stored accounts for that provider before advancing to the next route.
 

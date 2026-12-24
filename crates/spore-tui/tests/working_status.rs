@@ -71,6 +71,10 @@ fn tool_completion_gives_way_to_thinking_when_the_next_request_starts() {
             kind: EventKind::RequestStarted {
                 request_id: 1,
                 purpose: "side".into(),
+                prompt_sha256: None,
+                tool_schema_sha256: None,
+                profile: None,
+                agent_backend: None,
             },
         })
         .unwrap();
@@ -86,6 +90,10 @@ fn tool_completion_gives_way_to_thinking_when_the_next_request_starts() {
             kind: EventKind::RequestStarted {
                 request_id: 2,
                 purpose: "main".into(),
+                prompt_sha256: None,
+                tool_schema_sha256: None,
+                profile: None,
+                agent_backend: None,
             },
         })
         .unwrap();

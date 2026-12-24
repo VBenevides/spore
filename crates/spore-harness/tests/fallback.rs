@@ -353,3 +353,107 @@ async fn set_fallback_and_manual_selection_update_the_route_role() {
     );
     app.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn set_fallback_rebuilds_an_implicit_provider_chain() {
+    let root = tempfile::tempdir().unwrap();
+    let state_dir = root.path().join("state");
+    state::ensure_private_dir(&state_dir).unwrap();
+    let store = state::credential_store(&state_dir);
+    store
+        .add_account(
+            Kind::OpenAi.credential_id(),
+            Credential::api_key("primary-key"),
+            Some("primary".into()),
+        )
+        .unwrap();
+    store
+        .add_account(
+            Kind::OpenAiCompatible.credential_id(),
+            Credential::api_key("fallback-key"),
+            Some("fallback".into()),
+        )
+        .unwrap();
+    let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary_address = primary.local_addr().unwrap();
+    let secondary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let secondary_address = secondary.local_addr().unwrap();
+    let primary_server = tokio::spawn(async move {
+        loop {
+            let accepted =
+                tokio::time::timeout(std::time::Duration::from_secs(1), primary.accept()).await;
+            let Ok(Ok((mut stream, _))) = accepted else {
+                break;
+            };
+            let mut buffer = [0u8; 8192];
+            let _ = stream.read(&mut buffer).await;
+            let body = json!({"error":{"code":"insufficient_quota"}}).to_string();
+            let response = format!(
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    let secondary_server = tokio::spawn(async move {
+        let (mut stream, _) = secondary.accept().await.unwrap();
+        let mut buffer = [0u8; 8192];
+        let _ = stream.read(&mut buffer).await;
+        let event =
+            json!({"choices":[{"delta":{"content":"fallback reply"},"finish_reason":"stop"}]});
+        let body = format!("data: {event}\n\ndata: [DONE]\n\n");
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+    });
+    let saved = Config {
+        provider: Some(Kind::OpenAiCompatible),
+        model: Some("fallback-model".into()),
+        endpoint: Some(format!("http://{secondary_address}/v1/chat/completions")),
+        ..Default::default()
+    };
+    saved.save_yaml(&state::config_path(&state_dir)).unwrap();
+    let mut config = config(root.path());
+    config.provider = Some(Kind::OpenAi);
+    config.model = Some("primary-model".into());
+    config.fallback = None;
+    config.endpoint = Some(format!("http://{primary_address}/v1/chat/completions"));
+    let mut app = Application::open(config, std::env::current_exe().unwrap(), None)
+        .await
+        .unwrap();
+    app.set_fallback(Some(RoleRoute {
+        provider: Kind::OpenAiCompatible,
+        model: "fallback-model".into(),
+    }))
+    .unwrap();
+    let (events, _receiver) = tokio::sync::mpsc::channel(64);
+    let reply = app
+        .prompt("hello", events, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(reply, "fallback reply");
+    let snapshot = app.snapshot();
+    assert_eq!(snapshot["provider"], "openai-compatible", "{snapshot}");
+    assert_eq!(snapshot["model"], "fallback-model", "{snapshot}");
+    assert_eq!(snapshot["route_role"], "fallback", "{snapshot}");
+    app.select_model("openai", "primary-model").unwrap();
+    app.set_fallback(None).unwrap();
+    assert_eq!(app.snapshot()["fallback"], serde_json::Value::Null);
+    let cleared = app.snapshot();
+    assert_eq!(cleared["provider"], "openai", "{cleared}");
+    assert_eq!(cleared["model"], "primary-model", "{cleared}");
+    let (events, _receiver) = tokio::sync::mpsc::channel(64);
+    let error = app
+        .prompt("again", events, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().to_lowercase().contains("quota"),
+        "{error}"
+    );
+    primary_server.await.unwrap();
+    secondary_server.await.unwrap();
+    app.shutdown().await.unwrap();
+}

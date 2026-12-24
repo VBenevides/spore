@@ -221,3 +221,18 @@ fn a_prompt_past_the_prefix_window_still_reports_its_time() {
         Some(19)
     );
 }
+
+#[test]
+fn a_session_whose_first_prompt_exceeds_the_list_prefix_still_lists() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    let big = "x".repeat(200 * 1024);
+    journal(
+        &config,
+        "big",
+        &[(Some(1_700_000_000), &big), (Some(1_700_000_100), "later")],
+    );
+    let rows = rows(&config, "other");
+    assert_eq!(ids(&rows), ["big"]);
+    assert_eq!(rows[0]["last_message_at"], json!(1_700_000_100));
+}

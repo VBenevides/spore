@@ -332,7 +332,7 @@ async fn a_side_question_keeps_its_page_out_of_the_main_session() {
     assert_eq!(side_pages[1].index, 1, "{side_pages:?}");
     let first_btw = side_records
         .iter()
-        .position(|record| record["type"] == "btw_message")
+        .position(|record| record["type"] == "btw_pending")
         .unwrap();
     assert_eq!(
         side_pages[1].prompt_id,

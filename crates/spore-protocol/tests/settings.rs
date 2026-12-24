@@ -5,6 +5,47 @@ use spore_protocol::{
 };
 
 #[test]
+fn backend_settings_accept_only_presets_and_reset_without_opening_component_configuration() {
+    use spore_protocol::settings::{GROUP_AI, choices, default_value, group, kind, title};
+    assert_eq!(
+        choices("agent_backend"),
+        vec![json!("spore-slim"), json!("spore-regular")]
+    );
+    assert_eq!(default_value("agent_backend"), "spore-regular");
+    assert_eq!(kind("agent_backend"), "enum");
+    assert_eq!(title("agent_backend"), "Backend");
+    assert_eq!(group("agent_backend"), GROUP_AI);
+    for value in [
+        json!("spore-slim"),
+        json!("spore-regular"),
+        json!("pi-rewrite"),
+        json!("spore-native"),
+        json!("pi-native"),
+        json!(null),
+    ] {
+        let update: Update =
+            serde_json::from_value(json!({"revision":0,"changes":{"agent_backend":value}}))
+                .unwrap();
+        update.validate().unwrap();
+        assert_eq!(restart_keys(&update.changes), vec!["agent_backend"]);
+    }
+    for value in [
+        json!("spore-slim "),
+        json!(""),
+        json!(false),
+        json!(0),
+        json!([]),
+        json!({}),
+        json!({"preset":"spore-slim"}),
+    ] {
+        let update: Update =
+            serde_json::from_value(json!({"revision":0,"changes":{"agent_backend":value}}))
+                .unwrap();
+        assert!(update.validate().is_err());
+    }
+}
+
+#[test]
 fn tool_choices_are_the_ordered_builtin_list() {
     let choices = spore_protocol::settings::choices("tools");
     assert_eq!(choices.len(), TOOL_CHOICES.len());
@@ -24,7 +65,7 @@ fn tool_choices_start_with_the_minimal_names_then_discovery() {
     assert_eq!(
         TOOL_CHOICES[..MINIMAL_TOOL_CHOICES.len()],
         MINIMAL_TOOL_CHOICES,
-        "the five minimal names come first"
+        "the minimal names come first"
     );
     assert_eq!(
         TOOL_CHOICES[MINIMAL_TOOL_CHOICES.len()..],
@@ -37,15 +78,31 @@ fn tool_choices_start_with_the_minimal_names_then_discovery() {
     );
     assert_eq!(
         MINIMAL_TOOL_CHOICES,
-        ["read", "write", "edit", "bash", "jobs"],
+        ["read", "search", "write", "edit", "bash", "jobs", "service"],
         "the minimal section holds the eager schemas"
     );
     let offered: Vec<String> = spore_protocol::settings::choices("tools")
         .iter()
         .filter_map(|choice| choice.as_str().map(str::to_owned))
         .collect();
-    assert_eq!(offered[..5], MINIMAL_TOOL_CHOICES);
-    assert_eq!(offered[5], "discover_tools");
+    assert_eq!(offered[..MINIMAL_TOOL_CHOICES.len()], MINIMAL_TOOL_CHOICES);
+    assert_eq!(offered[MINIMAL_TOOL_CHOICES.len()], "discover_tools");
+    assert!(spore_protocol::settings::DEFAULT_TOOLS.contains(&"service"));
+}
+
+#[test]
+fn services_are_an_explicit_tool_with_a_bash_dependency() {
+    for (tools, valid) in [
+        (json!(["bash", "service"]), true),
+        (json!(["bash", "jobs"]), true),
+        (json!(["bash", "jobs", "service"]), true),
+        (json!(["service"]), false),
+        (json!(["bash", "service", "service"]), false),
+    ] {
+        let update: Update =
+            serde_json::from_value(json!({"revision":3,"changes":{"tools":tools}})).unwrap();
+        assert_eq!(update.validate().is_ok(), valid, "{tools}");
+    }
 }
 
 #[test]
@@ -205,7 +262,7 @@ fn no_default_value_renders_as_json_text() {
 
 #[test]
 fn the_general_tab_owns_storage_workspace_and_startup_keys() {
-    use spore_protocol::settings::{GROUPS, group};
+    use spore_protocol::settings::{GROUP_AI, GROUP_SANDBOX, GROUPS, group};
 
     for key in [
         "session_retention_days",
@@ -217,12 +274,11 @@ fn the_general_tab_owns_storage_workspace_and_startup_keys() {
     ] {
         assert_eq!(group(key), GROUPS[0], "{key}");
     }
-    assert_eq!(
-        group("backend"),
-        GROUPS[2],
-        "the sandbox joins the merged tab"
-    );
-    assert_eq!(GROUPS[2], "AI Capabilities");
+    // The sandbox has its own tab, apart from the tools.
+    assert_eq!(group("backend"), GROUP_SANDBOX, "the sandbox tab");
+    assert_eq!(group("tools"), GROUP_AI, "the tools stay on their tab");
+    assert_eq!(GROUP_SANDBOX, "Sandbox");
+    assert_eq!(GROUP_AI, "AI Capabilities");
 }
 
 #[test]
@@ -321,9 +377,11 @@ fn permission_mode_is_a_nullable_resettable_enum() {
 #[test]
 fn sandbox_network_and_read_only_roots_are_typed_and_bounded() {
     use spore_protocol::settings::{
-        CONFIG_KEYS, RESETTABLE, choices, default_value, kind, max_length, title,
+        CONFIG_KEYS, RESETTABLE, choices, default_value, description, kind, max_length, title,
     };
 
+    assert_eq!(title("backend"), "Default sandbox backend");
+    assert!(description("backend").contains("/sandbox"));
     for key in ["sandbox_network", "read_only_roots"] {
         assert!(CONFIG_KEYS.contains(&key), "{key}");
         assert!(RESETTABLE.contains(&key), "{key}");
@@ -331,7 +389,7 @@ fn sandbox_network_and_read_only_roots_are_typed_and_bounded() {
     assert_eq!(kind("sandbox_network"), "boolean");
     assert_eq!(kind("read_only_roots"), "list");
     assert_eq!(title("sandbox_network"), "Sandbox network");
-    assert_eq!(title("read_only_roots"), "Read-only paths");
+    assert_eq!(title("read_only_roots"), "Read-only mounts");
     assert_eq!(max_length("read_only_roots"), 4096);
     assert_eq!(default_value("sandbox_network"), json!(true));
     assert_eq!(default_value("read_only_roots"), json!([]));
@@ -419,10 +477,8 @@ fn every_config_key_is_either_live_or_restarted() {
         "compact_after_tokens",
         "compact_keep_recent_tokens",
         "compact_summary_tokens",
-        "compact_parallel_prepare",
-        "compact_background",
-        // Evaluated again before every follow-up dispatch, so no restart is needed.
-        "automatic_job_response",
+        // The budget is fixed when the session builds its tools.
+        "job_budget_ms",
         // A restart cannot resume this session name in the new state directory.
         "state_dir",
         // Storage bounds reach the running process, so `/storage clean` uses them.
@@ -457,4 +513,57 @@ fn restart_keys_reports_only_the_changed_launch_settings() {
     let quiet: Update =
         serde_json::from_value(json!({"revision":1,"changes":{"mode":"plan"}})).unwrap();
     assert!(restart_keys(&quiet.changes).is_empty());
+}
+
+#[test]
+fn web_network_is_an_editable_boolean_that_defaults_on_and_restarts() {
+    use spore_protocol::settings::{RESETTABLE, choices, default_value, kind, title};
+
+    assert_eq!(kind("web_network"), "boolean");
+    assert_eq!(title("web_network"), "Web network");
+    assert_eq!(default_value("web_network"), json!(true));
+    assert_eq!(choices("web_network"), vec![json!(false), json!(true)]);
+    assert!(RESETTABLE.contains(&"web_network"));
+    assert!(CONFIG_KEYS.contains(&"web_network"));
+    assert!(RESTART_KEYS.contains(&"web_network"));
+    for value in [json!(true), json!(false), json!(null)] {
+        let update: Update =
+            serde_json::from_value(json!({"revision":1,"changes":{"web_network":value}})).unwrap();
+        update
+            .validate()
+            .expect("a boolean or a null reset is valid");
+    }
+    for value in [json!("yes"), json!(1)] {
+        let update: Update =
+            serde_json::from_value(json!({"revision":1,"changes":{"web_network":value}})).unwrap();
+        assert!(update.validate().is_err(), "{value}");
+    }
+}
+
+#[test]
+fn rotation_settings_accept_booleans() {
+    for key in ["provider_rotation", "auto_continue_on_quota"] {
+        for value in [json!(true), json!(false)] {
+            let mut changes = serde_json::Map::new();
+            changes.insert(key.into(), value);
+            let update: Update =
+                serde_json::from_value(json!({"revision": 3, "changes": changes})).unwrap();
+            update.validate().expect("a boolean is valid");
+        }
+        let mut changes = serde_json::Map::new();
+        changes.insert(key.into(), json!("yes"));
+        let update: Update =
+            serde_json::from_value(json!({"revision": 3, "changes": changes})).unwrap();
+        assert!(update.validate().is_err(), "{key}");
+    }
+}
+
+#[test]
+fn reset_defaults_match_a_fresh_configuration() {
+    use spore_protocol::settings::{DEFAULT_COMPACT_AFTER_TOKENS, DEFAULT_TOOLS, default_value};
+    assert_eq!(
+        default_value("compact_after_tokens"),
+        json!(DEFAULT_COMPACT_AFTER_TOKENS)
+    );
+    assert_eq!(default_value("tools"), json!(DEFAULT_TOOLS));
 }

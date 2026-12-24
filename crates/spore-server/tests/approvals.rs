@@ -20,7 +20,7 @@ async fn lax_attaches_the_approval_gate_without_tool_approvals() {
                     tool_calls: vec![ToolCall {
                         id: "one".into(),
                         name: "write".into(),
-                        arguments: json!({"path":".env","content":"one"}),
+                        arguments: json!({"path":".npmrc","content":"one"}),
                     }],
                     ..Default::default()
                 },
@@ -70,7 +70,7 @@ async fn lax_attaches_the_approval_gate_without_tool_approvals() {
     .await
     .unwrap();
     assert_eq!(request["name"], "write");
-    assert!(!work.join(".env").exists());
+    assert!(!work.join(".npmrc").exists());
     cancel.cancel();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(3), task).await;
 }
@@ -89,7 +89,7 @@ async fn off_attaches_no_approval_gate_and_runs_the_protected_write() {
                     tool_calls: vec![ToolCall {
                         id: "one".into(),
                         name: "write".into(),
-                        arguments: json!({"path":".env","content":"one"}),
+                        arguments: json!({"path":".npmrc","content":"one"}),
                     }],
                     ..Default::default()
                 },
@@ -133,7 +133,7 @@ async fn off_attaches_no_approval_gate_and_runs_the_protected_write() {
     .unwrap()
     .unwrap();
     assert_eq!(result, "done");
-    assert_eq!(std::fs::read_to_string(work.join(".env")).unwrap(), "one");
+    assert_eq!(std::fs::read_to_string(work.join(".npmrc")).unwrap(), "one");
     assert!(
         !std::iter::from_fn(|| rx.try_recv().ok())
             .any(|event| matches!(event, AgentEvent::ApprovalRequested { .. }))
@@ -227,7 +227,7 @@ async fn rpc_approval_requires_exact_identity_and_does_not_change_act_mode() {
                 tool_calls: vec![ToolCall {
                     id: "one".into(),
                     name: "write".into(),
-                    arguments: json!({"path":".env","content":"one"}),
+                    arguments: json!({"path":".npmrc","content":"one"}),
                 }],
                 ..Default::default()
             },
@@ -292,7 +292,7 @@ async fn rpc_approval_requires_exact_identity_and_does_not_change_act_mode() {
     })
     .await
     .unwrap();
-    assert!(!work.join(".env").exists());
+    assert!(!work.join(".npmrc").exists());
     assert_eq!(request["session"], session);
     assert_eq!(request["default"], "deny");
     for (id, digest) in [
@@ -324,7 +324,7 @@ async fn rpc_approval_requires_exact_identity_and_does_not_change_act_mode() {
     })
     .await
     .unwrap();
-    assert_eq!(std::fs::read_to_string(work.join(".env")).unwrap(), "one");
+    assert_eq!(std::fs::read_to_string(work.join(".npmrc")).unwrap(), "one");
     write.shutdown().await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(3), server)
         .await

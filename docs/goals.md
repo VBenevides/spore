@@ -50,14 +50,19 @@ Goal command results appear as blue output blocks. Each captured invocation star
 
 ## Built-in templates
 
-The `AI Capabilities` settings group includes a `Goals` row. Enter opens the template menu; `Enter` selects, `Space` expands the selected objective, `a` saves the current goal, `e` edits a custom objective, and `d` deletes a custom template after confirmation. The same menu opens with bare `/goal select`. Four templates are built in and read-only:
+The `AI Capabilities` settings group includes a `Goals` row. Enter opens the template menu; `Enter` selects, `Space` expands the selected objective, `a` saves the current goal, `e` edits a custom objective, and `d` deletes a custom template after confirmation. The same menu opens with bare `/goal select`. Seven templates are built in and read-only:
 
 | Name | Purpose |
 |---|---|
 | `solve` | Complete the active TODO, record decisions and reasons in it, and continue until done or blocked. |
-| `quality` | Check that `/skill:ouro-quality` is available and loaded, then run the Ouro deep quality gate. Report a loading failure. Require 0 bugs, 0 vulnerabilities, and 0 security issues. Code smells do not block completion. |
-| `review` | Check that `/skill:code-analysis` is available and loaded. Report the limitation and use local checks when it is absent. Identify hot paths and implement safe, evidence-backed optimizations. Preserve behavior and security controls. Report findings, checks, and before/after measurements when feasible. Code smells do not block completion. |
-| `document` | Run `update-changelog` and `update-docs` and update the required documentation. |
+| `quality` | Use only `/skill:ouro-quality` and the Ouro quality gate. Run the `complete` stage and require 0 bugs, 0 vulnerabilities, and 0 security issues. If the skill or the Ouro executable is unavailable, report the blocker without claiming completion; do not substitute another workflow. |
+| `security-analysis` | Use `/skill:engineering-audit focus=security depth=deep`. Report only. Do not modify product code. Write `SECURITY_ANALYSIS_TODO.md`. |
+| `performance-analysis` | Use `/skill:engineering-audit focus=performance depth=deep`. Report only. Do not modify product code. Write `PERFORMANCE_ANALYSIS_TODO.md`. |
+| `architecture-analysis` | Use `/skill:engineering-audit focus=architecture depth=deep`. Report only. Do not modify product code. Write `ARCHITECTURE_ANALYSIS_TODO.md`. |
+| `full-analysis` | Use `/skill:engineering-audit focus=all depth=deep` or the user's focus. Map entry-point flows, review every file and applicable check, and keep a durable ledger. Publish a timestamped report and `FULL_ANALYSIS_TODO.md` with every open point, why it matters, how to test it, and how to validate its performance impact when it applies. Repeat confirmation passes until no new findings appear. |
+| `document` | Run `update-changelog` and `update-docs`. Keep `docs/`, `README.md`, and the other Markdown files of the project up to date. |
+
+Each analysis goal uses `/skill:todo-planner` to write its TODO file in `.agent-work/todo-planner/`. Open questions go into that file, and the goal does not wait for answers.
 
 Custom templates are stored in `goal_templates.json` in the private state directory. A custom name must use 1-64 letters, digits, `-`, or `_`. `/goal save` copies the current objective and token/retry budget; it does not copy turn progress.
 
@@ -90,12 +95,20 @@ Defaults are 50,000,000 tokens and 1 retry. Maximums are 50,000,000 tokens and 3
 
 ## Continuation
 
+A user can ask the agent to pause in an ordinary message, including steering during a turn. The agent answers the message and saves a checkpoint. It ends with `GOAL_PAUSED: <reason>` on the final nonempty line. The host persists `paused` and starts no further goal turn. `/goal resume` continues the same goal without resetting its budget. Quoted examples and requests to continue are not pause requests.
+
+Skills invoked by the user or selected goal arrive as activated definitions with references. `disable-model-invocation` blocks autonomous loading, not use of that supplied definition. The activation does not grant additional tool or commit authority.
+
 The host, not the model, keeps the goal moving. While a goal is `active`, every finished turn is accounted for before the run settles:
 
 1. The finished turn's text is scanned for a terminal marker of its own: a line starting with `GOAL_COMPLETE:` or `GOAL_BLOCKED:`. A marker quoted inside prose does not count.
 2. `GOAL_COMPLETE: <result>` completes the goal with `<result>` as its output; `GOAL_BLOCKED: <reason>` stops it with that reason.
 3. Without a marker, a failed or cancelled turn pauses the goal instead of retrying it, so a failure cannot loop.
 4. Otherwise the turn is recorded with the output tokens it used, the budget is enforced, and the host starts the next goal turn with a continuation prompt that names the objective and asks for a terminal marker.
+
+Context-window pressure, a large scope, and unfinished coverage are not goal blockers. The host compacts context automatically at configured thresholds and retries a provider context-limit rejection once after forced compaction. This does not require a model-callable compaction tool. The agent must save progress, evidence, and the next step in a durable checkpoint. After compaction, it resumes that checkpoint. If a turn ends with work pending, it emits neither terminal marker so the host can continue the active goal. The context window is separate from the cumulative goal token budget. An actual compaction failure must retain its observed error. Goal budgets, cancellation, permissions, and security controls still apply.
+
+These continuation rules apply to all built-in and custom goals. A blocked subtask does not block independent work. Record its blocker and continue other authorized steps. Emit `GOAL_BLOCKED` only when no further authorized progress is possible. The `solve` workflow must continue independent TODO items before reporting unresolved blockers.
 
 A turn the host retries by itself after a quota switch is not counted and does not pause the goal, because its work runs again. Only an explicit marker in it settles the goal, and a settled goal means there is nothing to retry.
 
@@ -123,4 +136,4 @@ Cancellation uses `stop` with a reason. The stop and the reason are durable.
 - The controller itself schedules nothing. The server schedules the next goal turn; see [Continuation](#continuation).
 - The console does not show the goal. Only the `goal` command reads it.
 - The server reports the output tokens of each finished turn. Nothing else measures usage.
-- `stop_uncertain` sets the flag after the stop, so a crash between the two writes leaves a stopped goal without the flag. The goal still does not resume by itself.
+- `stop_uncertain` persists the stopped status, reason, and resume guard together in one atomic replacement.

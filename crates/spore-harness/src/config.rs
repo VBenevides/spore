@@ -9,9 +9,18 @@ use std::{
 
 const INVALID_CONFIGURATION: &str = "invalid configuration or unknown fields";
 
+/// Host directories that never serve as a writable root.
+pub const DANGEROUS_WRITABLE_ROOTS: [&str; 8] = [
+    "/", "/etc", "/usr", "/var", "/proc", "/dev", "/boot", "/sys",
+];
+
 /// Exact user-facing failure when a turn needs a model but none is selected.
 pub const NO_MODEL_SELECTED: &str =
     "No model is selected. Connect a provider with /login, then select a model with /model.";
+
+/// Exact user-facing failure when a prompt is only the command prefix. A lone
+/// slash names no command, so sending it as a message would bill a turn for it.
+pub const BARE_SLASH_PROMPT: &str = "A bare / is a command prefix, not a message. Add a command name after it, or remove the slash.";
 
 const MINIMAL_TOOLS: &[&str] = &["read", "search"];
 const REVIEW_TOOLS: &[&str] = &["read", "write", "edit", "bash", "search"];
@@ -28,11 +37,13 @@ const LEGACY_DEFAULT_TOOLS: &[&str] = &[
     "ask_user_question",
 ];
 /// Tool schemas that are always advertised without discovery.
-pub const MINIMAL_PROFILE_TOOLS: [&str; 5] = ["read", "write", "edit", "bash", "jobs"];
+pub use spore_protocol::settings::MINIMAL_TOOL_CHOICES as MINIMAL_PROFILE_TOOLS;
 /// Reserve room for the reply and compaction headroom when deciding to compact.
 pub const DEFAULT_COMPACT_RESERVE_TOKENS: usize = 16_384;
 pub const DEFAULT_COMPACT_THRESHOLD_PERCENT: usize = 80;
-pub const DEFAULT_COMPACT_AFTER_TOKENS: usize = 128_000;
+/// The absolute compaction threshold. The protocol settings schema owns the
+/// value so that a settings reset and a fresh configuration agree.
+pub use spore_protocol::settings::DEFAULT_COMPACT_AFTER_TOKENS;
 /// Default recent agent and tool context retained after a checkpoint.
 pub const DEFAULT_KEEP_RECENT_TOKENS: usize = 20_000;
 /// Default output ceiling for one historical summary.
@@ -329,6 +340,8 @@ pub struct Config {
     pub api_proxy: spore_protocol::api_proxy::Config,
     pub workspace: PathBuf,
     pub backend: String,
+    /// Agent components, independent of the execution/sandbox backend.
+    pub agent_backend: spore_agent::native::Composition,
     pub container_image: Option<String>,
     /// Aggregate and per-operation limits that the selected backend must enforce.
     pub quota: spore_policy::quota::QuotaRequest,
@@ -370,10 +383,13 @@ pub struct Config {
     /// follow-up turn asking the model to continue the interrupted task.
     #[serde(default = "default_true")]
     pub auto_continue_on_quota: bool,
-    /// Continue authorized work after a managed job finishes. The setting
-    /// controls scheduling only: a completion never grants new authority.
-    #[serde(default = "default_true")]
+    /// Retired setting. A saved file from an older build still carries it, so
+    /// the loader accepts the key and never writes it again.
+    #[serde(default, skip_serializing)]
     pub automatic_job_response: bool,
+    /// Optional wall-clock budget for one job. A longer `timeout_ms` warns only.
+    #[serde(default)]
+    pub job_budget_ms: Option<u64>,
     pub reasoning_effort: Option<spore_models::ReasoningEffort>,
     /// Stream and journal provider-exposed reasoning text for display and
     /// inspection. It is never added to model context.
@@ -389,9 +405,13 @@ pub struct Config {
     pub compact_keep_recent_tokens: usize,
     /// Output ceiling for one historical summary.
     pub compact_summary_tokens: usize,
-    /// Prepare compaction while the primary agent continues.
+    /// Retired. A saved config still carries the key, so the field stays and
+    /// nothing reads it. Automatic threshold compaction always runs as a
+    /// background summary of older interactions.
+    #[serde(default, skip_serializing)]
     pub compact_parallel_prepare: bool,
-    /// Prepare compaction in a spawned task instead of blocking the command.
+    /// Retired with `compact_parallel_prepare`. Kept so an old file still loads.
+    #[serde(default, skip_serializing)]
     pub compact_background: bool,
     /// Default model-free pruning of old successful tool-result text.
     pub context_prune: ContextPruneConfig,
@@ -405,15 +425,44 @@ pub struct Config {
     /// Share the host network inside the Bubblewrap sandbox. Separate from
     /// `web_network`, which controls web tool access.
     pub sandbox_network: bool,
-    /// Mount the host HOME read-only at `/home/agent` in the sandbox while the
-    /// workspace remains the only writable project mount.
+    /// Forward the launching user's SSH agent socket into Bubblewrap. Keys stay on the host.
+    #[serde(default)]
+    pub sandbox_ssh_agent: bool,
+    /// Mount the host HOME read-only at its real path in the sandbox, and make
+    /// `HOME` name that path, while the workspace and the writable roots stay
+    /// the only writable project mounts.
     #[serde(default)]
     pub sandbox_read_only_home: bool,
+    /// Maximum CPU cores for one shell command. Zero keeps every allowed core.
+    #[serde(default)]
+    pub sandbox_cpu_cores: u16,
+    /// Maximum memory for one shell command, in mebibytes. Zero means no limit.
+    #[serde(default)]
+    pub sandbox_memory_mb: u64,
+    /// Maximum disk space for the private scratch of one session, in mebibytes.
+    /// Zero means no limit. The host measures the size during a command.
+    #[serde(default = "default_sandbox_scratch_mb")]
+    pub sandbox_scratch_mb: u64,
+    /// Let the agent read the AWS shared credentials and config files.
+    #[serde(default)]
+    pub credentials_aws: bool,
+    /// Let the agent read the Google Cloud application default credentials.
+    #[serde(default)]
+    pub credentials_gcloud: bool,
+    /// Let the agent read the Kubernetes client configuration.
+    #[serde(default)]
+    pub credentials_kubernetes: bool,
     pub tool_approvals: bool,
+    /// Session-only YOLO latch. It drops every path denial; the UI warns before it is set.
+    #[serde(default)]
+    pub yolo: bool,
     pub resources: Vec<crate::resources::Entry>,
     /// Per-skill availability. Frontmatter can only restrict these preferences.
     #[serde(default)]
     pub skills: BTreeMap<String, crate::resources::SkillPreference>,
+    /// Optional host executable provisioning. This does not grant tool permissions.
+    #[serde(default)]
+    pub extensions: spore_protocol::extensions::Preferences,
     pub model: Option<String>,
     /// Explicit provider/model routes for named model roles.
     pub roles: BTreeMap<String, crate::roles::RoleRoute>,
@@ -425,6 +474,9 @@ pub struct Config {
     pub advisor: crate::roles::Advisor,
     pub endpoint: Option<String>,
     pub read_only_roots: Vec<PathBuf>,
+    /// Extra project roots that stay writable inside the sandbox. The guard
+    /// treats them like the workspace; each one gets its own bind mount.
+    pub writable_roots: Vec<PathBuf>,
     pub state_dir: PathBuf,
     /// Age at which an idle session journal is deleted with everything it owns.
     /// 0 keeps every session.
@@ -442,6 +494,9 @@ pub struct Config {
     /// trusted configuration file or explicit launch flags.
     #[serde(default)]
     pub shell_environment: BTreeMap<String, String>,
+    /// Loaded from environment.env at startup. Never persisted in config.yml.
+    #[serde(skip)]
+    pub shared_environment: BTreeMap<String, String>,
     /// Under the `none` backend, shell commands start from the environment of
     /// the shell that launched Spore. Credentials and Spore variables are
     /// excluded, and `shell_environment` entries win. Default true. Launch
@@ -456,7 +511,9 @@ pub struct Config {
     pub tools: Vec<String>,
     /// Opt-in agents use the selected provider route and can incur additional usage.
     pub delegation_enabled: bool,
-    pub max_agents: usize,
+    /// Legacy YAML/JSON key `max_agents` is accepted on load; `max_subagents` is saved.
+    #[serde(alias = "max_agents")]
+    pub max_subagents: usize,
     pub modules: Vec<String>,
     /// Reviewed command hashes from the explicitly selected host configuration only.
     pub project_trust: Vec<crate::project_trust::Approval>,
@@ -474,12 +531,17 @@ pub struct Config {
     #[serde(skip, default)]
     pub read_only_reason: Option<String>,
 }
+fn default_sandbox_scratch_mb() -> u64 {
+    spore_protocol::settings::DEFAULT_SANDBOX_SCRATCH_MB
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
             api_proxy: spore_protocol::api_proxy::Config::default(),
             workspace: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             backend: "bubblewrap".into(),
+            agent_backend: Default::default(),
             container_image: None,
             quota: spore_policy::quota::QuotaRequest::default(),
             sandbox_scan_limit: spore_policy::bubblewrap::DEFAULT_SCAN_LIMIT,
@@ -497,8 +559,9 @@ impl Default for Config {
             adhd: false,
             provider_retries: 2,
             provider_rotation: true,
-            automatic_job_response: true,
+            job_budget_ms: None,
             auto_continue_on_quota: true,
+            automatic_job_response: false,
             reasoning_effort: None,
             reasoning_trace: true,
             compact_reserve_tokens: DEFAULT_COMPACT_RESERVE_TOKENS,
@@ -507,18 +570,27 @@ impl Default for Config {
             compact_keep_recent_tokens: DEFAULT_KEEP_RECENT_TOKENS,
             compact_summary_tokens: DEFAULT_COMPACT_SUMMARY_TOKENS,
             compact_background: false,
-            compact_parallel_prepare: true,
+            compact_parallel_prepare: false,
             context_prune: ContextPruneConfig::default(),
             stale_tool_chars: None,
             instruction_files: vec![],
             deferred_tools: vec![],
             defer_optional_tools: true,
-            web_network: false,
+            web_network: true,
             sandbox_network: true,
+            sandbox_ssh_agent: false,
             sandbox_read_only_home: false,
+            sandbox_cpu_cores: 0,
+            sandbox_memory_mb: 0,
+            sandbox_scratch_mb: spore_protocol::settings::DEFAULT_SANDBOX_SCRATCH_MB,
+            credentials_aws: false,
+            credentials_gcloud: false,
+            credentials_kubernetes: false,
             tool_approvals: false,
+            yolo: false,
             resources: vec![],
             skills: BTreeMap::new(),
+            extensions: spore_protocol::extensions::Preferences::default(),
             model: None,
             roles: BTreeMap::new(),
             prewalk: crate::roles::Prewalk::Off,
@@ -526,10 +598,12 @@ impl Default for Config {
             advisor: crate::roles::Advisor::default(),
             endpoint: None,
             read_only_roots: vec![],
+            writable_roots: vec![],
             state_dir: crate::state::default_dir(),
             session_retention_days: spore_protocol::settings::DEFAULT_SESSION_RETENTION_DAYS,
             archived_tool_limit_kb: spore_protocol::settings::DEFAULT_ARCHIVED_TOOL_LIMIT_KB,
             shell_environment: BTreeMap::new(),
+            shared_environment: BTreeMap::new(),
             git: crate::git_identity::GitIdentity::default(),
             inherit_environment: true,
             shell_home: None,
@@ -538,7 +612,7 @@ impl Default for Config {
                 .map(|name| (*name).into())
                 .collect(),
             delegation_enabled: false,
-            max_agents: 2,
+            max_subagents: 2,
             modules: vec![],
             project_trust: vec![],
             post_edit_diagnostics: BTreeMap::new(),
@@ -550,6 +624,17 @@ impl Default for Config {
         }
     }
 }
+/// Files the AWS credential flag exposes. Narrow on purpose: a session token
+/// under the same tree is not a long-lived key and stays denied.
+const CREDENTIAL_AWS: &[&str] = &["~/.aws/credentials", "~/.aws/config"];
+/// Files the Google Cloud credential flag exposes.
+const CREDENTIAL_GCLOUD: &[&str] = &[
+    "~/.config/gcloud/application_default_credentials.json",
+    "~/.config/gcloud/credentials.db",
+];
+/// Files the Kubernetes credential flag exposes.
+const CREDENTIAL_KUBERNETES: &[&str] = &["~/.kube/config"];
+
 impl Config {
     /// Only explicitly selected host files are loaded. Repository discovery is absent.
     ///
@@ -609,15 +694,24 @@ impl Config {
         Ok(config)
     }
 
-    /// Upgrade only the exact former factory tool list. Profiles and any other
-    /// explicit tool set are preserved as written.
+    /// Upgrade exact former factory lists only. Preserve custom tool restrictions.
     fn migrate_legacy_default_tools(&mut self) {
         let legacy: Vec<String> = LEGACY_DEFAULT_TOOLS
             .iter()
             .map(|name| (*name).into())
             .collect();
-        if self.tools == legacy {
-            self.tools.insert(4, "jobs".into());
+        let mut with_jobs = legacy.clone();
+        with_jobs.insert(4, "jobs".into());
+        let previous: Vec<String> = spore_protocol::settings::DEFAULT_TOOLS
+            .iter()
+            .filter(|&&name| name != "search")
+            .map(|name| (*name).into())
+            .collect();
+        if self.tools == legacy || self.tools == with_jobs || self.tools == previous {
+            if self.tools == legacy {
+                self.tools.insert(4, "jobs".into());
+            }
+            self.tools.insert(1, "search".into());
         }
     }
 
@@ -655,14 +749,159 @@ impl Config {
         crate::state::sessions_dir(&self.state_dir)
     }
 
+    /// The hard path denial lists for this configuration, and a notice when the
+    /// saved file could not be used. A missing file gives the built-in defaults.
+    /// An unsafe, invalid, or newer file also gives the defaults and never an
+    /// empty list, so a damaged file cannot switch the denial off.
+    pub fn deny_paths(&self) -> (spore_policy::deny_paths::DenyPaths, Option<String>) {
+        if self.yolo {
+            // YOLO accepts the documented risk: no path denies, not even the
+            // built-in secret rows. The settings UI warns before it is set.
+            return (
+                spore_policy::deny_paths::DenyPaths {
+                    deny_read: Vec::new(),
+                    deny_write: Vec::new(),
+                    allow_exceptions: Vec::new(),
+                    writable_roots: Vec::new(),
+                },
+                None,
+            );
+        }
+        let (mut paths, mut notice) = match spore_policy::deny_paths::load(&self.state_dir) {
+            Ok(paths) => (paths, None),
+            Err(error) => (
+                spore_policy::deny_paths::DenyPaths::default(),
+                Some(format!(
+                    "Path permissions: using the built-in defaults. {error}."
+                )),
+            ),
+        };
+        // The built-in rows name `~/.spore`. The state directory can be elsewhere
+        // (`SPORE_STATE_DIR` or a launch flag), so anchor the secret rows there too.
+        let state = self.state_dir.to_string_lossy();
+        let state = state.trim_end_matches('/');
+        // Validate the complete effective lists before using any saved policy.
+        // Falling back is explicit: never silently omit mandatory state rows.
+        let state_rows = [
+            spore_policy::deny_paths::STATE_DENY_READ,
+            spore_policy::deny_paths::STATE_DENY_WRITE,
+        ];
+        let anchored = state_rows.map(|rows| {
+            rows.iter()
+                .map(|row| format!("{state}/{row}"))
+                .collect::<Vec<_>>()
+        });
+        let mut complete = [paths.deny_read.clone(), paths.deny_write.clone()];
+        for (list, rows) in complete.iter_mut().zip(&anchored) {
+            let mut seen = std::collections::HashSet::new();
+            list.retain(|row| seen.insert(row.clone()));
+            for row in rows {
+                if !list.contains(row) {
+                    list.push(row.clone());
+                }
+            }
+        }
+        if complete
+            .iter()
+            .any(|list| list.len() > spore_policy::deny_paths::MAX_ROWS)
+        {
+            paths = spore_policy::deny_paths::DenyPaths::default();
+            notice = Some(
+                "Path permissions: using the built-in defaults. Saved denial lists leave no room for mandatory state protections. Remove redundant rows before retrying."
+                    .into(),
+            );
+        } else {
+            paths.deny_read = complete[0].clone();
+            paths.deny_write = complete[1].clone();
+        }
+        // A credential flag adds narrow exception rows. The deny rows stay, so
+        // only the named files become readable.
+        for (enabled, rows) in [
+            (self.credentials_aws, CREDENTIAL_AWS),
+            (self.credentials_gcloud, CREDENTIAL_GCLOUD),
+            (self.credentials_kubernetes, CREDENTIAL_KUBERNETES),
+        ] {
+            if !enabled {
+                continue;
+            }
+            for row in rows {
+                let row = (*row).to_owned();
+                if !paths.allow_exceptions.contains(&row)
+                    && paths.allow_exceptions.len() < spore_policy::deny_paths::MAX_ROWS
+                {
+                    paths.allow_exceptions.push(row);
+                }
+            }
+        }
+        for (list, rows) in [
+            (
+                &mut paths.deny_read,
+                spore_policy::deny_paths::STATE_DENY_READ,
+            ),
+            (
+                &mut paths.deny_write,
+                spore_policy::deny_paths::STATE_DENY_WRITE,
+            ),
+        ] {
+            for row in rows {
+                let row = format!("{state}/{row}");
+                if !list.contains(&row) && list.len() < spore_policy::deny_paths::MAX_ROWS {
+                    list.push(row);
+                }
+            }
+        }
+        (paths, notice)
+    }
+
+    /// The folder that safe downloads write into. The workspace folder wins
+    /// when it already exists, so a project can own its downloads.
+    pub fn download_dir(&self) -> PathBuf {
+        crate::downloads::resolve(&self.workspace, &self.state_dir)
+    }
+
+    /// Extra writable roots from the configuration file and from the user list
+    /// in `path-permissions.json`, without duplicates.
+    pub fn writable_roots(&self) -> Vec<PathBuf> {
+        let mut roots = self.writable_roots.clone();
+        for row in &self.deny_paths().0.writable_roots {
+            let path = PathBuf::from(row);
+            if !roots.contains(&path) {
+                roots.push(path);
+            }
+        }
+        roots
+    }
+
     /// Build the validated-input guard policy from this configuration.
     pub fn guard_policy(&self) -> spore_policy::guard::GuardPolicy {
         let mut policy = spore_policy::guard::GuardPolicy {
             workspace: self.workspace.clone(),
             read_only_roots: self.read_only_roots.clone(),
+            writable_roots: self.writable_roots(),
+            download_dir: Some(self.download_dir()),
+            deny_paths: self.deny_paths().0,
             ..spore_policy::guard::GuardPolicy::default()
         };
         self.permissions.apply_to(&mut policy);
+        // The permission and settings files live in the state directory. Keep
+        // them readable when that directory is outside the workspace and home.
+        // A hard denial still wins, and a write stays subject to the usual rules.
+        if !policy
+            .read_only_roots
+            .iter()
+            .any(|root| self.state_dir.starts_with(root))
+        {
+            policy.read_only_roots.push(self.state_dir.clone());
+        }
+        // The read-only home is a mount, so the agent must also be allowed to
+        // read it. A denied path still wins, and a write there is refused.
+        if self.sandbox_read_only_home
+            && self.backend == "bubblewrap"
+            && let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from)
+            && !policy.read_only_roots.contains(&home)
+        {
+            policy.read_only_roots.push(home);
+        }
         if self.backend == "none" && !self.read_only_host {
             policy.outside_read = spore_policy::guard::GuardAction::Allow;
             policy.protected_read = spore_policy::guard::GuardAction::Allow;
@@ -709,7 +948,7 @@ impl Config {
         self.backend = "none".into();
         self.container_image = None;
         self.delegation_enabled = false;
-        self.max_agents = 1;
+        self.max_subagents = 1;
         self.mode = Mode::Ask;
         self.permission_mode = Some(PermissionMode::Strict);
         self.tool_approvals = false;
@@ -719,6 +958,7 @@ impl Config {
         self.background_checks.clear();
         self.web_network = false;
         self.sandbox_network = false;
+        self.sandbox_ssh_agent = false;
         self.auto_resume = false;
         self.defer_optional_tools = false;
 
@@ -791,6 +1031,9 @@ impl Config {
         )
     }
     pub fn validate(&self) -> Result<(), String> {
+        if self.agent_backend.uses_pi() {
+            self.agent_backend.runtime()?;
+        }
         self.api_proxy.validate().map_err(str::to_string)?;
         crate::instructions::validate(&self.instruction_files)?;
         crate::resources::validate(&self.resources)?;
@@ -798,12 +1041,21 @@ impl Config {
         self.validate_shell()?;
         self.validate_routes()?;
         self.validate_limits()?;
+        self.validate_sandbox_limits()?;
         self.validate_checks()?;
         self.validate_delegation()?;
         self.validate_backend()?;
         self.validate_tools()?;
         self.git.validate()?;
         self.validate_identity()
+    }
+    /// The sandbox core and memory bounds are checked before any command runs.
+    fn validate_sandbox_limits(&self) -> Result<(), String> {
+        spore_policy::scratch_limit::validate(self.sandbox_scratch_mb)
+            .map_err(|error| format!("invalid sandbox limit: {error}"))?;
+        spore_policy::limits::Limits::from_settings(self.sandbox_cpu_cores, self.sandbox_memory_mb)
+            .validate()
+            .map_err(|error| format!("invalid sandbox limit: {error}"))
     }
     fn validate_shell(&self) -> Result<(), String> {
         if self.shell_environment.len() > MAX_SHELL_ENVIRONMENT_ENTRIES {
@@ -858,6 +1110,14 @@ impl Config {
                     &self.state_dir,
                     self.model_id(),
                 ));
+            } else if kind == Kind::OpenAiCompatible {
+                provider = provider.with_reasoning_plan(
+                    crate::model_discovery::compatible_reasoning_plan(
+                        &self.state_dir,
+                        self.endpoint.as_deref(),
+                        self.model_id(),
+                    ),
+                );
             }
             provider
                 .with_reasoning(Some(effort))
@@ -941,11 +1201,8 @@ impl Config {
         Ok(())
     }
     fn validate_delegation(&self) -> Result<(), String> {
-        if self.max_agents == 0 || self.max_agents > crate::delegation::MAX_AGENTS {
-            return Err("max_agents must be 1 through 8".into());
-        }
-        if self.delegation_enabled && self.backend == "none" {
-            return Err("delegation requires an isolated execution backend".into());
+        if self.max_subagents == 0 || self.max_subagents > crate::delegation::MAX_AGENTS {
+            return Err("max_subagents must be 1 through 8".into());
         }
         if !self.delegation_enabled && self.tools.iter().any(|name| name == "delegate") {
             return Err("the delegate tool requires delegation_enabled".into());
@@ -998,6 +1255,83 @@ impl Config {
         }
         Ok(())
     }
+    /// Refuse a writable root that would expose the host or the credentials.
+    /// A refused row is a configuration error, not a silent skip.
+    fn validate_writable_roots(&self) -> Result<(), String> {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        for root in &self.writable_roots {
+            if !root.is_absolute() {
+                return Err(format!(
+                    "writable root must be absolute: {}",
+                    root.display()
+                ));
+            }
+            if root
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+            {
+                return Err(format!(
+                    "writable root cannot contain parent traversal: {}",
+                    root.display()
+                ));
+            }
+            // A dangerous path is refused by name, whether or not this host has it.
+            // A sandbox can hide directories such as `/var`, and the answer must
+            // not depend on that view.
+            if DANGEROUS_WRITABLE_ROOTS
+                .iter()
+                .any(|refused| root == Path::new(refused))
+            {
+                return Err(format!("writable root is refused: {}", root.display()));
+            }
+            let resolved = match root.canonicalize() {
+                Ok(resolved) => resolved,
+                Err(_) => {
+                    return Err(format!("writable root does not exist: {}", root.display()));
+                }
+            };
+            if !resolved.is_dir() {
+                return Err(format!(
+                    "writable root must be a directory: {}",
+                    root.display()
+                ));
+            }
+            if DANGEROUS_WRITABLE_ROOTS
+                .iter()
+                .any(|refused| resolved == Path::new(refused))
+            {
+                return Err(format!("writable root is refused: {}", resolved.display()));
+            }
+            let credentials = [self.state_dir.clone(), crate::state::default_dir()];
+            let relative_credentials = [
+                PathBuf::from(".spore"),
+                PathBuf::from(".ssh"),
+                PathBuf::from(".aws"),
+                PathBuf::from(".gnupg"),
+            ];
+            // The risk is a root that contains a credential directory, because
+            // then the agent can write inside it. A project below the state
+            // directory is not a credential exposure by itself.
+            let is_credential = credentials
+                .iter()
+                .any(|base| base.starts_with(&resolved) || base == &resolved)
+                || relative_credentials.iter().any(|relative| {
+                    home.as_ref()
+                        .is_some_and(|home| resolved == home.join(relative))
+                });
+            if is_credential
+                || resolved == Path::new("/")
+                || home.as_ref().is_some_and(|home| &resolved == home)
+            {
+                return Err(format!(
+                    "writable root exposes credentials or the whole home: {}",
+                    resolved.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn validate_identity(&self) -> Result<(), String> {
         if self
             .model
@@ -1006,9 +1340,13 @@ impl Config {
         {
             return Err("invalid model identifier".into());
         }
-        if self.modules.len() > 32 || self.read_only_roots.len() > 32 {
-            return Err("too many modules or read-only roots".into());
+        if self.modules.len() > 32
+            || self.read_only_roots.len() > 32
+            || self.writable_roots.len() > 32
+        {
+            return Err("too many modules, read-only roots, or writable roots".into());
         }
+        self.validate_writable_roots()?;
         Ok(())
     }
     fn validate_tools(&self) -> Result<(), String> {
@@ -1026,6 +1364,7 @@ impl Config {
             "code_worker",
             "delegate",
             "jobs",
+            "service",
             "checks",
             "ask_user_question",
             "todo",
@@ -1059,10 +1398,13 @@ impl Config {
                 return Err("unknown or duplicate built-in tool".into());
             }
         }
-        if self.tools.iter().any(|tool| tool == "jobs")
-            && !self.tools.iter().any(|tool| tool == "bash")
-        {
-            return Err("managed jobs require enabled bash".into());
+        if !self.tools.iter().any(|tool| tool == "bash") {
+            if self.tools.iter().any(|tool| tool == "jobs") {
+                return Err("managed jobs require enabled bash".into());
+            }
+            if self.tools.iter().any(|tool| tool == "service") {
+                return Err("managed services require enabled bash".into());
+            }
         }
         Ok(())
     }
@@ -1071,6 +1413,13 @@ impl Config {
         self.workspace = self.workspace.canonicalize()?;
         self.read_only_roots = self
             .read_only_roots
+            .iter()
+            .map(|p| p.canonicalize())
+            .collect::<Result<_, _>>()?;
+        // A writable root must already exist; a missing row is a launch error,
+        // never a created directory.
+        self.writable_roots = self
+            .writable_roots
             .iter()
             .map(|p| p.canonicalize())
             .collect::<Result<_, _>>()?;
@@ -1110,6 +1459,7 @@ impl Config {
             && !self.read_only_host
             && std::iter::once(&self.workspace)
                 .chain(self.read_only_roots.iter())
+                .chain(self.writable_roots.iter())
                 .any(|root| resolved.starts_with(root))
         {
             return Err(io::Error::other(
@@ -1118,6 +1468,17 @@ impl Config {
         }
         crate::state::ensure_layout(&resolved)?;
         self.state_dir = resolved;
+        self.shared_environment = crate::shared_environment::load(&self.state_dir)?;
+        // The download folder exists before any tool runs, with owner-only
+        // rights, and old downloads leave at launch.
+        let folder = crate::downloads::resolve(&self.workspace, &self.state_dir);
+        if let Err(error) = crate::downloads::prepare(&folder) {
+            return Err(io::Error::other(format!(
+                "download folder {} was not created: {error}",
+                folder.display()
+            )));
+        }
+        let _ = crate::downloads::prune(&folder);
         if self.shell_home.is_some() || self.backend != "none" || !self.inherit_environment {
             let shell_home = self
                 .shell_home
@@ -1139,6 +1500,9 @@ impl Config {
     /// loads the deferred schemas, and MCP call names stay eager because they
     /// are policy entries rather than advertised schemas.
     pub fn effective_deferred_tools(&self) -> Vec<String> {
+        if self.agent_backend.source("tools") == spore_agent::native::Source::Pi {
+            return vec![];
+        }
         let mut names = Vec::new();
         let mut seen = BTreeSet::new();
         let mut push = |name: &str| {
@@ -1166,6 +1530,13 @@ impl Config {
     }
 
     pub fn effective_tools(&self) -> Vec<String> {
+        if self.agent_backend.source("tools") == spore_agent::native::Source::Pi {
+            return ["read", "bash", "edit", "write"]
+                .into_iter()
+                .filter(|name| self.tools.iter().any(|allowed| allowed == name))
+                .map(str::to_owned)
+                .collect();
+        }
         let mut tools = self.tools.clone();
         if self.delegation_enabled && !tools.iter().any(|name| name == "delegate") {
             tools.push("delegate".into());
@@ -1194,8 +1565,10 @@ impl Config {
     pub fn model_id(&self) -> &str {
         self.model.as_deref().unwrap_or(match self.provider {
             Some(Kind::OpenAi) => "gpt-4.1",
+            Some(Kind::OpenAiCompatible) => "",
             Some(Kind::Anthropic) | Some(Kind::Claude) => "claude-sonnet-4-6",
             Some(Kind::OpenCode) | Some(Kind::OpenCodeGo) => "kimi-k3",
+            Some(Kind::CommandCode) | Some(Kind::CommandCodeSub) => "gpt-6-sol",
             Some(Kind::Codex) | None => "gpt-6.1-sol",
         })
     }
@@ -1203,40 +1576,33 @@ impl Config {
     /// Replace stored reasoning preferences the active model cannot honor.
     pub fn resolve_reasoning(&mut self) {
         let state_dir = self.state_dir.clone();
+        let endpoint = self.endpoint.clone();
+        let provider = self.provider;
+        let resolve = |kind, model: &str, effort| {
+            crate::reasoning::resolve_reasoning_effort_for_endpoint(
+                kind,
+                &state_dir,
+                model,
+                effort,
+                (provider == Some(kind))
+                    .then_some(endpoint.as_deref())
+                    .flatten(),
+            )
+        };
         if let Some(defaults) = self.default_models.as_mut() {
             for (_, route) in defaults.routes_mut() {
-                route.thinking = crate::reasoning::resolve_reasoning_effort(
-                    route.provider,
-                    &state_dir,
-                    &route.model,
-                    route.thinking,
-                );
+                route.thinking = resolve(route.provider, &route.model, route.thinking);
             }
         }
         if let Some(defaults) = self.launch_default_models.as_mut() {
             for (_, route) in defaults.routes_mut() {
-                route.thinking = crate::reasoning::resolve_reasoning_effort(
-                    route.provider,
-                    &state_dir,
-                    &route.model,
-                    route.thinking,
-                );
+                route.thinking = resolve(route.provider, &route.model, route.thinking);
             }
         }
         if let Some(route) = self.pinned_model.clone() {
-            self.reasoning_effort = crate::reasoning::resolve_reasoning_effort(
-                route.provider,
-                &state_dir,
-                &route.model,
-                self.reasoning_effort,
-            );
+            self.reasoning_effort = resolve(route.provider, &route.model, self.reasoning_effort);
         } else if let Some(kind) = self.provider {
-            self.reasoning_effort = crate::reasoning::resolve_reasoning_effort(
-                kind,
-                &state_dir,
-                self.model_id(),
-                self.reasoning_effort,
-            );
+            self.reasoning_effort = resolve(kind, self.model_id(), self.reasoning_effort);
         }
     }
 }

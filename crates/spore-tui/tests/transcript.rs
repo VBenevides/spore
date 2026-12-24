@@ -1,10 +1,14 @@
 use spore_tui::{
-    sections::{Kind, Section, lines},
-    theme::{Theme, Token},
+    sections::{Kind, Section, lines_with_theme},
+    theme::{ColorMode, Theme, Token},
 };
 
+fn theme() -> Theme {
+    Theme::new(ColorMode::TrueColor, false)
+}
+
 fn markdown(text: &str) -> Vec<ratatui::text::Line<'static>> {
-    lines(
+    lines_with_theme(
         &Section {
             kind: Kind::Assistant,
             text: text.into(),
@@ -12,7 +16,7 @@ fn markdown(text: &str) -> Vec<ratatui::text::Line<'static>> {
         },
         72,
         true,
-        true,
+        theme(),
     )
 }
 
@@ -44,7 +48,7 @@ fn headings_lists_quotes_and_links_get_distinct_styles() {
 
 #[test]
 fn fences_label_their_language_and_keep_signs_without_edit_colors() {
-    let theme = Theme::current(true);
+    let theme = theme();
     let rendered = markdown("```diff\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new\n```");
     let text = rendered.iter().map(ToString::to_string).collect::<Vec<_>>();
     assert!(text.iter().any(|line| line.contains("``` diff")));

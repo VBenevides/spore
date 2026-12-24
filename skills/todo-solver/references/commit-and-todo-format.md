@@ -30,8 +30,9 @@ evidence commit. Detect ignored paths with
 ```text
 type(system): short imperative phrase
 
-- Optional implementation detail
-- Optional test/detail line
+- topic: imperative change - reason
+
+  One to three sentences about the cause, the tradeoff, or the evidence.
 ```
 
 Examples:
@@ -39,15 +40,25 @@ Examples:
 ```text
 feat(auth): add staged Codex account login
 
-- Authenticate profiles in an isolated CODEX_HOME
-- Preserve the currently selected live account
+- profile isolation: authenticate inside a CODEX_HOME - avoid touching live state
+
+  The old flow wrote into the live profile and lost the selected account.
+
+- live account: keep the current selection - prevent an accidental switch
+
+  A failed login must restore the previous account.
 ```
 
 ```text
 fix(usage): ignore repeated cumulative token snapshots
 
-- Attribute only positive cumulative deltas
-- Add regression coverage for repeated last_token_usage events
+- cumulative deltas: attribute only positive changes - drop repeated snapshots
+
+  A repeated snapshot reported the same tokens twice.
+
+- regression tests: cover repeated last_token_usage events - lock the behavior
+
+  One test sends the same snapshot twice and checks the counter.
 ```
 
 ## Evidence in TODO.md

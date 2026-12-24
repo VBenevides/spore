@@ -2,7 +2,10 @@
 use crate::application::{last_prompt_tokens, regular_usage, usage_values};
 use serde::Deserialize;
 use serde_json::Value;
-use spore_agent::SessionStore;
+use spore_agent::{
+    SessionStore,
+    journal::{kind, role},
+};
 use spore_models::{ImagePart, Message};
 use spore_protocol::{Page, timer::TimerTokens};
 use std::{
@@ -20,20 +23,18 @@ struct FavoriteRecord {
 }
 /// A normal user message or a detached side conversation starts a display page.
 pub fn is_page_start(record: &Value) -> Option<bool> {
-    if record["type"] == "message" && record["message"]["role"] == "user" {
+    if kind(record) == Some("message") && role(record) == Some("user") {
         Some(false)
-    } else if record["type"] == "btw_message" {
+    } else if matches!(record["type"].as_str(), Some("btw_message" | "btw_pending")) {
         Some(true)
     } else {
         None
     }
 }
 
-/// Page spans as `(start, end_exclusive, detached)`. A detached side session
-/// owns exactly one thread page: consecutive `btw_message` exchanges extend the
-/// page instead of opening new ones. A normal user message always closes the
-/// current page (detached or not) and starts the next non-detached page.
-pub fn page_bounds(records: &[Value]) -> Vec<(usize, usize, bool)> {
+/// Raw page spans, including a page whose prompt was withdrawn. The previous
+/// page still ends at that start, so its token and timing boundaries stay exact.
+fn all_page_bounds(records: &[Value]) -> Vec<(usize, usize, bool)> {
     let mut bounds = Vec::new();
     let mut current: Option<(usize, bool)> = None;
     for (position, record) in records.iter().enumerate() {
@@ -56,6 +57,29 @@ pub fn page_bounds(records: &[Value]) -> Vec<(usize, usize, bool)> {
     bounds
 }
 
+/// Prompt identities that a quick cancellation withdrew before any model or
+/// tool effect. The marker stays durable, but the prompt never reaches context.
+fn withdrawn_prompts(records: &[Value]) -> HashSet<u64> {
+    records
+        .iter()
+        .filter(|record| record["type"] == "prompt_withdrawn")
+        .filter_map(|record| record["prompt_id"].as_u64())
+        .collect()
+}
+
+/// Page spans as `(start, end_exclusive, detached)`. A detached side session
+/// owns exactly one thread page: consecutive `btw_message` exchanges extend the
+/// page instead of opening new ones. A normal user message always closes the
+/// current page (detached or not) and starts the next non-detached page. A
+/// withdrawn prompt keeps its end boundary but loses its page.
+pub fn page_bounds(records: &[Value]) -> Vec<(usize, usize, bool)> {
+    let withdrawn = withdrawn_prompts(records);
+    all_page_bounds(records)
+        .into_iter()
+        .filter(|(start, _, _)| !withdrawn.contains(&((start + 1) as u64)))
+        .collect()
+}
+
 const MAX_BTW_PROMPT: usize = 256 * 1024;
 const MAX_BTW_REPLY: usize = 1024 * 1024;
 
@@ -67,8 +91,23 @@ struct BtwRecord {
     prompt: String,
     reply: String,
 }
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BtwPendingRecord {
+    #[serde(rename = "type")]
+    kind: String,
+    prompt: String,
+}
 fn btw(records: &[Value]) -> io::Result<()> {
     for record in records {
+        if record["type"] == "btw_pending" {
+            let entry: BtwPendingRecord =
+                serde_json::from_value(record.clone()).map_err(io::Error::other)?;
+            if entry.kind != "btw_pending" || entry.prompt.len() > MAX_BTW_PROMPT {
+                return Err(io::Error::other("invalid detached pending record"));
+            }
+            continue;
+        }
         if record["type"] != "btw_message" {
             continue;
         }
@@ -84,7 +123,10 @@ fn btw(records: &[Value]) -> io::Result<()> {
 }
 
 fn favorites(records: &[Value]) -> io::Result<BTreeMap<u64, bool>> {
-    let prompts = page_bounds(records)
+    // A withdrawn page is no longer displayed, but its durable favorite still
+    // names a real prompt. Accept it so the old marker cannot invalidate the
+    // journal. Detached pages keep their own start records here as well.
+    let prompts = all_page_bounds(records)
         .into_iter()
         .map(|(start, _, _)| (start + 1) as u64)
         .collect::<HashSet<_>>();
@@ -107,8 +149,18 @@ pub fn set_favorite(
     prompt_id: u64,
     favorite: bool,
 ) -> io::Result<Page> {
-    validate_metadata(store.records())?;
-    let mut page = index(store.records())
+    set_favorite_with_archive(store, None, prompt_id, favorite)
+}
+
+/// Save a favorite after exact validation of archived user messages.
+pub fn set_favorite_with_archive(
+    store: &mut dyn SessionStore,
+    archive: Option<&crate::sessions::ArchiveReader>,
+    prompt_id: u64,
+    favorite: bool,
+) -> io::Result<Page> {
+    validate_metadata_with_archive(store.records(), archive)?;
+    let mut page = index_with_archive(store.records(), archive)
         .into_iter()
         .find(|p| p.prompt_id == prompt_id)
         .ok_or_else(|| io::Error::other("prompt identity does not exist"))?;
@@ -140,7 +192,7 @@ fn timings(records: &[Value]) -> io::Result<BTreeMap<u64, u64>> {
     let mut started = HashSet::new();
     let mut timings = BTreeMap::new();
     for (i, r) in records.iter().enumerate() {
-        if r["type"] == "message" && r["message"]["role"] == "user" {
+        if kind(r) == Some("message") && role(r) == Some("user") {
             started.insert((i + 1) as u64);
         }
         if r["type"] != "interaction_timing" {
@@ -169,10 +221,16 @@ pub fn turn_tokens(records: &[Value], prompt_id: u64) -> io::Result<TimerTokens>
         .find(|(start, _, _)| (start + 1) as u64 == prompt_id)
         .map(|(start, end, _)| (start, end))
         .ok_or_else(|| io::Error::other("prompt identity does not exist"))?;
-    let before = last_prompt_tokens(&records[..start]);
+    Ok(span_tokens(
+        last_prompt_tokens(&records[..start]),
+        &records[start..end],
+    ))
+}
+
+fn span_tokens(before: Option<u64>, page: &[Value]) -> TimerTokens {
     let mut output_tokens = 0_u64;
     let mut after = None;
-    for record in &records[start..end] {
+    for record in page {
         if !regular_usage(record) {
             continue;
         }
@@ -185,7 +243,7 @@ pub fn turn_tokens(records: &[Value], prompt_id: u64) -> io::Result<TimerTokens>
             after = Some(prompt);
         }
     }
-    Ok(TimerTokens {
+    TimerTokens {
         output_tokens,
         context_delta: match (before, after) {
             // A journal with no earlier usage started that page from an empty
@@ -194,7 +252,30 @@ pub fn turn_tokens(records: &[Value], prompt_id: u64) -> io::Result<TimerTokens>
             (Some(before), Some(after)) if before != after => after as i64 - before as i64,
             _ => 0,
         },
-    })
+    }
+}
+
+/// The duration and tokens of every page, in the order of [`page_bounds`].
+/// Detached pages have neither. Call this after the metadata was validated.
+pub fn page_timers(records: &[Value]) -> io::Result<Vec<(Option<u64>, TimerTokens)>> {
+    let timings = timings(records)?;
+    let mut before = None;
+    let mut scanned = 0;
+    Ok(page_bounds(records)
+        .into_iter()
+        .map(|(start, end, detached)| {
+            before = last_prompt_tokens(&records[scanned..start]).or(before);
+            scanned = start;
+            if detached {
+                return (None, TimerTokens::default());
+            }
+            let prompt_id = (start + 1) as u64;
+            (
+                timings.get(&prompt_id).copied(),
+                span_tokens(before, &records[start..end]),
+            )
+        })
+        .collect())
 }
 
 #[derive(serde::Deserialize)]
@@ -226,7 +307,10 @@ fn images_are_journal_subset(preserved: &[ImagePart], journal: &[ImagePart]) -> 
         .iter()
         .all(|image| journal.by_ref().any(|candidate| candidate == image))
 }
-fn checkpoint(records: &[Value]) -> io::Result<Option<Checkpoint>> {
+fn checkpoint_with_archive(
+    records: &[Value],
+    archive: Option<&crate::sessions::ArchiveReader>,
+) -> io::Result<Option<Checkpoint>> {
     let mut latest: Option<Checkpoint> = None;
     let mut reset = None;
     for (position, record) in records.iter().enumerate() {
@@ -241,7 +325,7 @@ fn checkpoint(records: &[Value]) -> io::Result<Option<Checkpoint>> {
     }
     let mut prompts = Vec::new();
     for (position, record) in records.iter().enumerate() {
-        if record["type"] == "message" && record["message"]["role"] == "user" {
+        if kind(record) == Some("message") && role(record) == Some("user") {
             prompts.push((position + 1) as u64);
         }
         if record["type"] != "context_checkpoint" || reset.is_some_and(|reset| position < reset) {
@@ -272,9 +356,9 @@ fn checkpoint(records: &[Value]) -> io::Result<Option<Checkpoint>> {
             }
             // The retained suffix may begin with a continuation, which reaches
             // the model as a user message without opening a page.
-            let retained_role = match records[start]["type"].as_str() {
+            let retained_role = match kind(&records[start]) {
                 Some("continuation") => Some("user"),
-                Some("message") => records[start]["message"]["role"].as_str(),
+                Some("message") => role(&records[start]),
                 _ => None,
             };
             if prompts
@@ -290,25 +374,52 @@ fn checkpoint(records: &[Value]) -> io::Result<Option<Checkpoint>> {
                 return Err(invalid());
             }
             let previous_start = latest.as_ref().map_or(0, |c| c.active_from - 1);
-            let mut expected = latest
+            let full_previous = latest
                 .as_ref()
                 .map_or_else(Vec::new, |c| c.preserved_users.clone());
+            let active_previous = latest.as_ref().map_or(0, |c| {
+                spore_agent::active_preserved_users(
+                    records,
+                    c.through,
+                    c.active_from as u64,
+                    c.preserved_users.len(),
+                )
+            });
+            let mut expected =
+                full_previous[full_previous.len().saturating_sub(active_previous)..].to_vec();
+            let mut expected_legacy = full_previous;
             let mut prefix = Vec::<Message>::new();
             let mut suffix = Vec::<Message>::new();
             for (index, record) in records[..position].iter().enumerate() {
                 if index >= previous_start
                     && index < start
-                    && record["type"] == "message"
-                    && record["message"]["role"] == "user"
+                    && kind(record) == Some("message")
+                    && role(record) == Some("user")
                 {
-                    expected
-                        .push(Message::deserialize(&record["message"]).map_err(io::Error::other)?);
+                    // Archived user text is read only for the exact checkpoint
+                    // comparison. Never substitute an empty message or a digest.
+                    let original;
+                    let record = if crate::sessions::is_stub(record) {
+                        let archive = archive.ok_or_else(|| {
+                            io::Error::other("archived user validation requires the journal reader")
+                        })?;
+                        original = archive.read(index, index + 1)?;
+                        original.first().ok_or_else(invalid)?
+                    } else {
+                        record
+                    };
+                    let message =
+                        Message::deserialize(&record["message"]).map_err(io::Error::other)?;
+                    expected_legacy.push(message.clone());
+                    expected.push(message);
                 }
                 if index >= previous_start
                     && index < start
                     && spore_agent::continuation::is_continuation(record)
                 {
-                    expected.push(spore_agent::continuation::message(record)?);
+                    let message = spore_agent::continuation::message(record)?;
+                    expected_legacy.push(message.clone());
+                    expected.push(message);
                 }
                 if index >= previous_start
                     && record["type"] == "steering"
@@ -322,15 +433,16 @@ fn checkpoint(records: &[Value]) -> io::Result<Option<Checkpoint>> {
                                 .is_some_and(|id| id < c.active_from as u64)
                     })
                 {
+                    let text = record["text"].as_str().ok_or_else(invalid)?;
                     let last = expected.last_mut().ok_or_else(invalid)?;
-                    spore_agent::steering::append(
-                        last,
-                        record["text"].as_str().ok_or_else(invalid)?,
-                    );
+                    spore_agent::steering::append(last, text);
+                    if let Some(last) = expected_legacy.last_mut() {
+                        spore_agent::steering::append(last, text);
+                    }
                 }
                 let message = if spore_agent::continuation::is_continuation(record) {
                     Some(spore_agent::continuation::message(record)?)
-                } else if matches!(record["type"].as_str(), Some("message" | "tool_outcome")) {
+                } else if matches!(kind(record), Some("message" | "tool_outcome")) {
                     // An archived stub carries only its role and its call
                     // identities, so the pairing check reads it through the
                     // accessor instead of deserializing an empty message.
@@ -351,7 +463,11 @@ fn checkpoint(records: &[Value]) -> io::Result<Option<Checkpoint>> {
             // History rehydrates session images, while journal messages keep only
             // their source references. Compare those images in journal form and
             // restore from the canonical reference, never checkpoint payloads.
-            for message in users.iter_mut().chain(expected.iter_mut()) {
+            for message in users
+                .iter_mut()
+                .chain(expected.iter_mut())
+                .chain(expected_legacy.iter_mut())
+            {
                 for image in message.images.iter_mut() {
                     if image.source.as_deref().is_some_and(|source| {
                         source.starts_with(crate::attachments::SESSION_IMAGE_PREFIX)
@@ -363,12 +479,18 @@ fn checkpoint(records: &[Value]) -> io::Result<Option<Checkpoint>> {
             // Image retention can delete a referenced file, so the checkpoint can
             // no longer rehydrate that image and omits it. Text, steering, and
             // every other field still have to match exactly.
-            let users_match = users.len() == expected.len()
-                && users.iter().zip(&expected).all(|(user, original)| {
-                    let mut candidate = original.clone();
-                    candidate.images = user.images.clone();
-                    candidate == *user && images_are_journal_subset(&user.images, &original.images)
-                });
+            let matches = |expected: &[Message]| {
+                users.len() == expected.len()
+                    && users.iter().zip(expected).all(|(user, original)| {
+                        let mut candidate = original.clone();
+                        candidate.images = user.images.clone();
+                        candidate == *user
+                            && images_are_journal_subset(&user.images, &original.images)
+                    })
+            };
+            // New checkpoints drop users archived by an earlier checkpoint.
+            // Older journals kept the cumulative list, so accept that shape too.
+            let users_match = matches(&expected) || matches(&expected_legacy);
             if !users_match
                 || !spore_agent::complete_context_groups(&suffix)
                 || !spore_agent::complete_context_groups(&prefix)
@@ -388,7 +510,17 @@ fn checkpoint(records: &[Value]) -> io::Result<Option<Checkpoint>> {
 }
 /// Validate display records before a trusted read or mutation. Conversation text is not parsed here.
 pub fn validate_metadata(records: &[Value]) -> io::Result<()> {
-    validated_checkpoint(records).map(|_| ())
+    validate_metadata_with_archive(records, None)
+}
+
+/// Validate metadata and compare archived user messages with their original
+/// journal records. A missing reader fails closed when a user record is a stub.
+pub fn validate_metadata_with_archive(
+    records: &[Value],
+    archive: Option<&crate::sessions::ArchiveReader>,
+) -> io::Result<()> {
+    validate_non_checkpoint(records)?;
+    checkpoint_with_archive(records, archive).map(|_| ())
 }
 
 fn validate_non_checkpoint(records: &[Value]) -> io::Result<()> {
@@ -397,21 +529,96 @@ fn validate_non_checkpoint(records: &[Value]) -> io::Result<()> {
     spore_agent::steering::validate_records(records)?;
     spore_agent::continuation::validate(records)?;
     btw(records)?;
+    withdrawals(records)?;
     favorites(records)?;
     timings(records)?;
     Ok(())
 }
 
-fn validated_checkpoint(records: &[Value]) -> io::Result<Option<Checkpoint>> {
-    validate_non_checkpoint(records)?;
-    checkpoint(records)
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WithdrawalRecord {
+    #[serde(rename = "type")]
+    kind: String,
+    prompt_id: u64,
+}
+
+/// Record types that may follow a prompt when the turn failed before any
+/// reply or tool effect. A withdrawal must never hide model output, a tool
+/// effect, or a steering edit.
+fn withdrawable_after_prompt(record: &Value) -> bool {
+    matches!(
+        record["type"].as_str(),
+        Some(
+            "interaction_timing"
+                | "usage"
+                | "provider_failure"
+                | "empty_reply"
+                | "turn_failure"
+                | "btw_message"
+        )
+    )
+}
+
+/// True when `prompt_id` names a user message at or before `end`, and every
+/// record between that message and `end` is failure metadata that proves no
+/// model reply or tool effect. `end` is exclusive.
+pub(crate) fn can_withdraw_prompt(records: &[Value], prompt_id: u64, end: usize) -> bool {
+    let Some(index) = prompt_id
+        .checked_sub(1)
+        .and_then(|index| usize::try_from(index).ok())
+    else {
+        return false;
+    };
+    if index >= end || end > records.len() {
+        return false;
+    }
+    if kind(&records[index]) != Some("message") || role(&records[index]) != Some("user") {
+        return false;
+    }
+    if records[..end].iter().any(|record| {
+        record["type"] == "prompt_withdrawn" && record["prompt_id"].as_u64() == Some(prompt_id)
+    }) {
+        return false;
+    }
+    records[index + 1..end]
+        .iter()
+        .all(withdrawable_after_prompt)
+}
+
+fn withdrawals(records: &[Value]) -> io::Result<HashSet<u64>> {
+    let mut seen = HashSet::new();
+    for (index, record) in records.iter().enumerate() {
+        if record["type"] != "prompt_withdrawn" {
+            continue;
+        }
+        let entry: WithdrawalRecord =
+            serde_json::from_value(record.clone()).map_err(io::Error::other)?;
+        if entry.kind != "prompt_withdrawn"
+            || !can_withdraw_prompt(records, entry.prompt_id, index)
+            || !seen.insert(entry.prompt_id)
+        {
+            return Err(io::Error::other("invalid prompt withdrawal"));
+        }
+    }
+    Ok(seen)
 }
 
 /// Check whether only the compacted checkpoint is unusable. Validate the full
 /// original history before permitting a durable reset. Other corruption fails.
-pub(crate) fn needs_checkpoint_reset(records: &[Value]) -> io::Result<bool> {
-    if checkpoint(records).is_ok() {
+pub(crate) fn needs_checkpoint_reset(
+    records: &[Value],
+    archive: Option<&crate::sessions::ArchiveReader>,
+) -> io::Result<bool> {
+    if checkpoint_with_archive(records, archive).is_ok() {
         return Ok(false);
+    }
+    // A reset restores original context. Check the original records, not their
+    // metadata, before allowing the durable reset.
+    if let Some(archive) = archive {
+        let mut full = archive.read(0, archive.archived())?;
+        full.extend_from_slice(&records[archive.archived()..]);
+        return needs_checkpoint_reset(&full, None);
     }
     validate_non_checkpoint(records)?;
     // A malformed recovery marker is not an invalid checkpoint fallback.
@@ -427,7 +634,17 @@ pub(crate) fn needs_checkpoint_reset(records: &[Value]) -> io::Result<bool> {
 }
 /// Reconstruct effective model context without rewriting any saved page.
 pub fn restore(records: &[Value]) -> io::Result<Vec<Message>> {
-    let checkpoint = validated_checkpoint(records)?;
+    restore_with_archive(records, None)
+}
+
+/// Restore active context while validating archived users against the journal.
+pub fn restore_with_archive(
+    records: &[Value],
+    archive: Option<&crate::sessions::ArchiveReader>,
+) -> io::Result<Vec<Message>> {
+    validate_non_checkpoint(records)?;
+    let withdrawn = withdrawn_prompts(records);
+    let checkpoint = checkpoint_with_archive(records, archive)?;
     let mut messages = Vec::new();
     if let Some(c) = &checkpoint {
         let mut summary = Message::user(&c.summary);
@@ -437,6 +654,9 @@ pub fn restore(records: &[Value]) -> io::Result<Vec<Message>> {
     }
     let start = checkpoint.as_ref().map_or(0, |c| c.active_from - 1);
     for (index, record) in records.iter().enumerate().skip(start) {
+        if withdrawn.contains(&((index + 1) as u64)) {
+            continue;
+        }
         if record["type"] == "tool_reconciliation" {
             messages.push(crate::recovery::message(record)?);
         }
@@ -461,9 +681,19 @@ pub fn restore(records: &[Value]) -> io::Result<Vec<Message>> {
                     .ok_or_else(|| io::Error::other("invalid steering text"))?,
             );
         }
-        if spore_agent::continuation::is_continuation(record) {
+        if matches!(kind(record), Some("message" | "tool_outcome"))
+            && crate::sessions::is_stub(record)
+        {
+            let archive = archive
+                .ok_or_else(|| io::Error::other("archived message requires the journal reader"))?;
+            let original = archive.read(index, index + 1)?;
+            let original = original
+                .first()
+                .ok_or_else(|| io::Error::other("archived message is missing"))?;
+            messages.push(Message::deserialize(&original["message"]).map_err(io::Error::other)?);
+        } else if spore_agent::continuation::is_continuation(record) {
             messages.push(spore_agent::continuation::message(record)?);
-        } else if matches!(record["type"].as_str(), Some("message" | "tool_outcome")) {
+        } else if matches!(kind(record), Some("message" | "tool_outcome")) {
             messages.push(Message::deserialize(&record["message"]).map_err(io::Error::other)?);
         }
     }
@@ -474,12 +704,29 @@ pub fn restore(records: &[Value]) -> io::Result<Vec<Message>> {
 /// are covered by the latest context checkpoint and never reach a request, so
 /// they are display-only.
 pub fn archived_end(records: &[Value]) -> io::Result<usize> {
-    Ok(checkpoint(records)?.map_or(0, |checkpoint| checkpoint.active_from.saturating_sub(1)))
+    archived_end_with_archive(records, None)
+}
+
+/// Find the active boundary with exact validation of archived user messages.
+pub fn archived_end_with_archive(
+    records: &[Value],
+    archive: Option<&crate::sessions::ArchiveReader>,
+) -> io::Result<usize> {
+    Ok(checkpoint_with_archive(records, archive)?
+        .map_or(0, |checkpoint| checkpoint.active_from.saturating_sub(1)))
 }
 
 pub fn index(records: &[Value]) -> Vec<Page> {
+    index_with_archive(records, None)
+}
+
+/// Derive page metadata using the reader for archived user validation.
+pub fn index_with_archive(
+    records: &[Value],
+    archive: Option<&crate::sessions::ArchiveReader>,
+) -> Vec<Page> {
     let favorites = favorites(records).unwrap_or_default();
-    let checkpoint = checkpoint(records).ok().flatten();
+    let checkpoint = checkpoint_with_archive(records, archive).ok().flatten();
     let known = checkpoint.is_some()
         || records
             .first()
@@ -560,6 +807,67 @@ mod tests {
         assert_eq!(pages[1].prompt_id, 3);
         assert!(!pages[2].detached);
         assert_eq!(pages[2].prompt_id, 5);
+    }
+
+    #[test]
+    fn a_withdrawn_prompt_is_not_context_and_does_not_open_a_page() {
+        let records = vec![
+            user("first"),
+            assistant("answer"),
+            user("forget me"),
+            json!({"type":"interaction_timing","prompt_id":3,"elapsed_ms":2_000,"status":"cancelled"}),
+            json!({"type":"prompt_withdrawn","prompt_id":3}),
+        ];
+        assert!(validate_metadata(&records).is_ok());
+        assert_eq!(page_bounds(&records), vec![(0, 2, false)]);
+        let restored = restore(&records).unwrap();
+        assert_eq!(restored.len(), 2);
+        assert_eq!(restored[0].text, "first");
+        assert_eq!(restored[1].text, "answer");
+        assert_eq!(index(&records).len(), 1);
+    }
+
+    #[test]
+    fn a_withdrawal_cannot_hide_a_model_or_tool_effect() {
+        for effect in [
+            assistant("reply"),
+            json!({"type":"output_text","text":"partial reply"}),
+            json!({"type":"reasoning","text":"partial thought"}),
+            json!({"type":"tool_intent","id":"call","name":"read"}),
+            json!({"type":"exec_intent","id":"shell","command":"true"}),
+        ] {
+            let records = vec![
+                user("forget me"),
+                effect,
+                json!({"type":"prompt_withdrawn","prompt_id":1}),
+            ];
+            assert!(
+                !can_withdraw_prompt(&records, 1, 2),
+                "the withdrawal hid a model or tool effect"
+            );
+            assert!(
+                restore(&records).is_err(),
+                "the withdrawal hid a model or tool effect"
+            );
+        }
+    }
+
+    #[test]
+    fn both_interrupted_work_literals_restore_without_rewriting_history() {
+        for text in [
+            "Continue the interrupted task",
+            "Continue the interrupted work",
+        ] {
+            let records = vec![
+                user("current task"),
+                spore_agent::continuation::record(text),
+                assistant("done"),
+            ];
+            let restored = restore(&records).unwrap();
+            assert_eq!(restored[1].role, "user");
+            assert_eq!(restored[1].text, text);
+            assert_eq!(index(&records).len(), 1);
+        }
     }
 
     #[test]

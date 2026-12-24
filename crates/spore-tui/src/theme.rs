@@ -726,28 +726,45 @@ pub const MODAL_WIDTH: u16 = 96;
 
 /// Content-sized panel with fixed margins where the terminal has room.
 pub fn modal_width(screen: u16) -> u16 {
-    if screen >= 70 {
-        (u32::from(screen) * 80 / 100) as u16
-    } else {
+    if screen < 60 {
         screen
+    } else {
+        ((u32::from(screen) * 80 / 100) as u16).max(1).min(screen)
     }
 }
 
-/// Content-sized panel with fixed margins where the terminal has room.
+/// Content-sized modal capped at 80% of the screen. The caller sizes the
+/// content first, so a short panel stays short and a long panel scrolls.
+pub fn content_modal(screen: Rect, content_rows: usize) -> Rect {
+    let width = modal_width(screen.width);
+    let max_height = ((u32::from(screen.height) * 80 / 100) as u16)
+        .max(1)
+        .min(screen.height.max(1));
+    let rows = u16::try_from(content_rows.saturating_add(2)).unwrap_or(u16::MAX);
+    let height = rows.min(max_height).max(1).min(screen.height);
+    Rect::new(
+        screen.x + screen.width.saturating_sub(width) / 2,
+        screen.y + screen.height.saturating_sub(height) / 2,
+        width,
+        height,
+    )
+}
+
+/// Centered panel with the legacy 60% height floor and an 80% cap. Callers that
+/// need exact content sizing use `content_modal`.
 pub fn panel(screen: Rect, rows: u16) -> Rect {
     let width = modal_width(screen.width);
-    let cap = if screen.height > 8 {
-        screen.height - 4
-    } else {
-        screen.height
-    };
-    // 60% of the screen height; short terminals keep the requested rows.
+    let max_height = ((u32::from(screen.height) * 80 / 100) as u16)
+        .max(1)
+        .min(screen.height.max(1));
     let height = ((u32::from(screen.height) * 60 / 100) as u16)
         .max(rows)
-        .min(cap);
+        .min(max_height)
+        .max(1)
+        .min(screen.height);
     Rect::new(
-        screen.x + (screen.width - width) / 2,
-        screen.y + (screen.height - height) / 2,
+        screen.x + screen.width.saturating_sub(width) / 2,
+        screen.y + screen.height.saturating_sub(height) / 2,
         width,
         height,
     )
@@ -761,7 +778,19 @@ pub const MODAL_RESERVED_TOP: u16 = 9;
 /// there is not enough room below the reserved top rows. Keeps the footer
 /// rows visible when the panel would otherwise cover them.
 pub fn panel_below(screen: Rect, rows: u16, reserved_top: u16) -> Rect {
-    let mut rect = panel(screen, rows);
+    below(panel(screen, rows), screen, reserved_top)
+}
+
+/// Exact-height panel below the reserved top rows. `rows` includes the border.
+pub fn content_modal_below(screen: Rect, rows: u16, reserved_top: u16) -> Rect {
+    below(
+        content_modal(screen, usize::from(rows.saturating_sub(2))),
+        screen,
+        reserved_top,
+    )
+}
+
+fn below(mut rect: Rect, screen: Rect, reserved_top: u16) -> Rect {
     let top = screen.y.saturating_add(reserved_top).min(screen.bottom());
     let bottom = screen.bottom().saturating_sub(4);
     if rect.y < top {
@@ -792,6 +821,24 @@ mod tests {
             color_mode(true, ThemeName::Dark, false, "xterm-256color", ""),
             ColorMode::Ansi256
         );
+    }
+
+    #[test]
+    fn content_modal_caps_width_and_height_at_eighty_percent() {
+        let large = content_modal(Rect::new(0, 0, 100, 40), 100);
+        assert_eq!(
+            (large.x, large.y, large.width, large.height),
+            (10, 4, 80, 32)
+        );
+        let short = content_modal(Rect::new(0, 0, 100, 40), 2);
+        assert_eq!(
+            (short.x, short.y, short.width, short.height),
+            (10, 18, 80, 4)
+        );
+        let tiny = content_modal(Rect::new(0, 0, 30, 10), 100);
+        assert_eq!((tiny.x, tiny.y, tiny.width, tiny.height), (0, 1, 30, 8));
+        let wide = content_modal(Rect::new(0, 0, 200, 60), 100);
+        assert_eq!((wide.x, wide.y, wide.width, wide.height), (20, 6, 160, 48));
     }
 
     #[test]

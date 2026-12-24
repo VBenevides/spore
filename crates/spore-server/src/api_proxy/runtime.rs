@@ -6,7 +6,8 @@ use std::{
     io::{self, Read, Write},
     os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex},
+    thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{io::AsyncReadExt, net::UnixListener, task::JoinHandle};
@@ -115,12 +116,117 @@ pub fn report(state: &Path) -> io::Result<Option<Value>> {
 }
 
 #[derive(Clone)]
-pub struct Reports(Arc<Mutex<(PathBuf, Value, u64)>>);
+pub struct Reports(Arc<ReportsInner>);
+pub(crate) type Writer = Arc<dyn Fn(&Path, &Value) -> io::Result<()> + Send + Sync>;
+
+struct PendingState {
+    value: Option<Value>,
+    closed: bool,
+    queued: u64,
+    written: u64,
+}
+struct Pending {
+    slot: Mutex<PendingState>,
+    ready: Condvar,
+}
+impl Pending {
+    fn new() -> Self {
+        Self {
+            slot: Mutex::new(PendingState {
+                value: None,
+                closed: false,
+                queued: 0,
+                written: 0,
+            }),
+            ready: Condvar::new(),
+        }
+    }
+    fn send(&self, value: Value) -> u64 {
+        let mut slot = self.slot.lock().expect("proxy report queue lock");
+        slot.value = Some(value);
+        slot.queued += 1;
+        let sequence = slot.queued;
+        self.ready.notify_one();
+        sequence
+    }
+    fn close(&self) {
+        let mut slot = self.slot.lock().expect("proxy report queue lock");
+        slot.closed = true;
+        self.ready.notify_all();
+    }
+    fn next(&self) -> Option<(u64, Value)> {
+        let mut slot = self.slot.lock().expect("proxy report queue lock");
+        loop {
+            if let Some(value) = slot.value.take() {
+                return Some((slot.queued, value));
+            }
+            if slot.closed {
+                return None;
+            }
+            slot = self.ready.wait(slot).expect("proxy report queue wait");
+        }
+    }
+    fn written(&self, sequence: u64) {
+        let mut slot = self.slot.lock().expect("proxy report queue lock");
+        slot.written = slot.written.max(sequence);
+        self.ready.notify_all();
+    }
+    fn wait(&self, sequence: u64) {
+        let mut slot = self.slot.lock().expect("proxy report queue lock");
+        while slot.written < sequence {
+            slot = self.ready.wait(slot).expect("proxy report queue wait");
+        }
+    }
+}
+
+struct ReportsInner {
+    state: Arc<Mutex<(PathBuf, Value, u64)>>,
+    pending: Arc<Pending>,
+    writer: Option<thread::JoinHandle<()>>,
+}
+impl Drop for ReportsInner {
+    fn drop(&mut self) {
+        self.pending.close();
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
+    }
+}
+
 impl Reports {
     pub fn new(state: &Path, status: Value) -> io::Result<Self> {
-        let reports = Self(Arc::new(Mutex::new((directory(state), status, 0))));
-        reports.save()?;
-        Ok(reports)
+        Self::with_writer(state, status, Arc::new(Self::write))
+    }
+    pub(crate) fn with_writer(state: &Path, status: Value, writer: Writer) -> io::Result<Self> {
+        let state = Arc::new(Mutex::new((directory(state), status, 0)));
+        {
+            let state = state.lock().expect("proxy report lock");
+            writer(&state.0, &state.1)?;
+        }
+        let pending = Arc::new(Pending::new());
+        let thread_state = state.clone();
+        let thread_pending = pending.clone();
+        let thread_writer = writer.clone();
+        let writer = thread::Builder::new()
+            .name("spore-proxy-reports".into())
+            .spawn(move || {
+                while let Some((sequence, value)) = thread_pending.next() {
+                    // Do not hold the report state lock while the writer performs
+                    // I/O. A slow disk must not block begin or finish calls.
+                    let directory = thread_state.lock().expect("proxy report lock").0.clone();
+                    let result = thread_writer(&directory, &value);
+                    if result.is_err() {
+                        thread_state.lock().expect("proxy report lock").1["log_error"] =
+                            json!("Proxy log storage is unavailable");
+                    }
+                    thread_pending.written(sequence);
+                }
+            })?;
+        Ok(Self(Arc::new(ReportsInner {
+            state,
+            pending,
+            writer: Some(writer),
+        })))
     }
     fn write(dir: &Path, value: &Value) -> io::Result<()> {
         let path = dir.join(format!("report-{:016x}.tmp", rand::random::<u64>()));
@@ -139,44 +245,51 @@ impl Reports {
         }
         result
     }
-    fn save(&self) -> io::Result<()> {
-        let state = self.0.lock().expect("proxy report lock");
-        Self::write(&state.0, &state.1)
+    #[cfg(test)]
+    pub(crate) fn snapshot(&self) -> Value {
+        self.0.state.lock().expect("proxy report lock").1.clone()
+    }
+    pub(crate) fn flush(&self) {
+        let value = self.0.state.lock().expect("proxy report lock").1.clone();
+        let sequence = self.0.pending.send(value);
+        self.0.pending.wait(sequence);
     }
     pub fn begin(&self, method: &str, path: &str, model: &str) -> u64 {
-        let mut state = self.0.lock().expect("proxy report lock");
-        state.2 += 1;
-        let id = state.2;
-        let logs = state.1["logs"].as_array_mut().expect("proxy logs array");
-        if logs.len() == 30 {
-            logs.remove(0);
-        }
-        logs.push(json!({
-            "time": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
-            "id": id, "duration_ms": null,
-            "call": format!("{method} {path}"), "model": model, "status": null, "error": null,
-        }));
-        if Self::write(&state.0, &state.1).is_err() {
-            state.1["log_error"] = json!("Proxy log storage is unavailable");
-        }
+        let (id, value) = {
+            let mut state = self.0.state.lock().expect("proxy report lock");
+            state.2 += 1;
+            let id = state.2;
+            let logs = state.1["logs"].as_array_mut().expect("proxy logs array");
+            if logs.len() == 30 {
+                logs.remove(0);
+            }
+            logs.push(json!({
+                "time": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
+                "id": id, "duration_ms": null,
+                "call": format!("{method} {path}"), "model": model, "status": null, "error": null,
+            }));
+            (id, state.1.clone())
+        };
+        self.0.pending.send(value);
         id
     }
     pub fn finish(&self, id: u64, status: u16, started: Instant, error: Option<&str>) {
-        let mut state = self.0.lock().expect("proxy report lock");
-        if let Some(entry) = state.1["logs"]
-            .as_array_mut()
-            .expect("proxy logs array")
-            .iter_mut()
-            .find(|entry| entry["id"] == id)
-        {
-            entry["status"] = json!(status);
-            entry["duration_ms"] =
-                json!(started.elapsed().as_millis().min(u64::MAX as u128) as u64);
-            entry["error"] = json!(error);
-        }
-        if Self::write(&state.0, &state.1).is_err() {
-            state.1["log_error"] = json!("Proxy log storage is unavailable");
-        }
+        let value = {
+            let mut state = self.0.state.lock().expect("proxy report lock");
+            if let Some(entry) = state.1["logs"]
+                .as_array_mut()
+                .expect("proxy logs array")
+                .iter_mut()
+                .find(|entry| entry["id"] == id)
+            {
+                entry["status"] = json!(status);
+                entry["duration_ms"] =
+                    json!(started.elapsed().as_millis().min(u64::MAX as u128) as u64);
+                entry["error"] = json!(error);
+            }
+            state.1.clone()
+        };
+        self.0.pending.send(value);
     }
 }
 

@@ -3,8 +3,12 @@ use spore_protocol::{Event, EventKind};
 use spore_tui::{
     ClientState,
     sections::{self, Kind},
-    theme::{Theme, Token},
+    theme::{ColorMode, Theme, Token},
 };
+
+fn theme() -> Theme {
+    Theme::new(ColorMode::TrueColor, false)
+}
 
 fn skill_output(name: &str, text: &str, kind: &str) -> String {
     json!({
@@ -93,8 +97,8 @@ fn resources_skill_load_becomes_a_mint_skill_section() {
     assert_eq!(blocks.len(), 1);
     assert_eq!(blocks[0].id, "tool:tool-1");
 
-    let theme = Theme::current(true);
-    let preview = sections::lines(&sections[0], 40, false, true);
+    let theme = theme();
+    let preview = sections::lines_with_theme(&sections[0], 40, false, theme);
     assert!(preview[0].to_string().starts_with("█ SKILL demo"));
     assert_eq!(preview[0].style.fg, Some(theme.color(Token::Violet)));
     assert_eq!(preview[0].style.bg, Some(theme.color(Token::SkillBlock)));
@@ -116,7 +120,7 @@ fn resources_skill_load_becomes_a_mint_skill_section() {
         assert!(!preview_text.contains(leaked), "preview leaked {leaked}");
     }
 
-    let expanded = sections::lines(&sections[0], 80, true, true);
+    let expanded = sections::lines_with_theme(&sections[0], 80, true, theme);
     assert!(expanded.len() > preview.len());
     let expanded_text = expanded.iter().map(ToString::to_string).collect::<String>();
     assert!(expanded_text.contains("body line 39 世界"));
@@ -173,8 +177,23 @@ fn prompt_resource_and_failed_loads_stay_tool_or_error_blocks() {
         ]);
         assert_eq!(state.entries[0].role, "tool", "{kind} stays a tool");
         assert_eq!(state.sections()[0].kind, Kind::Tool);
-        assert!(state.entries[0].text.contains("completed"));
-        assert!(state.entries[0].text.contains(&output));
+        // Successful resources results use the normal readable JSON formatter,
+        // not the skill-only name/body projection or the raw wire JSON.
+        let expected = format!(
+            "authority: authority-leak\n\
+             frontmatter\n    description: frontmatter-leak\n    name: demo\n\
+             invocation: model\n\
+             kind: {kind}\n\
+             model_invocable: true\n\
+             name: demo\n\
+             sha256: sha-leak-000000000000000000000000000000000000000000000000000000000000\n\
+             text: template text\n\
+             untrusted_reference_text: true"
+        );
+        let (header, body) = state.entries[0].text.split_once('\n').unwrap();
+        assert!(header.ends_with(" · completed"));
+        assert_eq!(body, expected, "{kind} retains its normalized payload");
+        assert_eq!(state.status, "Tool completed");
     }
 
     let output = skill_output("demo", "body", "skill");
@@ -185,6 +204,9 @@ fn prompt_resource_and_failed_loads_stay_tool_or_error_blocks() {
     assert_eq!(state.entries[0].role, "error");
     assert_eq!(state.sections()[0].kind, Kind::Error);
     assert_eq!(state.status, "Tool failed");
+    let (header, body) = state.entries[0].text.split_once('\n').unwrap();
+    assert!(header.ends_with(" · failed"));
+    assert_eq!(body, output, "failed loads retain their raw error payload");
 }
 
 #[test]
@@ -225,7 +247,7 @@ fn skill_text_is_sanitized_and_bounded() {
     assert_eq!(state.entries[0].text, "demo\nhello [31m世界");
     let section = &state.sections()[0];
     assert!(!section.text.contains('\u{1b}'));
-    let rendered = sections::lines(section, 80, true, true)
+    let rendered = sections::lines_with_theme(section, 80, true, theme())
         .iter()
         .map(ToString::to_string)
         .collect::<String>();

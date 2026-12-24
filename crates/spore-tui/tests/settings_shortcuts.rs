@@ -77,12 +77,16 @@ fn shortcuts_open_the_same_window_groups_and_keep_configuration_drafts() {
     ));
     assert!(matches!(
         window.key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE)),
-        Effect::Login
+        Effect::None
     ));
+    assert_eq!(
+        window.group, 2,
+        "l navigates right instead of opening Login"
+    );
 }
 
 #[test]
-fn model_shortcuts_are_tab_scoped_and_letters_search_elsewhere() {
+fn model_shortcuts_are_tab_scoped_and_letters_do_not_start_search() {
     let mut window = Window {
         group: 1,
         ..Default::default()
@@ -97,7 +101,7 @@ fn model_shortcuts_are_tab_scoped_and_letters_search_elsewhere() {
         window.key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE)),
         Effect::None
     ));
-    assert_eq!(window.search.as_deref(), Some("m"));
+    assert!(window.search.is_none());
     window.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     assert!(window.search.is_none());
 }
@@ -197,4 +201,179 @@ fn a_stale_revision_reloads_and_saves_again_once() {
         "a second rejection reports itself instead of retrying again"
     );
     assert!(ui.settings_retry_request().is_none());
+}
+
+#[test]
+fn permissions_row_opens_the_file_permissions_menu() {
+    let entry: spore_protocol::settings::Setting = serde_json::from_value(serde_json::json!({
+        "key": "permissions.deny_read",
+        "group": "Sandbox",
+        "value": "25 row(s)",
+        "saved": null,
+        "source": "default",
+        "scope": "user default",
+        "application": "applied by an automatic restart",
+        "restriction": null,
+        "choices": [],
+        "kind": "action",
+        "description": "Open the navigable list of blocked paths.",
+        "default": null,
+        "max_length": 0,
+        "order": 905
+    }))
+    .unwrap();
+    let mut window = Window {
+        snapshot: Some(spore_protocol::settings::Snapshot {
+            revision: 0,
+            entries: vec![entry],
+        }),
+        ..Default::default()
+    };
+    window.open_group(spore_tui::settings::TAB_SANDBOX);
+    window.section = 0;
+    window.selected = 0;
+    // The row names the list it opens, so the menu starts on that tab.
+    assert!(matches!(
+        window.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        Effect::Permissions(ref list) if list == "deny_read"
+    ));
+}
+
+#[test]
+fn the_permissions_row_is_visible_in_the_sandbox_tab() {
+    // A realistic snapshot: the tab holds many rows, so ordering and sections
+    // must keep the action row reachable.
+    let rows = [
+        ("tools", "Tools", "list"),
+        ("modules", "Tools", "list"),
+        ("backend", "Sandbox", "text"),
+        ("sandbox_network", "Sandbox", "boolean"),
+        ("read_only_roots", "Sandbox", "list"),
+        ("writable_roots", "Sandbox", "list"),
+        ("permissions.deny_read", "File Permissions", "action"),
+        ("permissions.deny_write", "File Permissions", "action"),
+        ("permissions.allow_exceptions", "File Permissions", "action"),
+        ("permissions.writable_roots", "File Permissions", "action"),
+        ("goals.manage", "Goals", "action"),
+    ];
+    let entries = rows
+        .iter()
+        .enumerate()
+        .map(|(index, (key, _, kind))| {
+            serde_json::from_value::<spore_protocol::settings::Setting>(serde_json::json!({
+                "key": key,
+                "group": "Sandbox",
+                "value": "x",
+                "saved": null,
+                "source": "default",
+                "scope": "user default",
+                "application": "applied by an automatic restart",
+                "restriction": null,
+                "choices": [],
+                "kind": kind,
+                "description": "described",
+                "default": "x",
+                "max_length": 4096,
+                "order": 900 + index,
+            }))
+            .unwrap()
+        })
+        .collect();
+    let mut window = Window {
+        snapshot: Some(spore_protocol::settings::Snapshot {
+            revision: 0,
+            entries,
+        }),
+        ..Default::default()
+    };
+    window.open_group(spore_tui::settings::TAB_SANDBOX);
+    let keys: Vec<&str> = window
+        .entries()
+        .iter()
+        .map(|entry| entry.key.as_str())
+        .collect();
+    for key in [
+        "permissions.deny_read",
+        "permissions.deny_write",
+        "permissions.allow_exceptions",
+        "permissions.writable_roots",
+    ] {
+        assert!(keys.contains(&key), "{key} is listed in the tab: {keys:?}");
+    }
+    let sections = window.sections();
+    assert!(
+        sections.contains(&"File Permissions"),
+        "the permissions row has its own section: {sections:?}"
+    );
+    assert!(
+        sections.contains(&"Goal templates"),
+        "goals keeps its own section: {sections:?}"
+    );
+    // Enter on the row opens the menu. The cursor index is per section.
+    window.select_section("File Permissions");
+    let in_section = window
+        .entries()
+        .iter()
+        .filter(|entry| entry.key.starts_with("permissions."))
+        .count();
+    assert_eq!(in_section, 4, "one action row per list");
+    let index = window
+        .entries()
+        .iter()
+        .position(|entry| entry.key == "permissions.deny_read")
+        .unwrap();
+    window.selected = index;
+    assert!(
+        matches!(
+            window.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Effect::Permissions(_)
+        ),
+        "Enter on the permissions row opens the menu"
+    );
+}
+
+#[test]
+fn the_permissions_row_uses_its_own_name_and_section() {
+    let entry: spore_protocol::settings::Setting = serde_json::from_value(serde_json::json!({
+        "key": "permissions.deny_read",
+        "group": "Sandbox",
+        "value": "25 blocked, 5 read-only, 2 exception(s), 0 writable root(s)",
+        "saved": null,
+        "source": "default",
+        "scope": "user default",
+        "application": "applied by an automatic restart",
+        "restriction": null,
+        "choices": [],
+        "kind": "action",
+        "description": "Open the navigable list.",
+        "default": null,
+        "max_length": 0,
+        "order": 905
+    }))
+    .unwrap();
+    let mut window = Window {
+        snapshot: Some(spore_protocol::settings::Snapshot {
+            revision: 0,
+            entries: vec![entry],
+        }),
+        ..Default::default()
+    };
+    window.open_group(spore_tui::settings::TAB_SANDBOX);
+    let row = window.entries()[0];
+    assert_eq!(row.key, "permissions.deny_read");
+    // The row is named after its list, not the raw key.
+    assert_eq!(
+        spore_protocol::settings::title("permissions.deny_read"),
+        "Blocked paths"
+    );
+    assert_eq!(
+        spore_protocol::settings::title("permissions.writable_roots"),
+        "Extra writable roots"
+    );
+    assert_eq!(
+        spore_protocol::settings::title("goals.manage"),
+        "Goal templates"
+    );
+    let sections = window.sections();
+    assert_eq!(sections, vec!["File Permissions"]);
 }

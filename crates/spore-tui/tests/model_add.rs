@@ -211,6 +211,7 @@ fn provider_selection_lists_only_authenticated_routes_and_keeps_the_hinted_one()
             ("codex", "1 account configured"),
             ("claude", "0 accounts configured"),
             ("openai", "0 accounts configured"),
+            ("openai-compatible", "0 accounts configured"),
             ("anthropic", "0 accounts configured"),
             ("opencode", "0 accounts configured"),
             ("opencode-go", "0 accounts configured"),

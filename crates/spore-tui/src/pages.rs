@@ -20,7 +20,18 @@ pub struct DetachedPage {
     pub ordinal: usize,
 }
 
+/// Bounded side-turn output retained independently of the primary transcript.
+#[derive(Default)]
+pub struct DetachedStream {
+    pub session: String,
+    pub turn: String,
+    pub text: String,
+    pub reasoning: String,
+    pub finished: bool,
+}
+
 pub struct Pager {
+    pub live: Option<DetachedStream>,
     pub index: Option<usize>,
     pub prompt_id: Option<u64>,
     pub total: usize,
@@ -60,6 +71,7 @@ pub struct Pager {
 impl Default for Pager {
     fn default() -> Self {
         Self {
+            live: None,
             index: None,
             prompt_id: None,
             total: 0,
@@ -87,6 +99,87 @@ impl Default for Pager {
     }
 }
 impl Pager {
+    pub fn begin_stream(&mut self, session: &str, turn: &str) {
+        self.live = Some(DetachedStream {
+            session: session.into(),
+            turn: turn.into(),
+            ..Default::default()
+        });
+    }
+    pub fn stream_delta(&mut self, turn: &str, text: &str, reasoning: bool) -> bool {
+        let Some(live) = self.live.as_mut().filter(|live| live.turn == turn) else {
+            return false;
+        };
+        let target = if reasoning {
+            &mut live.reasoning
+        } else {
+            &mut live.text
+        };
+        let mut end = text
+            .len()
+            .min((1024 * 1024usize).saturating_sub(target.len()));
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        target.push_str(&text[..end]);
+        true
+    }
+    pub fn discard_stream(&mut self, turn: &str, text_bytes: usize, reasoning_bytes: usize) {
+        if let Some(live) = self.live.as_mut().filter(|live| live.turn == turn) {
+            for (text, bytes) in [
+                (&mut live.text, text_bytes),
+                (&mut live.reasoning, reasoning_bytes),
+            ] {
+                let mut keep = text.len().saturating_sub(bytes);
+                while !text.is_char_boundary(keep) {
+                    keep -= 1;
+                }
+                text.truncate(keep);
+            }
+        }
+    }
+    pub fn finish_stream(&mut self, turn: &str, text: &str) {
+        if let Some(live) = self.live.as_mut().filter(|live| live.turn == turn) {
+            // Keep the final tail so the authoritative tail-page read can
+            // acknowledge completion even when the live buffer hit its cap.
+            let mut start = text.len().saturating_sub(1024 * 1024);
+            while !text.is_char_boundary(start) {
+                start += 1;
+            }
+            live.text = text[start..].into();
+            live.finished = true;
+            if self.session.as_deref() == Some(live.session.as_str()) {
+                self.read_detached_next();
+            }
+        }
+    }
+    pub fn live_sections(&self) -> Vec<crate::sections::Section> {
+        use crate::sections::{Kind, Section};
+        let Some(live) = self.live.as_ref().filter(|live| {
+            self.session.as_deref() == Some(live.session.as_str()) && self.next_offset.is_none()
+        }) else {
+            return Vec::new();
+        };
+        if !live.finished && live.text.is_empty() && live.reasoning.is_empty() {
+            return vec![Section {
+                kind: Kind::Notice,
+                text: "Waiting for the detached model...".into(),
+                images: Vec::new(),
+            }];
+        }
+        [
+            (Kind::Thinking, &live.reasoning),
+            (Kind::Assistant, &live.text),
+        ]
+        .into_iter()
+        .filter(|(_, text)| !text.is_empty())
+        .map(|(kind, text)| Section {
+            kind,
+            text: text.clone(),
+            images: Vec::new(),
+        })
+        .collect()
+    }
     pub fn confirm(&mut self, page: &spore_protocol::Page, total: usize) {
         self.index = Some(page.index);
         self.prompt_id = Some(page.prompt_id);
@@ -201,12 +294,24 @@ impl Pager {
             self.pending_detached_page = Some((page.index, total));
         }
     }
-    /// Session-qualified target of the newest page a detached agent wrote.
+    fn active_detached_entry(&self) -> Option<&DetachedPage> {
+        self.live
+            .as_ref()
+            .and_then(|live| {
+                self.detached_pages
+                    .iter()
+                    .find(|entry| entry.session == live.session && entry.index.is_some())
+            })
+            .or_else(|| {
+                self.detached_pages
+                    .iter()
+                    .rev()
+                    .find(|entry| entry.index.is_some())
+            })
+    }
+    /// Session-qualified target of the page the detached agent is writing.
     pub fn detached_target(&self) -> Option<(&str, usize)> {
-        self.detached_pages
-            .iter()
-            .rev()
-            .find(|entry| entry.index.is_some())
+        self.active_detached_entry()
             .and_then(|entry| entry.index.map(|index| (entry.session.as_str(), index)))
     }
     /// Ask the next main-loop tick to open the detached page.
@@ -218,19 +323,12 @@ impl Pager {
         if !std::mem::take(&mut self.read_detached) {
             return None;
         }
-        self.detached_pages
-            .iter()
-            .rev()
-            .find(|entry| entry.index.is_some())
-            .and_then(|entry| entry.index.map(|index| (entry.session.clone(), index)))
+        self.detached_target()
+            .map(|(session, index)| (session.to_owned(), index))
     }
     /// Origin-based numbers of the newest side answer, for the save notice.
     pub fn latest_detached_label(&self) -> Option<(usize, usize, usize)> {
-        let entry = self
-            .detached_pages
-            .iter()
-            .rev()
-            .find(|entry| entry.index.is_some())?;
+        let entry = self.active_detached_entry()?;
         let total = self
             .main_total
             .max(entry.origin_total)
@@ -377,6 +475,21 @@ impl Pager {
         };
         self.offset = offset;
         self.next_offset = value["next_offset"].as_u64().map(|n| n as usize);
+        if self.live.as_ref().is_some_and(|live| {
+            live.finished
+                && self.session.as_deref() == Some(live.session.as_str())
+                && (live.text.is_empty()
+                    || sections.iter().rev().any(|section| {
+                        section.kind == crate::sections::Kind::Assistant
+                            && !section.text.is_empty()
+                            && live
+                                .text
+                                .trim_end_matches(['\n', '\r'])
+                                .ends_with(&section.text)
+                    }))
+        }) {
+            self.live = None;
+        }
         self.sections = sections;
         self.text = Some(text);
         self.follow_latest = self.next_follow_latest(follow_latest);

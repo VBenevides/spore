@@ -17,7 +17,7 @@ safe isolation is available:
 
 Spore delegation runs each child in a private workspace copy. Use the `delegate`
 actions `spawn`, `status`, `wait`, `inspect`, `read`, `apply`, and `discard`.
-The configured `max_agents` value bounds concurrent children. The default is 2
+The configured `max_subagents` value bounds concurrent children. The default is 2
 and the accepted range is 1–8. Do not invent flags, `cwd`, or other isolation
 arguments. If delegation is unavailable, execute sequentially and record the
 reason. If writer isolation cannot be dispatched, implement sequentially;

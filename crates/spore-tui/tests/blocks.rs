@@ -3,12 +3,73 @@ use serde_json::json;
 use spore_protocol::{Event, EventKind};
 use spore_tui::{
     ClientState, Entry,
-    sections::{Blocks, Kind, Section, lines, lines_with_images, render_with_images},
-    theme::{Theme, Token},
+    sections::{
+        Blocks, Kind, RenderOutput, Section, lines_with_images_and_theme, lines_with_theme,
+        render_with_images_and_theme,
+    },
+    theme::{ColorMode, Theme, Token},
 };
+
+fn test_theme(colors: bool) -> Theme {
+    Theme::new(
+        if colors {
+            ColorMode::TrueColor
+        } else {
+            ColorMode::None
+        },
+        false,
+    )
+}
+
+fn lines(
+    section: &Section,
+    width: usize,
+    expanded: bool,
+    colors: bool,
+) -> Vec<ratatui::text::Line<'static>> {
+    lines_with_theme(section, width, expanded, test_theme(colors))
+}
+
+fn lines_with_images(
+    section: &Section,
+    width: usize,
+    expanded: bool,
+    colors: bool,
+    workspace: Option<&std::path::Path>,
+    session_images: Option<&std::path::Path>,
+) -> Vec<ratatui::text::Line<'static>> {
+    lines_with_images_and_theme(
+        section,
+        width,
+        expanded,
+        test_theme(colors),
+        workspace,
+        session_images,
+    )
+}
+
+fn render_with_images(
+    section: &Section,
+    width: usize,
+    expanded: bool,
+    colors: bool,
+    workspace: Option<&std::path::Path>,
+    session_images: Option<&std::path::Path>,
+    native: bool,
+) -> RenderOutput {
+    render_with_images_and_theme(
+        section,
+        width,
+        expanded,
+        workspace,
+        session_images,
+        native,
+        test_theme(colors),
+    )
+}
 #[test]
 fn prompts_and_answers_are_clean_while_tools_have_distinct_surfaces() {
-    let theme = Theme::current(true);
+    let theme = test_theme(true);
     let user = lines(
         &Section {
             kind: Kind::User,
@@ -151,7 +212,7 @@ fn edit_tool_results_keep_a_colored_before_after_diff() {
     assert!(text.contains("\n end"), "{text}");
     assert_eq!(text.matches("shared").count(), 1, "{text}");
     let rendered = lines(&sections[0], 80, true, true);
-    let theme = Theme::current(true);
+    let theme = test_theme(true);
     let removed = rendered
         .iter()
         .find(|line| line.to_string().contains("-old line"))
@@ -206,7 +267,7 @@ fn single_edit_gets_absolute_match_line_numbers() {
     assert!(text.contains("\n+56: new"), "{text:?}");
 
     let rendered = lines(&sections[0], 80, true, true);
-    let theme = Theme::current(true);
+    let theme = test_theme(true);
     let removed = rendered
         .iter()
         .find(|line| line.to_string().contains("-56: old"))
@@ -885,7 +946,7 @@ fn eight_attachments_are_visible_even_when_previews_are_unavailable() {
 
 #[test]
 fn thinking_streams_all_grey_lines_without_a_surface() {
-    let theme = Theme::current(true);
+    let theme = test_theme(true);
     let text = (0..20)
         .map(|line| format!("thought {line}"))
         .collect::<Vec<_>>()
@@ -946,7 +1007,7 @@ fn thinking_streams_all_grey_lines_without_a_surface() {
 
 #[test]
 fn assistant_markdown_renders_inline_emphasis_and_tables() {
-    let theme = Theme::current(true);
+    let theme = test_theme(true);
     let rendered = lines(
         &Section {
             kind: Kind::Assistant,

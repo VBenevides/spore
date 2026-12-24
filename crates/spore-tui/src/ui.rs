@@ -96,14 +96,7 @@ fn draw_scroll_hint(
 
 /// Centered modal used by the tasks and agents overlays.
 fn centered_modal(screen: Rect, max_rows: u16) -> Rect {
-    let width = crate::theme::modal_width(screen.width);
-    let height = screen.height.saturating_sub(2).min(max_rows);
-    Rect::new(
-        screen.x + (screen.width - width) / 2,
-        screen.y + (screen.height - height) / 2,
-        width,
-        height,
-    )
+    crate::theme::panel(screen, max_rows)
 }
 
 /// Rectangles painted after the base chat layer by the panels in this file.
@@ -121,16 +114,18 @@ fn overlay_panels(screen: Rect, interaction: &Interaction, state: &ClientState) 
         ));
     }
     // Same precedence as components::draw.
-    if interaction.confirmation.is_some() {
-        panels.push(crate::theme::panel_below(
+    if let Some(confirmation) = &interaction.confirmation {
+        let rows = crate::components::confirmation_rows(&confirmation.prompt, screen.width);
+        panels.push(crate::theme::content_modal_below(
             screen,
-            22,
+            rows,
             crate::theme::MODAL_RESERVED_TOP,
         ));
-    } else if interaction.ops_panel.is_some() {
-        panels.push(crate::theme::panel_below(
+    } else if let Some(panel) = &interaction.ops_panel {
+        let rows = crate::task_panel::ops_panel_rows(panel.visible().len());
+        panels.push(crate::theme::content_modal_below(
             screen,
-            16,
+            rows,
             crate::theme::MODAL_RESERVED_TOP,
         ));
     } else if interaction.mode_panel_visible() {
@@ -163,6 +158,14 @@ fn overlay_panels(screen: Rect, interaction: &Interaction, state: &ClientState) 
     }
     if state.proxy_status.is_some() {
         panels.push(centered_modal(screen, 24));
+    }
+    if state.help_scroll.is_some() && !interaction.blocking_modal_open() {
+        let width = crate::theme::modal_width(screen.width);
+        let rows = crate::components::wrap_lines(
+            crate::help::TEXT,
+            usize::from(width.saturating_sub(2).max(1)),
+        );
+        panels.push(crate::theme::content_modal(screen, rows.len()));
     }
     panels
 }
@@ -228,14 +231,15 @@ fn draw_pending_attachments(
         });
     } else if !native
         && let Some(workspace) = workspace
-        && let Some(preview) = crate::attachment_preview::preview(
-            workspace,
-            session_images.as_deref(),
-            label,
-            max_columns,
-            max_rows,
-            theme.color(Token::Surface),
-        )
+        && let crate::attachment_preview::Deferred::Ready(Some(preview)) =
+            crate::attachment_preview::preview_or_defer(
+                workspace,
+                session_images.as_deref(),
+                label,
+                max_columns,
+                max_rows,
+                theme.color(Token::Surface),
+            )
     {
         lines.extend(preview.lines);
     }
@@ -261,6 +265,28 @@ pub fn draw_interactive(
     draw_with_graphics(frame, state, editor, scroll_back, interaction, false);
 }
 
+/// Draw with an explicit theme, so tests and embedded clients do not depend on
+/// the process `NO_COLOR`, `TERM`, or saved palette.
+pub fn draw_interactive_with_theme(
+    frame: &mut Frame,
+    state: &ClientState,
+    editor: &Editor,
+    scroll_back: u16,
+    interaction: &Interaction,
+    theme: crate::theme::Theme,
+) {
+    render_with_theme(
+        frame,
+        state,
+        editor,
+        scroll_back,
+        interaction,
+        false,
+        None,
+        theme,
+    );
+}
+
 pub fn draw_with_graphics(
     frame: &mut Frame,
     state: &ClientState,
@@ -269,7 +295,37 @@ pub fn draw_with_graphics(
     interaction: &Interaction,
     native: bool,
 ) -> Option<Rect> {
-    render(frame, state, editor, scroll_back, interaction, native, None).greeting
+    draw_with_graphics_theme(
+        frame,
+        state,
+        editor,
+        scroll_back,
+        interaction,
+        native,
+        crate::theme::Theme::current(state.preferences.colors),
+    )
+}
+
+pub fn draw_with_graphics_theme(
+    frame: &mut Frame,
+    state: &ClientState,
+    editor: &Editor,
+    scroll_back: u16,
+    interaction: &Interaction,
+    native: bool,
+    theme: crate::theme::Theme,
+) -> Option<Rect> {
+    render_with_theme(
+        frame,
+        state,
+        editor,
+        scroll_back,
+        interaction,
+        native,
+        None,
+        theme,
+    )
+    .greeting
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -282,7 +338,7 @@ pub fn draw_with_completion(
     completion: &Completion,
     native: bool,
 ) -> Option<Rect> {
-    render(
+    render_with_theme(
         frame,
         state,
         editor,
@@ -290,6 +346,31 @@ pub fn draw_with_completion(
         interaction,
         native,
         Some(completion),
+        crate::theme::Theme::current(state.preferences.colors),
+    )
+    .greeting
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_with_completion_theme(
+    frame: &mut Frame,
+    state: &ClientState,
+    editor: &Editor,
+    scroll_back: u16,
+    interaction: &Interaction,
+    completion: &Completion,
+    native: bool,
+    theme: crate::theme::Theme,
+) -> Option<Rect> {
+    render_with_theme(
+        frame,
+        state,
+        editor,
+        scroll_back,
+        interaction,
+        native,
+        Some(completion),
+        theme,
     )
     .greeting
 }
@@ -306,7 +387,7 @@ pub fn draw_with_completion_native(
     completion: &Completion,
     native: bool,
 ) -> Overlays {
-    render(
+    render_with_theme(
         frame,
         state,
         editor,
@@ -314,6 +395,30 @@ pub fn draw_with_completion_native(
         interaction,
         native,
         Some(completion),
+        crate::theme::Theme::current(state.preferences.colors),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_with_completion_native_theme(
+    frame: &mut Frame,
+    state: &ClientState,
+    editor: &Editor,
+    scroll_back: u16,
+    interaction: &Interaction,
+    completion: &Completion,
+    native: bool,
+    theme: crate::theme::Theme,
+) -> Overlays {
+    render_with_theme(
+        frame,
+        state,
+        editor,
+        scroll_back,
+        interaction,
+        native,
+        Some(completion),
+        theme,
     )
 }
 
@@ -639,7 +744,8 @@ fn draw_input_overlays(
     draw_pane_focus(frame, state, theme);
 }
 
-fn render(
+#[allow(clippy::too_many_arguments)]
+fn render_with_theme(
     frame: &mut Frame,
     state: &ClientState,
     editor: &Editor,
@@ -647,20 +753,23 @@ fn render(
     interaction: &Interaction,
     native: bool,
     completion: Option<&Completion>,
+    theme: crate::theme::Theme,
 ) -> Overlays {
     state.question_area.set(None);
     state.approval_area.set(None);
     state.link_hits.borrow_mut().clear();
-    let mut image = None;
     let mut attachments = Vec::new();
-    let mut composer_rect = None;
-    let theme = crate::theme::Theme::current(state.preferences.colors);
     let plan = layout_plan(state, interaction, completion, editor, frame.area());
     let preview_area = plan.preview_area;
     let queue_area = plan.queue_area;
     let transcript_frame = plan.transcript_area;
     let status_area = plan.status_area;
     let composer_area = plan.composer_area;
+    let composer_rect = (state.question.is_none()
+        && !interaction.mode_panel_visible()
+        && interaction.settings.is_none()
+        && interaction.agent_view.is_none())
+    .then(|| crate::theme::composer(composer_area));
     let footer_area = plan.footer_area;
     let hint_area = plan.hint_area;
     let native_attachments = native && !plan.overlay_active;
@@ -715,19 +824,25 @@ fn render(
     let show_transcript =
         page_selected || !state.entries.is_empty() || !state.pages.sections.is_empty();
     // Menus and settings are overlays over the chat base, not alternate views.
-    // Keep the greeting as the background unless the delegated-agent detail
-    // replaces the transcript.
-    let show_greeter = !show_transcript && !alternate_view;
-    let panels = overlay_panels(frame.area(), interaction, state);
+    // A job or agent detail is also a modal, so keep the chat or greeting behind it.
+    let show_greeter = !show_transcript;
+    let mut panels = overlay_panels(frame.area(), interaction, state);
+    if let Some(completion) = completion.filter(|completion| completion.is_open())
+        && let Some(composer) = composer_rect
+    {
+        panels.push(completion::popup_rect(
+            frame.area(),
+            composer,
+            completion.popup_height(),
+        ));
+    }
     let native_logo = native
         && !alternate_view
-        && crate::greeting::native_logo(transcript_area, state)
+        && crate::greeting::native_logo_with_theme(transcript_area, state, theme)
             .is_some_and(|rect| !panels.iter().any(|panel| overlaps(rect, *panel)));
     state.blocks.set_hits(Vec::new());
-    if let Some(view) = &interaction.agent_view {
-        crate::task_panel::draw_agent_view(frame, transcript_area, view, theme);
-    } else if show_greeter {
-        image = crate::greeting::draw_with_graphics(frame, transcript_area, state, native_logo);
+    let mut image = if show_greeter {
+        crate::greeting::draw_with_graphics_theme(frame, transcript_area, state, native_logo, theme)
     } else {
         let viewport = crate::viewport::draw(
             frame,
@@ -740,8 +855,11 @@ fn render(
             native_attachments,
             scroll_back,
         );
-        image = viewport.greeting;
         attachments.extend(viewport.attachments);
+        viewport.greeting
+    };
+    if let Some(view) = &interaction.agent_view {
+        crate::task_panel::draw_agent_view(frame, transcript_area, view, theme);
     }
     // The reader sits away from the newest content: keep the way back visible on
     // the last transcript row, above the working strip.
@@ -761,13 +879,7 @@ fn render(
     );
     draw_status_strip(frame, state, status_area, theme);
 
-    if state.question.is_none()
-        && !interaction.mode_panel_visible()
-        && interaction.settings.is_none()
-        && interaction.agent_view.is_none()
-    {
-        let composer = crate::theme::composer(composer_area);
-        composer_rect = Some(composer);
+    if let Some(composer) = composer_rect {
         draw_composer(frame, state, editor, composer, theme);
     }
     draw_footer_rows(frame, state, footer_area, theme);
@@ -788,15 +900,17 @@ fn render(
         .filter(|_| state.approval.is_none() && state.question.is_none())
     {
         draw_text_panel(frame, state, report, theme);
-    } else if let Some(scroll) = state
-        .help_scroll
-        .filter(|_| state.approval.is_none() && state.question.is_none())
-    {
+    } else if let Some(scroll) = state.help_scroll.filter(|_| {
+        state.approval.is_none() && state.question.is_none() && !interaction.blocking_modal_open()
+    }) {
         use ratatui::widgets::{
             Block, Borders, Clear, Scrollbar, ScrollbarOrientation, ScrollbarState,
         };
         let text = crate::help::TEXT;
         let area = frame.area();
+        let width = crate::theme::modal_width(area.width);
+        let rows = crate::components::wrap_lines(text, usize::from(width.saturating_sub(2).max(1)));
+        let area = crate::theme::content_modal(area, rows.len());
         frame.render_widget(Clear, area);
         let block = Block::default()
             .borders(Borders::ALL)
@@ -810,7 +924,6 @@ fn render(
             .style(theme.canvas());
         let mut inner = block.inner(area);
         inner.width = inner.width.saturating_sub(1);
-        let rows = crate::components::wrap_lines(text, usize::from(inner.width.max(1)));
         let max = rows.len().saturating_sub(usize::from(inner.height));
         let max = max.min(usize::from(u16::MAX)) as u16;
         state.help_max_scroll.set(max);

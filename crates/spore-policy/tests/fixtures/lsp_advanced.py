@@ -5,7 +5,9 @@ directory. It never launches tools, applies edits, or uses the network.
 """
 
 import json
+import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from urllib.parse import unquote, urlparse
@@ -21,6 +23,29 @@ def send(value):
         f"Content-Length: {len(payload)}\r\n\r\n".encode() + payload
     )
     sys.stdout.buffer.flush()
+
+
+def log_stderr(total):
+    """Write `total` bytes of log lines to stderr and count them in a file."""
+    line = b"x" * 99 + b"\n"
+    written = 0
+    while written < total:
+        chunk = line * min(512, (total - written) // len(line) + 1)
+        chunk = chunk[: total - written]
+        sys.stderr.buffer.write(chunk)
+        sys.stderr.buffer.flush()
+        written += len(chunk)
+    Path("stderr-written.log").write_text(str(written))
+
+
+def log_stderr_forever():
+    line = b"y" * 99 + b"\n"
+    try:
+        while True:
+            sys.stderr.buffer.write(line * 512)
+            sys.stderr.buffer.flush()
+    except (BrokenPipeError, OSError):
+        Path("stderr-broken.log").write_text("broken")
 
 
 def record(method):
@@ -67,6 +92,24 @@ while True:
     if method == "initialize":
         if mode == "init_timeout":
             time.sleep(30)
+        if mode.startswith("chatty:"):
+            log_stderr(int(mode.split(":")[1]))
+        if mode == "bad_utf8":
+            sys.stderr.buffer.write(b"bad \xff\xfe bytes\n")
+            sys.stderr.buffer.flush()
+        if mode == "crash_logged":
+            sys.stderr.write("fixture final words\n")
+            sys.stderr.flush()
+            sys.exit(2)
+        if mode == "chatty_forever":
+            threading.Thread(target=log_stderr_forever, daemon=True).start()
+        if mode == "stderr_holder":
+            subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(5)"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                start_new_session=True,
+            )
         send(
             {
                 "jsonrpc": "2.0",
@@ -81,6 +124,12 @@ while True:
         )
     elif method == "textDocument/didOpen":
         document = message["params"]["textDocument"]
+    elif method == "textDocument/didChange":
+        assert document is not None
+        document["text"] = message["params"]["contentChanges"][-1]["text"]
+        document["version"] = message["params"]["textDocument"]["version"]
+    elif method == "textDocument/didClose":
+        document = None
     elif method == "workspace/symbol":
         record(method)
         assert document is not None
@@ -122,6 +171,8 @@ while True:
                 }
             ]
         elif method == "textDocument/hover":
+            if mode == "chatty_forever":
+                time.sleep(30)
             result = {
                 "contents": {"kind": "plaintext", "value": document["text"]},
                 "range": text_range(),
@@ -259,5 +310,7 @@ while True:
             send({"jsonrpc": "2.0", "id": message["id"], "result": result})
     elif method == "shutdown":
         send({"jsonrpc": "2.0", "id": message["id"], "result": None})
+        if mode == "chatty_shutdown":
+            log_stderr(1_048_576)
     elif method == "exit":
         sys.exit(0)

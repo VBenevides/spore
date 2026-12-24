@@ -1,8 +1,49 @@
 use ratatui::style::Modifier;
 use spore_tui::{
-    sections::{Kind, Section, lines, render_with_images},
-    theme::{Theme, Token},
+    sections::{Kind, RenderOutput, Section, lines_with_theme, render_with_images_and_theme},
+    theme::{ColorMode, Theme, Token},
 };
+
+fn theme(colors: bool) -> Theme {
+    Theme::new(
+        if colors {
+            ColorMode::TrueColor
+        } else {
+            ColorMode::None
+        },
+        false,
+    )
+}
+
+fn lines(
+    section: &Section,
+    width: usize,
+    expanded: bool,
+    colors: bool,
+) -> Vec<ratatui::text::Line<'static>> {
+    lines_with_theme(section, width, expanded, theme(colors))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_with_images(
+    section: &Section,
+    width: usize,
+    expanded: bool,
+    colors: bool,
+    workspace: Option<&std::path::Path>,
+    session_images: Option<&std::path::Path>,
+    native: bool,
+) -> RenderOutput {
+    render_with_images_and_theme(
+        section,
+        width,
+        expanded,
+        workspace,
+        session_images,
+        native,
+        theme(colors),
+    )
+}
 
 fn styled_line<'a>(
     rendered: &'a [ratatui::text::Line<'static>],
@@ -58,7 +99,7 @@ fn colored_labels_are_structured_and_previews_are_bounded() {
         };
         let preview = lines(&section, 40, false, true);
         assert!(preview[0].to_string().contains(label));
-        assert_eq!(preview[0].style.fg, Some(Theme::current(true).color(color)));
+        assert_eq!(preview[0].style.fg, Some(theme(true).color(color)));
         assert!(
             preview.len() <= 8,
             "header + five body rows + hint + separator"
@@ -73,7 +114,7 @@ fn colored_labels_are_structured_and_previews_are_bounded() {
         images: Vec::new(),
     };
     let rendered = lines(&user, 80, false, true);
-    let theme = Theme::current(true);
+    let theme = theme(true);
     let raised = theme.color(Token::SurfaceRaised);
     assert_eq!(rendered[0].to_string().trim_end(), "█ ERROR");
     if raised != theme.color(Token::Bg) {
@@ -96,7 +137,7 @@ fn colored_labels_are_structured_and_previews_are_bounded() {
     assert!(
         rendered
             .iter()
-            .all(|l| l.style.fg != Some(Theme::current(true).color(Token::Error)))
+            .all(|l| l.style.fg != Some(theme.color(Token::Error)))
     );
 }
 
@@ -166,7 +207,7 @@ fn tool_with_body_lines(count: usize) -> Section {
 }
 
 fn collapsed_hint_text(count: usize) -> String {
-    let theme = Theme::current(true);
+    let theme = theme(true);
     if theme.ascii {
         if count == 1 {
             "... (1 more line, ctrl+o to expand)".into()
@@ -339,7 +380,7 @@ fn collapsed_hint_counts_hidden_command_and_body_rows() {
 
 #[test]
 fn shell_command_header_has_accent_prompt_and_grey_command() {
-    let theme = Theme::current(true);
+    let theme = theme(true);
     for (kind, text, command, prompt) in [
         (
             Kind::Tool,
@@ -386,7 +427,7 @@ fn shell_command_header_has_accent_prompt_and_grey_command() {
 
 #[test]
 fn non_shell_tool_headers_accent_the_name_and_grey_the_path() {
-    let theme = Theme::current(true);
+    let theme = theme(true);
     for (kind, text, name, remainder, accent) in [
         (
             Kind::Tool,
@@ -459,7 +500,7 @@ fn non_shell_tool_headers_accent_the_name_and_grey_the_path() {
 
 #[test]
 fn write_previews_are_plain_and_edits_keep_diff_colors() {
-    let theme = Theme::current(true);
+    let theme = theme(true);
     let write = Section {
         kind: Kind::Tool,
         text: "write src/new.rs · completed\n+added\n-removed\n---\n+++\nplain".into(),
@@ -542,7 +583,7 @@ fn write_previews_are_plain_and_edits_keep_diff_colors() {
 
 #[test]
 fn non_edit_output_does_not_use_diff_colors() {
-    let theme = Theme::current(true);
+    let theme = theme(true);
     for (kind, text) in [
         (
             Kind::Assistant,
@@ -576,7 +617,7 @@ fn non_edit_output_does_not_use_diff_colors() {
 
 #[test]
 fn edit_diff_colors_only_the_changed_text() {
-    let theme = Theme::current(true);
+    let theme = theme(true);
     let edit = Section {
         kind: Kind::Tool,
         text: "edit src/main.rs · completed\n--- src/main.rs\n+++ src/main.rs\n@@ hunk @@\n-5: let value = old_name + 1;\n+5: let value = new_name + 1;\n 6: unchanged\n-9: alpha beta gamma\n+9: alpha delta gamma\n-12: only removed\n 13: context\n+14: only added"

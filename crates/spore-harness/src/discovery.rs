@@ -44,6 +44,9 @@ impl Tool for Deferred {
     fn read_only(&self) -> bool {
         self.inner.read_only()
     }
+    fn prompt_snippet(&self) -> Option<&'static str> {
+        self.inner.prompt_snippet()
+    }
     async fn execute(
         &self,
         arguments: Value,
@@ -65,7 +68,7 @@ struct Discovery {
 #[async_trait]
 impl Tool for Discovery {
     fn definition(&self) -> ToolDefinition {
-        ToolDefinition { name:"discover_tools".into(),description:"Search session tool metadata, or explicitly load one exact tool schema. This never grants execution permission.".into(),parameters:json!({"type":"object","properties":{"query":{"type":"string","maxLength":128},"load":{"type":"string","maxLength":128}},"additionalProperties":false}) }
+        ToolDefinition { name:"discover_tools".into(),description:"Search deferred tool metadata by one name or substring. Call with {\"query\":\"\"} to list up to 20 deferred tools, or {\"load\":\"exact_name\"} to load one schema. Supply exactly one field. The catalog excludes eager tools already advertised to you and includes deferred tools even after loading. A search match does not load a schema, and an empty result does not mean no native tools exist. Use one substring per query, not a sentence of search terms. For internet research, prefer enabled web_search and url_context over shell HTTP commands such as curl. If their schemas are missing, search for web_search or url_context, then load the exact name before calling it or declaring web research unavailable. Shell network restrictions are separate from server web tool access. Discovery never grants execution permission or bypasses a network restriction. If a web tool is disabled or denied, report the limitation instead of trying another network path. When searching, issue up to 3 discover_tools calls in the same turn with different terms (synonyms, tool names, verbs) because one wrong term can miss the tool.".into(),parameters:json!({"type":"object","properties":{"query":{"type":"string","maxLength":128,"description":"One case-insensitive substring of a deferred tool name or description. Empty lists up to 20 entries."},"load":{"type":"string","maxLength":128,"description":"Exact deferred tool name returned by a query. Load before calling the tool."}},"additionalProperties":false}) }
     }
     fn read_only(&self) -> bool {
         true
@@ -112,7 +115,7 @@ impl Tool for Discovery {
         let results:Vec<_>=self.catalog.iter().filter_map(|(name,tool)| {
             let definition=tool.definition();
             if !name.to_lowercase().contains(&query) && !definition.description.to_lowercase().contains(&query) { return None; }
-            Some(json!({"name":name,"description":definition.description.chars().take(256).collect::<String>(),"loaded":tool.exposed()}))
+            Some(json!({"name":name,"description":spore_agent::tool_description(tool.as_ref()),"loaded":tool.exposed()}))
         }).take(20).collect();
         Ok(
             json!({"results":results,"limit":20,"catalog_scope":"current session only"})

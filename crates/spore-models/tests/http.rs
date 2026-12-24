@@ -26,10 +26,29 @@ async fn endpoint(body: &'static str, status: u16) -> String {
 fn request() -> Request {
     Request {
         system: "code safely".into(),
-        messages: vec![Message::user("hello")],
+        messages: vec![Message::user("hello")].into(),
         tools: vec![],
         max_output_tokens: 100,
     }
+}
+
+#[tokio::test]
+async fn compatible_endpoint_streams_chat_without_an_api_key() {
+    let url = endpoint("data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n", 200).await;
+    let provider = HttpProvider::new(
+        Kind::OpenAiCompatible,
+        "local-model",
+        Secret::new(String::new()),
+        Some(&url),
+        None,
+    )
+    .unwrap();
+    let (tx, _rx) = mpsc::channel(16);
+    let reply = provider
+        .stream(request(), tx, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(reply.text, "hello");
 }
 
 #[tokio::test]

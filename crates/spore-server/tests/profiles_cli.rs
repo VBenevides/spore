@@ -42,7 +42,7 @@ fn invalid_profiles_fail_with_the_fixed_error() {
 }
 
 #[test]
-fn yolo_with_an_explicit_unisolated_backend_fails_validation() {
+fn yolo_with_an_explicit_unsandboxed_backend_starts() {
     let root = tempfile::tempdir().unwrap();
     let workspace = root.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
@@ -58,10 +58,9 @@ fn yolo_with_an_explicit_unisolated_backend_fails_validation() {
         .arg(&state)
         .output()
         .unwrap();
-    assert!(!output.status.success());
-    let text = String::from_utf8_lossy(&output.stderr);
     assert!(
-        text.contains("delegation requires an isolated execution backend"),
-        "{text}"
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }

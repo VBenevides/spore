@@ -14,12 +14,11 @@ use tokio_util::sync::CancellationToken;
 /// Bundle defaults and fallback behavior have their own integration suite.
 fn discovered_config(mut config: Config) -> Config {
     for name in [
-        "architecture-review",
         "bug-analysis",
-        "code-analysis",
+        "clean-agent-work",
+        "engineering-audit",
         "format-commit",
-        "spec-planner",
-        "spec-solver",
+        "generate-pdf",
         "ste-writing",
         "todo-planner",
         "todo-solver",
@@ -1703,4 +1702,61 @@ fn unknown_mentions_stay_literal_and_manual_skills_can_be_invoked() {
         spore_harness::resources::expand_mentions(&config, "Plain prompt /skill:missing");
     assert_eq!(unchanged, "Plain prompt /skill:missing");
     assert!(none.is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unchanged_skill_file_is_parsed_once_and_a_changed_file_is_reloaded() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    stage_skill(&workspace, "skills/foo/SKILL.md", "foo");
+    let config = Config {
+        workspace: workspace.clone(),
+        ..Default::default()
+    };
+    let tool = Resources::new(config);
+    let file = workspace.join("skills/foo/SKILL.md");
+    let path = std::ffi::CString::new(file.to_str().unwrap()).unwrap();
+    // SAFETY: the descriptor and path are valid for the watched file.
+    let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+    assert!(fd >= 0);
+    // SAFETY: fd is valid and path is a NUL-terminated path.
+    let watch = unsafe { libc::inotify_add_watch(fd, path.as_ptr(), libc::IN_OPEN) };
+    assert!(watch >= 0);
+    assert_eq!(tool.invoke_manual("foo").unwrap().text, "foo body.");
+    assert_eq!(tool.invoke_manual("foo").unwrap().text, "foo body.");
+    let mut count = 0usize;
+    let mut buffer = [0u8; 4096];
+    loop {
+        // SAFETY: buffer is writable and fd was opened non-blocking.
+        let read = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
+        if read <= 0 {
+            break;
+        }
+        let mut offset = 0usize;
+        while offset < read as usize {
+            // SAFETY: the buffer contains complete inotify records.
+            let event = unsafe {
+                std::ptr::read_unaligned(buffer.as_ptr().add(offset).cast::<libc::inotify_event>())
+            };
+            if event.mask & libc::IN_OPEN != 0 {
+                count += 1;
+            }
+            offset += std::mem::size_of::<libc::inotify_event>() + event.len as usize;
+        }
+    }
+    // SAFETY: fd was created by inotify_init1 and is no longer needed.
+    unsafe { libc::close(fd) };
+    assert_eq!(count, 1);
+
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    let replacement = "---\nname: foo\ndescription: foo description\n---\nbar body.";
+    std::fs::write(&file, replacement).unwrap();
+    let invocation = tool.invoke_manual("foo").unwrap();
+    assert_eq!(invocation.text, "bar body.");
+    assert_eq!(
+        invocation.sha256,
+        format!("{:x}", Sha256::digest(replacement.as_bytes()))
+    );
 }

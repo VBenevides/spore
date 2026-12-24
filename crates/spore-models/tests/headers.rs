@@ -42,7 +42,7 @@ async fn capture(kind: Kind, org_id: Option<String>) -> String {
         .stream(
             Request {
                 system: "test".into(),
-                messages: vec![Message::user("hello"), Message::user("again")],
+                messages: vec![Message::user("hello"), Message::user("again")].into(),
                 tools: vec![],
                 max_output_tokens: 10,
             },
@@ -114,7 +114,7 @@ async fn each_authentication_route_uses_only_its_own_headers() {
             .stream(
                 Request {
                     system: "test".into(),
-                    messages: vec![Message::user("hello")],
+                    messages: vec![Message::user("hello")].into(),
                     tools: vec![],
                     max_output_tokens: 10,
                 },

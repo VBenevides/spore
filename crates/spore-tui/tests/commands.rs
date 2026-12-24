@@ -8,6 +8,7 @@ use spore_tui::{
         Pending, PickerKind, SendMode, command_spec, filter_suggestions, help, hotkeys,
         ops_elapsed, session_summary, tab_completion,
     },
+    completion::SkillSpec,
 };
 use std::collections::HashSet;
 
@@ -63,6 +64,7 @@ fn a_setting_saved_during_a_turn_does_not_change_the_displayed_value() {
 fn no_argument_commands_reject_extra_words_without_local_effects() {
     for name in [
         "/jobs",
+        "/services",
         "/agents",
         "/clear",
         "/profiling",
@@ -230,10 +232,104 @@ fn every_implemented_command_is_advertised() {
     }
     let mut ui = Interaction::default();
     let mut state = ClientState::default();
-    let action = ui.submit("/unknown", &mut state).unwrap().unwrap();
+    let error = match ui.submit("/unknown", &mut state) {
+        Err(error) => error,
+        Ok(_) => panic!("a solo unknown command must fail"),
+    };
+    assert!(error.contains("Unknown command /unknown"), "{error}");
+}
+
+#[test]
+fn a_bare_slash_is_a_command_error_not_a_prompt() {
+    let mut ui = Interaction::default();
+    let mut state = ClientState::default();
+    for text in ["/", "  /  ", "/\n"] {
+        let error = match ui.submit(text, &mut state) {
+            Err(error) => error,
+            Ok(_) => panic!("a bare slash must fail instead of sending {text:?}"),
+        };
+        assert!(error.contains("A bare / names no command"), "{error}");
+        assert!(error.contains("/help"), "{error}");
+    }
+    // Slash text with arguments still reaches the model.
+    let action = ui.submit("/hello there", &mut state).unwrap().unwrap();
+    assert!(matches!(&action.command, Command::Prompt { text, .. } if text == "/hello there"));
+}
+
+#[test]
+fn a_solo_unknown_command_is_an_error_but_arguments_remain_prompt_text() {
+    let mut ui = Interaction::default();
+    let mut state = ClientState::default();
+    let error = match ui.submit("/job", &mut state) {
+        Err(error) => error,
+        Ok(_) => panic!("a solo unknown command must fail"),
+    };
+    assert!(error.contains("Unknown command /job"), "{error}");
+    assert!(error.contains("/jobs"), "{error}");
+    assert!(error.contains("//job"), "{error}");
+
+    let action = ui.submit("/job now", &mut state).unwrap().unwrap();
     assert!(
-        matches!(&action.command, Command::Prompt { text, .. } if text == "/unknown"),
-        "unknown slash input is a literal prompt"
+        matches!(&action.command, Command::Prompt { text, .. } if text == "/job now"),
+        "an unknown slash command with arguments stays a prompt"
+    );
+}
+
+#[test]
+fn a_command_like_token_can_suggest_a_matching_skill() {
+    let mut ui = Interaction::default();
+    let mut state = ClientState::default();
+    state.skills = vec![SkillSpec {
+        name: "format-commit".into(),
+        description: String::new(),
+        model_invocable: false,
+    }];
+    let error = match ui.submit("/format", &mut state) {
+        Err(error) => error,
+        Ok(_) => panic!("a solo unknown command must fail"),
+    };
+    assert!(error.contains("Unknown command /format"), "{error}");
+    assert!(
+        error.contains("Did you mean /skill:format-commit?"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_solo_unknown_skill_is_an_error_but_arguments_remain_prompt_text() {
+    let mut ui = Interaction::default();
+    let mut state = ClientState::default();
+    state.skills = vec![SkillSpec {
+        name: "format-commit".into(),
+        description: String::new(),
+        model_invocable: false,
+    }];
+    let error = match ui.submit("/skill:format-comm", &mut state) {
+        Err(error) => error,
+        Ok(_) => panic!("a solo unknown skill must fail"),
+    };
+    assert!(
+        error.contains("Unknown skill /skill:format-comm"),
+        "{error}"
+    );
+    assert!(error.contains("/skill:format-commit"), "{error}");
+    assert!(error.contains("Tab"), "{error}");
+
+    let action = ui
+        .submit("/skill:format-comm now", &mut state)
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(&action.command, Command::Prompt { text, .. } if text == "/skill:format-comm now"),
+        "an unknown skill with arguments stays a prompt"
+    );
+    let action = ui
+        .submit("/skill:format-commit", &mut state)
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(&action.command, Command::Prompt { text, .. } if text == "/skill:format-commit"),
+        "a known skill stays a prompt"
     );
 }
 
@@ -311,6 +407,33 @@ fn attach_markers_track_new_attachments_only() {
     ui.submit("/attach", &mut state).unwrap();
     assert_eq!(ui.take_composer_insert(), None, "clearing adds no marker");
     assert!(ui.pending_attachments().is_empty());
+}
+
+#[test]
+fn services_command_lists_only_services_and_jobs_lists_only_jobs() {
+    let rows = json!({"id":"list","result":{"jobs":[
+        {"session_id":"s1","id":"svc","kind":"service","status":"running","command":"redis-server","started_at":100,"finished_at":0},
+        {"session_id":"s1","id":"job","kind":"job","status":"running","command":"cargo test","started_at":100,"finished_at":0}
+    ]}});
+    for (input, pending, id) in [("/services", "services", "svc"), ("/jobs", "jobs", "job")] {
+        let mut state = ClientState::default();
+        state.snapshot = json!({"session":"s1"});
+        let mut ui = Interaction::default();
+        let action = ui.submit(input, &mut state).unwrap().unwrap();
+        assert!(matches!(
+            action.command,
+            Command::ListJobs { session: None }
+        ));
+        assert_eq!(
+            matches!(action.pending, Pending::Services),
+            pending == "services"
+        );
+        ui.track("list".into(), action.pending);
+        ui.receive(&rows, &mut state);
+        let panel = ui.ops_panel.as_ref().expect("panel");
+        assert_eq!(panel.visible_len(), 1, "{input}");
+        assert_eq!(panel.selected_row().unwrap().id(), id, "{input}");
+    }
 }
 
 #[test]
@@ -403,13 +526,15 @@ fn slash_commands_keep_their_existing_actions() {
         Command::NewSession
     ));
     assert!(ui.submit("/model a b c", &mut state).is_err());
-    for command in ["/state", "/quit", "/deny x", "/unknown"] {
-        let action = ui.submit(command, &mut state).unwrap().unwrap();
-        assert!(
-            matches!(&action.command, Command::Prompt { .. }),
-            "{command} should fall through as literal prompt text"
-        );
-    }
+    let command = "/deny x";
+    let action = ui.submit(command, &mut state).unwrap().unwrap();
+    assert!(
+        matches!(&action.command, Command::Prompt { .. }),
+        "{command} should fall through as literal prompt text"
+    );
+    assert!(ui.submit("/unknown", &mut state).is_err());
+    assert!(ui.submit("/quit", &mut state).is_err());
+    assert!(ui.submit("/state", &mut state).is_err());
     assert!(
         matches!(ui.submit("/resume saved", &mut state).unwrap().unwrap().command, Command::Resume { session } if session == "saved")
     );
@@ -482,6 +607,14 @@ fn compact_reports_accepted_compacted_nothing_and_errors() {
         Some("compaction failed")
     );
     assert!(state.command_note.is_none());
+
+    let action = ui.submit("/compact", &mut state).unwrap().unwrap();
+    ui.track("projected".into(), action.pending);
+    ui.receive(
+        &json!({"id":"projected","result":{"compacted":true,"projected":true}}),
+        &mut state,
+    );
+    assert_eq!(state.command_note.as_deref(), Some("Context compacted."));
 }
 
 #[test]
@@ -632,6 +765,7 @@ fn login_offers_two_categories_with_disjoint_provider_lists() {
         [
             "Codex · ChatGPT subscription",
             "Claude · subscription",
+            "Command Code · subscription",
             "opencode-go · Go subscription (OAuth)",
         ]
     );
@@ -646,7 +780,9 @@ fn login_offers_two_categories_with_disjoint_provider_lists() {
         labels(&ui),
         [
             "OpenAI · API key (API billing)",
+            "OpenAI-compatible Endpoint · API key (optional)",
             "Anthropic · API key (API billing)",
+            "Command Code · API key",
             "opencode · API key",
             "opencode-go · API key",
         ]
@@ -672,7 +808,10 @@ fn login_offers_two_categories_with_disjoint_provider_lists() {
             "Codex · subscription",
             "Claude · subscription",
             "OpenAI · API billing",
+            "OpenAI-compatible Endpoint",
             "Anthropic · API billing",
+            "Command Code · API key",
+            "Command Code · subscription",
             "opencode",
             "opencode-go",
         ]
@@ -776,6 +915,7 @@ fn model_picker_filters_immediately_and_slash_search_still_works() {
         ]}}),
         &mut state,
     );
+    ui.picker_text('/');
     ui.picker_text('l');
     assert!(matches!(&ui.mode, Mode::Picker(p) if p.searching && p.visible().len() == 2));
     for character in "aude two".chars() {
@@ -813,9 +953,9 @@ fn up_and_down_wrap_for_non_empty_pickers() {
     assert!(ui.choose().is_none());
     assert_eq!(selected(&ui), 0);
     ui.move_selection(-1);
-    assert_eq!(selected(&ui), 2);
+    assert_eq!(selected(&ui), 3);
     ui.move_selection(isize::MAX);
-    assert_eq!(selected(&ui), 2);
+    assert_eq!(selected(&ui), 3);
     ui.move_selection(1);
     assert_eq!(selected(&ui), 0);
 }
@@ -1958,6 +2098,7 @@ fn quick_commands_keep_the_chat_visible_while_pending() {
 fn alt_enter_steers_once_without_changing_the_send_mode() {
     let mut ui = Interaction::default();
     let mut state = ClientState::default();
+    ui.submit("/send-queue always", &mut state).unwrap();
     state.busy = true;
     state.active_turn = Some("turn-1".into());
     state.snapshot = json!({"session": "session-a"});
@@ -2012,17 +2153,19 @@ fn alt_enter_steers_once_without_changing_the_send_mode() {
 }
 
 #[test]
-fn send_mode_defaults_to_queueing_and_slash_commands_switch_it() {
+fn send_mode_defaults_to_steering_and_slash_commands_switch_it() {
     let mut ui = Interaction::default();
     let mut state = ClientState::default();
     state.busy = true;
     state.active_turn = Some("turn-1".into());
     state.snapshot = json!({"session": "session-a"});
 
+    assert_eq!(ui.send_mode(), SendMode::Steer);
+    ui.submit("/send-queue always", &mut state).unwrap();
     assert_eq!(ui.send_mode(), SendMode::Queue);
     assert!(
         ui.submit("change direction", &mut state).unwrap().is_none(),
-        "default busy Enter must hold the text instead of sending it"
+        "explicit queue mode must hold the text instead of sending it"
     );
     assert_eq!(
         state.queued.back().map(|queued| queued.text.as_str()),
@@ -2483,4 +2626,489 @@ fn the_stats_reply_is_formatted_with_every_memory_line() {
         "{note}"
     );
     assert!(note.contains("39.0 MB / 27014 records"), "{note}");
+}
+
+#[test]
+fn sandbox_reports_sets_and_resets_the_session_backend() {
+    let mut ui = Interaction::default();
+    let mut state = ClientState::default();
+
+    for input in ["/sandbox", "/sandbox status"] {
+        let action = ui.submit(input, &mut state).unwrap().unwrap();
+        assert!(matches!(
+            &action.command,
+            Command::SetSandbox {
+                backend: None,
+                reset: false
+            }
+        ));
+        assert!(matches!(action.pending, Pending::Sandbox));
+    }
+
+    for backend in ["none", "bubblewrap", "docker", "podman"] {
+        let action = ui
+            .submit(&format!("/sandbox {backend}"), &mut state)
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(&action.command, Command::SetSandbox { backend: Some(value), reset: false } if value == backend),
+            "{backend}"
+        );
+        assert!(matches!(action.pending, Pending::Sandbox));
+    }
+
+    let action = ui.submit("/sandbox default", &mut state).unwrap().unwrap();
+    assert!(matches!(
+        &action.command,
+        Command::SetSandbox {
+            backend: None,
+            reset: true
+        }
+    ));
+
+    assert!(ui.submit("/sandbox yolo", &mut state).is_err());
+    assert!(ui.submit("/sandbox none extra", &mut state).is_err());
+}
+
+#[test]
+fn a_running_turn_reports_state_and_accepts_deferred_settings() {
+    let mut ui = Interaction::default();
+    let mut state = ClientState::default();
+    state.busy = true;
+
+    // Reads and deferrable settings work while the turn runs.
+    for input in [
+        "/help",
+        "/hotkeys",
+        "/session",
+        "/goal status",
+        "/usage",
+        "/jobs",
+        "/tree",
+        "/storage",
+    ] {
+        assert!(
+            ui.submit(input, &mut state).is_ok(),
+            "{input} runs during a turn"
+        );
+    }
+    assert!(ui.submit("/fs assets", &mut state).is_ok());
+    assert!(ui.submit("/attach assets/plot one.png", &mut state).is_ok());
+    assert!(ui.submit("/clear", &mut state).is_ok());
+    assert!(ui.submit("/sandbox", &mut state).is_ok());
+    assert!(ui.submit("/sandbox status", &mut state).is_ok());
+
+    // A setting is saved now and applied at the end of the turn.
+    for input in [
+        "/mode act",
+        "/adhd",
+        "/approval-policy strict",
+        "/delegate on",
+    ] {
+        assert!(
+            ui.submit(input, &mut state).is_ok(),
+            "{input} is saved for the end of the turn"
+        );
+    }
+    let action = ui.submit("/mode ask", &mut state).unwrap().unwrap();
+    assert!(matches!(&action.command, Command::SetMode { mode } if mode == "ask"));
+}
+
+#[test]
+fn a_running_turn_refuses_commands_that_own_the_session() {
+    let mut ui = Interaction::default();
+    let mut state = ClientState::default();
+    state.busy = true;
+
+    for input in [
+        "/new",
+        "/resume",
+        "/compact",
+        "/thinking medium",
+        "/sandbox bubblewrap",
+        "/sandbox default",
+    ] {
+        let error = match ui.submit(input, &mut state) {
+            Ok(_) => panic!("{input} must be refused during a turn"),
+            Err(error) => error,
+        };
+        assert!(
+            error.contains("Cancel or finish the active turn"),
+            "{input}: {error}"
+        );
+    }
+}
+
+#[test]
+fn commandcode_login_opens_its_studio_page_once_and_asks_for_a_key() {
+    use serde_json::json;
+    use spore_tui::{
+        ClientState,
+        commands::{Interaction, Mode, Pending},
+    };
+    let mut ui = Interaction::default();
+    let mut state = ClientState::default();
+    ui.track("login".into(), Pending::Challenge);
+    ui.receive(
+        &json!({"id":"login","result":{"provider":"commandcode","method":"api_key","url":"https://commandcode.ai/studio","automatic":false}}),
+        &mut state,
+    );
+    assert!(
+        matches!(&ui.mode, Mode::Login { provider, url: Some(url), .. } if provider == "commandcode" && url == "https://commandcode.ai/studio")
+    );
+    assert_eq!(
+        ui.take_login_open().as_deref(),
+        Some("https://commandcode.ai/studio")
+    );
+    assert!(ui.take_login_open().is_none(), "opens once");
+    assert!(
+        ui.instructions()
+            .iter()
+            .any(|line| line.contains("Paste the API key"))
+    );
+}
+
+#[test]
+fn an_api_key_login_with_another_url_never_opens_a_page() {
+    use serde_json::json;
+    use spore_tui::{
+        ClientState,
+        commands::{Interaction, Mode, Pending},
+    };
+    for (provider, url) in [
+        ("commandcode", "https://evil.example/x"),
+        ("openai", "https://commandcode.ai/studio"),
+    ] {
+        let mut ui = Interaction::default();
+        let mut state = ClientState::default();
+        ui.track("login".into(), Pending::Challenge);
+        ui.receive(
+            &json!({"id":"login","result":{"provider":provider,"method":"api_key","url":url}}),
+            &mut state,
+        );
+        assert!(ui.take_login_open().is_none(), "{provider} {url}");
+        assert!(
+            matches!(&ui.mode, Mode::Login { url: None, .. })
+                || !matches!(ui.mode, Mode::Login { .. })
+        );
+    }
+}
+
+#[test]
+fn commandcode_is_offered_under_api_keys_and_starts_the_studio_login() {
+    use spore_tui::commands::Pending;
+    let mut state = ClientState::default();
+    let mut ui = Interaction::default();
+    assert!(ui.submit("/login", &mut state).unwrap().is_none());
+    ui.move_selection(1);
+    ui.choose();
+    let index = labels(&ui)
+        .iter()
+        .position(|label| *label == "Command Code · API key")
+        .expect("API Keys lists Command Code");
+    ui.move_selection(index as isize);
+    let action = ui.choose().expect("login action");
+    assert!(matches!(action.command, Command::Login { provider } if provider == "commandcode"));
+    assert!(matches!(action.pending, Pending::Challenge));
+}
+
+#[test]
+fn a_running_compaction_leaves_the_chat_usable() {
+    let mut ui = Interaction::default();
+    let mut state = ClientState::default();
+    let action = ui.submit("/compact", &mut state).unwrap().unwrap();
+    ui.track("long".into(), action.pending);
+
+    assert!(ui.is_chat());
+    assert!(!ui.has_pending());
+    assert!(ui.pending_window_deadline().is_none());
+    assert!(ui.submit("/compact", &mut state).is_err());
+
+    ui.receive(
+        &json!({"id":"long","result":{"compacted":true,"through":2}}),
+        &mut state,
+    );
+    assert_eq!(
+        state.command_note.as_deref(),
+        Some("Context compacted through page 2.")
+    );
+    assert!(!state.manual_compaction);
+    assert!(ui.submit("/compact", &mut state).unwrap().is_some());
+}
+
+#[test]
+fn a_compaction_cancels_with_the_escape_guard_and_outlives_a_turn() {
+    let mut ui = Interaction::default();
+    let mut state = ClientState::default();
+    let action = ui.submit("/compact", &mut state).unwrap().unwrap();
+    ui.track("long".into(), action.pending);
+    let active = |sequence, active| spore_protocol::Event {
+        sequence,
+        turn_id: None,
+        kind: spore_protocol::EventKind::ContextCompaction {
+            active,
+            stage: Some(if active { "preparing" } else { "complete" }.into()),
+        },
+    };
+    state.apply(active(1, true)).unwrap();
+    let mut guard = spore_tui::CancelGuard::default();
+    assert!(state.can_cancel());
+    assert!(!state.composer_escape(&mut guard, 0));
+    assert!(state.composer_escape(&mut guard, 300));
+
+    for (sequence, kind) in [
+        (2, spore_protocol::EventKind::TurnStarted),
+        (
+            3,
+            spore_protocol::EventKind::TurnFinished {
+                text: "answer".into(),
+                status: "completed".into(),
+                prompt_id: None,
+                elapsed_ms: None,
+            },
+        ),
+    ] {
+        state
+            .apply(spore_protocol::Event {
+                sequence,
+                turn_id: Some("t1".into()),
+                kind,
+            })
+            .unwrap();
+    }
+    assert!(state.is_compacting());
+    assert!(state.can_cancel());
+    assert_eq!(state.status, "Compacting context");
+
+    state.apply(active(4, false)).unwrap();
+    assert!(!state.is_compacting());
+    assert!(!state.can_cancel());
+}
+
+#[test]
+fn automatic_compaction_events_do_not_clear_manual_compaction_state() {
+    let mut ui = Interaction::default();
+    let mut state = ClientState::default();
+    let action = ui.submit("/compact", &mut state).unwrap().unwrap();
+    ui.track("long".into(), action.pending);
+
+    let event = |sequence, turn, kind| spore_protocol::Event {
+        sequence,
+        turn_id: turn,
+        kind,
+    };
+    state
+        .apply(event(
+            1,
+            None,
+            spore_protocol::EventKind::ContextCompaction {
+                active: true,
+                stage: Some("preparing".into()),
+            },
+        ))
+        .unwrap();
+    assert_eq!(state.compaction_stage(), Some("preparing"));
+    assert!(state.can_cancel());
+
+    state
+        .apply(event(
+            2,
+            Some("t1".into()),
+            spore_protocol::EventKind::TurnStarted,
+        ))
+        .unwrap();
+    state
+        .apply(event(
+            3,
+            Some("t1".into()),
+            spore_protocol::EventKind::ContextCompaction {
+                active: true,
+                stage: Some("summarizing".into()),
+            },
+        ))
+        .unwrap();
+    assert!(state.can_cancel());
+    state
+        .apply(event(
+            4,
+            Some("t1".into()),
+            spore_protocol::EventKind::ContextCompaction {
+                active: false,
+                stage: Some("complete".into()),
+            },
+        ))
+        .unwrap();
+    assert!(state.is_compacting());
+    assert!(state.can_cancel());
+    assert_eq!(state.compaction_stage(), Some("preparing"));
+    let mut guard = spore_tui::CancelGuard::default();
+    assert!(!state.composer_escape(&mut guard, 0));
+    assert!(state.composer_escape(&mut guard, 300));
+
+    state
+        .apply(event(
+            5,
+            Some("t1".into()),
+            spore_protocol::EventKind::TurnFinished {
+                text: "answer".into(),
+                status: "completed".into(),
+                prompt_id: None,
+                elapsed_ms: None,
+            },
+        ))
+        .unwrap();
+    assert!(state.is_compacting());
+    assert!(state.can_cancel());
+    assert_eq!(state.status, "Compacting context");
+
+    state
+        .apply(event(
+            6,
+            None,
+            spore_protocol::EventKind::ContextCompaction {
+                active: false,
+                stage: Some("complete".into()),
+            },
+        ))
+        .unwrap();
+    assert!(!state.is_compacting());
+    assert!(!state.can_cancel());
+    ui.receive(
+        &json!({"id":"long","result":{"compacted":true,"projected":true}}),
+        &mut state,
+    );
+    assert!(!state.manual_compaction);
+    assert_eq!(state.status, "Ready");
+}
+
+#[test]
+fn a_session_snapshot_clears_manual_compaction_and_allows_a_new_request() {
+    let mut ui = Interaction::default();
+    let mut state = ClientState::default();
+    let action = ui.submit("/compact", &mut state).unwrap().unwrap();
+    ui.track("long".into(), action.pending);
+    state
+        .apply(spore_protocol::Event {
+            sequence: 1,
+            turn_id: None,
+            kind: spore_protocol::EventKind::ContextCompaction {
+                active: true,
+                stage: Some("preparing".into()),
+            },
+        })
+        .unwrap();
+    assert!(state.manual_compaction);
+    assert!(state.can_cancel());
+    state.accept_snapshot(json!({"session":"other","compacting":false}));
+    assert!(!state.manual_compaction);
+    assert!(!state.is_compacting());
+    assert!(!state.can_cancel());
+    assert_eq!(state.status, "Ready");
+    let action = ui.submit("/compact", &mut state).unwrap().unwrap();
+    assert!(matches!(action.command, Command::Compact));
+}
+
+#[test]
+fn disconnect_clears_manual_compaction_and_pending_compaction_state() {
+    let mut ui = Interaction::default();
+    let mut state = ClientState::default();
+    let action = ui.submit("/compact", &mut state).unwrap().unwrap();
+    ui.track("long".into(), action.pending);
+    state
+        .apply(spore_protocol::Event {
+            sequence: 1,
+            turn_id: None,
+            kind: spore_protocol::EventKind::ContextCompaction {
+                active: true,
+                stage: Some("preparing".into()),
+            },
+        })
+        .unwrap();
+    ui.disconnected();
+    state.disconnected();
+    assert!(!state.manual_compaction);
+    assert!(!state.is_compacting());
+    assert!(!state.can_cancel());
+    assert_eq!(state.status, "Disconnected");
+    assert!(ui.submit("/compact", &mut state).unwrap().is_some());
+}
+
+#[test]
+fn a_rejected_prompt_returns_to_the_composer_with_its_attachments() {
+    let mut ui = Interaction::default();
+    let mut state = ClientState::default();
+    state.ready = true;
+    state.snapshot = json!({"session":"s1"});
+    let action = ui.submit("keep this draft", &mut state).unwrap().unwrap();
+    let Command::Prompt { text, attachments } = &action.command else {
+        panic!("a normal prompt must send Command::Prompt");
+    };
+    ui.prompt_submitted(text.clone(), attachments.clone());
+    ui.track("rejected".into(), action.pending);
+    state.submitted_with(text, attachments);
+    assert!(state.busy);
+    let error = json!({
+        "jsonrpc": "2.0",
+        "id": "rejected",
+        "error": {
+            "code": -32000,
+            "message": "session exceeds 64 MiB; start a new session"
+        }
+    });
+    ui.receive(&error, &mut state);
+    state.handle(error).unwrap();
+    assert_eq!(
+        ui.take_pending_composer().as_deref(),
+        Some("keep this draft")
+    );
+    assert!(!state.busy);
+    assert_eq!(state.status, "Ready");
+    let note = state.notes.back().unwrap();
+    assert!(note.contains("64 MiB"), "{note}");
+    assert!(note.contains("new session"), "{note}");
+    assert!(
+        ui.pending_attachments().is_empty(),
+        "no attachments were submitted, so none return"
+    );
+}
+
+#[test]
+fn a_rejected_prompt_restores_its_pending_attachments() {
+    let mut ui = Interaction::default();
+    let mut state = ClientState::default();
+    state.ready = true;
+    state.snapshot = json!({"session":"s1"});
+    ui.prompt_submitted("draft with image".into(), vec!["image.png".into()]);
+    ui.track("rejected".into(), Pending::Turn);
+    state.submitted_with("draft with image", &["image.png".to_owned()]);
+    ui.receive(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "rejected",
+            "error": {"code": -32000, "message": "session exceeds 64 MiB; start a new session"}
+        }),
+        &mut state,
+    );
+    assert_eq!(
+        ui.take_pending_composer().as_deref(),
+        Some("draft with image")
+    );
+    assert_eq!(ui.pending_attachments(), ["image.png".to_owned()]);
+}
+
+#[test]
+fn an_accepted_prompt_is_not_restored_by_a_later_turn_failure() {
+    let mut ui = Interaction::default();
+    let mut state = ClientState::default();
+    state.ready = true;
+    state.snapshot = json!({"session":"s1"});
+    ui.prompt_submitted("accepted".into(), Vec::new());
+    ui.track("accepted".into(), Pending::Turn);
+    state.submitted_with("accepted", &[]);
+    ui.receive(
+        &json!({"id":"accepted","result":{"accepted":true,"turn_id":"t1"}}),
+        &mut state,
+    );
+    assert!(ui.take_pending_composer().is_none());
+    assert!(ui.pending_attachments().is_empty());
 }

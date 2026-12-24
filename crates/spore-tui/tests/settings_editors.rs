@@ -1,7 +1,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend};
 use serde_json::{Value, json};
-use spore_protocol::settings::{GROUPS, Setting, Snapshot};
+use spore_protocol::settings::{GROUP_COMPACTION, GROUPS, Setting, Snapshot};
 use spore_tui::settings::{Effect, Window};
 
 fn setting(key: &str, kind: &str, value: Value, default: Value, max_length: usize) -> Setting {
@@ -87,7 +87,7 @@ fn open_paths_editor(window: &mut Window) {
 
 fn compaction_window(value: u64) -> Window {
     let mut entry = setting("compact_after_tokens", "number", json!(value), json!(0), 7);
-    entry.group = GROUPS[4].into();
+    entry.group = GROUP_COMPACTION.into();
     let mut window = window(vec![entry]);
     window.group = 2;
     window
@@ -186,7 +186,7 @@ fn mouse_clicks_and_wheel_change_the_selection() {
             json!(false),
             0,
         ),
-        setting("max_agents", "number", json!(2), json!(2), 1),
+        setting("max_subagents", "number", json!(2), json!(2), 1),
     ]);
     window.list_y.set(4);
     window.list_start.set(0);
@@ -245,11 +245,11 @@ fn page_keys_page_rows_and_scroll_open_details() {
             json!(false),
             0,
         ),
-        setting("max_agents", "number", json!(2), json!(2), 1),
+        setting("max_subagents", "number", json!(2), json!(2), 1),
     ]);
     assert_eq!(window.entries()[0].key, "delegation_enabled");
     window.key(key(KeyCode::PageDown));
-    assert_eq!(window.entries()[window.selected].key, "max_agents");
+    assert_eq!(window.entries()[window.selected].key, "max_subagents");
     window.key(key(KeyCode::PageUp));
     assert_eq!(window.entries()[window.selected].key, "delegation_enabled");
     window.details = true;
@@ -262,11 +262,17 @@ fn page_keys_page_rows_and_scroll_open_details() {
 
 #[test]
 fn restore_sets_a_null_draft_and_null_removes_the_override() {
-    let mut window = window(vec![setting("max_agents", "number", json!(4), json!(2), 1)]);
+    let mut window = window(vec![setting(
+        "max_subagents",
+        "number",
+        json!(4),
+        json!(2),
+        1,
+    )]);
     assert!(matches!(window.key(key(KeyCode::Char('r'))), Effect::None));
-    assert_eq!(window.drafts.get("max_agents"), Some(&Value::Null));
+    assert_eq!(window.drafts.get("max_subagents"), Some(&Value::Null));
     let update: spore_protocol::settings::Update =
-        serde_json::from_value(json!({"revision":1,"changes":{"max_agents":null}})).unwrap();
+        serde_json::from_value(json!({"revision":1,"changes":{"max_subagents":null}})).unwrap();
     update.validate().unwrap();
     let invalid: spore_protocol::settings::Update =
         serde_json::from_value(json!({"revision":1,"changes":{"workspace":null}})).unwrap();
@@ -276,7 +282,7 @@ fn restore_sets_a_null_draft_and_null_removes_the_override() {
 #[test]
 fn search_filters_across_tabs_and_enter_selects_the_entry() {
     let mut window = window(vec![
-        setting("max_agents", "number", json!(2), json!(2), 1),
+        setting("max_subagents", "number", json!(2), json!(2), 1),
         Setting {
             key: "model".into(),
             group: GROUPS[1].into(),
@@ -296,16 +302,16 @@ fn search_filters_across_tabs_and_enter_selects_the_entry() {
         },
     ]);
     window.group = 1;
-    window.key(key(KeyCode::Char('/')));
+    window.key(key(KeyCode::Char('f')));
     for c in "max".chars() {
         window.key(key(KeyCode::Char(c)));
     }
     assert_eq!(window.entries().len(), 1);
-    assert_eq!(window.entries()[0].key, "max_agents");
+    assert_eq!(window.entries()[0].key, "max_subagents");
     assert!(matches!(window.key(key(KeyCode::Enter)), Effect::None));
     assert!(window.search.is_none());
-    assert_eq!(window.entries()[window.selected].key, "max_agents");
-    window.key(key(KeyCode::Char('/')));
+    assert_eq!(window.entries()[window.selected].key, "max_subagents");
+    window.key(key(KeyCode::Char('f')));
     window.key(key(KeyCode::Char('z')));
     assert!(window.entries().is_empty());
     window.key(key(KeyCode::Esc));
@@ -330,7 +336,13 @@ fn booleans_toggle_without_opening_a_text_editor() {
 
 #[test]
 fn numbers_accept_only_digits_and_respect_the_entry_length_limit() {
-    let mut window = window(vec![setting("max_agents", "number", json!(2), json!(2), 1)]);
+    let mut window = window(vec![setting(
+        "max_subagents",
+        "number",
+        json!(2),
+        json!(2),
+        1,
+    )]);
     window.key(key(KeyCode::Enter));
     window.key(key(KeyCode::Char('x')));
     assert_eq!(window.editing.as_ref().unwrap().1.text(), "2");
@@ -340,7 +352,7 @@ fn numbers_accept_only_digits_and_respect_the_entry_length_limit() {
     let Effect::Apply(update) = window.key(key(KeyCode::Enter)) else {
         panic!("number changes commit on Enter")
     };
-    assert_eq!(update.changes["max_agents"], json!(4));
+    assert_eq!(update.changes["max_subagents"], json!(4));
 }
 
 #[test]
@@ -531,8 +543,14 @@ fn inline_editor_supports_readline_bindings() {
 
 #[test]
 fn search_input_supports_readline_bindings() {
-    let mut window = window(vec![setting("max_agents", "number", json!(2), json!(2), 1)]);
-    window.key(key(KeyCode::Char('/')));
+    let mut window = window(vec![setting(
+        "max_subagents",
+        "number",
+        json!(2),
+        json!(2),
+        1,
+    )]);
+    window.key(key(KeyCode::Char('f')));
     for c in "alpha beta".chars() {
         window.key(key(KeyCode::Char(c)));
     }
@@ -573,7 +591,7 @@ fn path_editor_draws_a_bordered_panel_with_suggestions_and_cursor() {
         .iter()
         .map(|cell| cell.symbol())
         .collect::<String>();
-    assert!(text.contains("Edit Read-only paths"), "{text}");
+    assert!(text.contains("Edit Read-only mounts"), "{text}");
     assert!(text.contains("Value: d"), "{text}");
     assert!(text.contains('▸'), "{text}");
     let active = window.path_suggestion % window.path_suggestions.len();
@@ -590,7 +608,7 @@ fn path_editor_draws_a_bordered_panel_with_suggestions_and_cursor() {
             let row = (0..120u16)
                 .map(|x| buffer[(x, y)].symbol())
                 .collect::<String>();
-            row.contains("Edit Read-only paths")
+            row.contains("Edit Read-only mounts")
         })
         .expect("editor panel title");
     assert_eq!(cursor.y, title_row + 1, "cursor is on the value line");

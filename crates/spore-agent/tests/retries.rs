@@ -2,7 +2,8 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use spore_agent::{Agent, AgentEvent, SessionStore, Tool, Turn};
 use spore_models::{
-    Message, ModelError, ModelEvent, ModelInfo, Provider, Reply, Request, ToolCall, ToolDefinition,
+    Message, ModelError, ModelEvent, ModelInfo, Provider, Reply, Request, ToolArgumentDiagnostic,
+    ToolCall, ToolDefinition,
 };
 use spore_policy::{ExecutionEnvironment, ExecutionError, Mode, ToolPolicy, fake::FakeEnvironment};
 use std::{
@@ -50,6 +51,18 @@ impl Provider for Attempts {
             .unwrap()
             .pop_front()
             .expect("unexpected model attempt");
+        if matches!(&outcome, Err(ModelError::IncompleteToolCall(_))) {
+            // A complete streamed call can precede another malformed call.
+            // Neither call may execute until the whole response is accepted.
+            events
+                .send(ModelEvent::ToolCallReady(ToolCall {
+                    id: "must-not-run".into(),
+                    name: "write".into(),
+                    arguments: json!({"path":"fixture"}),
+                }))
+                .await
+                .unwrap();
+        }
         if outcome.is_err() && self.partial {
             events
                 .send(ModelEvent::ReasoningDelta("failed reasoning 🦀".into()))
@@ -88,6 +101,171 @@ fn failure() -> Result<Reply, ModelError> {
     Err(ModelError::Provider(
         "Provider returned an error in payload".into(),
     ))
+}
+
+#[tokio::test]
+async fn credential_contention_and_empty_final_replies_recover_without_ending_the_turn() {
+    for outcomes in [
+        vec![
+            Err(ModelError::CredentialStoreBusy),
+            Err(ModelError::CredentialStoreBusy),
+            success(),
+        ],
+        vec![
+            Ok(Reply::default()),
+            Ok(Reply {
+                text: "  \n".into(),
+                reasoning: "thinking only".into(),
+                ..Default::default()
+            }),
+            success(),
+        ],
+    ] {
+        let (agent, provider) = fixture(outcomes, false);
+        let (tx, mut rx) = mpsc::channel(128);
+        let mut history = vec![];
+        let mut store = Memory::default();
+        let answer = agent
+            .run(
+                Turn {
+                    system: "",
+                    prompt: "work",
+                    history: &mut history,
+                    store: &mut store,
+                },
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(answer, "recovered");
+        assert_eq!(provider.requests.lock().unwrap().len(), 3);
+        assert_eq!(
+            history.len(),
+            2,
+            "failed attempts must not become assistant replies"
+        );
+        let mut notices = 0;
+        let mut terminals = 0;
+        while let Some(event) = rx.recv().await {
+            match event {
+                AgentEvent::Notice { message } if message.starts_with("Retrying request (") => {
+                    notices += 1
+                }
+                AgentEvent::Finished { status, text, .. } => {
+                    assert_eq!(status, "completed");
+                    assert_eq!(text, "recovered");
+                    terminals += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(notices, 2);
+        assert_eq!(terminals, 1);
+    }
+}
+
+#[tokio::test]
+async fn credential_contention_and_empty_replies_stop_only_after_the_configured_retry_budget() {
+    for retries in [0, 2] {
+        for busy in [false, true] {
+            let outcomes = (0..=retries)
+                .map(|_| {
+                    if busy {
+                        Err(ModelError::CredentialStoreBusy)
+                    } else {
+                        Ok(Reply::default())
+                    }
+                })
+                .collect();
+            let (agent, provider) = fixture(outcomes, false);
+            let agent = agent.with_retries(retries).unwrap();
+            let (tx, mut rx) = mpsc::channel(128);
+            let mut store = Memory::default();
+            let error = agent
+                .run(
+                    Turn {
+                        system: "",
+                        prompt: "work",
+                        history: &mut vec![],
+                        store: &mut store,
+                    },
+                    tx,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, spore_agent::AgentError::Model(ModelError::RetryExhausted { attempts, .. }) if attempts == retries + 1)
+            );
+            assert_eq!(provider.requests.lock().unwrap().len(), retries + 1);
+            let mut terminals = 0;
+            while let Some(event) = rx.recv().await {
+                if let AgentEvent::Finished { status, text, .. } = event {
+                    assert_eq!(status, "failed");
+                    assert!(text.contains("attempts"));
+                    terminals += 1;
+                }
+            }
+            assert_eq!(terminals, 1);
+            assert!(
+                !store.0.iter().any(|record| record["type"] == "message"
+                    && record["message"]["role"] == "assistant")
+            );
+            if !busy {
+                assert_eq!(
+                    store
+                        .0
+                        .iter()
+                        .filter(|record| record["type"] == "usage")
+                        .count(),
+                    retries + 1
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn cancellation_interrupts_credential_store_retries() {
+    let (agent, provider) = fixture(vec![Err(ModelError::CredentialStoreBusy)], false);
+    let cancel = CancellationToken::new();
+    let task_cancel = cancel.clone();
+    let (tx, mut rx) = mpsc::channel(32);
+    let task = tokio::spawn(async move {
+        agent
+            .run(
+                Turn {
+                    system: "",
+                    prompt: "work",
+                    history: &mut vec![],
+                    store: &mut Memory::default(),
+                },
+                tx,
+                task_cancel,
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(event) = rx.recv().await {
+            if matches!(
+                event,
+                AgentEvent::RequestActivity {
+                    activity: spore_models::RequestActivity::Retrying
+                }
+            ) {
+                cancel.cancel();
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(task.await.unwrap().is_err());
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    assert!(std::iter::from_fn(|| rx.try_recv().ok()).any(
+        |event| matches!(event, AgentEvent::Finished { status, .. } if status == "cancelled")
+    ));
 }
 
 #[tokio::test]
@@ -612,4 +790,291 @@ async fn cancelling_idle_recovery_preserves_partial_text_without_another_request
         .collect();
     assert_eq!(partials.len(), 1);
     assert_eq!(partials[0]["message"]["text"], "failed answer 🦀");
+}
+
+#[tokio::test]
+async fn empty_replies_and_final_failures_leave_diagnostic_records() {
+    let (agent, _) = fixture(
+        vec![
+            Ok(Reply {
+                stop_reason: "refusal".into(),
+                ..Default::default()
+            }),
+            Ok(Reply::default()),
+            Ok(Reply::default()),
+        ],
+        false,
+    );
+    let (tx, _rx) = mpsc::channel(128);
+    let mut history = vec![];
+    let mut store = Memory::default();
+    let result = agent
+        .run(
+            Turn {
+                system: "",
+                prompt: "work",
+                history: &mut history,
+                store: &mut store,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(result.is_err());
+    let kinds: Vec<_> = store
+        .0
+        .iter()
+        .filter_map(|record| record["type"].as_str())
+        .collect();
+    let position = |name: &str| kinds.iter().position(|kind| *kind == name).unwrap();
+    assert!(position("turn_failure") < position("interaction_timing"));
+    let empties: Vec<_> = store
+        .0
+        .iter()
+        .filter(|record| record["type"] == "empty_reply")
+        .collect();
+    assert_eq!(empties.len(), 3);
+    assert_eq!(empties[0]["stop_reason"], "refusal");
+    let failures: Vec<_> = store
+        .0
+        .iter()
+        .filter(|record| record["type"] == "provider_failure")
+        .collect();
+    assert_eq!(failures.len(), 3);
+    assert_eq!(failures[0]["attempt"], 1);
+    assert_eq!(failures[0]["will_retry"], true);
+    assert_eq!(failures[0]["error"]["kind"], "empty_reply");
+    assert_eq!(failures[2]["will_retry"], false);
+    let terminal = store
+        .0
+        .iter()
+        .find(|record| record["type"] == "turn_failure")
+        .unwrap();
+    assert_eq!(terminal["error"]["kind"], "retry_exhausted");
+    assert_eq!(terminal["error"]["attempts"], 3);
+    assert_eq!(terminal["error"]["source"]["kind"], "empty_reply");
+}
+
+#[tokio::test]
+async fn malformed_tool_arguments_get_correction_feedback_without_replaying_completed_tools() {
+    let write = |id: &str| {
+        Ok(Reply {
+            tool_calls: vec![ToolCall {
+                id: id.into(),
+                name: "write".into(),
+                arguments: json!({"path":"fixture"}),
+            }],
+            ..Default::default()
+        })
+    };
+    let (agent, provider) = fixture(
+        vec![
+            write("before"),
+            Err(ModelError::IncompleteToolCall(None)),
+            write("repaired"),
+            success(),
+        ],
+        true,
+    );
+    let writes = Arc::new(AtomicUsize::new(0));
+    agent.set_tool("write", Some(Arc::new(WriteTool(writes.clone()))));
+    agent.set_policy(ToolPolicy::new(Mode::Act, ["write"]));
+    let (tx, _rx) = mpsc::channel(128);
+    let mut history = vec![];
+    let mut store = Memory::default();
+    let answer = agent
+        .run(
+            Turn {
+                system: "",
+                prompt: "work",
+                history: &mut history,
+                store: &mut store,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer, "recovered");
+    assert_eq!(writes.load(Ordering::SeqCst), 2);
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    let correction = requests[2].messages.last().unwrap();
+    assert_eq!(correction.role, "user");
+    assert!(
+        correction
+            .text
+            .contains("Reissue the needed calls with complete, valid JSON")
+    );
+    assert!(
+        requests[2]
+            .messages
+            .iter()
+            .any(|message| message.tool_call_id.as_deref() == Some("before"))
+    );
+    assert!(
+        !serde_json::to_string(&requests[2])
+            .unwrap()
+            .contains("failed answer")
+    );
+    assert!(
+        !serde_json::to_string(&history)
+            .unwrap()
+            .contains("Reissue the needed calls")
+    );
+    assert!(
+        !serde_json::to_string(&store.0)
+            .unwrap()
+            .contains("failed answer")
+    );
+}
+
+#[tokio::test]
+async fn malformed_tool_recovery_keeps_the_retry_budget_and_one_correction() {
+    for retries in [0, 2] {
+        let (agent, provider) = fixture(
+            (0..=retries)
+                .map(|_| {
+                    Err(ModelError::IncompleteToolCall(Some(
+                        ToolArgumentDiagnostic {
+                            argument_bytes: 17,
+                            json_eof: true,
+                            chat_fragments: 2,
+                            ..Default::default()
+                        },
+                    )))
+                })
+                .collect(),
+            false,
+        );
+        let agent = agent.with_retries(retries).unwrap();
+        let (tx, _rx) = mpsc::channel(128);
+        let mut store = Memory::default();
+        let error = agent
+            .run(
+                Turn {
+                    system: "",
+                    prompt: "work",
+                    history: &mut vec![],
+                    store: &mut store,
+                },
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("incomplete JSON tool arguments"));
+        let diagnostic = store
+            .0
+            .iter()
+            .find(|record| record["type"] == "turn_failure")
+            .unwrap();
+        let error = &diagnostic["error"];
+        let source = error.get("source").unwrap_or(error);
+        assert_eq!(source["kind"], "incomplete_tool_call");
+        assert_eq!(source["tool_arguments"]["argument_bytes"], 17);
+        assert_eq!(source["tool_arguments"]["chat_fragments"], 2);
+        assert_eq!(source["tool_arguments"]["json_eof"], true);
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), retries + 1);
+        for request in requests.iter().skip(1) {
+            assert_eq!(
+                request
+                    .messages
+                    .iter()
+                    .filter(|message| message.text.contains("Reissue the needed calls"))
+                    .count(),
+                1
+            );
+        }
+        assert!(
+            !store
+                .0
+                .iter()
+                .any(|record| record["type"] == "tool_outcome")
+        );
+    }
+}
+
+#[tokio::test]
+async fn cancellation_interrupts_malformed_tool_recovery() {
+    let (agent, provider) = fixture(vec![Err(ModelError::IncompleteToolCall(None))], false);
+    let cancel = CancellationToken::new();
+    let token = cancel.clone();
+    let (tx, mut rx) = mpsc::channel(128);
+    let task = tokio::spawn(async move {
+        agent
+            .run(
+                Turn {
+                    system: "",
+                    prompt: "work",
+                    history: &mut vec![],
+                    store: &mut Memory::default(),
+                },
+                tx,
+                token,
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(event) = rx.recv().await {
+            if matches!(
+                event,
+                AgentEvent::RequestActivity {
+                    activity: spore_models::RequestActivity::Retrying
+                }
+            ) {
+                cancel.cancel();
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(task.await.unwrap().is_err());
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn rejected_requests_record_status_without_retrying() {
+    let (agent, _) = fixture(
+        vec![Err(ModelError::ProviderRejected {
+            status: 400,
+            message: "Claude subscription HTTP 400: invalid request".into(),
+            retry_after: None,
+        })],
+        false,
+    );
+    let (tx, _rx) = mpsc::channel(128);
+    let mut history = vec![];
+    let mut store = Memory::default();
+    assert!(
+        agent
+            .run(
+                Turn {
+                    system: "",
+                    prompt: "work",
+                    history: &mut history,
+                    store: &mut store,
+                },
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .is_err()
+    );
+    let failure = store
+        .0
+        .iter()
+        .find(|record| record["type"] == "provider_failure")
+        .unwrap();
+    assert_eq!(failure["will_retry"], false);
+    assert_eq!(failure["error"]["kind"], "provider_rejected");
+    assert_eq!(failure["error"]["http_status"], 400);
+    assert!(
+        failure["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("invalid request")
+    );
 }

@@ -808,6 +808,22 @@ fn failed_quota_fetch_keeps_only_the_same_accounts_last_known_windows() {
 }
 
 #[test]
+fn cached_quota_follows_route_changes_without_another_fetch() {
+    let mut state = marker_state("conversation marker");
+    state.snapshot["provider"] = json!("claude");
+    state.remember_quota(&sample_accounts());
+    let claude = state.quota.clone();
+    assert!(claude.is_some());
+    let mut snapshot = state.snapshot.clone();
+    snapshot["provider"] = json!("codex");
+    state.accept_snapshot(snapshot.clone());
+    assert_ne!(state.quota, claude);
+    snapshot["provider"] = json!("claude");
+    state.accept_snapshot(snapshot);
+    assert_eq!(state.quota, claude);
+}
+
+#[test]
 fn account_change_asks_for_fresh_quota_even_on_the_same_route() {
     let mut ui = Interaction::default();
     let mut state = marker_state("conversation marker");

@@ -16,6 +16,8 @@ const CODEX_USAGE: &str = "https://chatgpt.com/backend-api/wham/usage";
 const CLAUDE_PROFILE: &str = "https://api.anthropic.com/api/oauth/profile";
 const CLAUDE_USAGE: &str = "https://api.anthropic.com/api/oauth/usage";
 const OPENCODE_GO_USAGE: &str = "https://opencode.ai/inference/go/v1/usage";
+/// Command Code reports its 5-hour and weekly windows next to its credit balance.
+const COMMANDCODE_CREDITS: &str = "https://api.commandcode.ai/v1/billing/credits";
 const MAX_BODY_BYTES: usize = 64 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -53,17 +55,28 @@ pub struct QuotaClient {
     codex: Url,
     claude: Url,
     opencode_go: Url,
+    commandcode: Url,
     claude_profile: Url,
     client: Client,
 }
 
 impl QuotaClient {
     pub fn new() -> Self {
-        Self::with_endpoints(CODEX_USAGE, CLAUDE_USAGE, OPENCODE_GO_USAGE)
-            .expect("static quota endpoints are valid")
+        Self::with_endpoints(
+            CODEX_USAGE,
+            CLAUDE_USAGE,
+            OPENCODE_GO_USAGE,
+            COMMANDCODE_CREDITS,
+        )
+        .expect("static quota endpoints are valid")
     }
 
-    fn with_endpoints(codex: &str, claude: &str, opencode_go: &str) -> Result<Self, QuotaError> {
+    fn with_endpoints(
+        codex: &str,
+        claude: &str,
+        opencode_go: &str,
+        commandcode: &str,
+    ) -> Result<Self, QuotaError> {
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(REQUEST_TIMEOUT)
@@ -73,6 +86,7 @@ impl QuotaClient {
             codex: Url::parse(codex).map_err(|_| QuotaError::Unavailable)?,
             claude: Url::parse(claude).map_err(|_| QuotaError::Unavailable)?,
             opencode_go: Url::parse(opencode_go).map_err(|_| QuotaError::Unavailable)?,
+            commandcode: Url::parse(commandcode).map_err(|_| QuotaError::Unavailable)?,
             claude_profile: Url::parse(CLAUDE_PROFILE).map_err(|_| QuotaError::Unavailable)?,
             client,
         })
@@ -133,6 +147,15 @@ impl QuotaClient {
                     .header("accept", "application/json");
                 let body = self.send(request, cancel).await?;
                 parse_opencode_go(&body)
+            }
+            (Kind::CommandCode | Kind::CommandCodeSub, Credential::ApiKey { key }) => {
+                let request = self
+                    .client
+                    .get(self.commandcode.clone())
+                    .header("x-api-key", key.expose())
+                    .header("accept", "application/json");
+                let body = self.send(request, cancel).await?;
+                parse_commandcode(&body)
             }
             _ => Ok(AccountQuota::default()),
         }
@@ -340,6 +363,43 @@ fn parse_opencode_go(body: &[u8]) -> Result<AccountQuota, QuotaError> {
     Ok(quota)
 }
 
+fn parse_commandcode(body: &[u8]) -> Result<AccountQuota, QuotaError> {
+    let value: Value = serde_json::from_slice(body).map_err(|_| QuotaError::Invalid)?;
+    let mut quota = AccountQuota::default();
+    let Some(limits) = value.get("windowLimits") else {
+        return Ok(quota);
+    };
+    for (key, slot) in [
+        ("fiveHour", WindowSlot::FiveHour),
+        ("weekly", WindowSlot::Weekly),
+    ] {
+        if let Some(window) = limits.get(key).and_then(commandcode_window) {
+            set_window(&mut quota, slot, window);
+        }
+    }
+    Ok(quota)
+}
+
+/// `used` and `cap` count the window, and `resetAt` is epoch milliseconds.
+fn commandcode_window(value: &Value) -> Option<QuotaWindow> {
+    let used = value.get("used")?.as_f64()?;
+    let cap = value.get("cap")?.as_f64()?;
+    if !used.is_finite() || !cap.is_finite() || used < 0.0 || cap <= 0.0 {
+        return None;
+    }
+    let percent = (used / cap * 100.0).min(100.0);
+    let resets_at = value
+        .get("resetAt")
+        .and_then(Value::as_f64)
+        .filter(|millis| *millis > 0.0)
+        .map(|millis| (millis / 1000.0) as u64)
+        .unwrap_or(0);
+    Some(QuotaWindow {
+        remaining_percent: remaining_from_used(percent),
+        resets_at,
+    })
+}
+
 fn opencode_window(value: &Value) -> Option<QuotaWindow> {
     let rate_limited = value.get("status").and_then(Value::as_str) == Some("rate-limited");
     let remaining_percent = if rate_limited {
@@ -472,18 +532,18 @@ mod tests {
         }
     }
 
-    fn client_for(endpoint: &str) -> QuotaClient {
-        QuotaClient::with_endpoints(endpoint, endpoint, endpoint).unwrap()
+    pub(super) fn client_for(endpoint: &str) -> QuotaClient {
+        QuotaClient::with_endpoints(endpoint, endpoint, endpoint, endpoint).unwrap()
     }
 
-    struct Reply {
+    pub(super) struct Reply {
         status: u16,
         headers: Vec<(&'static str, String)>,
         body: Vec<u8>,
     }
 
     impl Reply {
-        fn new(status: u16, body: impl Into<Vec<u8>>) -> Self {
+        pub(super) fn new(status: u16, body: impl Into<Vec<u8>>) -> Self {
             Self {
                 status,
                 headers: Vec::new(),
@@ -513,7 +573,7 @@ mod tests {
         String::from_utf8_lossy(&request).into_owned()
     }
 
-    async fn serve(reply: Reply) -> (String, JoinHandle<String>) {
+    pub(super) async fn serve(reply: Reply) -> (String, JoinHandle<String>) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let endpoint = format!("http://{}/usage", listener.local_addr().unwrap());
         let task = tokio::spawn(async move {
@@ -541,7 +601,13 @@ mod tests {
         assert_eq!(client.codex.as_str(), CODEX_USAGE);
         assert_eq!(client.claude.as_str(), CLAUDE_USAGE);
         assert_eq!(client.opencode_go.as_str(), OPENCODE_GO_USAGE);
-        for url in [&client.codex, &client.claude, &client.opencode_go] {
+        assert_eq!(client.commandcode.as_str(), COMMANDCODE_CREDITS);
+        for url in [
+            &client.codex,
+            &client.claude,
+            &client.opencode_go,
+            &client.commandcode,
+        ] {
             assert_eq!(url.scheme(), "https");
         }
     }
@@ -925,5 +991,83 @@ mod tests {
             assert!(!text.contains("password"));
             assert!(!text.contains(SECRET));
         }
+    }
+}
+
+#[cfg(test)]
+mod commandcode_tests {
+    use super::tests::{Reply, client_for, serve};
+    use super::*;
+
+    #[tokio::test]
+    async fn commandcode_reads_the_five_hour_and_weekly_windows() {
+        let body = r#"{"credits":{"monthlyCredits":10,"purchasedCredits":0,"freeCredits":0},
+            "windowLimits":{
+                "fiveHour":{"used":25,"cap":100,"resetAt":1767323045000},
+                "weekly":{"used":100,"cap":100,"resetAt":1768000000000}}}"#;
+        let (endpoint, task) = serve(Reply::new(200, body)).await;
+        let quota = client_for(&endpoint)
+            .fetch(
+                Kind::CommandCode,
+                &Credential::api_key("cc-key"),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            quota,
+            AccountQuota {
+                five_hour: Some(QuotaWindow {
+                    remaining_percent: 75,
+                    resets_at: 1_767_323_045,
+                }),
+                weekly: Some(QuotaWindow {
+                    remaining_percent: 0,
+                    resets_at: 1_768_000_000,
+                }),
+                monthly: None,
+            }
+        );
+        let request = task.await.unwrap();
+        assert!(request.contains("x-api-key: cc-key"), "{request}");
+    }
+
+    #[tokio::test]
+    async fn commandcode_without_a_window_or_with_a_zero_cap_reports_nothing() {
+        for body in [
+            r#"{"credits":{"monthlyCredits":10}}"#,
+            r#"{"windowLimits":{"fiveHour":{"used":3,"cap":0}}}"#,
+            r#"{"windowLimits":{"fiveHour":{"used":"3","cap":100}}}"#,
+        ] {
+            let (endpoint, task) = serve(Reply::new(200, body)).await;
+            let quota = client_for(&endpoint)
+                .fetch(
+                    Kind::CommandCodeSub,
+                    &Credential::api_key("k"),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(quota, AccountQuota::default(), "{body}");
+            let _ = task.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rejected_credit_request_is_an_http_error() {
+        let (endpoint, task) = serve(Reply::new(401, "")).await;
+        let error = client_for(&endpoint)
+            .fetch(
+                Kind::CommandCode,
+                &Credential::api_key("k"),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "quota request failed with HTTP status 401"
+        );
+        let _ = task.await;
     }
 }

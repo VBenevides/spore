@@ -22,6 +22,7 @@ pub enum PickerKind {
     Tree,
     Rewind,
     Goals,
+    Permissions,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RailFocus {
@@ -62,6 +63,8 @@ pub struct ModelMeta {
     pub current: bool,
     /// The provider has at least one stored account or API key.
     pub configured: bool,
+    /// The pair is in the workspace catalog, so it can be removed.
+    pub catalog: bool,
     pub reasoning_efforts: Vec<String>,
 }
 
@@ -78,6 +81,7 @@ impl ModelMeta {
             auth: safe_metadata(&item["auth"]).or_else(|| safe_metadata(&item["billing"])),
             current: item["current"] == true,
             configured: item["configured"] == true,
+            catalog: item["catalog"] == true,
             reasoning_efforts: item["reasoning_efforts"]
                 .as_array()
                 .into_iter()

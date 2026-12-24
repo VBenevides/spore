@@ -29,7 +29,7 @@ impl ClientState {
     }
 
     fn blocks_signature(&self) -> u64 {
-        let mut hash = Fnv(0xcbf2_9ce4_8422_2325u64);
+        let mut hash = Signature::default();
         match self.view_page() {
             Some(page) => {
                 // The same text on another page hosts other shell blocks.
@@ -52,10 +52,10 @@ impl ClientState {
             hash.feed(&exec.anchor.to_string());
             hash.feed(&exec.after.to_string());
         }
-        hash.0
+        hash.finish()
     }
 
-    fn feed_view_text(&self, hash: &mut Fnv) {
+    fn feed_view_text(&self, hash: &mut Signature) {
         if self.page_selected() {
             self.feed_selected_page(hash);
             return;
@@ -63,16 +63,21 @@ impl ClientState {
         self.feed_live_entries(hash);
     }
 
-    fn feed_selected_page(&self, hash: &mut Fnv) {
+    fn feed_selected_page(&self, hash: &mut Signature) {
         if let Some(text) = &self.pages.text {
             hash.feed(text);
         }
-        for section in &self.pages.sections {
+        for section in self
+            .pages
+            .sections
+            .iter()
+            .chain(self.pages.live_sections().iter())
+        {
             hash.feed(section.text.as_str());
         }
     }
 
-    fn feed_live_entries(&self, hash: &mut Fnv) {
+    fn feed_live_entries(&self, hash: &mut Signature) {
         let window = self.transcript_window();
         let start = self
             .entries
@@ -106,7 +111,7 @@ impl ClientState {
     fn build_section_blocks(&self) -> Vec<sections::Block> {
         use sections::{Kind, Section};
         if self.page_selected() {
-            let sections = if self.pages.sections.is_empty() {
+            let mut sections = if self.pages.sections.is_empty() {
                 vec![Section {
                     kind: Kind::Notice,
                     text: self.pages.text.clone().unwrap_or_default(),
@@ -115,6 +120,7 @@ impl ClientState {
             } else {
                 self.pages.sections.clone()
             };
+            sections.extend(self.pages.live_sections());
             // Shell work started on this page keeps its place in the answer.
             let mut blocks = sections::blocks(&sections);
             let mut seen = BTreeMap::new();
@@ -216,14 +222,17 @@ fn role_name(kind: sections::Kind) -> &'static str {
     }
 }
 
-/// FNV-1a hash of the visible transcript text.
-struct Fnv(u64);
+/// Hash of the visible transcript text. The standard hasher reads words, so a
+/// long transcript costs less in each frame than with a byte-wise hash.
+#[derive(Default)]
+struct Signature(std::collections::hash_map::DefaultHasher);
 
-impl Fnv {
+impl Signature {
     fn feed(&mut self, text: &str) {
-        for byte in text.as_bytes() {
-            self.0 ^= u64::from(*byte);
-            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
-        }
+        // `str::hash` also feeds a terminator, so parts cannot run together.
+        std::hash::Hash::hash(text, &mut self.0);
+    }
+    fn finish(&self) -> u64 {
+        std::hash::Hasher::finish(&self.0)
     }
 }

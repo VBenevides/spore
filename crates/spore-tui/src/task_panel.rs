@@ -8,7 +8,7 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::Style,
     text::Line,
-    widgets::{Paragraph, Wrap},
+    widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap},
 };
 use spore_protocol::{
     JobStatus,
@@ -27,7 +27,10 @@ fn job_status(status: JobStatus) -> (&'static str, Token) {
         JobStatus::Running => ("running", Token::Warning),
         JobStatus::Succeeded => ("succeeded", Token::Emerald),
         JobStatus::Failed => ("failed", Token::Error),
+        JobStatus::TimedOut => ("timed out", Token::Error),
+        JobStatus::Stalled => ("stalled", Token::Warning),
         JobStatus::Cancelled => ("cancelled", Token::Disabled),
+        JobStatus::Blocked => ("blocked", Token::Warning),
         JobStatus::Interrupted => ("interrupted", Token::Error),
     }
 }
@@ -57,17 +60,33 @@ fn ops_line(row: &OpsRow, panel: &OpsPanel, now: u64) -> (String, Token) {
     let id = sanitize(row.id());
     let status = sanitize(status);
     match (panel.kind, row) {
-        (OpsKind::Jobs, OpsRow::Job(entry)) => {
-            // A waiting follow-up is visible without opening the output.
-            let follow_up = match entry.follow_up.as_str() {
-                "pending" => " · waiting",
-                "paused" => " · paused",
-                "" | "none" | "claimed" | "acknowledged" => "",
-                _ => "",
+        (OpsKind::Jobs | OpsKind::Services, OpsRow::Job(entry)) => {
+            // A service runs until the session ends. Name its kind so the
+            // service group is distinct from the job group above it.
+            let service = entry.kind == spore_protocol::JobKind::Service;
+            let kind = if service { " · service" } else { "" };
+            // A running service shows the loop glyph. A stopped service shows
+            // a static mark in the same column, so rows stay aligned.
+            let glyph = if service {
+                if entry.status == spore_protocol::JobStatus::Running {
+                    format!("{} ", crate::spinner::wall_glyph(false))
+                } else {
+                    format!("{} ", crate::spinner::STOPPED)
+                }
+            } else {
+                String::new()
+            };
+            // A finished row names the exit code, so a failed service is
+            // visible without opening its output.
+            let exit = match entry.exit_code {
+                Some(code) if entry.status != spore_protocol::JobStatus::Running => {
+                    format!(" · exit {code}")
+                }
+                _ => String::new(),
             };
             (
                 format!(
-                    "{status:<11} {elapsed:>5}  {id} · {}{follow_up}",
+                    "{glyph}{status:<11} {elapsed:>5}  {id} · {}{kind}{exit}",
                     sanitize(&entry.command)
                 ),
                 token,
@@ -113,15 +132,24 @@ fn ops_row_style(selected: bool, token: Token, theme: Theme) -> ratatui::style::
 fn ops_empty_text(kind: OpsKind) -> &'static str {
     match kind {
         OpsKind::Jobs => "No jobs recorded",
+        OpsKind::Services => "No services recorded",
         OpsKind::Agents => "No delegated agents recorded",
     }
+}
+
+/// Rows needed by a jobs or agents panel. The header and hint take six rows
+/// including the border. Long lists stop at sixteen visible rows and scroll.
+pub fn ops_panel_rows(visible_len: usize) -> u16 {
+    u16::try_from(visible_len.clamp(1, 16)).unwrap_or(16) + 6
 }
 
 /// Centered jobs/agents overlay. Returns one full-width hit rect per visible
 /// row so the event loop can select jobs and open agents on click.
 pub fn draw_ops_panel(frame: &mut Frame, panel: &OpsPanel, theme: Theme) -> Vec<OpsHit> {
     let area = frame.area();
-    let rect = crate::theme::panel_below(area, 16, crate::theme::MODAL_RESERVED_TOP);
+    let visible = panel.visible();
+    let rows = ops_panel_rows(visible.len());
+    let rect = crate::theme::content_modal_below(area, rows, crate::theme::MODAL_RESERVED_TOP);
     let inner = crate::components::panel(frame, rect, panel.kind.title(), theme, Token::Cyan);
     if inner.width < 16 || inner.height < 5 {
         frame.render_widget(
@@ -161,7 +189,9 @@ pub fn draw_ops_panel(frame: &mut Frame, panel: &OpsPanel, theme: Theme) -> Vec<
         },
     );
     let header = match panel.kind {
-        OpsKind::Jobs => format!("  {:<11} {:>5}  ID · COMMAND", "STATUS", "ELAPSED"),
+        OpsKind::Jobs | OpsKind::Services => {
+            format!("  {:<11} {:>5}  ID · COMMAND", "STATUS", "ELAPSED")
+        }
         OpsKind::Agents => format!("  {:<11} {:>5}  ID · SESSION · TASK", "STATUS", "ELAPSED"),
     };
     frame.render_widget(
@@ -176,8 +206,8 @@ pub fn draw_ops_panel(frame: &mut Frame, panel: &OpsPanel, theme: Theme) -> Vec<
             height: 1,
         },
     );
-    let capacity = usize::from(inner.height.saturating_sub(3).max(1));
     let visible = panel.visible();
+    let capacity = usize::from(inner.height.saturating_sub(3).max(1));
     let max_start = visible.len().saturating_sub(capacity);
     let start = ops_start(panel, capacity, max_start);
     let mut hits = Vec::new();
@@ -221,7 +251,9 @@ pub fn draw_ops_panel(frame: &mut Frame, panel: &OpsPanel, theme: Theme) -> Vec<
         );
     }
     let hint = match panel.kind {
-        OpsKind::Jobs => "Tab/←→ switch · ↑↓ select · Enter output · p/r/x follow-up · Esc close",
+        OpsKind::Jobs | OpsKind::Services => {
+            "Tab/←→ switch · ↑↓ select · Enter output · d cancel · p/r/x follow-up · Esc close"
+        }
         OpsKind::Agents => "Tab/←→ switch · ↑↓ select · Enter open · Esc close",
     };
     frame.render_widget(
@@ -338,15 +370,39 @@ pub fn draw_agent_view(frame: &mut Frame, area: Rect, view: &AgentView, theme: T
         );
     }
     push_agent_transcript(&mut lines, view, theme);
-    let body = crate::theme::content(area);
+    let width = crate::theme::modal_width(area.width);
+    let text_width = width.saturating_sub(2).max(1);
     let paragraph = Paragraph::new(lines)
         .wrap(Wrap { trim: false })
         .style(theme.surface());
+    let line_rows = paragraph.line_count(text_width);
+    let rect = crate::theme::content_modal(area, line_rows);
+    let body = crate::components::panel(
+        frame,
+        rect,
+        if view.job {
+            "Job output"
+        } else {
+            "Agent detail"
+        },
+        theme,
+        Token::Cyan,
+    );
     let rows = paragraph.line_count(body.width.max(1));
     let bottom = u16::try_from(rows.saturating_sub(usize::from(body.height))).unwrap_or(u16::MAX);
     view.bottom.set(bottom);
     let scroll = if view.follow { bottom } else { view.scroll };
     frame.render_widget(paragraph.scroll((scroll, 0)), body);
+    if bottom > 0 {
+        let mut bar = ScrollbarState::new(rows)
+            .position(usize::from(scroll))
+            .viewport_content_length(usize::from(body.height));
+        frame.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight).style(theme.style(Token::Cyan)),
+            rect,
+            &mut bar,
+        );
+    }
 }
 
 pub fn draw_agents(frame: &mut Frame, agents: &[crate::AgentRow], scroll: u16, theme: Theme) {

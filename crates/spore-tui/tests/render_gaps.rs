@@ -3,8 +3,23 @@ use spore_tui::{
     ClientState, Editor, Entry,
     commands::{Interaction, Mode, Picker, PickerKind},
     settings::Window,
-    theme::{Theme, Token},
+    theme::{ColorMode, Theme, Token},
 };
+
+fn theme() -> Theme {
+    Theme::new(ColorMode::TrueColor, false)
+}
+
+fn draw_frame(frame: &mut ratatui::Frame, state: &ClientState) {
+    spore_tui::ui::draw_interactive_with_theme(
+        frame,
+        state,
+        &Editor::default(),
+        0,
+        &Interaction::default(),
+        theme(),
+    );
+}
 
 fn draw_skill() -> Vec<String> {
     let mut state = ClientState::default();
@@ -20,17 +35,7 @@ fn draw_skill() -> Vec<String> {
     // Suppress the first-page greeting so every row belongs to the skill.
     state.pages.total = 2;
     let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
-    terminal
-        .draw(|frame| {
-            spore_tui::ui::draw_interactive(
-                frame,
-                &state,
-                &Editor::default(),
-                0,
-                &Interaction::default(),
-            )
-        })
-        .unwrap();
+    terminal.draw(|frame| draw_frame(frame, &state)).unwrap();
     let buffer = terminal.backend().buffer();
     buffer
         .content
@@ -91,19 +96,9 @@ fn block_background_is_painted_behind_the_full_content_width() {
     }];
     state.pages.total = 2;
     let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
-    terminal
-        .draw(|frame| {
-            spore_tui::ui::draw_interactive(
-                frame,
-                &state,
-                &Editor::default(),
-                0,
-                &Interaction::default(),
-            )
-        })
-        .unwrap();
+    terminal.draw(|frame| draw_frame(frame, &state)).unwrap();
     let buffer = terminal.backend().buffer();
-    let theme = Theme::current(true);
+    let theme = theme();
     let cell = &buffer.content[blank * 100 + 60];
     assert_eq!(cell.bg, theme.color(Token::SkillBlock), "row {blank}");
     assert!(
@@ -509,7 +504,7 @@ fn sent_workspace_image_uses_a_native_placement_and_keeps_the_portable_preview()
         let mut overlays = None;
         terminal
             .draw(|frame| {
-                overlays = Some(spore_tui::ui::draw_with_completion_native(
+                overlays = Some(spore_tui::ui::draw_with_completion_native_theme(
                     frame,
                     &state,
                     &editor,
@@ -517,6 +512,7 @@ fn sent_workspace_image_uses_a_native_placement_and_keeps_the_portable_preview()
                     &Interaction::default(),
                     &completion,
                     native,
+                    theme(),
                 ));
             })
             .unwrap();
@@ -656,7 +652,7 @@ fn settings_over_empty_chat_keeps_the_native_greeting_and_page_header() {
     let mut overlays = None;
     terminal
         .draw(|frame| {
-            overlays = Some(spore_tui::ui::draw_with_completion_native(
+            overlays = Some(spore_tui::ui::draw_with_completion_native_theme(
                 frame,
                 &state,
                 &Editor::default(),
@@ -664,6 +660,7 @@ fn settings_over_empty_chat_keeps_the_native_greeting_and_page_header() {
                 &settings,
                 &Completion::default(),
                 true,
+                theme(),
             ));
         })
         .unwrap();

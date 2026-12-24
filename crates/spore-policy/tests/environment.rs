@@ -6,6 +6,7 @@ use tokio_util::sync::CancellationToken;
 fn shell_environment_allows_build_caches_and_rejects_secrets() {
     for key in [
         "GOTMPDIR",
+        "TMPDIR",
         "GOROOT",
         "CARGO_TARGET_DIR",
         "GOPATH",
@@ -16,7 +17,12 @@ fn shell_environment_allows_build_caches_and_rejects_secrets() {
         let environment = BTreeMap::from([(key.to_string(), "/tmp/value".to_string())]);
         validate_shell_environment(&environment).unwrap();
     }
-    for key in ["OPENCODE_GO_API_KEY", "OPENAI_API_KEY", "SPORE_ARBITRARY"] {
+    for key in [
+        "OPENCODE_GO_API_KEY",
+        "OPENAI_API_KEY",
+        "OPENAI_COMPATIBLE_API_KEY",
+        "SPORE_ARBITRARY",
+    ] {
         let environment = BTreeMap::from([(key.to_string(), "fake-secret".to_string())]);
         assert!(validate_shell_environment(&environment).is_err());
     }
@@ -38,6 +44,7 @@ async fn provider_keys_and_shell_startup_hooks_are_not_worker_settings() {
     let root = tempfile::tempdir().unwrap();
     for key in [
         "OPENAI_API_KEY",
+        "OPENAI_COMPATIBLE_API_KEY",
         "ANTHROPIC_API_KEY",
         "LD_PRELOAD",
         "BASH_ENV",

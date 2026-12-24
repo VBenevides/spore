@@ -13,6 +13,27 @@ The harness comparison only measures harnesses that are installed and
 accessible. Missing harnesses are skipped; nothing is installed automatically.
 The TUI scripts require release binaries built from this checkout.
 
+## Critical-path baseline
+
+`benchmarks/baseline.py` runs the release-mode session listing, journal append, and TUI render microbenchmarks three times. It records p50, p95, peak RSS, and `spore-tui --help` startup latency in one JSON report.
+
+```bash
+python3 benchmarks/baseline.py --runs 3 --output /tmp/spore-baseline.json
+```
+
+The report includes the commit, host, profile, per-run values, and the spread across runs. `--profile debug` selects the debug profile. The output path must be outside the repository. A command timeout is reported and not retried. The harness does not control the operating-system page cache, so cold and warm cache runs are not separated.
+
+Reference result at `125d19c` on 2026-12-18, release profile:
+
+| Workload | p50 spread | p95 range |
+| --- | --- | --- |
+| Session listing, 300 journals | 0.34 ms | 9.54 to 10.65 ms |
+| Journal append, 200 records | 3.23 ms | 144.0 to 184.6 ms |
+| TUI frame, 10,000 lines, streaming | 0.01 ms | 1.83 to 1.94 ms |
+| `spore-tui --help` startup | not applicable | 1.46 ms |
+
+Peak RSS for the harness process was 11,828 KiB. These are local measurements, not a portable performance guarantee.
+
 ## Harness comparison
 
 `benchmarks/run.py` compares Spore with other coding-agent harnesses that are
@@ -27,10 +48,32 @@ python3 benchmarks/run.py --startup --idle
 python3 benchmarks/run.py --all --model provider/model
 ```
 
-`--model` is required for coding tasks and is passed to the measured harnesses.
-A task run calls a real model and can cost money. `--thinking-level` optionally
-requests an explicit reasoning level for those runs; see
-[Reasoning level](#reasoning-level).
+`--model` defaults to `commandcode/deepseek/deepseek-v4.1-flash` and is passed
+to the measured harnesses. A task run calls a real model and can cost money.
+`--thinking-level` defaults to `low`; see [Reasoning level](#reasoning-level).
+
+### Compare two Spore versions
+
+`--baseline-commit` extracts that commit with `git archive`, builds its
+`spore-tui` and `spore-server` in a temporary directory, and measures it as a
+second harness. The working copy stays clean.
+
+```bash
+python3 benchmarks/run.py --tasks \
+  --harness spore=$PWD/target/debug/spore-tui \
+  --baseline-commit df2fa592 \
+  --json-out /tmp/tokens.json
+```
+
+The baseline harness name is `baseline-<short commit>`. With two or more
+harnesses, the run prints a `Tokens per harness` table. `per_solved` is the token
+cost of one solved task, and `vs` is its change against the first harness. Use
+`per_solved` when the two versions solve a different share of the tasks. A
+version that solves nothing shows `-`, because it has no cost per solved task.
+
+20 tasks ship with the repository, so `--reps 1` gives 20 runs per harness.
+Raise `--reps` for a larger sample. A task is one directory in
+`benchmarks/tasks/` with `prompt.md`, `repo/`, and `verify.py`.
 
 ### What is measured
 
@@ -93,9 +136,13 @@ identify its protocol.
 
 - **Spore**: starts `spore-server`, sends JSON-RPC `initialize` and `prompt`,
   sums `usage` events, and reads `turn_finished`. It uses a temporary state
-  directory and copies `~/.spore/auth/auth.json` when present. `--backend none` and
-  `--no-delegate` are used so the benchmark does not require Bubblewrap or an
-  isolated backend for the default-on delegation feature.
+  directory and copies `~/.spore/auth/auth.json` when present. The server runs
+  with `--backend bubblewrap --approval-policy off --no-delegate`. Commands stay
+  in the sandbox, and no approval waits for an answer. Bubblewrap is required.
+  The runner does not fall back to `--backend none`. A `turn_finished` status
+  other than `completed`, an unanswered `tool_approval_requested`, and a server
+  exit are recorded as the row `error`. Each row also holds `event_trail`: event
+  names and counts only, never prompts, arguments, or file contents.
 - **Pi family**: runs
   `<command> --mode json --no-session -ne -ns -np -nc --no-mcp --model MODEL "<prompt>"`
   and reads assistant `message_end` usage events.
@@ -104,16 +151,22 @@ identify its protocol.
 
 ## Reasoning level
 
-`--thinking-level` requests an explicit reasoning level for coding-task runs;
-omit it to use the provider default. Each harness receives its own native flag:
+`--thinking-level` requests an explicit reasoning level for coding-task runs.
+It defaults to `low`. Each harness receives its own native flag:
 
 - **Spore**: `--thinking-level LEVEL`
 - **Pi family**: `--thinking LEVEL`
 
 ```bash
-python3 benchmarks/run.py --tasks \
-  --model opencode-go/deepseek-v4.1-flash --thinking-level medium
+python3 benchmarks/run.py --tasks
 ```
+
+That command uses the default route: `commandcode/deepseek/deepseek-v4.1-flash`
+at `low`. Pass both flags to measure another route.
+
+The first `/` separates the provider from the model. A model id that holds its
+own `/` stays whole: `commandcode/deepseek/deepseek-v4.1-flash` sends provider
+`commandcode` and model `deepseek/deepseek-v4.1-flash`.
 
 The level is passed through verbatim. A model/level combination that a harness
 or provider does not support must fail clearly and be recorded as a task error;

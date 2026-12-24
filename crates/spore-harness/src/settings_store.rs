@@ -16,6 +16,7 @@ pub struct Saved {
     pub revision: u64,
     pub values: BTreeMap<String, Value>,
 }
+#[derive(Clone)]
 pub struct Store {
     path: PathBuf,
 }
@@ -58,6 +59,15 @@ fn apply_change(
                 .expect("serializable skill preference")
             });
         preference[field] = value.clone();
+    } else if let Some(name) = key.strip_prefix("extensions.") {
+        if !spore_protocol::extensions::NAMES.contains(&name) {
+            return Err(invalid("unknown extension"));
+        }
+        fields["extensions"][name] = if value.is_null() {
+            defaults["extensions"][name].clone()
+        } else {
+            value.clone()
+        };
     } else if let Some(field) = key.strip_prefix("api_proxy.") {
         fields["api_proxy"][field] = if value.is_null() {
             defaults["api_proxy"][field].clone()
@@ -88,6 +98,13 @@ fn apply_change(
             .as_object_mut()
             .ok_or_else(|| invalid("invalid default models"))?
             .insert(slot.into(), value.clone());
+    } else if key == "agent_backend" {
+        let preset = if value.is_null() {
+            Value::String("spore-regular".into())
+        } else {
+            value.clone()
+        };
+        fields.insert(key.into(), serde_json::json!({"preset":preset}));
     } else if value.is_null() {
         fields.insert(
             key.to_owned(),
@@ -100,6 +117,34 @@ fn apply_change(
     }
     Ok(())
 }
+/// Validate saved changes against the active launch before scheduling a restart.
+pub fn validate_config_update(config: &Config, update: &Update) -> io::Result<()> {
+    update.validate().map_err(invalid)?;
+    updated_config(config, update).map(|_| ())
+}
+
+fn updated_config(config: &Config, update: &Update) -> io::Result<Config> {
+    let default_models = serde_json::to_value(config.effective_default_models())
+        .map_err(|_| invalid("configuration serialization failed"))?;
+    let defaults = serde_json::to_value(Config::default())
+        .map_err(|_| invalid("configuration serialization failed"))?;
+    let mut values =
+        serde_json::to_value(config).map_err(|_| invalid("configuration serialization failed"))?;
+    let fields = values
+        .as_object_mut()
+        .ok_or_else(|| invalid("configuration serialization failed"))?;
+    for (key, value) in &update.changes {
+        if !key.starts_with("interface.") {
+            apply_change(fields, config, &defaults, &default_models, key, value)?;
+        }
+    }
+    let mut config: Config =
+        serde_json::from_value(values).map_err(|_| invalid("saved configuration is invalid"))?;
+    config.resolve_reasoning();
+    config.validate().map_err(|message| invalid(&message))?;
+    Ok(config)
+}
+
 impl Store {
     pub fn new(path: PathBuf) -> Self {
         Self { path }
@@ -165,8 +210,12 @@ impl Store {
         if bytes.len() > 16384 {
             return Err(invalid("settings file exceeds size limit"));
         }
-        let saved: Saved = serde_json::from_slice(&bytes)
+        let mut saved: Saved = serde_json::from_slice(&bytes)
             .map_err(|_| invalid("invalid settings file; contents were not logged"))?;
+        // Keep old settings.json files with the pre-rename key readable.
+        if let Some(value) = saved.values.remove("max_agents") {
+            saved.values.entry("max_subagents".into()).or_insert(value);
+        }
         if !saved.values.is_empty() {
             Update {
                 revision: saved.revision,
@@ -183,7 +232,7 @@ impl Store {
     }
     /// Write the general (non-interface) changes of an update to config.yml.
     fn save_general(&self, update: &Update, persisted: Option<&Config>) -> io::Result<()> {
-        let mut config = match persisted {
+        let config = match persisted {
             Some(config) => config.clone(),
             None => {
                 let mut config = Config::default();
@@ -194,26 +243,52 @@ impl Store {
                 config
             }
         };
-        let default_models = serde_json::to_value(config.effective_default_models())
-            .map_err(|_| invalid("configuration serialization failed"))?;
-        let defaults = serde_json::to_value(Config::default())
-            .map_err(|_| invalid("configuration serialization failed"))?;
-        let mut values = serde_json::to_value(&config)
-            .map_err(|_| invalid("configuration serialization failed"))?;
-        let fields = values
-            .as_object_mut()
-            .ok_or_else(|| invalid("configuration serialization failed"))?;
-        for (key, value) in &update.changes {
-            if key.starts_with("interface.") {
-                continue;
-            }
-            apply_change(fields, &config, &defaults, &default_models, key, value)?;
+        updated_config(&config, update)?.save_yaml(&self.config_path()?)
+    }
+    /// Save an endpoint only through the explicit compatible-provider login flow.
+    pub(crate) fn configure_compatible(&self, endpoint: &str, model: &str) -> io::Result<()> {
+        spore_models::http::HttpProvider::new(
+            spore_models::http::Kind::OpenAiCompatible,
+            model,
+            spore_models::auth::Secret::new(String::new()),
+            Some(endpoint),
+            None,
+        )
+        .map_err(|error| invalid(&error.to_string()))?;
+        let changes = BTreeMap::from([
+            ("provider".into(), Value::String("openai-compatible".into())),
+            ("model".into(), Value::String(model.into())),
+        ]);
+        let _lock = self.lock()?;
+        let mut saved = self.read()?;
+        Update {
+            revision: saved.revision,
+            changes: changes.clone(),
         }
-        config = serde_json::from_value(values)
-            .map_err(|_| invalid("saved configuration is invalid"))?;
-        config.resolve_reasoning();
-        config.validate().map_err(|message| invalid(&message))?;
-        config.save_yaml(&self.config_path()?)
+        .validate()
+        .map_err(invalid)?;
+        let mut changes = changes;
+        changes.insert("endpoint".into(), Value::String(endpoint.into()));
+        let persisted = self.persisted_config()?;
+        self.save_general(
+            &Update {
+                revision: saved.revision,
+                changes,
+            },
+            persisted.as_ref(),
+        )?;
+        saved.values.retain(|key, _| key.starts_with("interface."));
+        saved.revision = saved
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| invalid("settings revision exhausted"))?;
+        let mut temporary = tempfile::NamedTempFile::new_in(self.parent()?)?;
+        temporary.write_all(
+            &serde_json::to_vec(&saved).map_err(|_| invalid("settings serialization failed"))?,
+        )?;
+        temporary.as_file().sync_all()?;
+        temporary.persist(&self.path).map_err(|error| error.error)?;
+        File::open(self.parent()?)?.sync_all()
     }
     pub fn apply(&self, update: &Update) -> io::Result<Saved> {
         let _lock = self.lock()?;
@@ -294,9 +369,20 @@ impl Store {
             ("codex", "codex", None),
             ("claude", "claude", None),
             ("openai", "openai-api", Some("OPENAI_API_KEY")),
+            (
+                "openai-compatible",
+                "openai-compatible",
+                Some("OPENAI_COMPATIBLE_API_KEY"),
+            ),
             ("anthropic", "anthropic-api", Some("ANTHROPIC_API_KEY")),
             ("opencode", "opencode", Some("OPENCODE_API_KEY")),
             ("opencode-go", "opencode-go", Some("OPENCODE_GO_API_KEY")),
+            ("commandcode", "commandcode", Some("COMMAND_CODE_API_KEY")),
+            (
+                "commandcode-sub",
+                "commandcode-sub",
+                Some("COMMAND_CODE_SUB_API_KEY"),
+            ),
         ] {
             let stored = credentials.accounts(id).map_err(io::Error::other)?.len();
             let from_env = environment
@@ -305,11 +391,23 @@ impl Store {
             let count = stored + usize::from(from_env);
             snapshot.entries.push(spore_protocol::settings::Setting {
                 key: format!("auth.{route}"),
-                group: spore_protocol::settings::GROUPS[1].into(),
-                value: Value::String(format!(
-                    "{count} account{} configured",
-                    if count == 1 { "" } else { "s" }
-                )),
+                group: spore_protocol::settings::GROUP_AUTH.into(),
+                value: Value::String(
+                    if route == "openai-compatible"
+                        && config.provider == Some(spore_models::http::Kind::OpenAiCompatible)
+                        && config.endpoint.is_some()
+                    {
+                        format!(
+                            "endpoint configured; {count} account{} configured",
+                            if count == 1 { "" } else { "s" }
+                        )
+                    } else {
+                        format!(
+                            "{count} account{} configured",
+                            if count == 1 { "" } else { "s" }
+                        )
+                    },
+                ),
                 saved: None,
                 source: "credential service".into(),
                 scope: "user credential".into(),
@@ -330,7 +428,7 @@ impl Store {
             .unwrap_or(0);
         snapshot.entries.push(spore_protocol::settings::Setting {
             key: "goals.manage".into(),
-            group: spore_protocol::settings::GROUPS[2].into(),
+            group: spore_protocol::settings::GROUP_AI.into(),
             value: Value::String(format!("{template_count} templates")),
             saved: None,
             source: "default".into(),
@@ -354,6 +452,9 @@ fn saved_general_values(config: &Config) -> BTreeMap<String, Value> {
     let mut values = BTreeMap::new();
     for key in spore_protocol::settings::CONFIG_KEYS {
         let value = match key {
+            "agent_backend" => {
+                serde_json::to_value(config.agent_backend.preset).expect("serializable backend")
+            }
             "provider" => config
                 .selected_provider()
                 .map(|provider| Value::String(crate::roles::provider_name(provider).into()))
@@ -372,6 +473,12 @@ fn saved_general_values(config: &Config) -> BTreeMap<String, Value> {
     for key in spore_protocol::api_proxy::KEYS {
         let field = key.strip_prefix("api_proxy.").expect("proxy key");
         values.insert(key.into(), raw["api_proxy"][field].clone());
+    }
+    for name in spore_protocol::extensions::NAMES {
+        values.insert(
+            format!("extensions.{name}"),
+            raw["extensions"][name].clone(),
+        );
     }
     for (field, value) in [("name", &config.git.name), ("email", &config.git.email)] {
         if let Some(value) = value {
@@ -405,9 +512,11 @@ fn saved_general_values(config: &Config) -> BTreeMap<String, Value> {
 /// Whether a launch flag sets this key, so the saved value must not apply.
 fn launch_overrides(key: &str, args: &[String]) -> bool {
     let flag = format!("--{}", key.replace('_', "-"));
-    let named = args
-        .iter()
-        .any(|arg| arg == &flag || (key == "mode" && ["--act", "--ask"].contains(&arg.as_str())));
+    let named = args.iter().any(|arg| {
+        arg == &flag
+            || (key == "sandbox_ssh_agent" && arg == "--no-sandbox-ssh-agent")
+            || (key == "mode" && ["--act", "--ask"].contains(&arg.as_str()))
+    });
     // An explicit provider must never inherit another route's saved model.
     named || (key == "model" && args.iter().any(|arg| arg == "--provider"))
 }
@@ -516,5 +625,19 @@ mod tests {
                 .is_ok()
         );
         assert_eq!(second.load().unwrap().revision, 1);
+    }
+
+    #[test]
+    fn legacy_max_agents_settings_key_migrates_to_max_subagents() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        std::fs::write(&path, br#"{"revision":3,"values":{"max_agents":4}}"#).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let saved = Store::new(path).load().unwrap();
+        assert_eq!(saved.revision, 3);
+        assert_eq!(saved.values.get("max_subagents"), Some(&Value::from(4)));
+        assert!(!saved.values.contains_key("max_agents"));
     }
 }

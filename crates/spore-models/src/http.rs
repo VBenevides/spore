@@ -6,7 +6,7 @@ mod retry;
 
 use crate::{
     ModelError, ModelEvent, ModelInfo, Provider, ReasoningEffort, ReasoningPlan, ReasoningStyle,
-    Reply, Request, SPORE_REASONING_KEY, ToolCall, auth::Secret,
+    Reply, Request, SPORE_REASONING_KEY, ToolArgumentDiagnostic, ToolCall, auth::Secret,
 };
 use async_trait::async_trait;
 use reqwest::{Client, Url};
@@ -91,6 +91,8 @@ fn http_client() -> Result<Client, ModelError> {
 pub enum Kind {
     #[serde(rename = "open_ai", alias = "openai")]
     OpenAi,
+    #[serde(rename = "openai-compatible")]
+    OpenAiCompatible,
     Anthropic,
     Codex,
     Claude,
@@ -98,12 +100,20 @@ pub enum Kind {
     OpenCode,
     #[serde(rename = "opencode-go", alias = "opencode_go")]
     OpenCodeGo,
+    #[serde(rename = "commandcode", alias = "command_code")]
+    CommandCode,
+    /// The Command Code subscription route. It has its own credentials and billing.
+    #[serde(rename = "commandcode-sub", alias = "commandcode_sub")]
+    CommandCodeSub,
 }
 impl Kind {
     pub fn api_key_variable(self) -> &'static str {
         match self {
             Self::OpenCode => "OPENCODE_API_KEY",
             Self::OpenCodeGo => "OPENCODE_GO_API_KEY",
+            Self::CommandCode => "COMMAND_CODE_API_KEY",
+            Self::CommandCodeSub => "COMMAND_CODE_SUB_API_KEY",
+            Self::OpenAiCompatible => "OPENAI_COMPATIBLE_API_KEY",
             Self::OpenAi | Self::Codex => "OPENAI_API_KEY",
             Self::Anthropic | Self::Claude => "ANTHROPIC_API_KEY",
         }
@@ -111,18 +121,21 @@ impl Kind {
     pub fn billing_label(self) -> &'static str {
         match self {
             Self::OpenCodeGo => "Go subscription (API key)",
-            Self::Codex | Self::Claude => "subscription",
+            Self::Codex | Self::Claude | Self::CommandCodeSub => "subscription",
             _ => "API billing",
         }
     }
     pub fn credential_id(self) -> &'static str {
         match self {
             Self::OpenAi => "openai-api",
+            Self::OpenAiCompatible => "openai-compatible",
             Self::Anthropic => "anthropic-api",
             Self::Codex => "codex",
             Self::Claude => "claude",
             Self::OpenCode => "opencode",
             Self::OpenCodeGo => "opencode-go",
+            Self::CommandCode => "commandcode",
+            Self::CommandCodeSub => "commandcode-sub",
         }
     }
     pub fn subscription(self) -> bool {
@@ -132,12 +145,19 @@ impl Kind {
     pub fn name(self) -> &'static str {
         match self {
             Self::OpenAi => "openai",
+            Self::OpenAiCompatible => "openai-compatible",
             Self::Anthropic => "anthropic",
             Self::Codex => "codex",
             Self::Claude => "claude",
             Self::OpenCode => "opencode",
             Self::OpenCodeGo => "opencode-go",
+            Self::CommandCode => "commandcode",
+            Self::CommandCodeSub => "commandcode-sub",
         }
+    }
+    /// Both Command Code routes share one wire format and one endpoint.
+    pub fn is_commandcode(self) -> bool {
+        matches!(self, Self::CommandCode | Self::CommandCodeSub)
     }
     /// Only OpenCode Go has an OpenCode Console device-code login core.
     pub fn supports_device_login(self) -> bool {
@@ -158,6 +178,7 @@ pub struct HttpProvider {
     reasoning: Option<crate::ReasoningEffort>,
     plan: Option<ReasoningPlan>,
     replay_reasoning: bool,
+    pi_compatibility: bool,
     cache_routing: std::sync::Arc<std::sync::OnceLock<String>>,
 }
 /// Provider endpoints are HTTPS, except loopback. Credentials and query parameters are refused.
@@ -206,9 +227,10 @@ pub(crate) fn uses_responses(kind: Kind, model: &str, endpoint: Option<&str>) ->
 /// Image capability for one computed route.
 pub(crate) fn route_supports_images(kind: Kind, responses: bool) -> bool {
     match kind {
-        Kind::OpenAi | Kind::OpenCode | Kind::OpenCodeGo => !responses,
+        Kind::OpenAi | Kind::OpenAiCompatible | Kind::OpenCode | Kind::OpenCodeGo => !responses,
         Kind::Anthropic | Kind::Claude => true,
         Kind::Codex => true,
+        Kind::CommandCode | Kind::CommandCodeSub => true,
     }
 }
 impl HttpProvider {
@@ -228,13 +250,25 @@ impl HttpProvider {
         let default = match kind {
             Kind::OpenAi if responses => "https://api.openai.com/v1/responses",
             Kind::OpenAi => "https://api.openai.com/v1/chat/completions",
+            Kind::OpenAiCompatible => endpoint.ok_or_else(|| {
+                ModelError::Invalid("OpenAI-compatible endpoint is required".into())
+            })?,
             Kind::Anthropic | Kind::Claude => "https://api.anthropic.com/v1/messages",
             Kind::Codex => "https://chatgpt.com/backend-api/codex/responses",
             Kind::OpenCode => "https://opencode.ai/inference/openai/v1/chat/completions",
             Kind::OpenCodeGo => "https://opencode.ai/inference/go/openai/v1/chat/completions",
+            Kind::CommandCode => "https://api.commandcode.ai/provider/v1/chat/completions",
+            Kind::CommandCodeSub => "https://api.commandcode.ai/v1/generate",
         };
-        let endpoint = Url::parse(endpoint.unwrap_or(default))
+        let mut endpoint = Url::parse(endpoint.unwrap_or(default))
             .map_err(|_| ModelError::Invalid("invalid provider endpoint".into()))?;
+        if kind == Kind::OpenAiCompatible {
+            let path = endpoint.path().trim_end_matches('/');
+            if !path.ends_with("/chat/completions") {
+                let prefix = if path.is_empty() { "/v1" } else { path };
+                endpoint.set_path(&format!("{prefix}/chat/completions"));
+            }
+        }
         let local = endpoint.host_str().is_some_and(|host| {
             host == "localhost"
                 || host
@@ -280,6 +314,7 @@ impl HttpProvider {
             plan: catalog_model
                 .and_then(|model| ReasoningPlan::from_catalog(kind, model, responses)),
             replay_reasoning: true,
+            pi_compatibility: false,
             cache_routing: Default::default(),
         })
     }
@@ -287,6 +322,13 @@ impl HttpProvider {
         self.plan
             .as_ref()
             .map_or(&[][..], |plan| plan.supported.as_slice())
+    }
+    /// Select Pi Chat Completions formatting without changing the provider route.
+    /// Messages, Responses and Generate retain their required protocol adapters.
+    /// All routes share endpoint checks, SSE validation and cancellation.
+    pub fn with_pi_compatibility(mut self) -> Result<Self, ModelError> {
+        self.pi_compatibility = true;
+        Ok(self)
     }
     /// Replace the catalog plan with a live discovery plan.
     pub fn with_reasoning_plan(mut self, plan: Option<ReasoningPlan>) -> Self {
@@ -404,6 +446,17 @@ impl HttpProvider {
         }
         Ok(())
     }
+    /// API-key routes use Chat Completions by default; explicit native endpoints
+    /// and the separate subscription identity keep the Generate protocol.
+    fn uses_commandcode_generate(&self) -> bool {
+        self.kind.is_commandcode()
+            && (self.kind == Kind::CommandCodeSub
+                || !self
+                    .endpoint
+                    .path()
+                    .trim_end_matches('/')
+                    .ends_with("/chat/completions"))
+    }
     pub fn payload(&self, request: &Request) -> Result<Value, ModelError> {
         request.check_images()?;
         if request.has_images() && !self.supports_images() {
@@ -421,14 +474,42 @@ impl HttpProvider {
                 "images are not permitted on tool-result messages".into(),
             ));
         }
+        if self.pi_compatibility
+            && !self.responses
+            && !matches!(self.kind, Kind::Anthropic | Kind::Claude)
+            && !self.uses_commandcode_generate()
+        {
+            if request.messages.iter().any(|m| {
+                m.provider_data.as_ref().is_some_and(|d| {
+                    !d.is_null()
+                        && !d.as_object().is_some_and(|o| {
+                            o.iter()
+                                .all(|(k, v)| k == SPORE_REASONING_KEY && v.is_string())
+                        })
+                })
+            }) {
+                return Err(ModelError::Invalid(
+                    "spore-slim Chat Completions cannot replay opaque provider metadata.".into(),
+                ));
+            }
+            return Ok(self.pi_chat_payload(request));
+        }
         match self.kind {
-            Kind::OpenAi | Kind::OpenCode | Kind::OpenCodeGo if !self.responses => {
+            Kind::CommandCode if !self.uses_commandcode_generate() => {
+                Ok(self.chat_payload(request))
+            }
+            Kind::CommandCode | Kind::CommandCodeSub => Ok(self.commandcode_payload(request)),
+            Kind::OpenAi | Kind::OpenAiCompatible | Kind::OpenCode | Kind::OpenCodeGo
+                if !self.responses =>
+            {
                 Ok(self.chat_payload(request))
             }
             Kind::Anthropic | Kind::Claude => Ok(self.anthropic_payload(request)),
-            Kind::Codex | Kind::OpenAi | Kind::OpenCode | Kind::OpenCodeGo => {
-                self.responses_payload(request)
-            }
+            Kind::Codex
+            | Kind::OpenAi
+            | Kind::OpenAiCompatible
+            | Kind::OpenCode
+            | Kind::OpenCodeGo => self.responses_payload(request),
         }
     }
     fn chat_message(&self, message: &crate::Message) -> Value {
@@ -459,7 +540,9 @@ impl HttpProvider {
             .plan
             .as_ref()
             .is_some_and(|plan| plan.style == ReasoningStyle::DeepSeek);
-        if message.role != "assistant" || !self.replay_reasoning || !deepseek {
+        let commandcode_chat = self.kind == Kind::CommandCode && !self.uses_commandcode_generate();
+        if message.role != "assistant" || !self.replay_reasoning || !(deepseek || commandcode_chat)
+        {
             return None;
         }
         message.provider_data.as_ref()?[SPORE_REASONING_KEY].as_str()
@@ -496,7 +579,55 @@ impl HttpProvider {
                 body["tools"] = json!(tools);
             }
         }
+        if self.kind == Kind::CommandCode {
+            body["stream_options"] = json!({"include_usage": true});
+        }
         self.chat_reasoning(&mut body);
+        body
+    }
+    fn pi_chat_payload(&self, request: &Request) -> Value {
+        let mut body = self.chat_payload(request);
+        let map = body.as_object_mut().expect("chat payload");
+        map.remove("prompt_cache_key");
+        // Keep OpenCode's accepted max_tokens spelling. Existing Pi-compatible
+        // API-key routes retain the pinned max_completion_tokens contract.
+        if !matches!(self.kind, Kind::OpenCode | Kind::OpenCodeGo) {
+            map.remove("max_tokens");
+            map.insert(
+                "max_completion_tokens".into(),
+                json!(request.max_output_tokens),
+            );
+        }
+        map.insert("stream_options".into(), json!({"include_usage":true}));
+        map.insert("store".into(), json!(false));
+        if request.tools.is_empty() {
+            map.remove("tools");
+        }
+        let messages = map
+            .get_mut("messages")
+            .and_then(Value::as_array_mut)
+            .expect("chat messages");
+        if self.kind == Kind::OpenAi {
+            messages[0]["role"] = json!("developer");
+        }
+        for (item, message) in messages.iter_mut().skip(1).zip(&request.messages) {
+            if message.role == "user" && message.images.is_empty() {
+                item["content"] = json!([{"type":"text","text":message.text}]);
+            }
+            if message.role == "assistant" {
+                if message.text.is_empty() {
+                    item["content"] = Value::Null;
+                }
+                if self.replay_reasoning
+                    && let Some(reasoning) = message
+                        .provider_data
+                        .as_ref()
+                        .and_then(|d| d[SPORE_REASONING_KEY].as_str())
+                {
+                    item["reasoning_content"] = json!(reasoning);
+                }
+            }
+        }
         body
     }
     fn chat_reasoning(&self, body: &mut Value) {
@@ -526,6 +657,290 @@ impl HttpProvider {
             }
             _ => {}
         }
+    }
+    fn commandcode_messages(&self, request: &Request) -> Vec<Value> {
+        let mut tool_names: BTreeMap<String, String> = BTreeMap::new();
+        let mut messages = Vec::new();
+        for message in &request.messages {
+            match message.role.as_str() {
+                "assistant" => {
+                    let mut content = Vec::new();
+                    if let Some(reasoning) = message
+                        .provider_data
+                        .as_ref()
+                        .and_then(|data| data[crate::SPORE_REASONING_KEY].as_str())
+                        .filter(|reasoning| !reasoning.is_empty())
+                    {
+                        content.push(json!({"type":"reasoning","text":reasoning}));
+                    }
+                    if !message.text.is_empty() {
+                        content.push(json!({"type":"text","text":message.text}));
+                    }
+                    for call in &message.tool_calls {
+                        tool_names.insert(call.id.clone(), call.name.clone());
+                        content.push(json!({
+                            "type":"tool-call",
+                            "toolCallId":call.id,
+                            "toolName":call.name,
+                            "input":call.arguments
+                        }));
+                    }
+                    messages.push(json!({"role":"assistant","content":content}));
+                }
+                "tool" => {
+                    let id = message.tool_call_id.clone().unwrap_or_default();
+                    let name = tool_names
+                        .get(&id)
+                        .cloned()
+                        .unwrap_or_else(|| "unknown".into());
+                    messages.push(json!({
+                        "role":"tool",
+                        "content":[{
+                            "type":"tool-result",
+                            "toolCallId":id,
+                            "toolName":name,
+                            "output":{"type":"text","value":message.text}
+                        }]
+                    }));
+                }
+                _ => {
+                    let mut content = Vec::new();
+                    if !message.text.is_empty() || message.images.is_empty() {
+                        content.push(json!({"type":"text","text":message.text}));
+                    }
+                    for image in &message.images {
+                        content.push(json!({
+                            "type":"image",
+                            "image":format!("data:{};base64,{}", image.media_type, image.data),
+                            "mimeType":image.media_type
+                        }));
+                    }
+                    messages.push(json!({"role":"user","content":content}));
+                }
+            }
+        }
+        messages
+    }
+    fn commandcode_payload(&self, request: &Request) -> Value {
+        let tools = request
+            .tools
+            .iter()
+            .map(|tool| {
+                json!({
+                    "name":tool.name,
+                    "description":tool.description,
+                    "input_schema":tool.parameters
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut params = json!({
+            "model":self.model.id,
+            "messages":self.commandcode_messages(request),
+            "tools":tools,
+            "system":request.system,
+            "max_tokens":request.max_output_tokens,
+            "stream":true
+        });
+        if let (Some(plan), Some(effort)) = (self.plan.as_ref(), self.reasoning)
+            && let Some(value) = plan.wire(effort)
+        {
+            params["reasoning_effort"] = json!(value);
+        }
+        json!({
+            "config":{
+                "workingDir":"",
+                "date":"",
+                "environment":std::env::consts::OS,
+                "structure":[],
+                "isGitRepo":false,
+                "currentBranch":"",
+                "mainBranch":"",
+                "gitStatus":"",
+                "recentCommits":[]
+            },
+            "memory":null,
+            "taste":null,
+            "skills":null,
+            "permissionMode":"standard",
+            "params":params
+        })
+    }
+    async fn commandcode_stream(
+        &self,
+        mut response: reqwest::Response,
+        events: &mpsc::Sender<ModelEvent>,
+        cancel: &CancellationToken,
+    ) -> Result<Reply, ModelError> {
+        let mut buffer = Vec::new();
+        let mut line_start = 0usize;
+        let mut scanned = 0usize;
+        let mut reply = Reply::default();
+        let mut finished = false;
+        let mut malformed_tool = false;
+        let mut saw_output = false;
+        let mut total = 0usize;
+        let mut first_response = true;
+        loop {
+            let chunk = stream_read(
+                async {
+                    response
+                        .chunk()
+                        .await
+                        .map_err(|source| ModelError::Transport {
+                            message: if source.is_timeout() {
+                                "request deadline exceeded"
+                            } else {
+                                "stream transport failed"
+                            },
+                            source,
+                        })
+                },
+                cancel,
+            )
+            .await?;
+            let chunk = match chunk {
+                Some(chunk) => chunk,
+                None if buffer.len() == line_start => break,
+                None => {
+                    buffer.push(b'\n');
+                    tokio_util::bytes::Bytes::new()
+                }
+            };
+            if first_response {
+                first_response = false;
+                emit(events, cancel, ModelEvent::FirstResponse).await?;
+            }
+            total = total.saturating_add(chunk.len());
+            if total > 16 * 1024 * 1024 {
+                return Err(ModelError::Provider("stream exceeds 16 MiB".into()));
+            }
+            buffer.extend_from_slice(&chunk);
+            while let Some(relative) = buffer[scanned..].iter().position(|byte| *byte == b'\n') {
+                let offset = scanned + relative;
+                let started = line_start;
+                line_start = offset + 1;
+                scanned = line_start;
+                let line = std::str::from_utf8(&buffer[started..=offset])
+                    .map_err(|_| ModelError::Provider("invalid UTF-8 stream".into()))?
+                    .trim();
+                if line.is_empty() {
+                    continue;
+                }
+                if line.len() > 1_048_576 {
+                    return Err(ModelError::Provider("stream event exceeds 1 MiB".into()));
+                }
+                let Ok(value) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                match value["type"].as_str().unwrap_or_default() {
+                    "text-delta" => {
+                        let text = value["text"].as_str().unwrap_or_default();
+                        if !text.is_empty() {
+                            saw_output = true;
+                            reply.text.push_str(text);
+                            emit(events, cancel, ModelEvent::TextDelta(text.to_owned())).await?;
+                        }
+                    }
+                    "reasoning-delta" => {
+                        let text = value["text"].as_str().unwrap_or_default();
+                        if !text.is_empty() {
+                            saw_output = true;
+                            if reply.reasoning.len() < MAX_REASONING_BYTES {
+                                let remaining = MAX_REASONING_BYTES - reply.reasoning.len();
+                                let mut text = text.to_owned();
+                                truncate_utf8(&mut text, remaining);
+                                reply.reasoning.push_str(&text);
+                                emit(events, cancel, ModelEvent::ReasoningDelta(text)).await?;
+                            }
+                        }
+                    }
+                    "tool-call" => {
+                        let id = value["toolCallId"].as_str().unwrap_or_default();
+                        let name = value["toolName"].as_str().unwrap_or_default();
+                        if id.is_empty() || name.is_empty() {
+                            continue;
+                        }
+                        let raw = value
+                            .get("input")
+                            .or_else(|| value.get("args"))
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        let arguments = match raw {
+                            Value::Null => json!({}),
+                            Value::String(text) if text.trim().is_empty() => json!({}),
+                            Value::String(text) => match serde_json::from_str(&text) {
+                                Ok(arguments) => arguments,
+                                Err(_) => {
+                                    // Read the terminal reason before classifying a cut-off call.
+                                    malformed_tool = true;
+                                    saw_output = true;
+                                    continue;
+                                }
+                            },
+                            other => other,
+                        };
+                        let call = ToolCall {
+                            id: id.into(),
+                            name: name.into(),
+                            arguments,
+                        };
+                        saw_output = true;
+                        emit(events, cancel, ModelEvent::ToolCallReady(call.clone())).await?;
+                        reply.tool_calls.push(call);
+                    }
+                    "finish" => {
+                        finished = true;
+                        let usage = &value["totalUsage"];
+                        let input = usage["inputTokens"].as_u64().unwrap_or(0);
+                        let cache_read = usage["inputTokenDetails"]["cacheReadTokens"]
+                            .as_u64()
+                            .unwrap_or(0);
+                        let cache_write = usage["inputTokenDetails"]["cacheWriteTokens"]
+                            .as_u64()
+                            .unwrap_or(0);
+                        reply.usage.input_tokens =
+                            input.saturating_sub(cache_read).saturating_sub(cache_write);
+                        reply.usage.output_tokens = usage["outputTokens"].as_u64().unwrap_or(0);
+                        reply.usage.cache_read_tokens = cache_read;
+                        reply.usage.cache_write_tokens = cache_write;
+                        let reason = value["rawFinishReason"]
+                            .as_str()
+                            .or_else(|| value["finishReason"].as_str())
+                            .unwrap_or("end_turn");
+                        reply.truncated = matches!(
+                            reason.to_ascii_lowercase().as_str(),
+                            "length" | "max_tokens"
+                        );
+                        reply.stop_reason = match reason.to_ascii_lowercase().as_str() {
+                            "tool-calls" | "tool_calls" | "tool_use" => "tool_calls".into(),
+                            "length" | "max_tokens" => "max_tokens".into(),
+                            "refusal" => "refusal".into(),
+                            _ => "stop".into(),
+                        };
+                    }
+                    "error" => return Err(commandcode_stream_error(&value, saw_output)),
+                    "abort" => return Err(ModelError::Cancelled),
+                    _ => {}
+                }
+            }
+            if line_start > 0 {
+                buffer.drain(..line_start);
+                scanned -= line_start;
+                line_start = 0;
+            }
+        }
+        if !finished {
+            return Err(ModelError::Provider(
+                "stream ended without a terminal event".into(),
+            ));
+        }
+        if malformed_tool {
+            return Err(truncated_tool_call_error(
+                ModelError::IncompleteToolCall(None),
+                reply.truncated,
+            ));
+        }
+        Ok(reply)
     }
     fn anthropic_message(&self, message: &crate::Message) -> Value {
         let mut content = vec![];
@@ -741,7 +1156,14 @@ impl HttpProvider {
         request: &Request,
     ) -> Result<reqwest::RequestBuilder, ModelError> {
         Ok(match self.kind {
-            Kind::OpenAi | Kind::OpenCode => outgoing.bearer_auth(self.token.expose()),
+            Kind::CommandCode | Kind::CommandCodeSub => outgoing
+                .bearer_auth(self.token.expose())
+                .header("user-agent", "spore")
+                .header("x-command-code-version", COMMANDCODE_CLIENT_VERSION),
+            Kind::OpenAiCompatible if self.token.expose().is_empty() => outgoing,
+            Kind::OpenAi | Kind::OpenAiCompatible | Kind::OpenCode => {
+                outgoing.bearer_auth(self.token.expose())
+            }
             Kind::OpenCodeGo => {
                 let mut outgoing = outgoing
                     .bearer_auth(self.token.expose())
@@ -809,7 +1231,14 @@ impl Provider for HttpProvider {
         let outgoing = self
             .client
             .post(self.endpoint.clone())
-            .header("accept", "text/event-stream")
+            .header(
+                "accept",
+                if self.uses_commandcode_generate() {
+                    "application/json, text/event-stream"
+                } else {
+                    "text/event-stream"
+                },
+            )
             .json(&payload);
         let outgoing = self.authorize(outgoing, &request)?;
         let outgoing = outgoing.build().map_err(|source| ModelError::Transport {
@@ -832,6 +1261,9 @@ impl Provider for HttpProvider {
             ));
         }
         let mut response = response;
+        if self.uses_commandcode_generate() {
+            return self.commandcode_stream(response, &events, &cancel).await;
+        }
         let mut decoder = Decoder::default();
         let mut state = Accumulator::default();
         let mut total = 0usize;
@@ -1030,6 +1462,7 @@ struct PartialTool {
     id: String,
     name: String,
     arguments: String,
+    diagnostic: ToolArgumentDiagnostic,
 }
 #[derive(Debug, Default)]
 struct Update {
@@ -1060,9 +1493,12 @@ impl Accumulator {
         }
         let mut update = Update::default();
         match kind {
-            Kind::OpenAi | Kind::OpenCode | Kind::OpenCodeGo => {
-                self.accept_chat(value, request, &mut update)?
-            }
+            Kind::OpenAi
+            | Kind::OpenAiCompatible
+            | Kind::OpenCode
+            | Kind::OpenCodeGo
+            | Kind::CommandCode
+            | Kind::CommandCodeSub => self.accept_chat(value, request, &mut update)?,
             Kind::Anthropic | Kind::Claude => self.accept_anthropic(value, request, &mut update)?,
             Kind::Codex => self.accept_responses(value, request, &mut update)?,
         }
@@ -1090,13 +1526,22 @@ impl Accumulator {
             .into_iter()
             .flatten()
         {
-            let index = call["index"].as_u64().unwrap_or(0) as usize;
-            let tool = self.tools.entry(index).or_default();
-            tool.id.push_str(call["id"].as_str().unwrap_or_default());
-            tool.name
-                .push_str(call["function"]["name"].as_str().unwrap_or_default());
-            tool.arguments
-                .push_str(call["function"]["arguments"].as_str().unwrap_or_default());
+            let index = call["index"].as_u64();
+            let tool = self.tools.entry(index.unwrap_or(0) as usize).or_default();
+            tool.diagnostic.chat_fragments += 1;
+            tool.diagnostic.unindexed_fragments += usize::from(index.is_none());
+            if let Some(id) = call["id"].as_str() {
+                tool.diagnostic.id_fields += 1;
+                tool.id.push_str(id);
+            }
+            if let Some(name) = call["function"]["name"].as_str() {
+                tool.diagnostic.name_fields += 1;
+                tool.name.push_str(name);
+            }
+            if let Some(arguments) = call["function"]["arguments"].as_str() {
+                tool.diagnostic.argument_fragments += 1;
+                tool.arguments.push_str(arguments);
+            }
         }
         if let Some(reason) = choice["finish_reason"].as_str() {
             self.finished = true;
@@ -1182,6 +1627,7 @@ impl Accumulator {
                     id: block["id"].as_str().unwrap_or_default().into(),
                     name: block["name"].as_str().unwrap_or_default().into(),
                     arguments: initial,
+                    ..Default::default()
                 },
             );
         }
@@ -1355,6 +1801,7 @@ impl Accumulator {
                     id: text("call_id"),
                     name: text("name"),
                     arguments: text("arguments"),
+                    ..Default::default()
                 },
             );
             completed.push(index);
@@ -1415,8 +1862,23 @@ fn tool_call(partial: &PartialTool, request: &Request) -> Result<ToolCall, Model
     let arguments = if partial.arguments.is_empty() {
         json!({})
     } else {
-        serde_json::from_str(&partial.arguments)
-            .map_err(|_| ModelError::Provider("tool arguments are incomplete JSON".into()))?
+        serde_json::from_str(&partial.arguments).map_err(|error| {
+            let mut diagnostic = partial.diagnostic.clone();
+            diagnostic.argument_bytes = partial.arguments.len();
+            diagnostic.json_line = error.line();
+            diagnostic.json_column = error.column();
+            diagnostic.json_eof = error.is_eof();
+            diagnostic.json_syntax = error.is_syntax();
+            // Count complete leading JSON values only on failure. This can
+            // distinguish concatenated calls from an unfinished single value,
+            // without storing their contents or changing strict validation.
+            diagnostic.complete_json_values =
+                serde_json::Deserializer::from_str(&partial.arguments)
+                    .into_iter::<serde::de::IgnoredAny>()
+                    .map_while(Result::ok)
+                    .count();
+            ModelError::IncompleteToolCall(Some(diagnostic))
+        })?
     };
     let name = request
         .tools
@@ -1432,6 +1894,67 @@ fn tool_call(partial: &PartialTool, request: &Request) -> Result<ToolCall, Model
 fn number(value: &Value, key: &str) -> u64 {
     value[key].as_u64().unwrap_or(0)
 }
+
+fn commandcode_stream_error(value: &Value, saw_output: bool) -> ModelError {
+    let error = &value["error"];
+    let (status, message) = if let Some(text) = error.as_str() {
+        let parsed: Option<Value> = serde_json::from_str(text).ok();
+        let status = parsed
+            .as_ref()
+            .and_then(|parsed| {
+                parsed["status"]
+                    .as_u64()
+                    .or_else(|| parsed["error"]["status"].as_u64())
+            })
+            .and_then(|status| u16::try_from(status).ok());
+        (status, text.to_owned())
+    } else {
+        let status = error["statusCode"]
+            .as_u64()
+            .or_else(|| error["status"].as_u64())
+            .and_then(|status| u16::try_from(status).ok());
+        (
+            status,
+            error["message"].as_str().unwrap_or_default().to_owned(),
+        )
+    };
+    let lower = message.to_ascii_lowercase();
+    let context = status == Some(413)
+        || (lower.contains("context")
+            && (lower.contains("limit")
+                || lower.contains("too large")
+                || lower.contains("exceeded")));
+    if context {
+        return ModelError::ContextLimit;
+    }
+    let quota = matches!(status, Some(402 | 429))
+        || [
+            "premium_credits_exhausted",
+            "model_not_in_plan",
+            "insufficient credits",
+            "insufficient_quota",
+            "quota_exceeded",
+            "usage_limit_reached",
+            "billing_hard_limit",
+        ]
+        .iter()
+        .any(|marker| lower.contains(marker));
+    if quota && !saw_output {
+        return ModelError::Quota;
+    }
+    if let Some(status) = status {
+        return ModelError::ProviderRejected {
+            status,
+            message: "Command Code emitted an error event; payload not logged".into(),
+            retry_after: None,
+        };
+    }
+    ModelError::Provider("Command Code emitted an error event; payload not logged".into())
+}
+
+/// Client version that Command Code requires. The API answers 403
+/// `upgrade_required` to a request without it, with a minimum of 0.18.10.
+const COMMANDCODE_CLIENT_VERSION: &str = "1.96.2";
 
 fn safe_header_value(value: &str) -> bool {
     !value.is_empty() && value.len() <= 256 && value.bytes().all(|byte| byte.is_ascii_graphic())

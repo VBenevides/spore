@@ -5,7 +5,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::{Value, json};
 use spore_protocol::{
     Command,
-    settings::{GROUPS, Setting, Snapshot},
+    settings::{GROUP_API_PROXY, Setting, Snapshot},
 };
 use spore_tui::{
     ClientState,
@@ -19,7 +19,7 @@ fn key(code: KeyCode) -> KeyEvent {
 fn entry(key: &str, kind: &str, value: Value) -> Setting {
     Setting {
         key: key.into(),
-        group: GROUPS[5].into(),
+        group: GROUP_API_PROXY.into(),
         kind: kind.into(),
         value,
         saved: None,
@@ -77,7 +77,7 @@ fn open_models(ui: &mut Interaction, models: Value) {
 
 #[test]
 fn configure_opens_the_api_proxy_tab() {
-    assert_eq!(GROUPS[5], "API Proxy");
+    assert_eq!(GROUP_API_PROXY, "API Proxy");
     assert_eq!(
         TAB_LABELS[spore_tui::settings::api_proxy_tab()],
         "API Proxy"

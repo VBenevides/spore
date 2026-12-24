@@ -2,7 +2,7 @@ use crate::{ExecutionError, ExecutionOutput, ExecutionProfile, McpAction, Operat
 use serde_json::{Value, json};
 use std::{process::Stdio, time::Duration};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::AsyncWriteExt,
     process::{ChildStdin, ChildStdout, Command},
 };
 use tokio_util::sync::CancellationToken;
@@ -50,7 +50,7 @@ async fn send(input: &mut ChildStdin, value: Value) -> Result<(), ExecutionError
 }
 
 struct Wire {
-    output: ChildStdout,
+    output: tokio::io::BufReader<ChildStdout>,
     remaining: usize,
     frame_limit: usize,
     messages: usize,
@@ -73,19 +73,38 @@ impl Wire {
         self.response(input, id).await
     }
 
-    /// Read one newline-terminated frame within the byte budgets.
+    /// Read one newline-terminated frame within the byte budgets. The reader is
+    /// buffered, so a large frame costs a few reads and not one read per byte.
+    /// A frame holds at most `frame_limit - 1` bytes before its newline, and the
+    /// newline counts against `remaining`.
     async fn read_frame(&mut self) -> Result<Vec<u8>, ExecutionError> {
+        use tokio::io::AsyncBufReadExt;
         let mut bytes = Vec::new();
         loop {
             if bytes.len() >= self.frame_limit || self.remaining == 0 {
                 return Err(failed("MCP response budget exceeded"));
             }
-            let byte = self.output.read_u8().await?;
-            self.remaining -= 1;
-            if byte == b'\n' {
-                return Ok(bytes);
+            let available = self.output.fill_buf().await?;
+            if available.is_empty() {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
             }
-            bytes.push(byte);
+            let take = available
+                .len()
+                .min(self.remaining)
+                .min(self.frame_limit - bytes.len());
+            match available[..take].iter().position(|byte| *byte == b'\n') {
+                Some(index) => {
+                    bytes.extend_from_slice(&available[..index]);
+                    self.output.consume(index + 1);
+                    self.remaining -= index + 1;
+                    return Ok(bytes);
+                }
+                None => {
+                    bytes.extend_from_slice(&available[..take]);
+                    self.output.consume(take);
+                    self.remaining -= take;
+                }
+            }
         }
     }
 
@@ -397,25 +416,46 @@ fn resource_list(result: &Value) -> Result<Value, ExecutionError> {
     Ok(json!({"resources": output}))
 }
 
-fn base64_size(encoded: &str) -> usize {
+/// Validate standard base64 without allocating a decoded blob. Padding is
+/// optional. ASCII whitespace is ignored, and unused trailing bits must be zero.
+fn base64_size(encoded: &str) -> Result<usize, ExecutionError> {
+    // Match the largest resource frame budget, including whitespace.
+    if encoded.len() > 524_288 {
+        return Err(failed("MCP resource blob exceeds 512 KiB encoded"));
+    }
     let mut bytes = 0usize;
     let mut padding = 0usize;
-    for byte in encoded.bytes().rev() {
-        if byte.is_ascii_whitespace() {
-            continue;
-        }
-        if byte == b'=' && padding < 2 {
+    let mut last = 0u8;
+    for byte in encoded.bytes().filter(|byte| !byte.is_ascii_whitespace()) {
+        if byte == b'=' {
             padding += 1;
+            if padding > 2 {
+                return Err(failed("invalid MCP resource base64"));
+            }
             continue;
         }
-        break;
-    }
-    for byte in encoded.bytes() {
-        if !byte.is_ascii_whitespace() {
-            bytes += 1;
+        if padding != 0 {
+            return Err(failed("invalid MCP resource base64"));
         }
+        last = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err(failed("invalid MCP resource base64")),
+        };
+        bytes += 1;
     }
-    bytes.saturating_mul(3) / 4 - padding
+    let remainder = bytes % 4;
+    if remainder == 1
+        || (padding != 0 && (bytes == 0 || !(bytes + padding).is_multiple_of(4)))
+        || (remainder == 2 && last & 15 != 0)
+        || (remainder == 3 && last & 3 != 0)
+    {
+        return Err(failed("invalid MCP resource base64"));
+    }
+    Ok(bytes * 3 / 4)
 }
 
 fn resource_contents(result: &Value) -> Result<Value, ExecutionError> {
@@ -450,7 +490,7 @@ fn resource_contents(result: &Value) -> Result<Value, ExecutionError> {
                 entry["text"] = json!(sanitize_text(text));
             }
             (None, Some(Value::String(blob))) => {
-                entry["blob"] = json!(format!("<blob omitted: {} bytes>", base64_size(blob)));
+                entry["blob"] = json!(format!("<blob omitted: {} bytes>", base64_size(blob)?));
             }
             (None, None) => return Err(failed("MCP resource content lacks text or blob")),
             _ => return Err(failed("invalid MCP resource content payload")),
@@ -769,10 +809,12 @@ pub(crate) async fn run(
         .take()
         .ok_or_else(|| failed("MCP stdin unavailable"))?;
     let mut wire = Wire {
-        output: child
-            .stdout
-            .take()
-            .ok_or_else(|| failed("MCP stdout unavailable"))?,
+        output: tokio::io::BufReader::new(
+            child
+                .stdout
+                .take()
+                .ok_or_else(|| failed("MCP stdout unavailable"))?,
+        ),
         remaining: response_limit,
         frame_limit,
         messages: 0,
@@ -856,4 +898,119 @@ pub(crate) async fn run(
     drop(group);
     let _ = child.wait().await;
     result
+}
+
+#[cfg(test)]
+mod base64_tests {
+    use super::*;
+
+    #[test]
+    fn resource_blob_validation_matches_shared_fixtures() {
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/mcp_base64.json")).unwrap();
+        for row in fixtures.as_array().unwrap() {
+            let blob = row["encoded"].as_str().unwrap();
+            let result =
+                resource_contents(&json!({"contents": [{"uri": "test://blob", "blob": blob}]}));
+            if let Some(size) = row["size"].as_u64() {
+                assert_eq!(base64_size(blob).unwrap(), size as usize, "{blob:?}");
+                assert!(
+                    result.unwrap()["contents"][0]["blob"]
+                        .as_str()
+                        .unwrap()
+                        .contains(&format!("{size} bytes"))
+                );
+            } else {
+                assert!(base64_size(blob).is_err(), "{blob:?}");
+                assert!(result.is_err(), "{blob:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn resource_blob_size_limit_cannot_wrap_or_be_bypassed_by_whitespace() {
+        let boundary = "AAAA".repeat(524_288 / 4);
+        assert_eq!(base64_size(&boundary).unwrap(), 393_216);
+        for blob in [format!("{boundary}AAAA"), format!("{boundary} ")] {
+            assert!(base64_size(&blob).is_err());
+            assert!(
+                resource_contents(&json!({"contents": [{"uri": "test://blob", "blob": blob}]}))
+                    .is_err()
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+
+    /// A child that prints `script` output, wrapped as a wire with the given budgets.
+    fn spawn_wire(
+        script: &str,
+        remaining: usize,
+        frame_limit: usize,
+    ) -> (tokio::process::Child, Wire) {
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(script)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = tokio::io::BufReader::new(child.stdout.take().unwrap());
+        (
+            child,
+            Wire {
+                output,
+                remaining,
+                frame_limit,
+                messages: 0,
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn frames_in_one_read_stay_separate_and_leave_the_budget_exact() {
+        let (_child, mut wire) = spawn_wire("printf 'ab\ncde\n'", 100, 100);
+        assert_eq!(wire.read_frame().await.unwrap(), b"ab");
+        assert_eq!(wire.remaining, 97);
+        assert_eq!(wire.read_frame().await.unwrap(), b"cde");
+        assert_eq!(wire.remaining, 93);
+    }
+
+    #[tokio::test]
+    async fn a_frame_one_byte_under_the_frame_limit_is_accepted() {
+        let (_child, mut wire) = spawn_wire("printf 'aaaa\n'", 100, 5);
+        assert_eq!(wire.read_frame().await.unwrap(), b"aaaa");
+    }
+
+    #[tokio::test]
+    async fn a_frame_at_the_frame_limit_is_refused() {
+        let (_child, mut wire) = spawn_wire("printf 'aaaaa\n'", 100, 5);
+        let error = wire.read_frame().await.unwrap_err().to_string();
+        assert!(error.contains("budget exceeded"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn the_newline_counts_against_the_total_budget() {
+        let (_child, mut wire) = spawn_wire("printf 'aaaa\n'", 5, 100);
+        assert_eq!(wire.read_frame().await.unwrap(), b"aaaa");
+        let (_child, mut wire) = spawn_wire("printf 'aaaa\n'", 4, 100);
+        let error = wire.read_frame().await.unwrap_err().to_string();
+        assert!(error.contains("budget exceeded"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_closed_pipe_before_the_newline_is_an_error() {
+        let (_child, mut wire) = spawn_wire("printf 'abc'", 100, 100);
+        assert!(wire.read_frame().await.is_err());
+        let (_child, mut wire) = spawn_wire("true", 100, 100);
+        assert!(wire.read_frame().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn an_empty_line_is_an_empty_frame() {
+        let (_child, mut wire) = spawn_wire("printf '\n'", 100, 100);
+        assert_eq!(wire.read_frame().await.unwrap(), b"");
+    }
 }

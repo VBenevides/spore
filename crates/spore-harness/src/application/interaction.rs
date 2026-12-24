@@ -10,7 +10,9 @@ use serde_json::{Value, json};
 use spore_agent::SessionStore;
 use spore_models::{
     ModelError,
-    auth::{AccountKind as StoredAccountKind, Credential, HealthState, resolve_key},
+    auth::{
+        AccountKind as StoredAccountKind, Credential, CredentialSnapshot, HealthState, resolve_key,
+    },
     http::Kind,
     oauth::{Callback, DeviceAuthorization, DeviceFlow, DevicePoll, LoopbackCallback, OAuthFlow},
     quota::QuotaClient,
@@ -68,12 +70,56 @@ pub(super) fn session_config(config: &Config, records: &[Value]) -> Result<Confi
         }
     }
     if next.provider != config.provider {
-        next.endpoint = None;
+        next.endpoint = if next.provider == Some(Kind::OpenAiCompatible) {
+            compatible_endpoint(config)
+        } else {
+            None
+        };
     }
     if let Some(model) = &next.model {
         validate_model(model)?;
     }
     Ok(next)
+}
+
+/// An unpinned journal route came from default routing when it was recorded. If
+/// no default slot names that route today, the user has edited the slots since
+/// then, so the session moves to the first default route that can serve. A
+/// pinned route, a script, and a list with no slots are left alone. Returns
+/// whether the route changed, so the caller can record it in the journal.
+pub(super) fn follow_default_routes(config: &mut Config) -> bool {
+    if config.script.is_some() || config.pinned_model.is_some() {
+        return false;
+    }
+    let Some(current) = config.provider else {
+        return false;
+    };
+    let defaults = config.effective_default_models();
+    let names_current = defaults
+        .routes()
+        .any(|(_, route)| route.provider == current && route.model == config.model_id());
+    if names_current {
+        return false;
+    }
+    let Some(route) = defaults
+        .routes()
+        .find(|(_, route)| super::route_available(route.provider, &config.state_dir))
+        .or_else(|| defaults.routes().next())
+        .map(|(_, route)| route.clone())
+    else {
+        return false;
+    };
+    if config.provider != Some(route.provider) {
+        config.endpoint = if route.provider == Kind::OpenAiCompatible {
+            compatible_endpoint(config)
+        } else {
+            None
+        };
+    }
+    config.provider = Some(route.provider);
+    config.model = Some(route.model);
+    config.reasoning_effort = route.thinking;
+    true
 }
 
 const DEVICE_REQUEST_TIMEOUT: Duration = Duration::from_secs(35);
@@ -83,7 +129,10 @@ fn route_kind(provider: &str) -> Option<Kind> {
         "codex" => Some(Kind::Codex),
         "claude" => Some(Kind::Claude),
         "opencode-go" => Some(Kind::OpenCodeGo),
+        "commandcode" => Some(Kind::CommandCode),
+        "commandcode-sub" => Some(Kind::CommandCodeSub),
         "openai-api" => Some(Kind::OpenAi),
+        "openai-compatible" => Some(Kind::OpenAiCompatible),
         "anthropic-api" => Some(Kind::Anthropic),
         "opencode" => Some(Kind::OpenCode),
         _ => None,
@@ -122,15 +171,14 @@ pub(super) struct PendingLogin {
     flow: Option<OAuthFlow>,
     callback: Option<LoopbackCallback>,
     device: Option<PendingDevice>,
+    compatible_endpoint: Option<String>,
     started: Instant,
 }
 
-fn billing_label(kind: Kind, state_dir: &std::path::Path) -> &'static str {
+fn billing_label(kind: Kind, credentials: &CredentialSnapshot) -> &'static str {
     if kind == Kind::OpenCodeGo
-        && crate::state::credential_store(state_dir)
+        && credentials
             .active(kind.credential_id(), spore_models::auth::now())
-            .ok()
-            .flatten()
             .is_some_and(|account| matches!(account.credential, Credential::OAuth { .. }))
     {
         return "Go subscription (OAuth)";
@@ -185,7 +233,11 @@ impl ModelRow {
             context_tokens: model.context_tokens,
             output_tokens: model.output_tokens,
             reasoning_efforts: model.reasoning_efforts.clone().unwrap_or_default(),
-            known: true,
+            // A list that only names the model says nothing about reasoning,
+            // so "none" would claim more than the list shows.
+            known: model.context_tokens.is_some()
+                || model.output_tokens.is_some()
+                || model.reasoning_efforts.is_some(),
             project: false,
             billing,
         }
@@ -252,6 +304,7 @@ impl ModelRow {
             "reasoning_efforts": self.reasoning_efforts,
             "label": self.label(),
             "current": current,
+            "catalog": self.project,
         })
     }
 }
@@ -297,28 +350,64 @@ fn contains_model(rows: &[ModelRow], provider: &str, id: &str) -> bool {
         .any(|row| row.provider == provider && row.id == id)
 }
 
+/// Resolve only an explicitly configured compatible endpoint. Never reuse a
+/// different provider's endpoint or send its credentials to this route.
+pub(super) fn compatible_endpoint(config: &Config) -> Option<String> {
+    if config.provider == Some(Kind::OpenAiCompatible) && config.endpoint.is_some() {
+        return config.endpoint.clone();
+    }
+    let saved = Config::load(&crate::state::config_path(&config.state_dir)).ok()?;
+    (saved.provider == Some(Kind::OpenAiCompatible))
+        .then_some(saved.endpoint)
+        .flatten()
+}
+
 /// Live discovery fills identities the bundled catalog does not know. A
 /// configured OpenCode Go account still has a selectable default even when
 /// discovery fails and the route publishes no other entry.
-fn add_discovered_models(config: &Config, models: &mut Vec<ModelRow>) {
+fn add_discovered_models(
+    config: &Config,
+    credentials: &CredentialSnapshot,
+    discovery: &mut crate::model_discovery::Cache,
+    models: &mut Vec<ModelRow>,
+) {
     let mut go_discovered = false;
     let mut go_fallback = false;
+    let compatible_endpoint = compatible_endpoint(config);
     for kind in [
         Kind::OpenAi,
+        Kind::OpenAiCompatible,
         Kind::Anthropic,
         Kind::OpenCode,
         Kind::OpenCodeGo,
     ] {
         let environment = std::env::var(kind.api_key_variable()).ok();
-        if !crate::model_discovery::configured(kind, &config.state_dir, environment.as_deref()) {
+        if kind == Kind::OpenAiCompatible && compatible_endpoint.is_none() {
             continue;
         }
-        let billing = billing_label(kind, &config.state_dir).to_owned();
-        match crate::model_discovery::list_blocking(
+        if kind != Kind::OpenAiCompatible
+            && !crate::model_discovery::configured_with(
+                kind,
+                Some(credentials),
+                environment.as_deref(),
+            )
+        {
+            continue;
+        }
+        let billing = billing_label(kind, credentials).to_owned();
+        match crate::model_discovery::list_blocking_with_credentials(
             kind,
             &config.state_dir,
+            Some(credentials),
             environment,
-            config.endpoint.as_deref(),
+            if kind == Kind::OpenAiCompatible {
+                compatible_endpoint.as_deref()
+            } else if config.provider == Some(Kind::OpenAiCompatible) {
+                None
+            } else {
+                config.endpoint.as_deref()
+            },
+            discovery,
         ) {
             Ok(report) if !report.models.is_empty() => {
                 go_discovered |= kind == Kind::OpenCodeGo;
@@ -342,46 +431,53 @@ fn add_discovered_models(config: &Config, models: &mut Vec<ModelRow>) {
         defaults.provider = Some(Kind::OpenCodeGo);
         defaults.model = None;
         let id = defaults.model_id().to_owned();
-        let billing = billing_label(Kind::OpenCodeGo, &config.state_dir).to_owned();
+        let billing = billing_label(Kind::OpenCodeGo, credentials).to_owned();
         models.push(ModelRow::current(Kind::OpenCodeGo, &id, billing));
     }
 }
 
 /// Whether each route has a stored account or an environment API key.
 fn configured_routes(
-    state_dir: &std::path::Path,
+    config: &Config,
+    credentials: &CredentialSnapshot,
 ) -> std::collections::BTreeMap<&'static str, bool> {
-    let credentials = crate::state::credential_store(state_dir);
+    let compatible_endpoint = compatible_endpoint(config);
     let mut configured = std::collections::BTreeMap::new();
     for kind in [
         Kind::Codex,
         Kind::Claude,
+        Kind::CommandCode,
+        Kind::CommandCodeSub,
         Kind::OpenAi,
+        Kind::OpenAiCompatible,
         Kind::Anthropic,
         Kind::OpenCode,
         Kind::OpenCodeGo,
     ] {
-        let stored = credentials
-            .accounts(kind.credential_id())
-            .map(|accounts| !accounts.is_empty())
-            .unwrap_or(false);
+        let stored = !credentials.accounts(kind.credential_id()).is_empty();
         let from_env =
             std::env::var(kind.api_key_variable()).is_ok_and(|value| !value.trim().is_empty());
-        configured.insert(route_name(kind), stored || from_env);
+        let endpoint_ready = kind == Kind::OpenAiCompatible && compatible_endpoint.is_some();
+        configured.insert(route_name(kind), stored || from_env || endpoint_ready);
     }
     configured
 }
 
+/// Where a Command Code subscriber creates or copies a Provider API key.
+pub const COMMANDCODE_STUDIO_URL: &str = "https://commandcode.ai/studio";
 pub(super) fn route(name: &str) -> Result<Kind, AppError> {
     match name {
         "codex" => Ok(Kind::Codex),
         "claude" => Ok(Kind::Claude),
         "openai" | "open_ai" => Ok(Kind::OpenAi),
+        "openai-compatible" => Ok(Kind::OpenAiCompatible),
         "anthropic" => Ok(Kind::Anthropic),
         "opencode" => Ok(Kind::OpenCode),
         "opencode-go" | "opencode_go" => Ok(Kind::OpenCodeGo),
+        "commandcode" => Ok(Kind::CommandCode),
+        "commandcode-sub" | "commandcode_sub" => Ok(Kind::CommandCodeSub),
         _ => Err(AppError::Config(
-            "unknown provider; use codex, claude, openai, anthropic, opencode, or opencode-go"
+            "unknown provider; use codex, claude, commandcode, commandcode-sub, openai, openai-compatible, anthropic, opencode, or opencode-go"
                 .into(),
         )),
     }
@@ -391,9 +487,12 @@ pub(super) fn route_name(kind: Kind) -> &'static str {
         Kind::Codex => "codex",
         Kind::Claude => "claude",
         Kind::OpenAi => "openai",
+        Kind::OpenAiCompatible => "openai-compatible",
         Kind::Anthropic => "anthropic",
         Kind::OpenCode => "opencode",
         Kind::OpenCodeGo => "opencode-go",
+        Kind::CommandCode => "commandcode",
+        Kind::CommandCodeSub => "commandcode-sub",
     }
 }
 pub(super) fn validate_model(model: &str) -> Result<(), AppError> {
@@ -411,16 +510,25 @@ impl Application {
         Self::list_models_at(&self.config, &self.model.id)
     }
 
-    fn add_saved_models(config: &Config, models: &mut Vec<ModelRow>, saved: Vec<(Kind, String)>) {
+    fn add_saved_models(
+        credentials: &CredentialSnapshot,
+        models: &mut Vec<ModelRow>,
+        saved: Vec<(Kind, String)>,
+    ) {
         for (kind, model) in saved {
             if !contains_model(models, route_name(kind), &model) {
-                let billing = billing_label(kind, &config.state_dir).to_owned();
+                let billing = billing_label(kind, credentials).to_owned();
                 models.push(ModelRow::custom(kind, model, billing));
             }
         }
     }
 
-    fn model_values(config: &Config, current_model: &str, models: &[ModelRow]) -> Vec<Value> {
+    fn model_values(
+        config: &Config,
+        credentials: &CredentialSnapshot,
+        current_model: &str,
+        models: &[ModelRow],
+    ) -> Vec<Value> {
         let current_provider = config.selected_provider().map(route_name);
         let mut values = models
             .iter()
@@ -428,7 +536,7 @@ impl Application {
                 model.json(current_provider == Some(model.provider) && model.id == current_model)
             })
             .collect::<Vec<_>>();
-        let configured = configured_routes(&config.state_dir);
+        let configured = configured_routes(config, credentials);
         for (value, model) in values.iter_mut().zip(models.iter()) {
             value["configured"] = json!(configured.get(model.provider).copied().unwrap_or(false));
         }
@@ -457,41 +565,52 @@ impl Application {
                 "current": true,
             })]);
         }
+        let credentials = crate::state::credential_store(&config.state_dir)
+            .snapshot()
+            .unwrap_or_default();
+        let mut discovery = crate::model_discovery::load(&config.state_dir);
         let mut models = Vec::new();
         for kind in [
             Kind::Codex,
             Kind::Claude,
+            Kind::CommandCode,
+            Kind::CommandCodeSub,
             Kind::OpenAi,
             Kind::Anthropic,
             Kind::OpenCode,
             Kind::OpenCodeGo,
         ] {
-            let billing = billing_label(kind, &config.state_dir).to_owned();
-            for model in spore_models::catalog::models()
-                .iter()
+            let billing = billing_label(kind, &credentials).to_owned();
+            for model in spore_models::catalog::all()
+                .into_iter()
                 .filter(|model| model.provider == kind)
             {
                 models.push(ModelRow::from_catalog(kind, model, billing.clone()));
             }
         }
         Self::add_saved_models(
-            config,
+            &credentials,
             &mut models,
             catalog::read_workspace(&config.workspace)?,
         );
         Self::add_saved_models(
-            config,
+            &credentials,
             &mut models,
             catalog::read_legacy(&config.state_dir)?,
         );
-        add_discovered_models(config, &mut models);
+        add_discovered_models(config, &credentials, &mut discovery, &mut models);
         if let Some(kind) = config.selected_provider()
             && !contains_model(&models, route_name(kind), current_model)
         {
-            let billing = billing_label(kind, &config.state_dir).to_owned();
+            let billing = billing_label(kind, &credentials).to_owned();
             models.push(ModelRow::current(kind, current_model, billing));
         }
-        Ok(Self::model_values(config, current_model, &models))
+        Ok(Self::model_values(
+            config,
+            &credentials,
+            current_model,
+            &models,
+        ))
     }
     /// Sanitized account list. It never exposes credential material.
     pub fn list_accounts(&self, provider: Option<&str>) -> Result<Vec<AccountSummary>, AppError> {
@@ -697,6 +816,9 @@ impl Application {
         let history = crate::usage_history::UsageHistory::new(state_dir);
         let local = history.summaries(now);
         let (quotas, errors) = Self::fetch_quotas(&store, groups.keys()).await?;
+        // The lookup can take seconds. Read the accounts again, so that a
+        // logout or a selection during the wait is shown.
+        let groups = store.summaries_all()?;
         let mut accounts = Vec::new();
         for (provider, summaries) in groups {
             let active = store.active(&provider, now)?.map(|account| account.id);
@@ -777,6 +899,15 @@ impl Application {
         Ok(())
     }
     pub fn add_model(&mut self, name: &str, model: &str) -> Result<Vec<Value>, AppError> {
+        self.add_model_entry(name, model)?;
+        self.list_models()
+    }
+    /// The model that a listing marks as current.
+    pub fn current_model_id(&self) -> &str {
+        &self.model.id
+    }
+    /// Save the pair without listing models, which can wait for providers.
+    pub fn add_model_entry(&mut self, name: &str, model: &str) -> Result<(), AppError> {
         if self.config.script.is_some() {
             return Err(AppError::Config(
                 "Scripted sessions cannot add live models.".into(),
@@ -788,16 +919,53 @@ impl Application {
         // catalog cannot turn a successful workspace write into a late error.
         catalog::read_legacy(&self.config.state_dir)?;
         catalog::add(&self.config.workspace, kind, model)?;
+        Ok(())
+    }
+    /// Remove one explicitly added pair. A discovered model is refused, because
+    /// only the workspace catalog stores explicit additions.
+    pub fn remove_model(&mut self, name: &str, model: &str) -> Result<Vec<Value>, AppError> {
+        self.remove_model_entry(name, model)?;
         self.list_models()
     }
-    /// Levels accepted by the same provider contract used to send requests.
+    /// Remove the pair without listing models.
+    pub fn remove_model_entry(&mut self, name: &str, model: &str) -> Result<(), AppError> {
+        if self.config.script.is_some() {
+            return Err(AppError::Config(
+                "Scripted sessions cannot remove live models.".into(),
+            ));
+        }
+        validate_model(model)?;
+        let kind = route(name)?;
+        catalog::remove(&self.config.workspace, kind, model)?;
+        Ok(())
+    }
+    /// Levels for display, from the same provider contract used to send
+    /// requests. Never waits for the network.
     pub fn reasoning_levels(&self) -> Vec<spore_models::ReasoningEffort> {
+        self.levels(crate::reasoning::cached_reasoning_levels_for_endpoint)
+    }
+
+    fn levels(
+        &self,
+        compatible: fn(
+            Kind,
+            &std::path::Path,
+            &str,
+            Option<&str>,
+        ) -> Vec<spore_models::ReasoningEffort>,
+    ) -> Vec<spore_models::ReasoningEffort> {
         if self.config.script.is_some() {
             return Vec::new();
         }
         let Some((kind, model)) = self.active_route() else {
             return Vec::new();
         };
+        if kind == Kind::OpenAiCompatible {
+            let endpoint = (self.config.provider == Some(kind))
+                .then_some(self.config.endpoint.as_deref())
+                .flatten();
+            return compatible(kind, &self.config.state_dir, &model, endpoint);
+        }
         if matches!(kind, Kind::OpenCode | Kind::OpenCodeGo)
             && let Some(plan) =
                 crate::model_discovery::reasoning_plan(&kind, &self.config.state_dir, &model)
@@ -839,7 +1007,9 @@ impl Application {
             .transpose()
             .map_err(|error| AppError::Config(format!("invalid thinking level: {error}")))?;
         if let Some(effort) = effort
-            && !self.reasoning_levels().contains(&effort)
+            && !self
+                .levels(crate::reasoning::reasoning_levels_for_endpoint)
+                .contains(&effort)
         {
             return Err(AppError::Config(
                 "thinking level is unsupported for this model".into(),
@@ -973,7 +1143,11 @@ impl Application {
         let mut config = self.config.clone();
         let kind = route(name)?;
         if Some(kind) != config.provider {
-            config.endpoint = None;
+            config.endpoint = if kind == Kind::OpenAiCompatible {
+                compatible_endpoint(&config)
+            } else {
+                None
+            };
         }
         config.provider = Some(kind);
         config.model = Some(model.into());
@@ -1005,6 +1179,11 @@ impl Application {
     pub fn list_sessions(&self) -> Result<Vec<Value>, AppError> {
         list_sessions_at(&self.config, &self.session_id)
     }
+    /// Whether `begin_login` waits for a remote server for this provider.
+    pub fn login_starts_remotely(name: &str) -> bool {
+        route(name).is_ok_and(Kind::supports_device_login)
+    }
+
     pub async fn begin_login(&mut self, name: &str) -> Result<Value, AppError> {
         let kind = route(name)?;
         if kind.supports_device_login() {
@@ -1026,12 +1205,13 @@ impl Application {
                 Some("Local callback unavailable. Manual paste is still available."),
             ),
         };
-        let challenge = json!({"provider":route_name(kind), "method":if flow.is_some() {"oauth"} else {"api_key"}, "url":flow.as_ref().map(|f| f.authorization_url()), "automatic":callback.is_some(), "notice":notice});
+        let challenge = json!({"provider":route_name(kind), "method":if kind == Kind::OpenAiCompatible {"compatible_endpoint"} else if flow.is_some() {"oauth"} else {"api_key"}, "url":flow.as_ref().map(|f| f.authorization_url()).or(kind.is_commandcode().then_some(COMMANDCODE_STUDIO_URL)), "automatic":callback.is_some(), "notice":notice});
         self.login = Some(PendingLogin {
             kind,
             flow,
             callback,
             device: None,
+            compatible_endpoint: None,
             started: Instant::now(),
         });
         Ok(challenge)
@@ -1081,6 +1261,7 @@ impl Application {
                 flow,
                 authorization,
             }),
+            compatible_endpoint: None,
             started: Instant::now(),
         });
         Ok(challenge)
@@ -1248,6 +1429,9 @@ impl Application {
         if input.len() > 16384 || input.contains('\0') {
             return Err(AppError::Config("invalid login input".into()));
         }
+        if pending.kind == Kind::OpenAiCompatible {
+            return self.finish_compatible_login(pending, input, cancel).await;
+        }
         let credential = match pending.flow {
             Some(flow) => tokio::time::timeout(
                 Duration::from_secs(60),
@@ -1271,7 +1455,11 @@ impl Application {
             let _ = store.label_if_empty(pending.kind.credential_id(), &account.id, &email);
         }
         let _ = crate::model_discovery::invalidate(&self.config.state_dir, pending.kind);
-        let message = if pending.kind.subscription() {
+        let message = if pending.kind == Kind::CommandCode {
+            "Command Code API key saved. Launch environment keys take precedence. Use /model to select commandcode."
+        } else if pending.kind == Kind::CommandCodeSub {
+            "Command Code subscription key saved. Use /model to select commandcode-sub."
+        } else if pending.kind.subscription() {
             "Signed in. Use /model to select this subscription route."
         } else if pending.kind == Kind::OpenCodeGo {
             "Go API key saved. Launch environment keys take precedence. Use /model to select opencode-go. This route never falls back to Zen."
@@ -1280,12 +1468,138 @@ impl Application {
         };
         Ok(json!({"provider":route_name(pending.kind),"message":message,"account":account.id}))
     }
+
+    async fn finish_compatible_login(
+        &mut self,
+        mut pending: PendingLogin,
+        input: &str,
+        cancel: CancellationToken,
+    ) -> Result<Value, AppError> {
+        let Some(endpoint) = pending.compatible_endpoint.take() else {
+            let endpoint = input.trim();
+            if endpoint.is_empty() || endpoint.len() > 4096 {
+                self.login = Some(pending);
+                return Err(AppError::Config("Enter a valid endpoint URL.".into()));
+            }
+            if let Err(error) = spore_models::http::HttpProvider::new(
+                Kind::OpenAiCompatible,
+                "validation",
+                spore_models::auth::Secret::new(String::new()),
+                Some(endpoint),
+                None,
+            ) {
+                self.login = Some(pending);
+                return Err(error.into());
+            }
+            pending.compatible_endpoint = Some(endpoint.to_owned());
+            self.login = Some(pending);
+            return Ok(
+                json!({"provider":"openai-compatible", "method":"compatible_key", "automatic":false}),
+            );
+        };
+        let key = if input.trim().is_empty() {
+            spore_models::auth::Secret::new(String::new())
+        } else {
+            resolve_key(Some(input.trim()), None, None)?
+        };
+        let models = spore_models::discovery::fetch(
+            Kind::OpenAiCompatible,
+            key.clone(),
+            Some(&endpoint),
+            cancel.clone(),
+        )
+        .await?;
+        if cancel.is_cancelled() {
+            return Err(ModelError::Cancelled.into());
+        }
+        let model = &models[0].id;
+        let store = crate::state::credential_store(&self.config.state_dir);
+        let account = store.upsert_account(
+            Kind::OpenAiCompatible.credential_id(),
+            Credential::ApiKey { key },
+        )?;
+        store.select(Kind::OpenAiCompatible.credential_id(), Some(&account.id))?;
+        let settings =
+            crate::settings_store::Store::new(self.config.state_dir.join("settings.json"));
+        settings.configure_compatible(&endpoint, model)?;
+        let previous = self.config.clone();
+        self.config.provider = Some(Kind::OpenAiCompatible);
+        self.config.endpoint = Some(endpoint);
+        if let Err(error) = self.select_model("openai-compatible", model) {
+            self.config = previous;
+            return Err(error);
+        }
+        Ok(
+            json!({"provider":"openai-compatible", "message":"Endpoint configured. Use /model to choose a discovered model."}),
+        )
+    }
 }
 
-fn session_page_count(path: &std::path::Path) -> std::io::Result<usize> {
+/// Device, inode, length, modification time and change time of a journal.
+type JournalStamp = (u64, u64, u64, i64, i64, i64, i64);
+
+#[cfg(unix)]
+fn journal_stamp(file: &std::fs::File) -> std::io::Result<JournalStamp> {
+    use std::os::unix::fs::MetadataExt;
+    let data = file.metadata()?;
+    Ok((
+        data.dev(),
+        data.ino(),
+        data.len(),
+        data.mtime(),
+        data.mtime_nsec(),
+        data.ctime(),
+        data.ctime_nsec(),
+    ))
+}
+
+#[cfg(not(unix))]
+fn journal_stamp(file: &std::fs::File) -> std::io::Result<JournalStamp> {
+    let data = file.metadata()?;
+    let modified = data
+        .modified()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let nanos = i64::from(modified.subsec_nanos());
+    Ok((0, 0, data.len(), modified.as_secs() as i64, nanos, 0, 0))
+}
+
+const PAGE_COUNT_CACHE_LIMIT: usize = 512;
+type PageCounts = std::collections::HashMap<std::path::PathBuf, (JournalStamp, usize, String)>;
+
+/// The page count and last prompt of a journal. An unchanged journal is read
+/// once, so a listing does not parse every journal again.
+fn session_page_count(path: &std::path::Path, preview: &mut String) -> std::io::Result<usize> {
+    static CACHE: std::sync::LazyLock<std::sync::Mutex<PageCounts>> =
+        std::sync::LazyLock::new(Default::default);
+    let cache = || {
+        CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    let file = super::open_session_readonly(path)?;
+    let stamp = journal_stamp(&file)?;
+    if let Some((known, pages, text)) = cache().get(path)
+        && *known == stamp
+    {
+        preview.clone_from(text);
+        return Ok(*pages);
+    }
+    let pages = scan_session_pages(&file, preview)?;
+    // A journal that grew during the scan is read again next time.
+    if journal_stamp(&file)? == stamp {
+        let mut cache = cache();
+        if cache.len() >= PAGE_COUNT_CACHE_LIMIT {
+            cache.clear();
+        }
+        cache.insert(path.to_owned(), (stamp, pages, preview.clone()));
+    }
+    Ok(pages)
+}
+
+fn scan_session_pages(file: &std::fs::File, preview: &mut String) -> std::io::Result<usize> {
     use std::io::BufRead;
 
-    let file = super::open_session_readonly(path)?;
     let mut reader = std::io::BufReader::new(file);
     let mut line = Vec::new();
     let mut pages = 0;
@@ -1303,6 +1617,16 @@ fn session_page_count(path: &std::path::Path) -> std::io::Result<usize> {
             continue;
         };
         let entry = record.get("entry").unwrap_or(&record);
+        if entry["type"] == "message" && entry["message"]["role"] == "user" {
+            // Reuse the complete-record scan: the last prompt may be outside
+            // both bounded windows, or include large image attachments.
+            *preview = entry["message"]["text"]
+                .as_str()
+                .unwrap_or("")
+                .chars()
+                .take(80)
+                .collect();
+        }
         if let Some(next_detached) = crate::pages::is_page_start(entry) {
             if !detached || !next_detached {
                 pages += 1;
@@ -1314,7 +1638,7 @@ fn session_page_count(path: &std::path::Path) -> std::io::Result<usize> {
 }
 
 /// List sessions for one workspace without taking a writer lock or owning the
-/// application. Preview reads are bounded; page counts scan complete records.
+/// application. Page counts and the last user preview scan complete records.
 pub fn list_sessions_at(config: &Config, session_id: &str) -> Result<Vec<Value>, AppError> {
     list_session_menu(config, session_id, false)
 }
@@ -1386,18 +1710,52 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (year, month, day)
 }
 
+/// One session that passed the cheap prefix and tail reads. The full journal
+/// scan runs only for the rows that the listing returns.
+struct PendingSession {
+    candidate: super::SessionCandidate,
+    messages: usize,
+    last_message_at: Option<u64>,
+    deleted_at: Option<u64>,
+}
+
+/// Message count and newest accepted prompt time from one journal window. One
+/// pass parses each record once, so a listing does not parse a prefix twice.
+/// Opening, compacting, or resuming a session writes no prompt-time record.
+fn window_summary(bytes: &[u8], skip_header: bool, count_messages: bool) -> (usize, Option<u64>) {
+    let mut messages = 0usize;
+    let mut newest: Option<u64> = None;
+    for record in complete_lines(bytes)
+        .skip(usize::from(skip_header))
+        .filter_map(session_record)
+    {
+        if count_messages && is_message(&record) {
+            messages += 1;
+        }
+        let entry = journal_entry(&record);
+        if entry["type"] == "message"
+            && entry["message"]["role"] == "user"
+            && let Some(at) = entry["at"].as_u64()
+        {
+            newest = Some(newest.map_or(at, |current: u64| current.max(at)));
+        }
+    }
+    (messages, newest)
+}
+
 fn list_session_menu(
     config: &Config,
     session_id: &str,
     trash: bool,
 ) -> Result<Vec<Value>, AppError> {
     let workspace = config.workspace.display().to_string();
-    let mut sessions = Vec::new();
+    let workspace_value = json!(config.workspace);
     let candidates = if trash {
         super::all_session_candidates(&config.state_dir)
     } else {
         session_candidates(&config.state_dir)
     };
+    let mut pending: Vec<PendingSession> = Vec::new();
     for candidate in candidates {
         let deleted_at = if trash {
             if !crate::trash::restorable(
@@ -1420,64 +1778,68 @@ fn list_session_menu(
         let Some(header) = session_header(&bytes) else {
             continue;
         };
-        if header["entry"]["workspace"] != json!(config.workspace) {
+        if header["entry"]["workspace"] != workspace_value {
             continue;
         }
-        let records: Vec<Value> = complete_lines(&bytes)
-            .skip(1)
-            .filter_map(session_record)
-            .collect();
-        let preview = records
-            .iter()
-            .find_map(|record| {
-                let message = if record["entry"]["type"] == "message" {
-                    &record["entry"]["message"]
-                } else {
-                    &record["message"]
-                };
-                (message["role"] == "user").then(|| {
-                    message["text"]
-                        .as_str()
-                        .unwrap_or("")
-                        .chars()
-                        .take(80)
-                        .collect::<String>()
-                })
-            })
-            .unwrap_or_default();
-        let messages = records.iter().filter(|record| is_message(record)).count();
+        // The newest records live at the end of a long journal. Read that
+        // window at most once for both the empty-prefix check and the activity
+        // scan, so a listing does not read every tail twice.
+        let tail: std::cell::OnceCell<Option<Vec<u8>>> = std::cell::OnceCell::new();
+        let tail_bytes = || {
+            tail.get_or_init(|| read_session_tail(&candidate.path, SESSION_LIST_TAIL_BYTES).ok())
+                .as_deref()
+        };
+        let (mut messages, mut last_message_at) = window_summary(&bytes, true, true);
+        if let Some(tail) = tail_bytes() {
+            // One oversized first message (a skill activation, for example)
+            // does not fit the prefix. The tail still proves the session has
+            // content, so it must not look empty. Activity also sits at the
+            // end of a long journal, so this one pass supplies both values.
+            let (tail_messages, tail_newest) = window_summary(tail, false, messages == 0);
+            if messages == 0 {
+                messages = tail_messages;
+            }
+            last_message_at = last_message_at.max(tail_newest);
+        }
         if messages == 0 && !trash {
             // Nothing to resume: an empty session never appears in the list.
             continue;
         }
+        pending.push(PendingSession {
+            candidate,
+            messages,
+            last_message_at,
+            deleted_at,
+        });
+    }
+    if trash {
+        pending.sort_by_key(|item| std::cmp::Reverse(item.deleted_at.unwrap_or(0)));
+    } else {
+        // Newest accepted prompt first. A session without a timestamp sorts
+        // last, and the session identity breaks ties.
+        pending.sort_by(|left, right| {
+            right
+                .last_message_at
+                .unwrap_or(0)
+                .cmp(&left.last_message_at.unwrap_or(0))
+                .then_with(|| right.candidate.id.cmp(&left.candidate.id))
+        });
+    }
+    // Page counts need the whole journal, so scan only the rows that survive
+    // the bounded result. Ordering does not depend on those counts.
+    pending.truncate(128);
+    let mut sessions = Vec::with_capacity(pending.len());
+    for pending in pending {
+        let candidate = pending.candidate;
+        let mut preview = String::new();
+        let Ok(pages) = session_page_count(&candidate.path, &mut preview) else {
+            continue;
+        };
         let label = if preview.is_empty() {
             candidate.id.clone()
         } else {
             preview.clone()
         };
-        let Ok(pages) = session_page_count(&candidate.path) else {
-            continue;
-        };
-        // Only an accepted prompt moves a session in the resume list. Opening
-        // it, compacting it, or resuming it writes no such record.
-        // Activity sits at the end of a long journal, while the prefix only
-        // holds the header and the first records. Read the tail as well.
-        let newest_prompt = |bytes: &[u8]| {
-            complete_lines(bytes)
-                .filter_map(session_record)
-                .filter_map(|record| {
-                    let entry = journal_entry(&record);
-                    let at = entry["at"].as_u64();
-                    let user = entry["type"] == "message" && entry["message"]["role"] == "user";
-                    user.then_some(at).flatten()
-                })
-                .max()
-        };
-        let last_message_at = newest_prompt(&bytes).max(
-            read_session_tail(&candidate.path, SESSION_LIST_TAIL_BYTES)
-                .ok()
-                .and_then(|bytes| newest_prompt(&bytes)),
-        );
         sessions.push(json!({
             "id": candidate.id,
             "workspace": workspace,
@@ -1485,29 +1847,58 @@ fn list_session_menu(
             "label": label,
             "preview": preview,
             "modified": candidate.modified_seconds(),
-            "last_message_at": last_message_at,
-            "last_message_local": last_message_at.map(local_timestamp),
-            "messages": messages,
+            "last_message_at": pending.last_message_at,
+            "last_message_local": pending.last_message_at.map(local_timestamp),
+            "messages": pending.messages,
             "pages": pages,
             "current": candidate.id == session_id,
-            "deleted_at": deleted_at,
+            "deleted_at": pending.deleted_at,
         }));
     }
-    if trash {
-        sessions.sort_by_key(|item| std::cmp::Reverse(item["deleted_at"].as_u64().unwrap_or(0)));
-    } else {
-        // Newest accepted prompt first. A session without a timestamp sorts
-        // last, and the session identity breaks ties.
-        sessions.sort_by(|left, right| {
-            right["last_message_at"]
-                .as_u64()
-                .unwrap_or(0)
-                .cmp(&left["last_message_at"].as_u64().unwrap_or(0))
-                .then_with(|| right["id"].as_str().cmp(&left["id"].as_str()))
-        });
-    }
-    sessions.truncate(128);
     Ok(sessions)
+}
+
+#[cfg(test)]
+mod page_count_tests {
+    use super::session_page_count;
+    use std::io::Write;
+
+    fn prompt(text: &str) -> String {
+        format!(
+            "{}\n",
+            serde_json::json!({"version":1,"entry":{"type":"message","message":{"role":"user","text":text}}})
+        )
+    }
+
+    #[test]
+    fn a_changed_journal_is_counted_again_and_a_deleted_one_fails() {
+        let root = tempfile::tempdir().unwrap();
+        let journal = root.path().join("session.jsonl");
+        std::fs::write(&journal, prompt("first")).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(
+            &journal,
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        )
+        .unwrap();
+        let count = || {
+            let mut preview = String::new();
+            session_page_count(&journal, &mut preview).map(|pages| (pages, preview))
+        };
+        assert_eq!(count().unwrap(), (1, "first".into()));
+        assert_eq!(count().unwrap(), (1, "first".into()));
+        let mut file = std::fs::File::options()
+            .append(true)
+            .open(&journal)
+            .unwrap();
+        file.write_all(prompt("second").as_bytes()).unwrap();
+        assert_eq!(count().unwrap(), (2, "second".into()));
+        // A record that is still being written is not counted.
+        file.write_all(b"{\"entry\":").unwrap();
+        assert_eq!(count().unwrap(), (2, "second".into()));
+        std::fs::remove_file(&journal).unwrap();
+        assert!(count().is_err());
+    }
 }
 
 #[cfg(test)]

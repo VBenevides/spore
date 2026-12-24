@@ -27,6 +27,35 @@ Bounded MCP Streamable HTTP is implemented and tested offline. It passes whole-w
 
 Provider quota windows are implemented for Codex, Claude, and OpenCode Go with fixed HTTPS endpoints, redirects disabled, a five-second timeout, and a 64 KiB response cap. Offline fixtures cover each response shape and failure mode. A local live check against the stored Codex and OpenCode Go accounts returned real windows without printing credentials; Claude remains fixture-verified only. An expired OAuth token or an endpoint that rejects the stored credential degrades that account to `-` rather than inventing a value.
 
+## Ouro advisory gate (2026-12-18)
+
+Ouro 0.2.0 prepared the managed advisory database with `cargo audit ... fetch`. Cargo-audit 0.23 removed that subcommand. Ouro also ran each crate audit in its component directory without `--file`, so the audit could not find the workspace `Cargo.lock`.
+
+The local Ouro build now uses `cargo audit ... update-db` and adds the nearest `Cargo.lock` with `--file`. A fresh archive of commit `decf6e88d61c982d671fed89bd980b71e193d60f` passed the complete rust dependency audit with the patched binary:
+
+```text
+OURO_BIN=/home/wdtg/Projects/ouro/dist/ouro
+$OURO_BIN quality --root "$PWD" --stage complete --item rust-dependency-audit --json
+status=PASS, advisory warnings=0
+```
+
+The patch lives in the local Ouro checkout and is not part of this repository. A machine that uses an unpatched Ouro 0.2.0 binary must apply the same two changes before it can run this gate without a manual advisory database.
+
+## Mutation testing policy (2026-12-18)
+
+Mutation testing is optional. The repository does not install `cargo-mutants` or `mutmut`. Ouro keeps the mutation gates enabled as advisory checks, so they report `not_applicable` and do not run. This is not a local exclusion and it does not mark the gates as passed.
+
+Use these rules before the project makes any mutation gate required:
+
+1. Install the tool in the Ouro tool cache or on `PATH`.
+2. Select a bounded target, starting with `spore-policy` guard tests.
+3. Measure wall time, CPU, and peak memory for three runs.
+4. Set the timeout above the measured p95 with headroom.
+5. Require a clean test run before each mutation run.
+6. Keep the gate required only after it is stable across ten runs.
+
+A surviving mutant must fail the gate and name the mutant. A timeout must stop the run and report the limit. The run must not leave source changes.
+
 ## User-test remediation (2026-11-21-15h00)
 
 Source: `.agent-work/user-tests/2026-11-21-15h00_user_tests.md`. Final run:
@@ -77,6 +106,7 @@ and item 12 retain the explicit gaps above.
 | Focused web-fallback checks | `cargo test -p spore-harness --lib web:: --offline` | 24/24 tests pass. No live egress; loopback fixtures only. |
 | Focused tool-output checks | `cargo test -p spore-tools --all-features --locked --offline` | 12/12 focused `spore-tools` tests pass, including 4 output integration tests and 4 reduction unit tests. Cargo stdout reduction only. |
 | Strict lints | `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings` | 0 warnings in the 2026-11-21 final run |
+| Python coverage baseline | `make coverage-python` | 73.0% (3753/5142 lines) against the 70% threshold on 2026-12-18. The report is `coverage.xml`; Rust coverage is not included. |
 | Formatting | `cargo fmt --all -- --check` | clean in the 2026-11-21 final run |
 | Build | `cargo build --workspace --all-features --locked --offline` | clean in the 2026-11-21 final run |
 | Direct backend acceptance | `python -B tests/acceptance.py --backend none` | 7 tests pass |

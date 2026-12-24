@@ -3,8 +3,12 @@ use spore_tui::{
     ClientState, Editor,
     commands::Interaction,
     completion::{Completion, popup_rect},
-    theme::{Theme, Token},
+    theme::{ColorMode, Theme, Token},
 };
+
+fn test_theme() -> Theme {
+    Theme::new(ColorMode::TrueColor, false)
+}
 
 #[test]
 fn composer_gutter_and_text_share_fixed_left_origin() {
@@ -223,7 +227,16 @@ fn border_colors(state: &ClientState) -> (ratatui::style::Color, ratatui::style:
     let editor = Editor::default();
     let mut terminal = Terminal::new(TestBackend::new(60, 24)).unwrap();
     terminal
-        .draw(|frame| spore_tui::ui::draw(frame, state, &editor, 0))
+        .draw(|frame| {
+            spore_tui::ui::draw_interactive_with_theme(
+                frame,
+                state,
+                &editor,
+                0,
+                &Interaction::default(),
+                test_theme(),
+            )
+        })
         .unwrap();
     let buffer = terminal.backend().buffer();
     let top = (0..24u16)
@@ -239,7 +252,7 @@ fn border_colors(state: &ClientState) -> (ratatui::style::Color, ratatui::style:
 #[test]
 fn the_focused_pane_has_the_accent_border() {
     let mut state = ClientState::default();
-    let theme = Theme::current(state.preferences.colors);
+    let theme = test_theme();
     let accent = theme.color(Token::Emerald);
     let (output, composer) = border_colors(&state);
     assert_eq!(composer, accent, "the composer is focused by default");
@@ -275,7 +288,16 @@ fn a_multi_row_selection_runs_from_the_left_edge_on_later_rows() {
     let draw = |state: &ClientState| {
         let mut terminal = Terminal::new(TestBackend::new(60, 24)).unwrap();
         terminal
-            .draw(|frame| spore_tui::ui::draw(frame, state, &editor, 0))
+            .draw(|frame| {
+                spore_tui::ui::draw_interactive_with_theme(
+                    frame,
+                    state,
+                    &editor,
+                    0,
+                    &Interaction::default(),
+                    test_theme(),
+                )
+            })
             .unwrap();
         terminal.backend().buffer().clone()
     };

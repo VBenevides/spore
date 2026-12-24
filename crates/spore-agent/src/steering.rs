@@ -151,15 +151,17 @@ pub fn validate_records(records: &[Value]) -> std::io::Result<()> {
     let mut ended = false;
     let mut ids = std::collections::BTreeSet::new();
     for (index, record) in records.iter().enumerate() {
-        if record["type"] == "message" && record["message"]["role"] == "user" {
+        if crate::journal::kind(record) == Some("message")
+            && crate::journal::role(record) == Some("user")
+        {
             prompt = Some(index as u64 + 1);
             ended = false;
             ids.clear();
         }
-        if record["type"] == "interaction_timing" {
+        if crate::journal::kind(record) == Some("interaction_timing") {
             ended = true;
         }
-        if record["type"] != "steering" {
+        if crate::journal::kind(record) != Some("steering") {
             continue;
         }
         let record: Record =

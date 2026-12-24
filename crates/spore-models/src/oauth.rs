@@ -264,6 +264,7 @@ pub struct SubscriptionProvider {
     reasoning: Option<crate::ReasoningEffort>,
     rotation: bool,
     disable_reasoning: bool,
+    pi_compatibility: bool,
     cache_routing: std::sync::Arc<std::sync::OnceLock<String>>,
     #[cfg(test)]
     token_endpoint: Option<String>,
@@ -285,10 +286,16 @@ impl SubscriptionProvider {
             reasoning: None,
             rotation: false,
             disable_reasoning: false,
+            pi_compatibility: false,
             cache_routing: Default::default(),
             #[cfg(test)]
             token_endpoint: None,
         })
+    }
+    /// Select rewrite transport while retaining subscription authentication.
+    pub fn with_pi_compatibility(mut self) -> Self {
+        self.pi_compatibility = true;
+        self
     }
     /// Rotate only to another stored account of the same provider and route.
     pub fn with_rotation(mut self, rotation: bool) -> Self {
@@ -502,6 +509,11 @@ impl SubscriptionProvider {
         .with_org_id(org_id)
         .with_cache_routing(self.cache_routing.clone())
         .with_retries(self.retries)?;
+        let provider = if self.pi_compatibility {
+            provider.with_pi_compatibility()?
+        } else {
+            provider
+        };
         let provider = if self.disable_reasoning {
             provider.without_reasoning()
         } else {

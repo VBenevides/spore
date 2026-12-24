@@ -177,12 +177,16 @@ pub(crate) fn purge(
         // Lock both canonical and legacy copies before deleting either; removing
         // the tombstone must never reveal a shadowed legacy journal.
         let mut journals = Vec::new();
+        let mut legacy_journal = false;
         let mut failed = false;
         for directory in state::session_directories(state_dir) {
             let journal_path = directory.join(format!("{id}.jsonl"));
             match IdleJournal::open(&journal_path) {
                 Ok(Some(journal)) => {
                     let size = fs::metadata(&journal_path).map_or(0, |m| m.len());
+                    if directory == state_dir {
+                        legacy_journal = true;
+                    }
                     journals.push((journal, size));
                 }
                 Ok(None) => {
@@ -213,17 +217,37 @@ pub(crate) fn purge(
         if failed {
             continue;
         }
-        for owned in [
+        let mut owned = vec![
             state::sessions_dir(state_dir).join(id),
             state_dir.join("jobs").join(id),
             state_dir.join("goals").join(format!("{id}.json")),
             state::shell_dir(state_dir).join(id),
-        ] {
-            match crate::storage::remove_owned(&owned) {
-                Ok(bytes) => report.bytes_freed = report.bytes_freed.saturating_add(bytes),
-                Err(_) => {
-                    report.errors += 1;
-                    failed = true;
+        ];
+        let legacy_images = state_dir.join(id);
+        match fs::symlink_metadata(&legacy_images) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                report.errors += 1;
+                failed = true;
+            }
+            Ok(_) if legacy_journal => owned.push(legacy_images),
+            Ok(_) => {
+                report.errors += 1;
+                failed = true;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => {
+                report.errors += 1;
+                failed = true;
+            }
+        }
+        if !failed {
+            for owned in owned {
+                match crate::storage::remove_owned(&owned) {
+                    Ok(bytes) => report.bytes_freed = report.bytes_freed.saturating_add(bytes),
+                    Err(_) => {
+                        report.errors += 1;
+                        failed = true;
+                    }
                 }
             }
         }
@@ -282,14 +306,69 @@ mod tests {
                 .append(json!({"type":"session","workspace":"/work"}))
                 .unwrap();
         }
+        let canonical_images = state::sessions_dir(root.path()).join("session1/images");
+        let legacy_images = root.path().join("session1/images");
+        fs::create_dir_all(&canonical_images).unwrap();
+        fs::create_dir_all(&legacy_images).unwrap();
+        fs::write(canonical_images.join("a.png"), b"canonical").unwrap();
+        fs::write(legacy_images.join("b.png"), b"legacy").unwrap();
         mark(root.path(), "session1").unwrap();
         let expiry = deleted_at(root.path(), "session1").unwrap() + RETENTION;
         let mut report = crate::storage::Report::default();
         purge(root.path(), None, expiry, &mut report);
         assert_eq!(report.sessions_deleted, 1);
+        assert_eq!(report.errors, 0);
         for directory in state::session_directories(root.path()) {
             assert!(!directory.join("session1.jsonl").exists());
         }
+        assert!(!canonical_images.exists());
+        assert!(!legacy_images.exists());
+        assert!(!root.path().join("session1").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn purge_refuses_symlinked_or_unrelated_legacy_image_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let external = root.path().join("external");
+        fs::create_dir_all(&external).unwrap();
+        fs::write(external.join("keep.bin"), b"keep").unwrap();
+        let marker = root.path().join("session1");
+        std::os::unix::fs::symlink(&external, &marker).unwrap();
+        let mut journal = Session::create_new(&root.path().join("session1.jsonl")).unwrap();
+        journal
+            .append(json!({"type":"session","workspace":"/work"}))
+            .unwrap();
+        drop(journal);
+        mark(root.path(), "session1").unwrap();
+        let expiry = deleted_at(root.path(), "session1").unwrap() + RETENTION;
+        let mut report = crate::storage::Report::default();
+        purge(root.path(), None, expiry, &mut report);
+        assert_eq!(report.sessions_deleted, 0);
+        assert!(report.errors > 0);
+        assert!(external.join("keep.bin").is_file());
+        assert!(fs::symlink_metadata(&marker).is_ok());
+
+        let root = tempfile::tempdir().unwrap();
+        state::ensure_private_dir(&state::sessions_dir(root.path())).unwrap();
+        let canonical = state::sessions_dir(root.path()).join("session1.jsonl");
+        let mut journal = Session::create_new(&canonical).unwrap();
+        journal
+            .append(json!({"type":"session","workspace":"/work"}))
+            .unwrap();
+        drop(journal);
+        fs::create_dir(root.path().join("session1")).unwrap();
+        fs::write(root.path().join("session1/keep.txt"), b"unrelated").unwrap();
+        mark(root.path(), "session1").unwrap();
+        let expiry = deleted_at(root.path(), "session1").unwrap() + RETENTION;
+        let mut report = crate::storage::Report::default();
+        purge(root.path(), None, expiry, &mut report);
+        assert_eq!(report.sessions_deleted, 0);
+        assert!(report.errors > 0);
+        assert_eq!(
+            fs::read(root.path().join("session1/keep.txt")).unwrap(),
+            b"unrelated"
+        );
     }
 
     #[cfg(unix)]

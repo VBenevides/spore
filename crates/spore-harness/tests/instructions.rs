@@ -64,6 +64,19 @@ fn untrusted_missing_symlink_and_oversized_text_fail_closed() {
     }
 }
 #[test]
+fn escaped_text_cannot_grow_past_the_prompt_budget() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = config(root.path());
+    approve(&mut config, "AGENTS.md", &"\u{1}".repeat(6_000));
+    assert!(instructions::load(&config).is_err());
+    config.project_trust.clear();
+    config.instruction_files.clear();
+    approve(&mut config, "AGENTS.md", &"\u{1}".repeat(100));
+    let text = instructions::load(&config).unwrap();
+    assert!(text.len() <= 32_768);
+    assert!(text.contains("\\u0001"));
+}
+#[test]
 fn paths_and_counts_are_bounded() {
     let root = tempfile::tempdir().unwrap();
     for files in [

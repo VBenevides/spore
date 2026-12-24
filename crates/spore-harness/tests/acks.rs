@@ -60,6 +60,58 @@ fn an_empty_journal_acknowledges_nothing() {
     assert!(acks::answered(&[]).is_empty());
 }
 
+#[test]
+fn only_successful_terminal_job_wait_and_output_consume_the_exact_event() {
+    for action in ["wait", "output", "status", "list", "start"] {
+        for status in ["running", "succeeded", "failed", "cancelled", "interrupted"] {
+            for is_error in [false, true] {
+                let summary = json!({"session_id":"s", "id":"build", "sequence":7,
+                    "status":status, "exit_code":1, "truncated":false,
+                    "cancellation_pending":false});
+                let result = if action == "output" {
+                    json!({"job":summary})
+                } else {
+                    summary
+                };
+                let records = vec![
+                    json!({"type":"message","message":{"role":"assistant","tool_calls":[{
+                        "id":"call", "name":"jobs", "arguments":{"action":action,"id":"build"}
+                    }]}}),
+                    json!({"type":"tool_outcome","id":"call","message":{
+                        "role":"tool","tool_call_id":"call","is_error":is_error,"text":result.to_string()
+                    }}),
+                ];
+                let expected =
+                    matches!(action, "wait" | "output") && status != "running" && !is_error;
+                let events = acks::observed_job_events(&records, "s");
+                assert_eq!(
+                    events.contains("s:build:7"),
+                    expected,
+                    "{action} {status} {is_error}"
+                );
+                assert!(
+                    !events.contains("s:build:8"),
+                    "a reused ID is a different event"
+                );
+                assert!(acks::observed_job_events(&records, "other-session").is_empty());
+                assert!(
+                    acks::observed_job_events(&records[1..], "s").is_empty(),
+                    "no matching jobs call"
+                );
+                let mut forged = records.clone();
+                forged[0]["message"]["role"] = json!("user");
+                assert!(acks::observed_job_events(&forged, "s").is_empty());
+                forged = records.clone();
+                forged[0]["message"]["tool_calls"][0]["name"] = json!("bash");
+                assert!(acks::observed_job_events(&forged, "s").is_empty());
+                forged = records.clone();
+                forged[1]["message"]["text"] = json!("invalid or truncated JSON");
+                assert!(acks::observed_job_events(&forged, "s").is_empty());
+            }
+        }
+    }
+}
+
 fn ack_job(session: &str, id: &str, event: &str) -> serde_json::Value {
     acks::job_record(session, id, event)
 }

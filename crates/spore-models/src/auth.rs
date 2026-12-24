@@ -328,6 +328,58 @@ impl Default for Store {
     }
 }
 
+fn active_account(store: &Store, provider: &str, at: u64) -> Option<Account> {
+    let accounts = ordered_accounts(store, provider);
+    let selected = store.selected.get(provider);
+    let current = accounts
+        .iter()
+        .find(|account| Some(&account.id) == selected && account.health.selectable(at))
+        .or_else(|| {
+            accounts
+                .iter()
+                .find(|account| account.health.selectable(at))
+        })?;
+    // A nearly exhausted account yields to a usable sibling that is unknown
+    // or has more quota left. The stored selection is not changed.
+    if current.health.nearly_exhausted(at) {
+        let best = accounts
+            .iter()
+            .filter(|account| account.id != current.id && account.health.selectable(at))
+            .filter(|account| !account.health.nearly_exhausted(at))
+            .max_by_key(|account| account.health.switch_percent(at).unwrap_or(0));
+        if let Some(best) = best {
+            return Some(best.clone());
+        }
+    }
+    Some(current.clone())
+}
+
+/// A consistent read of the credential store for one operation. It never
+/// locks or reads the file again; a refresh still re-reads under its lock.
+#[derive(Clone, Debug, Default)]
+pub struct CredentialSnapshot {
+    store: Store,
+}
+
+impl CredentialStore {
+    pub fn snapshot(&self) -> Result<CredentialSnapshot, ModelError> {
+        let (_lock, store) = self.read_locked()?;
+        Ok(CredentialSnapshot { store })
+    }
+}
+
+impl CredentialSnapshot {
+    pub fn accounts(&self, provider: &str) -> Vec<Account> {
+        ordered_accounts(&self.store, provider)
+    }
+    pub fn selected_id(&self, provider: &str) -> Option<String> {
+        self.store.selected.get(provider).cloned()
+    }
+    pub fn active(&self, provider: &str, at: u64) -> Option<Account> {
+        active_account(&self.store, provider, at)
+    }
+}
+
 fn accounts_of<'a>(store: &'a mut Store, provider: &str) -> &'a mut Vec<Account> {
     store.accounts.entry(provider.into()).or_default()
 }
@@ -410,18 +462,14 @@ impl CredentialStore {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
                 Err(std::fs::TryLockError::WouldBlock) => {
-                    return Err(ModelError::Invalid(
-                        "credential store is busy; try again".into(),
-                    ));
+                    return Err(ModelError::CredentialStoreBusy);
                 }
                 Err(std::fs::TryLockError::Error(error)) => {
                     return Err(ModelError::Io(error));
                 }
             }
         }
-        Err(ModelError::Invalid(
-            "credential store is busy; try again".into(),
-        ))
+        Err(ModelError::CredentialStoreBusy)
     }
     fn read(&self, path: &Path) -> Result<Option<Store>, ModelError> {
         let mut options = OpenOptions::new();
@@ -551,32 +599,7 @@ impl CredentialStore {
         // Read once: separate accounts/selected reads take the lock twice and
         // can observe a transient busy lock under concurrent tests or callers.
         let (_lock, store) = self.read_locked()?;
-        let accounts = ordered_accounts(&store, provider);
-        let selected = store.selected.get(provider);
-        let current = accounts
-            .iter()
-            .find(|account| Some(&account.id) == selected && account.health.selectable(at))
-            .or_else(|| {
-                accounts
-                    .iter()
-                    .find(|account| account.health.selectable(at))
-            });
-        let Some(current) = current else {
-            return Ok(None);
-        };
-        // A nearly exhausted account yields to a usable sibling that is unknown
-        // or has more quota left. The stored selection is not changed.
-        if current.health.nearly_exhausted(at) {
-            let best = accounts
-                .iter()
-                .filter(|account| account.id != current.id && account.health.selectable(at))
-                .filter(|account| !account.health.nearly_exhausted(at))
-                .max_by_key(|account| account.health.switch_percent(at).unwrap_or(0));
-            if let Some(best) = best {
-                return Ok(Some(best.clone()));
-            }
-        }
-        Ok(Some(current.clone()))
+        Ok(active_account(&store, provider, at))
     }
     /// The next usable account after `after` in stored order. Stops at one rotation cycle.
     pub fn next_usable(

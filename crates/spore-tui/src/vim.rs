@@ -179,7 +179,7 @@ impl Vim {
             return true;
         }
         self.history_recalled = false;
-        let before = editor.buffer.clone();
+        let before = editor.buffer_revision();
         if self.sequence.len() < crate::EDIT_CAPACITY {
             self.sequence.push(key);
         }
@@ -190,7 +190,7 @@ impl Vim {
             && (key.code == KeyCode::Char('u')
                 || (key.code == KeyCode::Char('r')
                     && key.modifiers.contains(KeyModifiers::CONTROL)));
-        self.dirty |= before != editor.buffer && !undo;
+        self.dirty |= editor.buffer_revision() != before && !undo;
         if self.mode == Mode::Normal
             && self.operator.is_none()
             && self.find.is_none()
@@ -277,6 +277,7 @@ impl Vim {
                 editor.buffer[start..start + count].fill(character);
                 editor.cursor = start + count - 1;
             }
+            editor.note_buffer_change();
             self.dirty = true;
             return true;
         }
@@ -325,8 +326,14 @@ impl Vim {
                     }
                     self.history_recalled |= editor.text() != before;
                 }
-                KeyCode::Home => editor.home(),
-                KeyCode::End => editor.end(),
+                KeyCode::Home => match self.composer_width {
+                    Some(width) => editor.home_visual(width),
+                    None => editor.home(),
+                },
+                KeyCode::End => match self.composer_width {
+                    Some(width) => editor.end_visual(width),
+                    None => editor.end(),
+                },
                 _ => return false,
             }
             return true;
@@ -570,13 +577,22 @@ impl Vim {
                         payload.insert(0, '\n');
                     }
                 }
-                for _ in 0..count {
+                let available = crate::EDIT_CAPACITY.saturating_sub(editor.buffer.len());
+                let mut inserted =
+                    Vec::with_capacity(available.min(payload.len().saturating_mul(count)));
+                'outer: for _ in 0..count {
                     for c in payload.chars() {
-                        if editor.buffer.len() < crate::EDIT_CAPACITY {
-                            editor.buffer.insert(editor.cursor, c);
-                            editor.cursor += 1;
+                        if inserted.len() >= available {
+                            break 'outer;
                         }
+                        inserted.push(c);
                     }
+                }
+                if !inserted.is_empty() {
+                    let inserted_len = inserted.len();
+                    editor.buffer.splice(editor.cursor..editor.cursor, inserted);
+                    editor.cursor += inserted_len;
+                    editor.note_buffer_change();
                 }
                 editor.cursor = editor.cursor.saturating_sub(1);
                 return true;
@@ -768,7 +784,10 @@ impl Vim {
             } else {
                 end
             };
-            editor.buffer.drain(start..end);
+            if start < end {
+                editor.buffer.drain(start..end);
+                editor.note_buffer_change();
+            }
         }
         editor.cursor = start.min(editor.buffer.len());
     }

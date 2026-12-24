@@ -196,30 +196,6 @@ enum Admission {
     LoopbackHttp,
 }
 
-fn public_address(address: IpAddr) -> bool {
-    match address {
-        IpAddr::V4(ip) => {
-            let [a, b, c, _] = ip.octets();
-            !(a == 0
-                || a == 10
-                || a == 127
-                || a >= 224
-                || (a == 100 && (64..=127).contains(&b))
-                || (a == 169 && b == 254)
-                || (a == 172 && (16..=31).contains(&b))
-                || (a == 192 && (b == 0 || b == 168))
-                || (a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100)))
-                || (a == 203 && b == 0 && c == 113))
-        }
-        IpAddr::V6(ip) => {
-            let parts = ip.segments();
-            (0x2000..=0x3fff).contains(&parts[0])
-                && parts[0] != 0x2002
-                && !(parts[0] == 0x2001 && (parts[1] == 0 || parts[1] == 0xdb8 || parts[1] < 0x200))
-        }
-    }
-}
-
 /// Public HTTPS on port 443, with no private, reserved, or local host.
 fn validate_public_https(url: &Url) -> Result<(), ExecutionError> {
     if url.scheme() != "https"
@@ -236,7 +212,7 @@ fn validate_public_https(url: &Url) -> Result<(), ExecutionError> {
         .trim_matches(['[', ']'])
         .trim_end_matches('.');
     if let Ok(ip) = host.parse::<IpAddr>()
-        && !public_address(ip)
+        && !crate::web::public_address(ip)
     {
         return Err(denied(
             "MCP HTTP endpoint targets a private or reserved address",
@@ -323,7 +299,7 @@ async fn addresses(url: &Url, admission: Admission) -> Result<Vec<SocketAddr>, E
         || addresses.len() > 32
         || addresses
             .iter()
-            .any(|address| !public_address(address.ip()))
+            .any(|address| !crate::web::public_address(address.ip()))
     {
         return Err(denied(
             "MCP HTTP DNS target includes private, reserved, or excessive addresses",
@@ -353,6 +329,32 @@ fn client(
         .resolve_to_addrs(host.trim_matches(['[', ']']), addresses)
         .build()
         .map_err(|error| failed(error.to_string()))
+}
+
+/// The client of one operation. It keeps its connection for the next message
+/// while the host still resolves to the same admitted addresses.
+#[derive(Default)]
+struct Connection(Option<(String, Vec<SocketAddr>, Client)>);
+
+impl Connection {
+    /// Resolve and admit the host again, then give its client.
+    async fn client(&mut self, url: &Url, admission: Admission) -> Result<Client, ExecutionError> {
+        let host = url
+            .host_str()
+            .ok_or_else(|| denied("MCP HTTP endpoint has no host"))?;
+        let mut admitted = addresses(url, admission).await?;
+        // A resolver can return the same addresses in another order.
+        admitted.sort_unstable();
+        if let Some((known_host, known, client)) = &self.0
+            && known_host == host
+            && *known == admitted
+        {
+            return Ok(client.clone());
+        }
+        let client = client(host, &admitted, admission)?;
+        self.0 = Some((host.to_owned(), admitted, client.clone()));
+        Ok(client)
+    }
 }
 
 fn session_id(response: &reqwest::Response) -> Result<Option<String>, ExecutionError> {
@@ -605,6 +607,7 @@ async fn read_reply(
 
 #[allow(clippy::too_many_arguments)]
 async fn send(
+    connection: &mut Connection,
     endpoint: &mut Url,
     admission: Admission,
     body: &[u8],
@@ -622,12 +625,7 @@ async fn send(
     }
     let mut url = endpoint.clone();
     for redirect in 0..=REDIRECT_LIMIT {
-        let host = url
-            .host_str()
-            .ok_or_else(|| denied("MCP HTTP endpoint has no host"))?
-            .to_owned();
-        let addresses = addresses(&url, admission).await?;
-        let client = client(&host, &addresses, admission)?;
+        let client = connection.client(&url, admission).await?;
         let mut request = client
             .post(url.clone())
             .header(CONTENT_TYPE, "application/json")
@@ -674,6 +672,7 @@ async fn send(
 }
 
 struct Session {
+    connection: Connection,
     endpoint: Url,
     admission: Admission,
     session: Option<String>,
@@ -714,6 +713,7 @@ impl Session {
         let admission = self.admission;
         let initialized = self.initialized;
         let reply = send(
+            &mut self.connection,
             &mut self.endpoint,
             admission,
             &body,
@@ -744,6 +744,7 @@ impl Session {
         let admission = self.admission;
         let initialized = self.initialized;
         let reply = send(
+            &mut self.connection,
             &mut self.endpoint,
             admission,
             &body,
@@ -759,7 +760,7 @@ impl Session {
 
     /// Best-effort session deletion with its own deadline. Never reports errors:
     /// cleanup must not change the operation outcome or extend its deadline.
-    async fn terminate(&self) {
+    async fn terminate(&mut self) {
         let Some(session) = self.session.as_deref() else {
             return;
         };
@@ -769,10 +770,9 @@ impl Session {
         let endpoint = self.endpoint.clone();
         let admission = self.admission;
         let session = session.to_owned();
+        let connection = &mut self.connection;
         let _ = tokio::time::timeout(CLEANUP_TIMEOUT, async move {
-            let host = endpoint.host_str()?.to_owned();
-            let addresses = addresses(&endpoint, admission).await.ok()?;
-            let client = client(&host, &addresses, admission).ok()?;
+            let client = connection.client(&endpoint, admission).await.ok()?;
             let _ = client
                 .delete(endpoint)
                 .header("Mcp-Session-Id", session)
@@ -941,6 +941,7 @@ async fn query_request(
         .try_acquire()
         .map_err(|_| denied("MCP HTTP concurrency limit reached"))?;
     let mut session = Session {
+        connection: Connection::default(),
         endpoint: url.clone(),
         admission,
         session: None,
@@ -1837,5 +1838,118 @@ mod tests {
                 .count(),
             6
         );
+    }
+
+    /// Serve MCP on kept-alive connections and report how many were opened.
+    /// `close_after` closes each connection after that many replies, and
+    /// `announce` tells the client about that in the last reply.
+    async fn keep_alive_server(
+        close_after: usize,
+        announce: bool,
+    ) -> (Url, Arc<std::sync::atomic::AtomicUsize>, Seen) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}/mcp", listener.local_addr().unwrap())).unwrap();
+        let opened = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Seen::default();
+        let (counter, recorded) = (opened.clone(), seen.clone());
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let recorded = recorded.clone();
+                tokio::spawn(async move {
+                    for served in 1.. {
+                        let Ok((method, headers, body)) = read_request(&mut stream).await else {
+                            return;
+                        };
+                        let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                        recorded
+                            .lock()
+                            .unwrap()
+                            .push((method.clone(), headers, value.clone()));
+                        let output = match value["method"].as_str() {
+                            Some("initialize") => initialized_response(),
+                            Some("notifications/initialized") => accepted(None),
+                            Some("tools/list") => response(
+                                &json!({"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"lookup","inputSchema":{"type":"object"}}]}}).to_string(),
+                                "application/json",
+                                false,
+                            ),
+                            Some("tools/call") => response(
+                                &json!({"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"done"}]}}).to_string(),
+                                "application/json",
+                                false,
+                            ),
+                            _ => no_content(),
+                        };
+                        let close = served >= close_after;
+                        let mut output = String::from_utf8(output).unwrap();
+                        if !close || !announce {
+                            output = output.replace("Connection: close\r\n", "");
+                        }
+                        if stream.write_all(output.as_bytes()).await.is_err() || close {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (url, opened, seen)
+    }
+
+    async fn call_lookup(url: &Url) -> Value {
+        query(
+            url,
+            Admission::LoopbackHttp,
+            Some("lookup"),
+            &json!({}),
+            Some(&json!({"name":"lookup","inputSchema":{"type":"object"}})),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn one_tool_call_uses_one_connection() {
+        let _guard = TEST_LOCK.lock().await;
+        let (url, opened, seen) = keep_alive_server(usize::MAX, true).await;
+        assert_eq!(call_lookup(&url).await["content"][0]["text"], "done");
+        assert_eq!(opened.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 5);
+        // The reused connection carries the headers of each message.
+        assert_eq!(session_header(&seen[0].1), None);
+        for (_, headers, _) in &seen[1..] {
+            assert_eq!(session_header(headers), Some("fixture-session"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_closed_connection_is_replaced_without_a_repeated_message() {
+        let _guard = TEST_LOCK.lock().await;
+        for announce in [true, false] {
+            for round in 0..200 {
+                let (url, opened, seen) = keep_alive_server(2, announce).await;
+                assert_eq!(call_lookup(&url).await["content"][0]["text"], "done");
+                let opened = opened.load(std::sync::atomic::Ordering::SeqCst);
+                assert_eq!(opened, 3, "announce={announce} round={round}");
+                assert_eq!(seen.lock().unwrap().len(), 5);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_kept_client_does_not_skip_the_address_check() {
+        let url = Url::parse("https://127.0.0.1/mcp").unwrap();
+        let mut connection = Connection::default();
+        let public = vec![SocketAddr::from(([1, 1, 1, 1], 443))];
+        let kept = client("127.0.0.1", &public, Admission::PublicHttps).unwrap();
+        connection.0 = Some(("127.0.0.1".into(), public, kept));
+        let error = connection
+            .client(&url, Admission::PublicHttps)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("private"), "{error}");
     }
 }

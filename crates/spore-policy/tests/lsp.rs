@@ -566,3 +566,203 @@ async fn lsp_uses_bubblewrap_paths_and_isolation() {
     );
     env.shutdown().await.unwrap();
 }
+
+async fn hover_in(
+    root: &std::path::Path,
+    mode: &str,
+) -> (
+    Result<ExecutionOutput, ExecutionError>,
+    std::sync::Arc<dyn ExecutionEnvironment>,
+) {
+    let env = direct(root).await;
+    let result = env
+        .execute(operation(LspAction::Hover, mode), CancellationToken::new())
+        .await;
+    (result, env)
+}
+
+const EXCERPT_LIMIT: usize = 16_385;
+
+#[tokio::test]
+async fn stderr_of_exactly_16_kib_is_kept_whole() {
+    let root = advanced_source();
+    let (result, env) = hover_in(root.path(), "chatty:16384").await;
+    assert_eq!(result.unwrap().stderr.len(), 16_384);
+    env.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn stderr_one_byte_over_the_limit_is_bounded_and_the_response_arrives() {
+    let root = advanced_source();
+    let (result, env) = hover_in(root.path(), "chatty:16385").await;
+    let output = result.unwrap();
+    assert!(output.stderr.len() <= EXCERPT_LIMIT);
+    assert!(output.stderr.len() >= 16_384);
+    env.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn ten_mib_of_stderr_does_not_break_the_server_and_the_excerpt_stays_bounded() {
+    let root = advanced_source();
+    let (result, env) = hover_in(root.path(), "chatty:10485760").await;
+    let output = result.unwrap();
+    assert!(output.stderr.len() <= EXCERPT_LIMIT);
+    let written = std::fs::read_to_string(root.path().join("stderr-written.log")).unwrap();
+    assert_eq!(written, "10485760", "the server must write all of its log");
+    env.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn stderr_written_during_shutdown_does_not_fail_the_request() {
+    let root = advanced_source();
+    let (result, env) = hover_in(root.path(), "chatty_shutdown").await;
+    let output = result.unwrap();
+    assert!(output.stderr.len() <= EXCERPT_LIMIT);
+    env.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn stderr_that_is_not_utf8_becomes_lossy_text() {
+    let root = advanced_source();
+    let (result, env) = hover_in(root.path(), "bad_utf8").await;
+    assert!(result.unwrap().stderr.contains('\u{fffd}'));
+    env.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn silent_stderr_gives_an_empty_excerpt() {
+    let root = advanced_source();
+    let (result, env) = hover_in(root.path(), "normal").await;
+    assert_eq!(result.unwrap().stderr, "");
+    env.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelling_while_the_server_logs_heavily_cleans_up() {
+    let root = advanced_source();
+    let env = direct(root.path()).await;
+    let cancel = CancellationToken::new();
+    let token = cancel.clone();
+    let cancelled = async move {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        token.cancel();
+    };
+    let started = std::time::Instant::now();
+    let (result, _) = tokio::join!(
+        env.execute(operation(LspAction::Hover, "chatty_forever"), cancel),
+        cancelled
+    );
+    assert!(matches!(result, Err(ExecutionError::Cancelled)));
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    let next = env
+        .execute(
+            operation(LspAction::Hover, "normal"),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(next.is_ok());
+    env.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_crash_after_logging_reports_the_excerpt() {
+    let root = advanced_source();
+    let (result, env) = hover_in(root.path(), "crash_logged").await;
+    let error = result.unwrap_err();
+    assert!(error.to_string().contains("fixture final words"), "{error}");
+    env.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn stderr_that_never_closes_is_abandoned_within_the_cleanup_bound() {
+    let root = advanced_source();
+    let started = std::time::Instant::now();
+    let (result, env) = hover_in(root.path(), "stderr_holder").await;
+    assert!(result.is_ok());
+    // The server stays reusable until the environment closes it.
+    env.shutdown().await.unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+}
+
+#[tokio::test]
+async fn ten_edits_reuse_one_server_and_keep_external_changes_fresh() {
+    let root = source();
+    let env = direct(root.path()).await;
+    for index in 0..10 {
+        let text = format!("fn value_{index}() -> i32 {{ {index} }}\n");
+        std::fs::write(root.path().join("source.rs"), &text).unwrap();
+        let output = env
+            .execute(
+                operation(LspAction::Hover, "starts"),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
+        assert_eq!(value["result"]["contents"]["value"], text);
+    }
+    let starts = std::fs::read_to_string(root.path().join("lsp-starts.log")).unwrap();
+    assert_eq!(starts.lines().count(), 1);
+    // A change made outside any tool is sent before the next request.
+    std::fs::write(root.path().join("source.rs"), "// external edit\n").unwrap();
+    let output = env
+        .execute(
+            operation(LspAction::Hover, "starts"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
+    assert_eq!(value["result"]["contents"]["value"], "// external edit\n");
+    let starts = std::fs::read_to_string(root.path().join("lsp-starts.log")).unwrap();
+    assert_eq!(starts.lines().count(), 1);
+    env.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_crashed_server_restarts_once_with_a_warning() {
+    let root = source();
+    let env = direct(root.path()).await;
+    let error = env
+        .execute(
+            operation(LspAction::Hover, "crash_once"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("fixture crash once"), "{error}");
+    let output = env
+        .execute(
+            operation(LspAction::Hover, "crash_once"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
+    assert_eq!(value["result"]["contents"]["value"], "fn café() {}\n");
+    assert!(output.stderr.contains("warning"), "{}", output.stderr);
+    assert!(output.stderr.contains("restarted"), "{}", output.stderr);
+    let starts = std::fs::read_to_string(root.path().join("lsp-starts.log")).unwrap();
+    assert_eq!(starts.lines().count(), 2);
+    env.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_closes_the_reused_server() {
+    let root = source();
+    let env = direct(root.path()).await;
+    env.execute(operation(LspAction::Hover, "pid"), CancellationToken::new())
+        .await
+        .unwrap();
+    let pid = std::fs::read_to_string(root.path().join("lsp-pid.log"))
+        .unwrap()
+        .trim()
+        .parse::<u32>()
+        .unwrap();
+    #[cfg(target_os = "linux")]
+    assert!(std::path::Path::new("/proc").join(pid.to_string()).exists());
+    env.shutdown().await.unwrap();
+    #[cfg(target_os = "linux")]
+    assert!(!std::path::Path::new("/proc").join(pid.to_string()).exists());
+    let _ = pid;
+}

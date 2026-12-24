@@ -4,7 +4,7 @@ Build with `cargo build --workspace`. Run `target/debug/spore-server --help` for
 
 A fresh configuration selects no provider and no model. A prompt in that state fails with `No model is selected. Connect a provider with /login, then select a model with /model.` In the TUI, run `/login` and then `/model`. Headless launches can use `--provider PROVIDER` and optionally `--model ID`; `--provider` alone uses that provider's built-in model default, while a bare `--model` without a provider leaves the route unselected.
 
-The default backend is Bubblewrap and the default policy is ACT with approval policy `lax`: safe enabled write, edit, and shell calls run without prompts, while dangerous writes ask. `--act` remains accepted but is redundant on a fresh configuration; select `--ask` to restrict mutations and shell execution. Delegation is off by default and requires an isolated backend, so an explicit `--backend none` cannot be combined with it; enable delegation with `--delegate` or `delegation_enabled: true`.
+The default backend is Bubblewrap and the default policy is ACT with approval policy `lax`: safe enabled write, edit, and shell calls run without prompts, while dangerous writes ask. `--act` remains accepted but is redundant on a fresh configuration; select `--ask` to restrict mutations and shell execution. Delegation is off by default. Enable it with `--delegate` or `delegation_enabled: true`. Children use the selected backend. With explicit `--backend none`, children run with host-user privileges and no OS isolation.
 
 ## Authentication
 
@@ -45,9 +45,30 @@ spore-server --provider claude --workspace /path/to/project --act
 spore-server --provider anthropic --backend none --act
 ```
 
-Use `--config FILE` only for a trusted JSON configuration. Explicit CLI settings override that file. No repository configuration is discovered automatically. Add `--read-only DIR` for each reference root.
+Select agent components separately from the execution sandbox:
 
-For host execution (`--backend none`), `--shell-env KEY=VALUE` (repeatable) and `--shell-home PATH` set an explicit allowlisted shell environment and a stable absolute HOME/TMPDIR. The default home is `state_dir/shell`; sandbox backends ignore both. See [shell environment](shell-environment.md).
+```sh
+spore-server --agent-backend spore-slim --backend bubblewrap
+spore-server --agent-backend spore-regular --tool-schemas-source spore-slim
+```
+
+`--agent-backend` accepts `spore-regular` and `spore-slim`. `--backend` accepts `bubblewrap`, `none`, `docker`, and `podman`.
+
+Both presets support all registered provider routes. See [backend composition](native-backends.md) for all eight component selectors and legacy aliases.
+
+`--thinking-level` selects a supported reasoning effort. `--no-reasoning-trace` disables streaming and journaling of provider-exposed reasoning without changing that effort.
+
+Use `--config FILE` only for trusted YAML or JSON configuration. Explicit CLI settings override that file. No repository configuration is discovered automatically.
+
+Add `--read-only DIR` for each reference root.
+
+Host execution (`--backend none`) inherits a filtered launching environment by default. `--shell-env KEY=VALUE` adds an allowlisted override and can be repeated.
+
+`--shell-home PATH` overrides both HOME and TMPDIR. Without it, host commands preserve the launching shell's HOME and TMPDIR, with a private fallback for each missing value.
+
+`--clean-env` disables inheritance and uses `state_dir/shell` for the default HOME and TMPDIR. Sandbox backends keep a private environment and home.
+
+`--sandbox-ssh-agent` and `--no-sandbox-ssh-agent` control SSH-agent forwarding. See [shell environment](shell-environment.md) for the exact filtering and permission rules.
 
 ## Read-only host inspection
 
@@ -67,11 +88,15 @@ The server reads JSON-RPC from stdin and writes only protocol frames to stdout. 
 
 A prompt response acknowledges acceptance. Turn events report progress and the final outcome. `cancel` requests cancellation; wait for the terminal event. `new_session` and `resume` require an idle agent. Session identifiers cannot contain path separators.
 
-`compact` requests immediate compaction of older interactions. A successful transition removes complete older interactions from active model requests, including their original prompts, answers, and tool content. The current interaction and its tool-call/result groups remain intact. Required constraints and work state are carried in a bounded, untrusted historical summary; protected system constraints remain separate. The server syncs a context checkpoint before it confirms archive state or sends the next generation request. Summary, cancellation, and checkpoint errors do not confirm an archive transition. A resumed session reconstructs the same active context without replaying tools. Full original pages remain readable in the append-only journal. If there is no older interaction, compaction has nothing to archive. The automatic trigger compares the context the provider measured for the last answered request against the configured limit. A conservative byte estimate stands in only before the route reports usage and for the request after a checkpoint.
+`compact` requests immediate compaction of older interactions. A successful transition removes complete older interactions from active model requests, including their original prompts, answers, and tool content. The current interaction and its tool-call/result groups remain intact. Required constraints and work state are carried in a bounded, untrusted historical summary; protected system constraints remain separate. The server syncs a context checkpoint before it confirms archive state or sends the next generation request. Summary, cancellation, and checkpoint errors do not confirm an archive transition. A resumed session reconstructs the same active context without replaying tools. Compaction does not remove pages from the journal. Storage cleanup can shorten archived tool output, and a rollover at 64 MiB removes old message content. See [state storage](state.md). If there is no older interaction, compaction has nothing to archive. The automatic trigger compares the context the provider measured for the last answered request against the configured limit. A conservative byte estimate stands in only before the route reports usage and for the request after a checkpoint. The agent handles automatic threshold compaction itself: it starts a background summary of older interactions when the trigger fires, continues the current interaction, and commits the compacted older prefix plus the complete current interaction when that interaction finishes.
 
-`compact_background` controls whether `compact` runs as a spawned task. Foreground compaction blocks that command until it finishes. Background compaction keeps the protocol responsive, reports `compacting` in `state`, and holds one prompt or `btw` request until it completes; the queued turn starts with normal events and its original request id.
+`compact` captures an immutable copy of the current history and runs the summary as a cancellable background task. The server continues to read commands and publish events while it runs. `state` reports `compacting: true`, `cancel` stops the summary, and a second `compact` is refused until the first finishes. New prompts are accepted and run against the current history. Page reads and other read-only requests are answered too. The server queues up to 64 writes, such as settings, goal, mode, and model changes, and replies with `queued: true`. It applies them in order after compaction and the current interaction finish. This also delays a stricter approval policy. Other commands that change the session fail until compaction ends. When the summary completes, the server waits until no turn is active, appends the messages added since the capture after the compacted prefix, and commits one checkpoint. If another checkpoint, reset, or prompt withdrawal changed the context first, the server discards the summary and keeps billed usage. The `compact` reply arrives only after the summary and checkpoint finish. In a session whose context is the slim projection, `compact` summarizes only the active provider view, writes a new `pi_session` projection, and leaves journal pages unchanged.
 
-`btw` sends a one-shot side turn with no tools. It runs on a detached application that owns its own session, so the side turn starts immediately even while the main turn is running; only one side turn runs at a time. An omitted `session` starts a new side conversation: before the side turn starts, the detached session is seeded with a copy of the caller's current context (messages only, trimmed back to the newest completed answer), so the question is answered from that context rather than from an empty transcript. A provided `session` continues that detached conversation instead. The server reuses the cached side application when it still owns the named session; otherwise it reopens the session from disk. Before reopening, the journal must read successfully and contain at least one detached exchange, and the main session or a session without side history is rejected, so this cannot attach to an arbitrary normal session. A continuation does not reseed the main context and includes earlier side questions and answers in the side history, so it continues the same detached context. Every reply is stored as a `btw_message` record in that side session, and all `btw_message` records accumulate in one detached thread page after the copied context. The page state for every exchange points at that same page, so a continuation keeps the same index and total while adding content, and the main session's page totals do not change while both agents write at the same time. It never enters later model context, checkpoints, compaction, or branch targets. Usage is recorded with source `btw` and is excluded from main-context token totals.
+`btw` sends a one-shot side turn with no tools. It runs on a detached application that owns its own session, so the side turn starts immediately even while the main turn is running; only one side turn runs at a time. An omitted `session` starts a new side conversation: before the side turn starts, the detached session is seeded with a copy of the caller's current context (messages only, trimmed back to the newest completed answer), so the question is answered from that context rather than from an empty transcript. A provided `session` continues that detached conversation instead. The server reuses the cached side application when it still owns the named session; otherwise it reopens the session from disk. Before reopening, the journal must read successfully and contain a detached exchange or pending question. The server rejects the main session and any session without side history, so this cannot attach to an arbitrary normal session. A continuation does not reseed the main context and includes earlier side questions and answers in the side history, so it continues the same detached context. Every reply is stored as a `btw_message` record in that side session, and all `btw_message` records accumulate in one detached thread page after the copied context. The page state for every exchange points at that same page, so a continuation keeps the same index and total while adding content, and the main session's page totals do not change while both agents write at the same time. It never enters later model context, checkpoints, compaction, or branch targets. Usage is recorded with source `btw` and is excluded from main-context token totals.
+
+A durable `btw_pending` record opens the detached page before the provider call. Its `page_state` event precedes answer deltas. The TUI loads the question immediately and renders text and exposed reasoning as they arrive.
+
+Completed replies remain `btw_message` records. Pending records do not duplicate completed questions in page history. Partial streaming text is held by the client, not appended to the main journal.
 
 `state` includes effective isolation, model, usage, and a bounded transcript preview. During a turn it includes the last completed snapshot and the active turn identifier. Use streaming events for current progress.
 
@@ -80,3 +105,9 @@ Approval policy is persistent and separate from the sandbox. `SetApprovalPolicy`
 EOF, shutdown, Ctrl+C, and failed output delivery stop owned work. A resumed session with incomplete tool effects refuses automatic replay. Use the [inspection and reconciliation workflow](recovery.md) after inspecting actual effects. Start a new session if effects remain uncertain.
 
 `--script FILE` explicitly selects an offline provider fixture. It is for tests and demonstrations, not normal model access. It never reads API keys.
+
+## Secret redaction
+
+Known sensitive environment and dotenv values are replaced with `[SECRET REDACTED]` in model request text and displayed command/job results. The filter covers original, Base64, reversed, and character-spaced forms. See [deterministic secret redaction](secrets.md) for discovery rules, fail-closed limits, and exclusions.
+
+Local journals and raw capture files are not rewritten. Protocol identities and authentication headers remain unchanged.

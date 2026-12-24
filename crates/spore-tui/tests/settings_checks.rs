@@ -124,8 +124,10 @@ fn tools_open_as_checkboxes_and_apply_a_stable_array() {
 }
 
 #[test]
-fn clearing_bash_clears_jobs_and_checks() {
-    let mut window = window(vec![tool_settings(json!(["bash", "jobs", "checks"]))]);
+fn clearing_bash_clears_jobs_services_and_checks() {
+    let mut window = window(vec![tool_settings(json!([
+        "bash", "jobs", "service", "checks"
+    ]))]);
     open_tools(&mut window);
     for c in "bash".chars() {
         window.key(key(KeyCode::Char(c)));
@@ -141,11 +143,36 @@ fn clearing_bash_clears_jobs_and_checks() {
     };
     assert!(!menu.checked[index("bash")]);
     assert!(!menu.checked[index("jobs")]);
+    assert!(!menu.checked[index("service")]);
     assert!(!menu.checked[index("checks")]);
     let Effect::Apply(update) = window.key(key(KeyCode::Enter)) else {
         panic!("expected apply");
     };
     assert_eq!(update.changes["tools"], json!([]));
+}
+
+#[test]
+fn services_can_be_selected_and_disabled_without_changing_jobs() {
+    for (initial, expected) in [
+        (json!(["read"]), json!(["read", "bash", "service"])),
+        (
+            json!(["read", "bash", "jobs", "service"]),
+            json!(["read", "bash", "jobs"]),
+        ),
+        (json!(["bash", "service"]), json!(["bash"])),
+    ] {
+        let mut window = window(vec![tool_settings(initial)]);
+        open_tools(&mut window);
+        for c in "service".chars() {
+            window.key(key(KeyCode::Char(c)));
+        }
+        window.key(key(KeyCode::Char(' ')));
+        let Effect::Apply(update) = window.key(key(KeyCode::Enter)) else {
+            panic!("expected apply")
+        };
+        assert_eq!(update.changes["tools"], expected);
+        update.validate().unwrap();
+    }
 }
 
 #[test]
@@ -246,9 +273,11 @@ fn tool_profiles_match_exact_order_insensitive_sets() {
         "web_search",
         "resources",
         "read",
+        "search",
         "discover_tools",
         "bash",
         "jobs",
+        "service",
         "write",
         "edit",
     ]);
@@ -258,7 +287,9 @@ fn tool_profiles_match_exact_order_insensitive_sets() {
         ToolProfile::Default
     );
     assert_eq!(
-        ToolProfile::from_tools(&tools(&["bash", "edit", "read", "write", "jobs"])),
+        ToolProfile::from_tools(&tools(&[
+            "bash", "edit", "read", "search", "write", "jobs", "service"
+        ])),
         ToolProfile::Minimal
     );
     assert_eq!(
@@ -301,7 +332,7 @@ fn p_cycles_profiles_and_enter_applies_exact_preset_arrays() {
     window.key(key(KeyCode::Char('p')));
     let menu = window.checks.as_ref().unwrap();
     assert_eq!(menu.profile(), Some(ToolProfile::Default));
-    assert_eq!(menu.checked_count(), 9);
+    assert_eq!(menu.checked_count(), 11);
     assert_eq!(menu.note, "Default profile applied.");
     let Effect::Apply(update) = window.key(key(KeyCode::Enter)) else {
         panic!("expected apply");
@@ -310,10 +341,12 @@ fn p_cycles_profiles_and_enter_applies_exact_preset_arrays() {
         update.changes["tools"],
         json!([
             "read",
+            "search",
             "write",
             "edit",
             "bash",
             "jobs",
+            "service",
             "discover_tools",
             "ask_user_question",
             "web_search",
@@ -333,7 +366,7 @@ fn p_cycles_profiles_and_enter_applies_exact_preset_arrays() {
         window.checks.as_ref().unwrap().profile(),
         Some(ToolProfile::Minimal)
     );
-    assert_eq!(window.checks.as_ref().unwrap().checked_count(), 5);
+    assert_eq!(window.checks.as_ref().unwrap().checked_count(), 7);
     window.key(key(KeyCode::Char('p')));
     assert_eq!(
         window.checks.as_ref().unwrap().profile(),
@@ -349,7 +382,7 @@ fn p_cycles_profiles_and_enter_applies_exact_preset_arrays() {
     };
     assert_eq!(
         update.changes["tools"],
-        json!(["read", "write", "edit", "bash", "jobs"]),
+        json!(["read", "search", "write", "edit", "bash", "jobs", "service"]),
         "Minimal applies exactly the preset"
     );
 }
@@ -357,7 +390,7 @@ fn p_cycles_profiles_and_enter_applies_exact_preset_arrays() {
 #[test]
 fn p_types_into_a_nonempty_filter_instead_of_cycling() {
     let mut window = window(vec![tool_settings(json!([
-        "read", "write", "edit", "bash", "jobs"
+        "read", "search", "write", "edit", "bash", "jobs", "service"
     ]))]);
     open_tools(&mut window);
     window.key(key(KeyCode::Char('w')));
@@ -381,7 +414,7 @@ fn manual_toggle_after_a_preset_derives_custom() {
     );
     window.key(key(KeyCode::Char(' ')));
     let menu = window.checks.as_ref().unwrap();
-    assert_eq!(menu.checked_count(), 8);
+    assert_eq!(menu.checked_count(), 10);
     assert_eq!(menu.profile(), Some(ToolProfile::Custom));
     let Effect::Apply(update) = window.key(key(KeyCode::Enter)) else {
         panic!("expected apply");
@@ -389,10 +422,12 @@ fn manual_toggle_after_a_preset_derives_custom() {
     assert_eq!(
         update.changes["tools"],
         json!([
+            "search",
             "write",
             "edit",
             "bash",
             "jobs",
+            "service",
             "discover_tools",
             "ask_user_question",
             "web_search",
@@ -404,10 +439,10 @@ fn manual_toggle_after_a_preset_derives_custom() {
 #[test]
 fn tools_row_and_checkbox_menu_draw_the_derived_profile() {
     let mut window = window(vec![tool_settings(json!([
-        "read", "write", "edit", "bash", "jobs"
+        "read", "search", "write", "edit", "bash", "jobs", "service"
     ]))]);
     let text = render(&window, 100, 40);
-    assert!(text.contains("Minimal · 5 enabled"), "{text}");
+    assert!(text.contains("Minimal · 7 enabled"), "{text}");
 
     open_tools(&mut window);
     let text = render(&window, 100, 40);
@@ -438,6 +473,7 @@ fn the_tools_menu_draws_minimal_and_optional_sections() {
     };
     assert_eq!(menu.section_start(0), Some("Minimal"));
     assert_eq!(menu.section_start(position("jobs")), None);
+    assert_eq!(menu.section_start(position("service")), None);
     assert_eq!(
         menu.section_start(position("discover_tools")),
         Some("Optional")
@@ -462,14 +498,16 @@ fn the_tools_menu_draws_minimal_and_optional_sections() {
     let minimal = text.find("Minimal").expect("a Minimal heading");
     let optional = text.find("Optional").expect("an Optional heading");
     let read = text.find("read").expect("the first minimal row");
-    let jobs = text.find("jobs").expect("the last minimal row");
+    let jobs = text.find("jobs").expect("the jobs row");
+    let service = text.find("service").expect("the last minimal row");
     let discovery = text.find("discover_tools").expect("the first optional row");
-    let search = text.find("search").expect("the second optional row");
+    let search = text.find("search").expect("the native search row");
     assert!(minimal < read, "{text}");
     assert!(read < jobs, "{text}");
-    assert!(jobs < optional, "{text}");
+    assert!(jobs < service, "{text}");
+    assert!(service < optional, "{text}");
     assert!(optional < discovery, "{text}");
-    assert!(discovery < search, "{text}");
+    assert!(read < search && search < jobs, "{text}");
 }
 
 #[test]

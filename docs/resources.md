@@ -27,7 +27,7 @@ The model-facing `list` omits skills whose reviewed frontmatter sets `disable-mo
 
 Repeated manual invocations reuse an exact skill envelope already present in active user history. The new prompt keeps the invocation token and includes a short instruction to use that skill. The host still verifies the current skill and references on each invocation. If the envelope changed or left active context, the host includes the full definition again. A summary or partial definition does not count. This applies to normal prompts and side questions. The journal retains earlier full definitions, but subsequent prompts do not duplicate them while they remain active.
 
-An explicit `/skill:todo-solver` or `/skill:spec-solver` invocation also includes `format-commit` and its required references as workflow reference data. The host uses the verified manual loading path and preserves visibility, trust, and size checks. The dependency does not create another manual invocation or expose the skill in the agent catalog. It grants no additional commit authority. If the dependency cannot load, the host does not claim that it was included.
+An explicit `/skill:todo-solver` invocation also includes `format-commit` and its required references as workflow reference data. The host uses the verified manual loading path and preserves visibility, trust, and size checks. The dependency does not create another manual invocation or expose the skill in the agent catalog. It grants no additional commit authority. If the dependency cannot load, the host does not claim that it was included.
 
 ## Native default skill roots
 
@@ -78,6 +78,17 @@ Discovery is deterministic and bounded for both native and configured roots:
 - Identical duplicate skill files are deduplicated; conflicting duplicate names or kinds across the catalog and all roots fail closed.
 
 Configured discovery never grants trust. Every configured candidate must also have a host `project_trust` approval binding its canonical project root, relative path, and exact SHA-256. Untrusted configured candidates are omitted from both model and manual lists. A trusted candidate whose bytes changed fails until the host reviews it again. Native workspace and global state root files use the separate scan-time verification described above. Because existing trust records bind only workspace-relative files, configured `skill_root` entries remain repository-local; the global native state root is the only system-wide root and it never uses `project_trust`.
+
+## Ouro quality skill
+
+At server startup, Spore compares `<state_dir>/skills/ouro-quality/SKILL.md` with the output of `ouro skill`.
+If the two differ, Spore replaces the file and keeps the old text in `SKILL.md.bak`.
+The check runs in the background.
+
+Spore does not create a missing skill and does not replace a symbolic link.
+A failed command or unexpected output changes nothing.
+Set `SPORE_OURO_SKILL_SYNC=off` to stop the check.
+Scripted runs and read-only hosts do not run it.
 
 ## Trust and limits
 

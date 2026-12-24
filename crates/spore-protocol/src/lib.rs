@@ -1,6 +1,7 @@
 //! Versioned wire contracts for Spore clients.
 
 pub mod api_proxy;
+pub mod extensions;
 /// Display-only write/edit preview rendering shared by clients. These helpers
 /// never produce wire data.
 pub mod preview;
@@ -14,7 +15,6 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 
 pub const VERSION: u32 = 1;
-pub const MAX_FRAME_BYTES: usize = 1_048_576;
 pub const EVENT_QUEUE_CAPACITY: usize = 64;
 
 #[derive(Debug, thiserror::Error)]
@@ -68,6 +68,17 @@ pub enum Command {
     },
     GoalClear,
     GoalList,
+    /// Read the four path lists for the settings submenu.
+    PermissionList,
+    /// Add, update, delete, or reset one row of one list.
+    PermissionEdit {
+        list: String,
+        action: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<String>,
+    },
     /// Save the active session goal as a reusable template.
     GoalSave {
         name: String,
@@ -92,11 +103,11 @@ pub enum Command {
     /// Stop starting new goal turns until `/goal resume`. A running turn
     /// finishes; the goal does not continue after it.
     GoalPause,
-    /// Change the delivery state of one job completion. `action` is `pause`,
-    /// `resume`, or `cancel`. The job record and its outcome stay untouched.
-    JobFollowUp {
-        action: String,
-        event: String,
+    /// Cancel one running job in the active session. Its completion message
+    /// tells the agent that the user stopped it.
+    JobCancel {
+        session: String,
+        id: String,
     },
     /// Memory report for this instance: this process, the journal, and the
     /// retained records.
@@ -189,10 +200,28 @@ pub enum Command {
     SetMode {
         mode: String,
     },
+    /// Switch this session into or out of YOLO. The change is session only.
+    SetYolo {
+        /// None flips the current latch, so a client that does not track it
+        /// can still switch.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on: Option<bool>,
+    },
     SetApprovalPolicy {
         /// None reads the current mode.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<String>,
+    },
+    /// Set or clear the sandbox backend of the current session. The running
+    /// backend keeps its environment, so the choice binds the next session or
+    /// resume.
+    SetSandbox {
+        /// None reads the current backend.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backend: Option<String>,
+        /// True removes the stored choice, so the configured backend applies.
+        #[serde(default)]
+        reset: bool,
     },
     /// Read the stored shell-command profile shared by all sessions.
     ApprovalProfile,
@@ -222,6 +251,10 @@ pub enum Command {
         delta: i8,
     },
     GetSettings,
+    /// Install one executable from the closed catalog through the trusted UI.
+    InstallExtension {
+        name: String,
+    },
     /// Delete idle sessions and prune archived tool output text now. The
     /// automatic pass runs when the server starts.
     CleanStorage,
@@ -245,6 +278,11 @@ pub enum Command {
         direction: i8,
     },
     AddModel {
+        provider: String,
+        model: String,
+    },
+    /// Remove one explicitly added provider/model pair from the workspace catalog.
+    RemoveModel {
         provider: String,
         model: String,
     },
@@ -303,6 +341,7 @@ pub const ALL_COMMAND_METHODS: &[&str] = &[
     "jobs",
     "list_jobs",
     "job_output",
+    "job_cancel",
     "list_agents",
     "agent_detail",
     "answer_question",
@@ -315,7 +354,9 @@ pub const ALL_COMMAND_METHODS: &[&str] = &[
     "usage",
     "set_adhd",
     "set_mode",
+    "set_yolo",
     "set_approval_policy",
+    "set_sandbox",
     "set_delegation",
     "set_fallback",
     "select_account",
@@ -329,6 +370,7 @@ pub const ALL_COMMAND_METHODS: &[&str] = &[
     "set_favorite",
     "read_favorite",
     "add_model",
+    "remove_model",
     "select_model",
     "set_thinking",
     "login",
@@ -489,9 +531,6 @@ fn valid_account_id(id: &str) -> bool {
 }
 
 pub fn decode_request(frame: &[u8]) -> Result<Request, ProtocolError> {
-    if frame.len() > MAX_FRAME_BYTES {
-        return Err(ProtocolError::Invalid("frame exceeds size limit".into()));
-    }
     let request: Request = serde_json::from_slice(frame)?;
     if request.jsonrpc != "2.0" || request.id.is_empty() || request.id.len() > 128 {
         return Err(ProtocolError::Invalid(
@@ -509,6 +548,11 @@ pub fn decode_request(frame: &[u8]) -> Result<Request, ProtocolError> {
         update
             .validate()
             .map_err(|e| ProtocolError::Invalid(e.into()))?;
+    }
+    if let Command::InstallExtension { name } = &request.command
+        && !extensions::NAMES.contains(&name.as_str())
+    {
+        return Err(ProtocolError::Invalid("unknown extension".into()));
     }
     validate_input_command(&request.command)?;
     validate_listing_command(&request.command)?;
@@ -601,6 +645,11 @@ fn validate_listing_command(command: &Command) -> Result<(), ProtocolError> {
         {
             return Err(ProtocolError::Invalid("invalid job output identity".into()));
         }
+        Command::JobCancel { session, id }
+            if !valid_display_session(session) || !valid_display_session(id) =>
+        {
+            return Err(ProtocolError::Invalid("invalid job cancel identity".into()));
+        }
         Command::AgentDetail { session, agent }
             if !valid_display_session(session) || !valid_display_session(agent) =>
         {
@@ -662,10 +711,23 @@ fn validate_listing_command(command: &Command) -> Result<(), ProtocolError> {
     }
     Ok(())
 }
+/// Backend names the configuration accepts.
+fn spore_backend_name_is_valid(name: &str) -> bool {
+    matches!(name, "none" | "bubblewrap" | "docker" | "podman")
+}
+
 fn validate_route_command(command: &Command) -> Result<(), ProtocolError> {
     match command {
         Command::SetMode { mode } if !matches!(mode.as_str(), "ask" | "act") => {
             return Err(ProtocolError::Invalid("invalid tool mode".into()));
+        }
+        Command::SetSandbox { backend, reset }
+            if backend
+                .as_deref()
+                .is_some_and(|backend| !spore_backend_name_is_valid(backend))
+                || (*reset && backend.is_some()) =>
+        {
+            return Err(ProtocolError::Invalid("invalid sandbox backend".into()));
         }
         Command::SetFallback { route }
             if route.as_deref().is_some_and(|route| {
@@ -840,12 +902,34 @@ impl QuestionAnswer {
     }
 }
 
+/// Running jobs one session may hold at once. Finished records stay for history.
+pub const MAX_RUNNING_JOBS: usize = 10;
+
+/// Running services one session may hold at once.
+pub const MAX_RUNNING_SERVICES: usize = 5;
+
+/// A job is awaited in its turn. A service runs until the session ends.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobKind {
+    #[default]
+    Job,
+    Service,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JobStatus {
     Running,
     Succeeded,
     Failed,
+    /// The harness deadline fired. A command that exits 124 by itself is Failed.
+    TimedOut,
+    /// The job wrote no output past the silence threshold. A service is never stalled.
+    Stalled,
+    /// A job that depended on a provider which ended as timed out, failed, or
+    /// cancelled. The dependent never ran.
+    Blocked,
     Cancelled,
     Interrupted,
 }
@@ -855,6 +939,11 @@ pub enum JobStatus {
 pub struct JobSummary {
     pub session_id: String,
     pub id: String,
+    /// Server turn that started the job. Empty for legacy records.
+    #[serde(default)]
+    pub owner_turn: String,
+    #[serde(default)]
+    pub kind: JobKind,
     pub status: JobStatus,
     pub sequence: u64,
     pub exit_code: Option<i32>,
@@ -869,14 +958,15 @@ pub struct JobSummary {
 pub struct JobEntry {
     pub session_id: String,
     pub id: String,
+    #[serde(default)]
+    pub kind: JobKind,
     pub status: JobStatus,
+    /// Exit code of a finished process. A running row has none.
+    #[serde(default)]
+    pub exit_code: Option<i32>,
     pub command: String,
     pub started_at: u64,
     pub finished_at: u64,
-    /// Delivery state of the automatic follow-up: `none`, `pending`, `paused`,
-    /// `claimed`, or `acknowledged`. Older records read as `none`.
-    #[serde(default)]
-    pub follow_up: String,
 }
 
 /// Bounded delegated-agent row for menu listings. It contains no workspace or
@@ -1091,9 +1181,51 @@ pub enum EventKind {
         name: String,
         duration_ms: u64,
     },
+    /// Bounded verification state. Command and state are hashes; raw
+    /// arguments, output, and secrets do not enter this event.
+    VerificationEvidence {
+        id: String,
+        tool: String,
+        #[serde(default)]
+        command_sha256: String,
+        #[serde(default)]
+        state_sha256: Option<String>,
+        #[serde(default)]
+        status: String,
+        #[serde(default)]
+        coverage: Vec<String>,
+        #[serde(default)]
+        coverage_complete: bool,
+        #[serde(default)]
+        applicability: String,
+        #[serde(default)]
+        prior_applicable: bool,
+        #[serde(default)]
+        prior_status: Option<String>,
+        #[serde(default)]
+        invalidated_by: Option<String>,
+        #[serde(default)]
+        reason: Option<String>,
+    },
     RequestStarted {
         request_id: u64,
         purpose: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_sha256: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_schema_sha256: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_backend: Option<String>,
+    },
+    /// Numeric source sizes for one attempt, separate from authoritative usage.
+    RequestComposition {
+        request_id: u64,
+        purpose: String,
+        attempt: usize,
+        sizes: BTreeMap<String, u64>,
+        input_tokens: Option<u64>,
     },
     /// The request left the harness. The gap to `RequestFirstResponse` is
     /// provider queueing and generation wait, not local preparation.
@@ -1130,6 +1262,11 @@ pub enum EventKind {
         cache_read_tokens: u64,
         #[serde(default)]
         cache_write_tokens: u64,
+    },
+    /// A prompt cancelled inside the grace window was withdrawn. It will not
+    /// enter model context, and the client removes its live entries.
+    PromptWithdrawn {
+        prompt_id: u64,
     },
     TurnFinished {
         text: String,

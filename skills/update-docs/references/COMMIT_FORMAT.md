@@ -13,12 +13,14 @@ this bundled reference is sufficient.
 ```text
 docs(component): short imperative phrase
 
-- change 1: description - reason
-- change 2: description - reason
+- topic: imperative change - reason
+
+  One to three sentences about the cause, the tradeoff, or the evidence.
 ```
 
 Use `docs` as the type, the affected project component as the scope, and an imperative
-subject. Omit the body if unnecessary. Include only changes actually made; never
+subject. Omit the body if unnecessary. Add one indented paragraph after each bullet, and
+limit it to three sentences. Include only changes actually made; never
 fabricate test evidence. Examples:
 
 ```text
@@ -29,7 +31,12 @@ docs(architecture): describe storage ownership and request flow
 docs(cli): document configuration and recovery
 
 - usage: align examples with implemented flags - avoid stale instructions
+
+  Two flags changed in the last release. The old examples still show them.
+
 - resources: map local state ownership - clarify recovery boundaries
+
+  The table now names each store and its owner.
 ```
 
 ## Breaking changes

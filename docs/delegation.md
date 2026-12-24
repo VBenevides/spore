@@ -1,17 +1,17 @@
 # Agent delegation
 
-Delegation runs child agents in isolated workspace copies. It is off by default and requires an isolated backend; an explicit `--backend none` cannot be combined with it. The main agent remains the orchestrator; `max_agents` limits additional, concurrent children, not the main agent.
+Delegation runs child agents in the parent's workspace by default. Use `isolated: true` on `spawn` to request a private workspace copy instead. Delegation is off by default. Children use the selected backend, including explicitly selected `none`. The main agent remains the orchestrator; `max_subagents` limits additional, concurrent children, not the main agent.
 
 ## Configure
 
 ```text
-spore-tui --max-agents 2
+spore-tui --max-subagents 2
 spore-tui --no-delegate
 ```
 
-The server accepts the same flags. Configuration files use `delegation_enabled` and `max_agents`. Delegation is disabled by default; `--delegate` or `delegation_enabled: true` enables it, and a saved value wins over the default. The default limit is 2; the accepted range is 1–8. Both settings are available in `/settings` and take effect once the server restarts.
+The server accepts the same flags. Configuration files use `delegation_enabled` and `max_subagents`. Delegation is disabled by default; `--delegate` or `delegation_enabled: true` enables it, and a saved value wins over the default. The default limit is 2; the accepted range is 1–8. Both settings are available in `/settings` and take effect once the server restarts.
 
-Delegation requires an isolated backend. `none` is refused unless delegation is disabled, including when it was explicitly authorized for other work. Unsupported sandbox limits remain errors; there is no weaker-backend fallback.
+With `--backend none --delegate`, children run with host-user privileges and no filesystem or network isolation. Shared-workspace children edit the parent directly. An optional private workspace copy prevents automatic merging, but it is not a security sandbox. Sandboxed configurations still require runtime filesystem and network isolation. Unsupported sandbox limits remain errors. No backend failure falls back to `none`.
 
 ## Orchestrator and event pool
 
@@ -21,35 +21,48 @@ The `delegate` tool provides these actions:
 
 | Action | Arguments | Result |
 | --- | --- | --- |
-| `spawn` | `task` | New agent ID, or an admission error |
+| `spawn` | `task`, optional `isolated` (default `false`) | New agent ID, or an admission error |
 | `status` | none | Retained agent statuses |
 | `wait` | optional `timeout_ms` | Pending terminal events, delivered once in the running pool |
 | `cancel` | `id` | Requests cancellation |
-| `inspect` | `id` | Completion report and changed paths/digests |
-| `read` | `id`, `path` | Bounded changed-file contents, labeled untrusted |
-| `apply` | `id` | Explicit conflict-checked apply after inspection |
-| `discard` | `id` | Removes a finished workspace and releases a record slot |
+| `inspect` | `id` | Completion report; shared mode reports `shared_workspace: true`, `changes: null`, and an explicit note that edits are not tracked; isolated mode reports changed paths/digests |
+| `read` | `id`, `path` | Isolated mode only: bounded changed-file contents, labeled untrusted; shared mode refuses and directs you to normal file-reading tools |
+| `apply` | `id` | Isolated mode only: explicit conflict-checked apply after inspection; shared mode refuses and directs you to normal tools |
+| `discard` | `id` | Forgets a finished shared record only; isolated mode also removes the private workspace |
 
 `wait` uses completion notifications, not a polling loop. It defaults to 1000 ms and accepts 0–30 000 ms. Children can continue while the main agent does other work. A completion does not start an autonomous future conversation turn: the orchestrator must call `wait` or `status` during a turn.
 
-A `completed` event means execution finished, not that the work is correct. The orchestrator must inspect changes, compare changed-file contents with the parent, assess the reported checks, explicitly apply accepted work, and run checks in the main workspace. Output is never merged automatically. Failed and cancelled children cannot apply. Apply refuses parent conflicts and repeat application. As with the underlying [workspace helper](subagents.md), multi-file apply is not a transaction and can leave partial changes on an I/O failure or crash.
+A `completed` event means execution finished, not that the work is correct. In shared mode, edits are visible immediately, including edits made by children that later fail or are cancelled. There is no per-child attributed changed-path list. Assign disjoint owned paths, review the actual files or `git diff` with normal tools, assess the reported checks, and run checks in the main workspace. Cancellation and discard cannot undo edits; discard forgets the record, not files, and performs no filesystem rollback or deletion.
+
+For `isolated: true`, inspect changes, compare changed-file contents with the parent, assess the reported checks, and explicitly apply accepted work before running checks in the main workspace. Isolated output is never merged automatically. Failed and cancelled isolated children cannot apply. Apply refuses parent conflicts and repeat application. As with the underlying [workspace helper](subagents.md), multi-file apply is not a transaction and can leave partial changes on an I/O failure or crash.
 
 ## Context and authority
 
-Each child has a fresh conversation, context manager, private journal, workspace copy, and execution environment. It receives the supplied task and trusted configured instructions, not the parent's conversation history. Copies use the existing subagent exclusions and bounds: no symbolic links or known secret paths, at most 2000 files and 64 MiB. These exclusions do not prove the workspace contains no secrets.
+Each child has a fresh conversation, context manager, private journal, and independent execution environment, even when it shares the parent's workspace. It receives the supplied task and trusted configured instructions, not the parent's conversation history. Shared mode makes no workspace copy and has no copy file-count or byte-size caps; it does not provide copy-based secret exclusions.
+
+Optional isolated copies honor local ignore rules, skip `target`, `node_modules`, and `.agent-work` directories, and exclude symbolic links and known secret paths. Nonignored uncommitted source files are included. Isolated copy limits remain 2000 files and 64 MiB. Generated directories are also excluded from isolated change inspection and apply. These exclusions do not prove the workspace contains no secrets.
 
 Children use the currently selected provider and billing route. Concurrent children can incur additional provider usage; no separate token or monetary budget is introduced. They inherit ASK/ACT policy and only the parent's enabled basic tools. They have no recursive delegation, login, interactive approval, worker, browser, MCP, or administrative tools. ASK children cannot mutate files or run unrestricted commands. Provider credentials remain in the host provider, not in tool environments.
 
-The main environment owns its persistent-worker quota ledger. Each child has a separate environment with the configured per-environment limits; `max_agents` bounds their concurrency. It is not a machine-wide aggregate process, memory, or spending quota.
+The main environment owns its persistent-worker quota ledger. Each child has a separate environment with the configured per-environment limits; `max_subagents` bounds their concurrency. It is not a machine-wide aggregate process, memory, or spending quota.
 
 ## Bounds and lifecycle
 
-There are at most 32 retained records per pool. Discard obsolete records to admit more work. Tasks are limited to 32 KiB. Completion output is limited to 4096 characters and reports truncation; changed-file reads return at most 64 KiB with a truncation flag. Children use the ordinary agent step bound and a 120-second asynchronous startup/execution budget. Workspace preparation is file/byte bounded and awaited; filesystem stalls are not a hard wall-clock guarantee.
+There are at most 32 retained records per pool. Discard obsolete records to admit more work. Tasks are limited to 32 KiB. Completion output is limited to 4096 characters and reports truncation; changed-file reads return at most 64 KiB with a truncation flag. Children use the ordinary agent step bound and a 120-second asynchronous startup/execution budget. Isolated workspace preparation is file/byte bounded and awaited; filesystem stalls are not a hard wall-clock guarantee. Shared mode has no copy-preparation caps.
 
-Cancelling the parent turn cancels and awaits outstanding children while retaining their events. Valid session switches cancel and await children, then clear the live pool. Application shutdown also cancels and awaits them and closes admission. Copies and evidence remain available for host inspection after shutdown or a session switch.
+Cancelling the parent turn cancels and awaits outstanding children while retaining their events. Valid session switches cancel and await children, then clear the live pool. Application shutdown also cancels and awaits them and closes admission. Isolated copies and evidence remain available for host inspection after shutdown or a session switch. Shared edits remain in the parent filesystem.
 
-Private intent/outcome records live at `state_dir/delegation/<session>/<agent>.json`, with each child's journal at the adjacent `.jsonl` path. Success is published only after its outcome record is persisted. A restarted application does not import or replay old children or apply their changes. A crash can leave a `running` record with an uncertain outcome; inspect the retained evidence rather than assuming success or retrying effects automatically. There is no dedicated TUI agent panel.
+Private intent/outcome records live at `state_dir/delegation/<session>/<agent>.json`, with each child's journal at the adjacent `.jsonl` path. The persisted event's `isolated` flag records the workspace mode; legacy events without the flag default to `true`. Success is published only after its outcome record is persisted. A restarted application does not import or replay old children or apply their changes. A crash can leave a `running` record with an uncertain outcome; inspect the retained evidence rather than assuming success or retrying effects automatically. There is no dedicated TUI agent panel.
 
 ## Verification
 
-Offline tests are in `crates/spore-harness/tests/delegation.rs` and `delegation_settings.rs`. They cover independent contexts/copies, concurrent admission, completion events, cancellation, session changes, failures, inherited ASK restrictions, explicit apply and conflicts, record limits, failed intent persistence, settings, and unisolated-backend refusal. The filesystem adapter is a test fixture, not proof of real sandbox isolation or live-provider delegation.
+Offline tests are in `crates/spore-harness/tests/delegation.rs` and `delegation_settings.rs`. They cover independent contexts, shared workspaces and optional isolated copies, concurrent admission, completion events, cancellation, session changes, failures, inherited ASK restrictions, isolated apply and conflicts, record limits, failed intent persistence, settings, and rejection of sandbox configurations backed by unisolated environments. Real `none` execution and artifact-heavy workspace regression tests run offline. The filesystem adapter is a test fixture, not proof of real sandbox isolation or live-provider delegation.
+
+Separate Bubblewrap smoke tests require Linux namespaces, `bwrap`, and the worker binary:
+
+```sh
+cargo build --offline -p spore-policy --bin spore-worker
+SPORE_TEST_WORKER="$PWD/target/debug/spore-worker" cargo test --offline -p spore-harness --test delegation real_bubblewrap_ -- --ignored --nocapture
+```
+
+These tests use a synthetic model and real sandbox operations. They check immediate shared writes and isolated writes before explicit apply. They fail on unavailable sandbox execution and are ignored in the default suite because host namespace support is required.

@@ -28,6 +28,23 @@ fn selected_entry_scrolls_the_visible_window() {
 }
 
 #[test]
+fn e6_eighty_percent_width_keeps_mouse_rows_aligned() {
+    let screen = Rect::new(0, 0, 100, 40);
+    assert_eq!(picker_mouse_index(screen, 0, 30, 11), Some(0));
+    assert_eq!(picker_mouse_index(screen, 0, 30, 26), Some(15));
+    assert_eq!(picker_mouse_index(screen, 0, 30, 27), None);
+}
+
+#[test]
+fn e7_short_screen_keeps_mouse_rows_aligned() {
+    let screen = Rect::new(0, 0, 60, 20);
+    assert_eq!(picker_mouse_index(screen, 0, 30, 4), Some(0));
+    assert_eq!(picker_mouse_index(screen, 0, 30, 11), Some(7));
+    assert_eq!(picker_mouse_index(screen, 0, 30, 12), None);
+    assert_eq!(picker_mouse_index(screen, 0, 30, 3), None);
+}
+
+#[test]
 fn empty_list_or_empty_screen_returns_none() {
     let screen = Rect::new(0, 0, 120, 40);
     assert_eq!(picker_mouse_index(screen, 0, 0, 11), None);

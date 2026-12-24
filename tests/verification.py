@@ -13,10 +13,20 @@ def which(program):
     return shutil.which(program)
 
 
-def run(command):
-    return subprocess.run(
-        command, cwd=ROOT, check=False, capture_output=True, text=True
-    )
+def run(command, timeout=1800):
+    try:
+        return subprocess.run(
+            command,
+            cwd=ROOT,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(
+            command, 124, "", f"timeout after {timeout} seconds"
+        )
 
 
 def cargo_check(name, args):

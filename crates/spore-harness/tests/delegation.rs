@@ -89,7 +89,22 @@ impl Provider for Model {
         if task == "fail" {
             return Err(ModelError::Provider("fixture failed".into()));
         }
-        if let Some(path) = task.strip_prefix("write ")
+        let (write_task, after_write) = task.split_once(" then ").unwrap_or((task, ""));
+        if request
+            .messages
+            .iter()
+            .any(|message| message.role == "tool")
+        {
+            match after_write {
+                "hold" => {
+                    cancel.cancelled().await;
+                    return Err(ModelError::Cancelled);
+                }
+                "fail" => return Err(ModelError::Provider("fixture failed after write".into())),
+                _ => {}
+            }
+        }
+        if let Some(path) = write_task.strip_prefix("write ")
             && !request
                 .messages
                 .iter()
@@ -117,7 +132,7 @@ struct Fixture {
     model: Arc<Model>,
     closed: Arc<AtomicUsize>,
 }
-fn fixture(max_agents: usize, mode: Mode) -> Fixture {
+fn fixture(max_subagents: usize, mode: Mode) -> Fixture {
     let root = tempfile::tempdir().unwrap();
     let workspace = root.path().join("work");
     std::fs::create_dir(&workspace).unwrap();
@@ -129,7 +144,7 @@ fn fixture(max_agents: usize, mode: Mode) -> Fixture {
         state_dir: root.path().join("state"),
         backend: "bubblewrap".into(),
         delegation_enabled: true,
-        max_agents,
+        max_subagents,
         mode,
         tools: vec!["read".into(), "write".into()],
         ..Default::default()
@@ -163,10 +178,98 @@ async fn terminal(pool: &Pool) -> Vec<Event> {
 }
 
 #[tokio::test]
+async fn sandbox_profile_completes_with_large_generated_artifacts() {
+    let f = fixture(1, Mode::Act);
+    for directory in ["target", ".agent-work", "node_modules"] {
+        let path = f.config.workspace.join(directory);
+        std::fs::create_dir(&path).unwrap();
+        std::fs::File::create(path.join("large.bin"))
+            .unwrap()
+            .set_len(spore_harness::subagents::MAX_TOTAL_BYTES + 1)
+            .unwrap();
+    }
+    let child = f.pool.spawn_isolated("write review.txt").await.unwrap();
+    let event = terminal(&f.pool).await.remove(0);
+    assert_eq!(event.status, "completed", "{event:?}");
+    for directory in ["target", ".agent-work", "node_modules"] {
+        assert!(!event.workspace.as_ref().unwrap().join(directory).exists());
+    }
+    assert!(!f.config.workspace.join("review.txt").exists());
+    f.pool.inspect(&child).unwrap();
+    f.pool.apply(&child).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(f.config.workspace.join("review.txt")).unwrap(),
+        "child output"
+    );
+    f.pool.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires Linux namespaces, bwrap, and SPORE_TEST_WORKER pointing to spore-worker"]
+async fn real_bubblewrap_subagent_writes_only_its_copy_before_apply() {
+    let f = fixture(1, Mode::Act);
+    let worker = std::env::var_os("SPORE_TEST_WORKER")
+        .expect("set SPORE_TEST_WORKER to the built spore-worker binary");
+    let backend =
+        Arc::from(spore_policy::select_backend_with_worker("bubblewrap", worker.into()).unwrap());
+    let pool = Pool::new(
+        f.config.clone(),
+        backend,
+        f.model.clone(),
+        "bubblewrap-smoke",
+    )
+    .unwrap();
+    let child = pool.spawn_isolated("write smoke.txt").await.unwrap();
+    let event = terminal(&pool).await.remove(0);
+    assert_eq!(event.status, "completed", "{event:?}");
+    assert!(!f.config.workspace.join("smoke.txt").exists());
+    pool.inspect(&child).unwrap();
+    pool.apply(&child).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(f.config.workspace.join("smoke.txt")).unwrap(),
+        "child output"
+    );
+    pool.shutdown().await.unwrap();
+    f.pool.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires Linux namespaces, bwrap, and SPORE_TEST_WORKER pointing to spore-worker"]
+async fn real_bubblewrap_shared_subagent_edits_parent_without_apply() {
+    let f = fixture(1, Mode::Act);
+    let worker = std::env::var_os("SPORE_TEST_WORKER")
+        .expect("set SPORE_TEST_WORKER to the built spore-worker binary");
+    let backend =
+        Arc::from(spore_policy::select_backend_with_worker("bubblewrap", worker.into()).unwrap());
+    let pool = Pool::new(
+        f.config.clone(),
+        backend,
+        f.model.clone(),
+        "bubblewrap-shared",
+    )
+    .unwrap();
+    let child = pool.spawn("write shared-smoke.txt").await.unwrap();
+    let event = terminal(&pool).await.remove(0);
+    assert_eq!(event.status, "completed", "{event:?}");
+    assert!(!event.isolated);
+    assert_eq!(event.workspace.as_ref(), Some(&f.config.workspace));
+    assert_eq!(
+        std::fs::read_to_string(f.config.workspace.join("shared-smoke.txt")).unwrap(),
+        "child output"
+    );
+    assert!(pool.inspect(&child).unwrap()["changes"].is_null());
+    assert!(pool.apply(&child).is_err());
+    pool.discard(&child).unwrap();
+    pool.shutdown().await.unwrap();
+    assert!(f.config.workspace.join("shared-smoke.txt").exists());
+    f.pool.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn independent_contexts_and_copies_report_events_without_automatic_merge() {
     let f = fixture(2, Mode::Act);
-    let first = f.pool.spawn("write first.txt").await.unwrap();
-    let second = f.pool.spawn("write second.txt").await.unwrap();
+    let first = f.pool.spawn_isolated("write first.txt").await.unwrap();
+    let second = f.pool.spawn_isolated("write second.txt").await.unwrap();
     let mut events = terminal(&f.pool).await;
     while events.len() < 2 {
         events.extend(terminal(&f.pool).await);
@@ -238,6 +341,195 @@ async fn independent_contexts_and_copies_report_events_without_automatic_merge()
     assert!(!f.config.workspace.join("second.txt").exists());
     assert_eq!(f.closed.load(Ordering::SeqCst), 2);
     f.pool.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn shared_children_edit_the_parent_without_apply_and_keep_independent_contexts() {
+    let f = fixture(2, Mode::Act);
+    let first = f.pool.spawn("write shared-first.txt").await.unwrap();
+    let second = f.pool.spawn("write shared-second.txt").await.unwrap();
+    let mut events = terminal(&f.pool).await;
+    while events.len() < 2 {
+        events.extend(terminal(&f.pool).await);
+    }
+    for event in &events {
+        assert_eq!(event.status, "completed", "{event:?}");
+        assert!(!event.isolated);
+        assert_eq!(event.workspace.as_ref(), Some(&f.config.workspace));
+        let durable: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&event.evidence).unwrap()).unwrap();
+        assert_eq!(durable["isolated"], false);
+        assert!(event.evidence.with_extension("jsonl").exists());
+        let inspected = f.pool.inspect(&event.id).unwrap();
+        assert_eq!(inspected["shared_workspace"], true);
+        assert!(inspected["changes"].is_null());
+        assert!(
+            inspected["note"]
+                .as_str()
+                .unwrap()
+                .contains("not tracked per agent")
+        );
+        assert!(
+            f.pool
+                .apply(&event.id)
+                .unwrap_err()
+                .to_string()
+                .contains("already in place")
+        );
+        assert!(
+            f.pool
+                .read(&event.id, "base.txt")
+                .unwrap_err()
+                .to_string()
+                .contains("normal read tool")
+        );
+    }
+    assert_ne!(events[0].evidence, events[1].evidence);
+    let initial: Vec<_> = f
+        .model
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|request| request.messages.len() == 1)
+        .cloned()
+        .collect();
+    assert_eq!(initial.len(), 2);
+    for request in initial {
+        assert_eq!(request.messages[0].role, "user");
+        assert!(request.system.contains("Workspace mode: shared"));
+        assert!(!request.system.contains("You are the orchestrator"));
+        assert!(!request.tools.iter().any(|tool| tool.name == "delegate"));
+    }
+    f.pool.discard(&first).unwrap();
+    f.pool.discard(&second).unwrap();
+    f.pool.shutdown().await.unwrap();
+    assert_eq!(f.closed.load(Ordering::SeqCst), 2);
+    for path in ["shared-first.txt", "shared-second.txt"] {
+        assert_eq!(
+            std::fs::read_to_string(f.config.workspace.join(path)).unwrap(),
+            "child output"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(f.config.workspace.join("base.txt")).unwrap(),
+        "base"
+    );
+    assert!(
+        !f.config.state_dir.join("agents").exists(),
+        "shared mode must not create copies"
+    );
+}
+
+#[tokio::test]
+async fn shared_mode_bypasses_copy_limits_but_explicit_isolation_still_enforces_them() {
+    use spore_agent::Tool;
+    use spore_harness::delegation::Delegate;
+    for too_many_files in [true, false] {
+        let f = fixture(1, Mode::Act);
+        if too_many_files {
+            for index in 0..=spore_harness::subagents::MAX_FILES {
+                std::fs::write(f.config.workspace.join(format!("file-{index}")), "x").unwrap();
+            }
+        } else {
+            std::fs::File::create(f.config.workspace.join("large.bin"))
+                .unwrap()
+                .set_len(spore_harness::subagents::MAX_TOTAL_BYTES + 1)
+                .unwrap();
+        }
+        let tool = Delegate(f.pool.clone());
+        assert_eq!(
+            tool.definition().parameters["properties"]["isolated"]["default"],
+            false
+        );
+        let env = spore_policy::fake::FakeEnvironment::default();
+        let result = tool
+            .execute(
+                json!({"action":"spawn","task":"write shared.txt"}),
+                &env,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(result["isolated"], false);
+        let event = terminal(&f.pool).await.remove(0);
+        assert_eq!(event.status, "completed", "{event:?}");
+        assert_eq!(
+            std::fs::read_to_string(f.config.workspace.join("shared.txt")).unwrap(),
+            "child output"
+        );
+        assert!(!f.config.state_dir.join("agents").exists());
+        let result = tool
+            .execute(
+                json!({"action":"spawn","task":"done","isolated":true}),
+                &env,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(result["isolated"], true);
+        let event = terminal(&f.pool).await.remove(0);
+        assert!(event.isolated);
+        assert_eq!(event.status, "failed");
+        assert!(event.error.as_deref().unwrap().contains("copy limits"));
+        assert_ne!(f.pool.inspect(&event.id).unwrap()["shared_workspace"], true);
+        f.pool.discard(&event.id).unwrap();
+        assert!(f.config.workspace.join("base.txt").exists());
+        f.pool.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn shared_edits_survive_child_failure_cancellation_and_discard() {
+    for ending in ["fail", "hold"] {
+        let f = fixture(1, Mode::Act);
+        let id = f
+            .pool
+            .spawn(&format!("write partial.txt then {ending}"))
+            .await
+            .unwrap();
+        if ending == "hold" {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    if f.model.requests.lock().unwrap().iter().any(|request| {
+                        request
+                            .messages
+                            .iter()
+                            .any(|message| message.role == "tool")
+                    }) {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                std::fs::read_to_string(f.config.workspace.join("partial.txt")).unwrap(),
+                "child output"
+            );
+            f.pool.cancel(&id).unwrap();
+        }
+        let event = terminal(&f.pool).await.remove(0);
+        assert_eq!(
+            event.status,
+            if ending == "fail" {
+                "failed"
+            } else {
+                "cancelled"
+            }
+        );
+        assert_eq!(f.pool.inspect(&id).unwrap()["shared_workspace"], true);
+        assert!(f.pool.apply(&id).is_err());
+        f.pool.discard(&id).unwrap();
+        f.pool.shutdown().await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(f.config.workspace.join("partial.txt")).unwrap(),
+            "child output"
+        );
+    }
 }
 
 #[tokio::test]
@@ -324,7 +616,7 @@ async fn failures_conflicts_and_inherited_ask_policy_are_observable() {
     f.pool.shutdown().await.unwrap();
 
     let f = fixture(1, Mode::Act);
-    let id = f.pool.spawn("write base.txt").await.unwrap();
+    let id = f.pool.spawn_isolated("write base.txt").await.unwrap();
     terminal(&f.pool).await;
     f.pool.inspect(&id).unwrap();
     std::fs::write(f.config.workspace.join("base.txt"), "parent changed").unwrap();
@@ -337,7 +629,7 @@ async fn failures_conflicts_and_inherited_ask_policy_are_observable() {
 }
 
 #[tokio::test]
-async fn invalid_requests_and_disabled_or_unisolated_configuration_fail_closed() {
+async fn invalid_requests_and_disabled_or_misreported_isolation_fail_closed() {
     let f = fixture(1, Mode::Act);
     assert!(f.pool.spawn("").await.is_err());
     assert!(f.pool.spawn(&"x".repeat(32769)).await.is_err());
@@ -351,13 +643,31 @@ async fn invalid_requests_and_disabled_or_unisolated_configuration_fail_closed()
     assert!(Pool::new(config.clone(), backend.clone(), f.model.clone(), "session").is_err());
     config.delegation_enabled = true;
     config.backend = "none".into();
-    assert!(Pool::new(config.clone(), backend.clone(), f.model.clone(), "session").is_err());
+    let direct = Pool::new(config.clone(), backend.clone(), f.model.clone(), "session").unwrap();
+    let child = direct.spawn("write direct.txt").await.unwrap();
+    let event = terminal(&direct).await.remove(0);
+    assert_eq!(event.status, "completed", "{event:?}");
+    assert_eq!(event.workspace.as_ref(), Some(&config.workspace));
+    assert!(!event.isolated);
+    assert_eq!(direct.inspect(&child).unwrap()["shared_workspace"], true);
+    assert!(
+        direct
+            .apply(&child)
+            .unwrap_err()
+            .to_string()
+            .contains("already in place")
+    );
+    assert_eq!(
+        std::fs::read_to_string(config.workspace.join("direct.txt")).unwrap(),
+        "child output"
+    );
+    direct.shutdown().await.unwrap();
     config.backend = "bubblewrap".into();
     for limit in [0, 9] {
-        config.max_agents = limit;
+        config.max_subagents = limit;
         assert!(config.validate().is_err());
     }
-    config.max_agents = 1;
+    config.max_subagents = 1;
     // A backend that fails the runtime isolation check is refused even if configuration names a sandbox.
     let pool = Pool::new(config, backend, f.model.clone(), "session").unwrap();
     pool.spawn("done").await.unwrap();
@@ -516,4 +826,121 @@ fn agent_listing_skips_symlinked_and_public_records() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn listing_stamp_detects_record_changes_without_opening_records() {
+    let root = tempfile::tempdir().unwrap();
+    let (event, _) = ops_agent_fixture(root.path(), "s1", "agent-a", 100, 120, "completed");
+    let first = spore_harness::delegation::list_stamp(root.path(), Some("s1")).unwrap();
+    let second = spore_harness::delegation::list_stamp(root.path(), Some("s1")).unwrap();
+    assert_eq!(first, second);
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let record = json!({
+        "id": "agent-a",
+        "task": "inspect the failure",
+        "started": 100,
+        "finished": 120,
+        "status": "failed",
+        "output": "working output",
+        "output_truncated": false,
+        "error": "failed",
+        "workspace": root.path().join("work"),
+        "evidence": event,
+    });
+    std::fs::write(&event, serde_json::to_vec(&record).unwrap()).unwrap();
+    let changed = spore_harness::delegation::list_stamp(root.path(), Some("s1")).unwrap();
+    assert_ne!(first, changed);
+    let listed = spore_harness::delegation::list(root.path(), Some("s1")).unwrap();
+    assert_eq!(listed[0].status, "failed");
+    let partial = root.path().join("delegation/s1/agent-partial.json");
+    std::fs::write(&partial, b"{\"id\":").unwrap();
+    let partial_stamp = spore_harness::delegation::list_stamp(root.path(), Some("s1")).unwrap();
+    assert_ne!(changed, partial_stamp);
+    assert_eq!(
+        spore_harness::delegation::list(root.path(), Some("s1"))
+            .unwrap()
+            .len(),
+        1
+    );
+    std::fs::remove_file(partial).unwrap();
+    assert_ne!(
+        partial_stamp,
+        spore_harness::delegation::list_stamp(root.path(), Some("s1")).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn an_apply_leaves_the_runtime_free_and_finishes_when_its_turn_is_dropped() {
+    use spore_agent::Tool;
+    use std::future::Future;
+    let f = fixture(2, Mode::Act);
+    let child = f.pool.spawn_isolated("write first.txt").await.unwrap();
+    terminal(&f.pool).await;
+    f.pool.inspect(&child).unwrap();
+    let tool = spore_harness::delegation::Delegate(f.pool.clone());
+    let environment = spore_policy::fake::FakeEnvironment::default();
+    let apply = || {
+        tool.execute(
+            json!({"action":"apply","id":child}),
+            &environment,
+            CancellationToken::new(),
+        )
+    };
+    // The first poll starts the apply and returns, so this single-threaded
+    // runtime stays free while the files are written.
+    let mut dropped = Box::pin(apply());
+    let waker = std::task::Waker::noop();
+    let first = dropped
+        .as_mut()
+        .poll(&mut std::task::Context::from_waker(waker));
+    assert!(first.is_pending());
+    drop(dropped);
+    // The two applies take turns, so exactly one of them does the work.
+    if let Err(error) = apply().await {
+        assert!(
+            error.to_string().contains("already been applied"),
+            "{error}"
+        );
+    }
+    let third = apply().await.unwrap_err().to_string();
+    assert!(third.contains("already been applied"), "{third}");
+    assert!(f.config.workspace.join("first.txt").exists());
+    f.pool.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_apply_that_fails_halfway_reports_the_error_and_stays_unapplied() {
+    use spore_agent::Tool;
+    use std::os::unix::fs::PermissionsExt;
+    let f = fixture(1, Mode::Act);
+    let child = f.pool.spawn_isolated("write first.txt").await.unwrap();
+    let event = terminal(&f.pool).await.remove(0);
+    // A new file is written before the deletion, which the directory refuses.
+    std::fs::remove_file(event.workspace.unwrap().join("deep/nested/source.txt")).unwrap();
+    f.pool.inspect(&child).unwrap();
+    let locked = f.config.workspace.join("deep/nested");
+    let mode = |mode| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode));
+    mode(0o555).unwrap();
+    let tool = spore_harness::delegation::Delegate(f.pool.clone());
+    let environment = spore_policy::fake::FakeEnvironment::default();
+    let apply = || {
+        tool.execute(
+            json!({"action":"apply","id":child}),
+            &environment,
+            CancellationToken::new(),
+        )
+    };
+    let error = apply().await.unwrap_err().to_string();
+    mode(0o755).unwrap();
+    assert!(error.contains("Permission denied"), "{error}");
+    assert!(f.config.workspace.join("first.txt").exists());
+    assert!(locked.join("source.txt").exists());
+    // The work is not marked applied; a retry checks the parent again and
+    // refuses the file that the first attempt wrote.
+    let retry = apply().await.unwrap_err().to_string();
+    assert!(!retry.contains("already been applied"), "{retry}");
+    println!("first: {error}\nretry: {retry}");
+    f.pool.shutdown().await.unwrap();
 }

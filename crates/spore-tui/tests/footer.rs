@@ -508,13 +508,13 @@ fn hint_selection_is_adaptive_and_settings_owns_its_own_guidance() {
     state.busy = true;
     assert_eq!(
         footer::hint(&state, &idle, 120),
-        "Esc cancel · send: queue · Alt+Enter steer · Ctrl+O details"
+        "Esc cancel · send: steer · Alt+Enter steer · Ctrl+O details"
     );
     let mut queue = Interaction::default();
-    queue.submit("/send-steer always", &mut state).unwrap();
+    queue.submit("/send-queue always", &mut state).unwrap();
     assert_eq!(
         footer::hint(&state, &queue, 120),
-        "Esc cancel · send: steer · Alt+Enter steer · Ctrl+O details"
+        "Esc cancel · send: queue · Alt+Enter steer · Ctrl+O details"
     );
     state.busy = false;
 
@@ -564,7 +564,7 @@ fn queued_messages_add_the_recall_hint() {
     state.busy = true;
     assert_eq!(
         footer::hint(&state, &ui, 160),
-        "Esc cancel · send: queue · Alt+Enter steer · Alt+Up edit queue · Ctrl+O details"
+        "Esc cancel · send: steer · Alt+Enter steer · Alt+Up edit queue · Ctrl+O details"
     );
     let narrow = footer::hint(&state, &ui, 20);
     assert!(narrow.width() <= 20, "{narrow}");
@@ -969,6 +969,14 @@ fn status_row_shows_mode_adhd_and_sub_agents_with_deduplication() {
     assert!(rows[1].contains("⚡ ADHD ON"), "{}", rows[1]);
     assert!(rows[1].contains("🤖 Sub-agents: ON"), "{}", rows[1]);
 
+    state.snapshot["delegation"] = json!({
+        "enabled": true,
+        "max_subagents": 2,
+        "agents": [{"status": "running"}, {"status": "completed"}, {"status": "running"}]
+    });
+    let rows = footer::rows(&state, 120, Instant::now());
+    assert!(rows[1].contains("🤖 Sub-agents: ON (2/2)"), "{}", rows[1]);
+
     // Mode now always lives on the status row, even when footer details are on.
     state.preferences.footer_details = true;
     let rows = footer::rows(&state, 120, Instant::now());
@@ -976,7 +984,7 @@ fn status_row_shows_mode_adhd_and_sub_agents_with_deduplication() {
     assert!(!rows[1].contains("ACT"), "{}", rows[1]);
     assert!(rows[2].contains("🔧 ACT"), "{}", rows[2]);
     assert!(rows[2].contains("⚡ ADHD ON"), "{}", rows[2]);
-    assert!(rows[2].contains("Sub-agents: ON"), "{}", rows[2]);
+    assert!(rows[2].contains("Sub-agents: ON (2/2)"), "{}", rows[2]);
 }
 
 #[test]
@@ -989,7 +997,10 @@ fn status_row_uses_wrench_mode_badge_and_question_mark_for_ask() {
     assert!(status.contains("⚡ ADHD ON"), "{status}");
     assert!(status.contains("Sub-agents"), "{status}");
     assert!(!status.contains("⚙ ACT"), "{status}");
-    assert_eq!(status, "🔧 ACT · ⚡ ADHD ON · 🤖 Sub-agents: OFF");
+    assert_eq!(
+        status,
+        "🔧 ACT · ⚡ ADHD ON · 🤖 Sub-agents: OFF · 💼 Jobs (0/10) · ○ Services (0/5)"
+    );
 
     state.snapshot["mode"] = json!("ask");
     let ask = footer::rows(&state, 120, Instant::now())[2].clone();
@@ -1027,6 +1038,75 @@ fn session_identifier_follows_sub_agents() {
         .unwrap_or_else(|| panic!("ASCII session badge missing from {ascii}"));
     assert!(sub_agents < identifier, "{ascii}");
     assert!(ascii.ends_with(&format!("[session {session}]")), "{ascii}");
+}
+
+#[test]
+fn status_row_counts_running_jobs_in_the_current_session() {
+    let session = "acorn-blue-coral-dawn-elm";
+    let mut state = metrics_state();
+    state.snapshot["session"] = json!(session);
+    let idle = footer::rows(&state, 160, Instant::now())
+        .pop()
+        .expect("status row");
+    assert!(idle.contains("💼 Jobs (0/10)"), "{idle}");
+
+    state.running_jobs = 3;
+    let status = footer::rows(&state, 160, Instant::now())
+        .pop()
+        .expect("status row");
+    let sub_agents = status
+        .find("🤖 Sub-agents: OFF")
+        .unwrap_or_else(|| panic!("sub-agents badge missing from {status}"));
+    let jobs = status
+        .find("💼 Jobs (3/10)")
+        .unwrap_or_else(|| panic!("jobs badge missing from {status}"));
+    let identifier = status
+        .find(&format!("session {session}"))
+        .unwrap_or_else(|| panic!("session badge missing from {status}"));
+    assert!(sub_agents < jobs && jobs < identifier, "{status}");
+
+    let ascii = footer::rows_ascii(&state, 160, Instant::now())
+        .pop()
+        .expect("ASCII status row");
+    assert!(ascii.contains("[JOBS 3/10]"), "{ascii}");
+
+    let mut widths = Vec::new();
+    for count in 0..=10 {
+        state.running_jobs = count;
+        let row = footer::rows(&state, 160, Instant::now())
+            .pop()
+            .expect("status row");
+        let start = row.find("💼 Jobs (").expect("jobs badge");
+        let end = row[start..].find(')').expect("jobs badge end") + start + 1;
+        widths.push(UnicodeWidthStr::width(&row[start..end]));
+    }
+    assert!(
+        widths[..10].windows(2).all(|pair| pair[0] == pair[1]),
+        "the label width must stay fixed from 0 through 9: {widths:?}"
+    );
+    assert_eq!(widths[10], widths[0] + 1, "10 adds one character");
+}
+
+#[test]
+fn status_row_counts_running_services() {
+    let mut state = metrics_state();
+    state.running_services = 2;
+    let status = footer::rows(&state, 160, Instant::now())
+        .pop()
+        .expect("status row");
+    assert!(status.contains("Services (2/5)"), "{status}");
+
+    state.running_services = 5;
+    let ascii = footer::rows_ascii(&state, 160, Instant::now())
+        .pop()
+        .expect("ASCII status row");
+    assert!(ascii.contains("[SERVICES 5/5]"), "{ascii}");
+
+    state.running_services = 9;
+    let capped = footer::rows(&state, 160, Instant::now())
+        .pop()
+        .expect("status row");
+    assert!(capped.contains("Services (5/5)"), "{capped}");
 }
 
 #[test]
@@ -1109,7 +1189,7 @@ fn approval_policy_badges_are_compact_and_absent_by_default() {
     let mut state = metrics_state();
     state.preferences.footer_details = false;
     let baseline = footer::rows_ascii(&state, 160, Instant::now())[1].clone();
-    assert_eq!(baseline, "[ACT] | [SUB OFF]");
+    assert_eq!(baseline, "[ACT] | [SUB OFF] | [JOBS 0/10] | [SERVICES 0/5]");
 
     for (policy, expected) in [
         ("off", "[approval off]"),
@@ -1120,7 +1200,11 @@ fn approval_policy_badges_are_compact_and_absent_by_default() {
         let row = footer::rows_ascii(&state, 160, Instant::now())[1].clone();
         assert!(row.contains(expected), "{policy}: {row}");
         assert!(row.starts_with("[ACT] | "), "{policy}: {row}");
-        assert!(row.ends_with(" | [SUB OFF]"), "{policy}: {row}");
+        assert!(row.contains("[SUB OFF]"), "{policy}: {row}");
+        assert!(
+            row.ends_with(" | [JOBS 0/10] | [SERVICES 0/5]"),
+            "{policy}: {row}"
+        );
     }
 
     state.snapshot["approval_policy"] = json!("off");
@@ -1152,14 +1236,14 @@ fn approval_policy_badges_are_compact_and_absent_by_default() {
 
     state.snapshot["approval_policy"] = json!("unknown");
     let unknown = footer::rows_ascii(&state, 160, Instant::now())[1].clone();
-    assert_eq!(unknown, "[ACT] | [SUB OFF]");
+    assert_eq!(unknown, "[ACT] | [SUB OFF] | [JOBS 0/10] | [SERVICES 0/5]");
     state
         .snapshot
         .as_object_mut()
         .unwrap()
         .remove("approval_policy");
     let absent = footer::rows_ascii(&state, 160, Instant::now())[1].clone();
-    assert_eq!(absent, "[ACT] | [SUB OFF]");
+    assert_eq!(absent, "[ACT] | [SUB OFF] | [JOBS 0/10] | [SERVICES 0/5]");
 
     for permission in ["guarded", "strict", "permissive", "yolo"] {
         state.snapshot["permission_mode"] = json!(permission);
@@ -1168,7 +1252,7 @@ fn approval_policy_badges_are_compact_and_absent_by_default() {
     }
     assert_eq!(
         footer::rows_ascii(&state, 160, Instant::now())[1],
-        "[ACT] | [SUB OFF]"
+        "[ACT] | [SUB OFF] | [JOBS 0/10] | [SERVICES 0/5]"
     );
 }
 
@@ -1537,4 +1621,122 @@ fn footer_names_an_unavailable_quota_instead_of_hiding_it() {
             .any(|row| row.contains("quota unavailable: rate limited")),
         "{rows:?}"
     );
+}
+
+#[test]
+fn a_yolo_session_shows_the_yolo_badge() {
+    let mut state = metrics_state();
+    state.snapshot["yolo"] = json!(true);
+    let rows = footer::rows(&state, 120, Instant::now());
+    assert!(rows[2].contains("🔥 YOLO"), "{}", rows[2]);
+    let ascii = footer::rows_ascii(&state, 120, Instant::now());
+    assert!(ascii[2].contains("[YOLO]"), "{}", ascii[2]);
+    state.snapshot["yolo"] = json!(false);
+    let normal = footer::rows(&state, 120, Instant::now());
+    assert!(
+        normal[2].contains("🔧 ACT") || normal[2].contains("❓ ASK"),
+        "E9: the mode badge returns: {}",
+        normal[2]
+    );
+}
+
+#[test]
+fn a_running_service_shows_a_moving_glyph() {
+    let mut state = metrics_state();
+    state.running_services = 1;
+    let start = spore_tui::spinner::origin();
+    let first = footer::rows(&state, 160, start).pop().expect("status row");
+    assert!(
+        spore_tui::spinner::GLYPHS
+            .iter()
+            .any(|glyph| first.contains(*glyph)),
+        "{first}"
+    );
+    assert!(first.contains("Services (1/5)"), "{first}");
+    // E4: a redraw at the same clock value shows the same frame.
+    let again = footer::rows(&state, 160, start).pop().expect("status row");
+    assert_eq!(first, again);
+    let next = footer::rows(&state, 160, start + spore_tui::spinner::PHASE)
+        .pop()
+        .expect("status row");
+    assert_ne!(first, next, "the glyph advanced with the clock");
+    // E1: the last stop freezes the column at the static mark.
+    state.running_services = 0;
+    let stopped = footer::rows(&state, 160, start).pop().expect("status row");
+    assert!(
+        !spore_tui::spinner::GLYPHS
+            .iter()
+            .any(|glyph| stopped.contains(*glyph)),
+        "{stopped}"
+    );
+    assert!(
+        stopped.contains(&format!("{} Services (0/5)", spore_tui::spinner::STOPPED)),
+        "{stopped}"
+    );
+}
+
+#[test]
+fn a_narrow_footer_keeps_the_service_count_without_the_glyph() {
+    let mut state = metrics_state();
+    state.running_services = 1;
+    let now = spore_tui::spinner::origin();
+    let mut counted = Vec::new();
+    let mut with_glyph = Vec::new();
+    for width in 20..=160 {
+        let row = footer::rows(&state, width, now).pop().expect("status row");
+        if !row.contains("Services (1/5)") {
+            continue;
+        }
+        let glyph = spore_tui::spinner::GLYPHS
+            .iter()
+            .any(|glyph| row.contains(&format!("{glyph} Services")));
+        if glyph {
+            with_glyph.push(width);
+        } else {
+            counted.push(width);
+        }
+    }
+    assert!(
+        !counted.is_empty(),
+        "some width keeps the count and drops the glyph"
+    );
+    assert!(
+        !with_glyph.is_empty(),
+        "a wide row shows the glyph above the count"
+    );
+    assert!(
+        counted
+            .iter()
+            .all(|width| with_glyph.iter().all(|wide| width < wide)),
+        "the glyph drops before the count: counted={counted:?} with_glyph={with_glyph:?}"
+    );
+    let ascii = footer::rows_ascii(&state, 60, now)
+        .pop()
+        .expect("status row");
+    assert!(ascii.contains("[SERVICES 1/5]"), "{ascii}");
+}
+
+#[test]
+fn an_idle_footer_waits_and_a_tool_end_reads_git_again_soon() {
+    let workspace = tempfile::tempdir().unwrap();
+    let mut state = state_at(workspace.path());
+    let wait = |state: &ClientState| {
+        state
+            .footer_git_deadline()
+            .expect("a footer deadline")
+            .saturating_duration_since(Instant::now())
+    };
+    assert!(wait(&state) > Duration::from_secs(30));
+    state
+        .apply(spore_protocol::Event {
+            turn_id: None,
+            sequence: 1,
+            kind: spore_protocol::EventKind::ToolFinished {
+                id: "tool".into(),
+                is_error: false,
+                output: String::new(),
+            },
+        })
+        .unwrap();
+    assert!(wait(&state) <= Duration::from_millis(750));
 }

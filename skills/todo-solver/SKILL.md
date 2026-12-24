@@ -1,6 +1,6 @@
 ---
 name: todo-solver
-description: "Execute all actionable TODO.md items with implementation, tests, commits, and evidence. Use ONLY on explicit /skill:todo-solver invocation, never from task relevance. Not for planning or isolated changes."
+description: "Execute all actionable TODO.md items with implementation, tests, commits, and evidence. Use ONLY on explicit /skill:todo-solver invocation, never from task relevance."
 disable-model-invocation: true
 ---
 
@@ -11,6 +11,16 @@ Activation gate: Execute this skill ONLY with the host's explicit user-invocatio
 Execute the caller-specified TODO file until no executable item remains.
 Otherwise use `.agent-work/todo-planner/TODO.md`.
 Stop only when a real blocker prevents more work.
+
+## Artifact layout
+
+Keep progress and evidence in the selected TODO file and its commits.
+If a run saves auxiliary logs, checkpoints, or evidence files, place them under
+`.agent-work/todo-solver/` in the matching subfolder: `inventory/` for work
+inventories, `checkpoints/` for resumable notes, `results/` for logs and command
+output, and `history/` for superseded local files.
+Do not put auxiliary files at the `TODO.md` root or the `.agent-work` root.
+Do not commit local auxiliary files.
 
 ## Required output writing
 
@@ -29,7 +39,7 @@ Do not wait until the end of `TODO.md`.
    recorded expected behavior and each edge case. For a document or metadata
    item, verify each recorded case by inspection.
 2. Run the required verification.
-3. Load `/skill:format-commit` for the message format, then commit the
+3. Use the bundled `format-commit` reference for the message format, then commit the
    implementation and tests under this workflow's commit authorization.
 4. Capture the implementation commit SHA.
 5. Update `TODO.md` with the item state, test result, and SHA.
@@ -38,7 +48,7 @@ Do not wait until the end of `TODO.md`.
    check includes both direct and parent-directory ignore rules. If ignored,
    update it in place with the implementation SHA, but do not add or commit
    it. Otherwise, if `TODO.md` is tracked, commit its update as a separate
-   evidence commit using `/skill:format-commit`; if untracked, update it in place
+   evidence commit with the same message rules; if untracked, update it in place
    only.
 7. Start the next item only after these steps finish.
 
@@ -52,10 +62,14 @@ place and leave it untracked.
 
 A progress checkpoint is not a stopping point. Do not return a final answer
 after one item, and do not ask for confirmation between items. After the
-checkpoint finishes, immediately begin the next unchecked item in the same
-turn. End the turn only when no executable item remains or a real blocker
-prevents further progress. If the host goal wrapper supplies a completion
-marker, use the marker exactly as instructed.
+checkpoint finishes, immediately begin the next executable item. A blocked
+item does not stop later independent work. Context-window pressure is not a blocker.
+Save the active item, evidence, and next step in the selected TODO file before compaction.
+The host compacts context automatically. Resume from that checkpoint after compaction.
+If a goal turn must end while executable work remains, emit neither terminal marker.
+The host continues the active goal in the next turn. Use a completion marker only
+when all items are complete. Report a goal blocker only when no executable item
+remains and observed blockers prevent completion. Preserve host budgets and security controls.
 
 ## Startup
 
@@ -182,7 +196,7 @@ Confirm that the implementation commit contains only the current item.
 Check for missing tests, secrets, credentials, generated files, and local environment files.
 
 Stage explicit paths.
-Load `/skill:format-commit` and use its implementation commit format. This
+Use the bundled `format-commit` reference for the implementation commit format. This
 workflow owns the authorized commit; the formatting skill does not manage history:
 
 ```text

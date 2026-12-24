@@ -160,7 +160,8 @@ async fn first_request_after_recovery_keeps_full_context_even_with_manual_compac
             Message::user("Old instructions"),
             Message::assistant_text("Old answer"),
             Message::user("Continue"),
-        ],
+        ]
+        .into(),
         tools: vec![],
         max_output_tokens: 100,
     };

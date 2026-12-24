@@ -108,8 +108,10 @@ fn read_records(root: &Path, session: &str) -> io::Result<Vec<Record>> {
         if path.extension().is_none_or(|extension| extension != "json") {
             continue;
         }
-        if records.len() >= 128 {
-            return Err(invalid("job count exceeds 128"));
+        // The entry bound above also caps this. A store above the admission limit is
+        // pruned of reclaimable records when it opens.
+        if records.len() >= 255 {
+            return Err(invalid("job count exceeds the storage limit"));
         }
         let record = read_record(&path)?;
         if record.sequence != 0 && !sequences.insert(record.sequence) {
@@ -159,9 +161,43 @@ impl Store {
     pub(super) fn live_base(&self, id: &str) -> PathBuf {
         live_base(&self.root, id)
     }
+    /// The recorded group id and start time of a running job.
+    pub(super) fn recorded_group(&self, id: &str) -> Option<(u32, Option<u64>)> {
+        let live = self.live_base(id);
+        let pid = fs::read_to_string(live.with_file_name(format!("{id}.pid"))).ok()?;
+        let pid: u32 = pid.trim().parse().ok()?;
+        let start = fs::read_to_string(live.with_file_name(format!("{id}.start")))
+            .ok()
+            .and_then(|text| text.trim().parse().ok());
+        Some((pid, start))
+    }
+    /// Time since the live output of a job last changed.
+    pub(super) fn output_idle(&self, id: &str) -> Option<std::time::Duration> {
+        let live = self.live_base(id);
+        let mut newest: Option<std::time::SystemTime> = None;
+        for stream in ["stdout", "stderr"] {
+            let path = live.with_file_name(format!("{id}.{stream}"));
+            let Ok(modified) = fs::metadata(path).and_then(|meta| meta.modified()) else {
+                continue;
+            };
+            newest = Some(newest.map_or(modified, |current| current.max(modified)));
+        }
+        newest.and_then(|newest| std::time::SystemTime::now().duration_since(newest).ok())
+    }
+    /// TCP ports that the job group held in a listening state when it stopped.
+    pub(super) fn recorded_ports(&self, id: &str) -> Vec<u16> {
+        let path = self.live_base(id).with_file_name(format!("{id}.ports"));
+        fs::read_to_string(path)
+            .map(|text| {
+                text.split(',')
+                    .filter_map(|port| port.trim().parse().ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
     /// Remove a job's live output once its final output is saved.
     pub(super) fn clear_live(&self, id: &str) {
-        for stream in ["stdout", "stderr"] {
+        for stream in ["stdout", "stderr", "ports"] {
             let _ = fs::remove_file(live_file(&self.root, id, stream));
         }
     }
@@ -182,6 +218,35 @@ impl Store {
         }
         Ok(kept)
     }
+    /// Remove one record and its live output.
+    pub(super) fn remove(&self, id: &str) -> io::Result<()> {
+        self.clear_live(id);
+        match fs::remove_file(self.root.join(format!("{id}.json"))) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        File::open(&self.root)?.sync_all()
+    }
+    /// Bring a reopened store within the admission limit by evicting the oldest
+    /// reclaimable records. Active and unconsumed records stay, and an over-full store of
+    /// those fails with a named error.
+    pub(super) fn make_room(&self, mut records: Vec<Record>) -> io::Result<Vec<Record>> {
+        while records.len() > super::MAX_JOB_RECORDS {
+            let Some(index) = records
+                .iter()
+                .enumerate()
+                .filter(|(_, record)| record.reclaimable())
+                .min_by_key(|(_, record)| (record.finished_at, record.sequence))
+                .map(|(index, _)| index)
+            else {
+                return Err(invalid("job count exceeds 128"));
+            };
+            let victim = records.remove(index);
+            self.remove(&victim.id)?;
+        }
+        Ok(records)
+    }
     pub(super) fn restore(&self, records: &mut [Record]) -> io::Result<u64> {
         let mut sequence = records
             .iter()
@@ -196,10 +261,16 @@ impl Store {
                 record.finished_at = super::unix_seconds();
                 record.error =
                     Some("server stopped before a durable outcome; job was not replayed".into());
-                if record.delivery == Delivery::Pending {
-                    record.event = super::event_id(&record.session_id, &record.id, record.sequence);
-                }
                 self.save(record)?;
+                // The server that started this group is gone. Stop the group it
+                // recorded, so an orphan cannot keep a port or a database open.
+                let live = self.live_base(&record.id);
+                let pid_file = live.with_file_name(format!("{}.pid", record.id));
+                if let Ok(pid) = std::fs::read_to_string(pid_file)
+                    && let Ok(pid) = pid.trim().parse::<u32>()
+                {
+                    spore_policy::stop_group(pid);
+                }
             } else if record.delivery == Delivery::Claimed {
                 // A claim is not an acknowledgment. The process stopped before
                 // the follow-up ran, so the one logical event is deliverable

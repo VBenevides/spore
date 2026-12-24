@@ -16,6 +16,7 @@ pub const ALLOWED_SHELL_ENVIRONMENT: &[&str] = &[
     "GOMODCACHE",
     "PYTHONPYCACHEPREFIX",
     "GOTMPDIR",
+    "TMPDIR",
     "GOROOT",
     "CARGO_TARGET_DIR",
     "PIP_CACHE_DIR",
@@ -47,9 +48,32 @@ pub fn validate_shell_environment(
     Ok(())
 }
 
+/// Validate explicit, agent-visible values without relaxing the shell allowlist.
+pub fn validate_shared_environment(
+    environment: &BTreeMap<String, String>,
+) -> Result<(), ExecutionError> {
+    if environment.len() > 64
+        || environment.iter().any(|(key, value)| {
+            let mut chars = key.chars();
+            !chars
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+                || value.len() > 4096
+                || value.contains('\0')
+        })
+    {
+        return Err(ExecutionError::Denied(
+            "shared environment requires at most 64 valid keys and values of at most 4096 bytes without NUL".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Worker environments never inherit the provider process environment.
 pub(crate) fn validate_environment(profile: &ExecutionProfile) -> Result<(), ExecutionError> {
-    validate_shell_environment(&profile.environment)
+    validate_shell_environment(&profile.environment)?;
+    validate_shared_environment(&profile.shared_environment)
 }
 
 /// Variables Spore manages itself or that would leak credentials. They are
@@ -60,6 +84,7 @@ const NEVER_INHERITED: &[&str] = &[
     "SHLVL",
     "_",
     "OPENAI_API_KEY",
+    "OPENAI_COMPATIBLE_API_KEY",
     "ANTHROPIC_API_KEY",
     "OPENCODE_API_KEY",
     "OPENCODE_GO_API_KEY",

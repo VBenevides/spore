@@ -1,8 +1,12 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend};
 use serde_json::{Value, json};
-use spore_protocol::settings::{GROUPS, Setting, Snapshot};
+use spore_protocol::settings::{
+    GROUP_API_PROXY, GROUP_COMPACTION, GROUP_EXTENSIONS, GROUP_INTERFACE, GROUP_SANDBOX, GROUPS,
+    Setting, Snapshot,
+};
 use spore_tui::settings::{Effect, Focus, Window};
+use spore_tui::settings::{TAB_EXPERIMENTAL, TAB_LABELS, TAB_SANDBOX};
 
 fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
@@ -35,7 +39,7 @@ fn load_window(entries: Vec<Setting>) -> Window {
     window
 }
 #[test]
-fn sandbox_sections_do_not_relabel_unrelated_fallback_keys() {
+fn sandbox_keys_land_in_their_own_sections() {
     let entries = [
         "backend",
         "sandbox_scan_limit",
@@ -43,19 +47,29 @@ fn sandbox_sections_do_not_relabel_unrelated_fallback_keys() {
         "shell_home",
         "mode",
     ]
-    .map(|name| setting(name, GROUPS[3], "text", json!("value"), json!("value")))
+    .map(|name| setting(name, GROUP_SANDBOX, "text", json!("value"), json!("value")))
     .to_vec();
     let mut window = load_window(entries);
-    window.open_group(0);
-    assert_eq!(window.sections(), ["Other", "Sandbox", "Sandbox Settings"]);
-    window.select_section("Sandbox Settings");
-    assert_eq!(window.entries().len(), 3);
+    window.open_group(TAB_SANDBOX);
+    assert_eq!(
+        window.sections(),
+        ["Isolation", "Shell", "Tool limits", "Tools"]
+    );
+    window.select_section("Shell");
+    assert_eq!(window.entries().len(), 2);
     assert!(window.entries().iter().all(|entry| entry.key != "mode"));
-    window.select_section("Other");
+    window.select_section("Tool limits");
+    assert_eq!(window.entries()[0].key, "sandbox_scan_limit");
+    window.select_section("Isolation");
+    assert_eq!(window.entries()[0].key, "backend");
+    window.select_section("Tools");
     assert_eq!(window.entries()[0].key, "mode");
 }
 
 fn type_query(window: &mut Window, query: &str) {
+    if window.search.is_none() {
+        window.key(key(KeyCode::Char('f')));
+    }
     for c in query.chars() {
         window.key(key(KeyCode::Char(c)));
     }
@@ -102,31 +116,38 @@ fn all_groups() -> Vec<Setting> {
         setting("tools", GROUPS[2], "list", json!(["read"]), json!(["read"])),
         setting(
             "backend",
-            GROUPS[2],
+            GROUP_SANDBOX,
             "enum",
             json!("bubblewrap"),
             json!("bubblewrap"),
         ),
         setting(
             "interface.colors",
-            GROUPS[3],
+            GROUP_INTERFACE,
             "boolean",
             json!(true),
             json!(true),
         ),
         setting(
             "compact_threshold_percent",
-            GROUPS[4],
+            GROUP_COMPACTION,
             "number",
             json!(80),
             json!(80),
         ),
         setting(
             "api_proxy.port",
-            GROUPS[5],
+            GROUP_API_PROXY,
             "number",
             json!(9001),
             json!(9001),
+        ),
+        setting(
+            "extensions.typst",
+            GROUP_EXTENSIONS,
+            "boolean",
+            json!(true),
+            json!(true),
         ),
     ]
 }
@@ -135,31 +156,42 @@ fn all_groups() -> Vec<Setting> {
 fn tab_bar_uses_short_labels_and_left_right_switch_tabs() {
     let mut window = load_window(all_groups());
     let text = render(&window, 120, 32);
-    for label in [
-        "General",
-        "Auth & Models",
-        "Auth & Models",
-        "AI Capabilities",
-        "API Proxy",
-    ] {
+    for label in TAB_LABELS {
         assert!(text.contains(label), "tab bar shows {label}");
     }
-    for (index, group) in [GROUPS[0], GROUPS[1], GROUPS[2], GROUPS[5]]
-        .iter()
-        .enumerate()
+    // One entry per tab, so each tab owns a visible row after the switch.
+    for (index, group) in [
+        GROUPS[0],
+        GROUPS[1],
+        GROUPS[2],
+        GROUP_SANDBOX,
+        GROUP_API_PROXY,
+        GROUP_EXTENSIONS,
+    ]
+    .iter()
+    .enumerate()
     {
         assert_eq!(window.group, index);
         let expected = match index {
-            0 => GROUPS[3],
-            2 => GROUPS[4],
+            0 => GROUPS[4],
+            2 => GROUP_COMPACTION,
             _ => *group,
         };
         assert_eq!(window.entries()[0].group, expected);
         window.key(key(KeyCode::Right));
     }
+    assert_eq!(
+        window.group, TAB_EXPERIMENTAL,
+        "the loop stops on the experimental tab"
+    );
+    window.key(key(KeyCode::Right));
     assert_eq!(window.group, 0, "Right wraps to the first tab");
     window.key(key(KeyCode::Left));
-    assert_eq!(window.group, 3, "Left wraps to the last UI tab");
+    assert_eq!(
+        window.group,
+        TAB_LABELS.len() - 1,
+        "Left wraps to the last tab"
+    );
 }
 
 #[test]
@@ -167,44 +199,36 @@ fn tools_tab_lists_compaction_thresholds_and_edits_apply_typed_updates() {
     let mut window = load_window(vec![
         setting(
             "compact_reserve_tokens",
-            GROUPS[4],
+            GROUP_COMPACTION,
             "number",
             json!(16_384),
             json!(16_384),
         ),
         setting(
             "compact_threshold_percent",
-            GROUPS[4],
+            GROUP_COMPACTION,
             "number",
             json!(80),
             json!(80),
         ),
         setting(
             "compact_after_tokens",
-            GROUPS[4],
+            GROUP_COMPACTION,
             "number",
             json!(0),
             json!(0),
-        ),
-        setting(
-            "compact_background",
-            GROUPS[4],
-            "boolean",
-            json!(false),
-            json!(false),
         ),
     ]);
     window.open_group(2);
     window.select_section("Compaction");
     assert_eq!(window.group, 2, "Compaction belongs to AI Capabilities");
     assert_eq!(window.sections(), vec!["Compaction"]);
-    assert_eq!(window.entries().len(), 4);
+    assert_eq!(window.entries().len(), 3);
     let text = render(&window, 110, 32);
     for title in [
         "Compaction reserve tokens",
         "Compaction threshold percent",
         "Compaction after tokens",
-        "Background compaction",
     ] {
         assert!(text.contains(title), "row for {title}");
     }
@@ -241,12 +265,6 @@ fn tools_tab_lists_compaction_thresholds_and_edits_apply_typed_updates() {
     };
     assert_eq!(update.changes["compact_after_tokens"], json!(12_000));
     window.saving = false;
-
-    select(&mut window, "compact_background");
-    let Effect::Apply(update) = window.key(key(KeyCode::Enter)) else {
-        panic!("boolean toggle applies")
-    };
-    assert_eq!(update.changes["compact_background"], json!(true));
 }
 
 #[test]
@@ -255,26 +273,32 @@ fn section_rail_lists_unique_sections_and_right_pane_filters_to_selection() {
     tools.choices = vec![json!("read")];
     let mut window = load_window(vec![
         tools,
-        setting("mode", GROUPS[2], "enum", json!("ask"), json!("ask")),
+        setting(
+            "compact_threshold_percent",
+            GROUPS[2],
+            "number",
+            json!(80),
+            json!(80),
+        ),
     ]);
     window.group = 2;
-    assert_eq!(window.sections(), vec!["Other", "Tools"]);
+    assert_eq!(window.sections(), vec!["Compaction", "Tools"]);
     window.section = 1;
     assert_eq!(window.entries().len(), 1);
     assert_eq!(window.entries()[0].key, "tools");
     window.selected = 1; // First tool, after the selectable profile field.
     let first = render(&window, 100, 24);
     assert!(first.contains("Tools"));
-    assert!(first.contains("Other"));
+    assert!(first.contains("Compaction"));
     assert!(first.contains("Core tools"));
     assert!(first.contains("read"));
-    assert!(!first.contains("Tool mode"));
+    assert!(!first.contains("Compaction threshold percent"));
 
     window.section = 0;
     assert_eq!(window.entries().len(), 1);
-    assert_eq!(window.entries()[0].key, "mode");
+    assert_eq!(window.entries()[0].key, "compact_threshold_percent");
     let second = render(&window, 100, 24);
-    assert!(second.contains("Tool mode"));
+    assert!(second.contains("Compaction threshold percent"));
     assert!(!second.contains("Core tools"));
 }
 
@@ -282,7 +306,7 @@ fn section_rail_lists_unique_sections_and_right_pane_filters_to_selection() {
 fn execution_tab_groups_bubblewrap_controls_and_keeps_typed_editors() {
     let mut backend = setting(
         "backend",
-        GROUPS[3],
+        GROUP_SANDBOX,
         "enum",
         json!("bubblewrap"),
         json!("bubblewrap"),
@@ -295,32 +319,35 @@ fn execution_tab_groups_bubblewrap_controls_and_keeps_typed_editors() {
         backend,
         setting(
             "sandbox_network",
-            GROUPS[3],
+            GROUP_SANDBOX,
             "boolean",
             json!(true),
             json!(true),
         ),
         setting(
             "read_only_roots",
-            GROUPS[3],
+            GROUP_SANDBOX,
             "list",
             json!(["/one", "/two"]),
             json!([]),
         ),
         setting(
             "quota",
-            GROUPS[3],
+            GROUP_SANDBOX,
             "read-only",
             json!("default"),
             json!("default"),
         ),
     ]);
-    window.group = 0;
-    assert_eq!(window.sections(), vec!["Sandbox", "Tool execution limits"]);
+    window.group = TAB_SANDBOX;
+    assert_eq!(
+        window.sections(),
+        vec!["Isolation", "Tool execution limits"]
+    );
     window.section = window
         .sections()
         .iter()
-        .position(|name| *name == "Sandbox")
+        .position(|name| *name == "Isolation")
         .unwrap();
     let keys = window
         .entries()
@@ -330,10 +357,10 @@ fn execution_tab_groups_bubblewrap_controls_and_keeps_typed_editors() {
     assert_eq!(keys, ["backend", "sandbox_network", "read_only_roots"]);
 
     let text = render(&window, 120, 32);
-    assert!(text.contains("Sandbox"));
-    assert!(text.contains("Sandbox backend"));
+    assert!(text.contains("Isolation"));
+    assert!(text.contains("Default sandbox backend"));
     assert!(text.contains("Sandbox network"));
-    assert!(text.contains("Read-only paths"));
+    assert!(text.contains("Read-only mounts"));
 
     select(&mut window, "sandbox_network");
     let Effect::Apply(update) = window.key(key(KeyCode::Enter)) else {
@@ -377,7 +404,13 @@ fn home_end_and_page_keys_move_in_the_focused_pane() {
     let mut window = load_window(vec![
         tools,
         setting("modules", GROUPS[2], "list", json!([]), json!([])),
-        setting("mode", GROUPS[2], "enum", json!("ask"), json!("ask")),
+        setting(
+            "compact_threshold_percent",
+            GROUPS[2],
+            "number",
+            json!(80),
+            json!(80),
+        ),
     ]);
     window.group = 2;
     window.section = 1;
@@ -408,7 +441,7 @@ fn home_end_and_page_keys_move_in_the_focused_pane() {
 }
 
 #[test]
-fn printable_characters_start_search_counts_tab_jump_and_enter_selects() {
+fn explicit_search_counts_tab_jump_and_enter_selects() {
     let mut entries = all_groups();
     let backend = entries
         .iter_mut()
@@ -420,12 +453,15 @@ fn printable_characters_start_search_counts_tab_jump_and_enter_selects() {
     assert!(window.search.is_some());
     assert!(window.entries().iter().any(|entry| entry.key == "backend"));
     assert_eq!(window.search_matches(), Some(1));
-    assert_eq!(window.search_counts()[2], 1);
+    assert_eq!(window.search_counts()[TAB_SANDBOX], 1);
     let text = render(&window, 120, 32);
-    assert!(text.contains("AI Capabilities (1)"));
+    assert!(text.contains("Sandbox (1)"));
 
     window.key(key(KeyCode::Tab));
-    assert_eq!(window.group, 2, "Tab jumps to the tab with matches");
+    assert_eq!(
+        window.group, TAB_SANDBOX,
+        "Tab jumps to the tab with matches"
+    );
     window.key(key(KeyCode::Esc));
     assert!(window.search.is_none());
 
@@ -433,7 +469,11 @@ fn printable_characters_start_search_counts_tab_jump_and_enter_selects() {
     let count = window.entries().len();
     assert!(count >= 2);
     let counts = window.search_counts();
-    assert_eq!(counts.len(), 4, "one search count per UI tab");
+    assert_eq!(
+        counts.len(),
+        TAB_LABELS.len(),
+        "one search count per UI tab"
+    );
     assert!(counts[2] >= 2, "both tool keys sit in the merged tab");
     window.key(key(KeyCode::Tab));
     let first_tab = window.group;
@@ -443,19 +483,22 @@ fn printable_characters_start_search_counts_tab_jump_and_enter_selects() {
     assert!(window.search.is_none());
     assert_eq!(window.focus, Focus::Fields);
     let selected = window.entries()[window.selected].clone();
-    assert_eq!(
-        window.group,
-        spore_protocol::settings::GROUPS
+    assert!(
+        window
+            .entries()
             .iter()
-            .position(|g| *g == selected.group)
-            .unwrap()
+            .any(|entry| entry.key == selected.key),
+        "the jump lands on a tab that shows the selected key"
     );
     let expected_section = match selected.key.as_str() {
         "tools" => "Tools",
-        "backend" => "Sandbox",
-        "interface.tool_details" => "Interface",
+        "backend" => "Isolation",
+        "interface.tool_details" | "adhd" => "Interface",
         k if k.starts_with("compact_") => "Compaction",
-        _ => "Other",
+        k if k.starts_with("permissions.") => "File Permissions",
+        k if k.starts_with("quota") => "Tool execution limits",
+        k if k.starts_with("compact_") => "Compaction",
+        _ => "Automation",
     };
     assert_eq!(window.active_section().unwrap(), expected_section);
 }
@@ -478,9 +521,9 @@ fn search_backspace_edits_the_query_and_escape_clears_it() {
 }
 
 #[test]
-fn slash_still_opens_search_and_empty_results_have_their_own_message() {
+fn backslash_opens_search_and_empty_results_have_their_own_message() {
     let mut window = load_window(all_groups());
-    window.key(key(KeyCode::Char('/')));
+    window.key(key(KeyCode::Char('\\')));
     assert_eq!(window.search.as_deref(), Some(""));
     type_query(&mut window, "zzzz");
     assert!(window.entries().is_empty());
@@ -496,7 +539,7 @@ fn slash_still_opens_search_and_empty_results_have_their_own_message() {
 fn enum_opens_a_framed_choice_menu_with_filter_and_immediate_apply() {
     let mut backend = setting(
         "backend",
-        GROUPS[3],
+        GROUP_SANDBOX,
         "enum",
         json!("bubblewrap"),
         json!("bubblewrap"),
@@ -507,11 +550,11 @@ fn enum_opens_a_framed_choice_menu_with_filter_and_immediate_apply() {
         .collect();
     backend.confirmation = Some("Disabling isolation exposes host files.".into());
     let mut window = load_window(vec![backend]);
-    window.group = 0;
+    window.group = TAB_SANDBOX;
     assert!(matches!(window.key(key(KeyCode::Enter)), Effect::None));
     assert!(window.drafts.is_empty(), "Enter opens a menu, not a cycle");
     let text = render(&window, 80, 24);
-    assert!(text.contains("Select Sandbox backend (4)"));
+    assert!(text.contains("Select Default sandbox backend (4)"));
     assert!(text.contains("↑↓ move · Enter select · Esc back"));
     assert!(text.contains("current"));
 
@@ -522,7 +565,7 @@ fn enum_opens_a_framed_choice_menu_with_filter_and_immediate_apply() {
     assert_eq!(menu.filter, "doc");
     assert_eq!(menu.visible().len(), 1);
     let text = render(&window, 80, 24);
-    assert!(text.contains("Select Sandbox backend (1/4)"));
+    assert!(text.contains("Select Default sandbox backend (1/4)"));
     let Effect::Apply(update) = window.key(key(KeyCode::Enter)) else {
         panic!("choice applies immediately")
     };
@@ -550,7 +593,7 @@ fn rows_show_values_unsaved_and_read_only_at_wide_and_compact_widths() {
     model.description = "Model identity.".into();
     let mut workspace = setting(
         "workspace",
-        GROUPS[3],
+        GROUPS[0],
         "read-only",
         json!("/work"),
         json!("/home"),
@@ -594,7 +637,7 @@ fn footer_details_toggle_and_interface_preview() {
         ),
         setting(
             "interface.colors",
-            GROUPS[3],
+            GROUP_INTERFACE,
             "boolean",
             json!(true),
             json!(true),
@@ -605,7 +648,9 @@ fn footer_details_toggle_and_interface_preview() {
     window.context_used = 1_200;
     window.context_limit = 200_000;
     let text = render(&window, 120, 40);
-    assert!(text.contains("Enter change · Tab sections · ←/→ tabs · Type to search · Esc close"));
+    assert!(
+        text.contains("Enter change · Tab sections · hjkl arrows · f or \\ Search · Esc close")
+    );
     assert!(text.contains("a Save · r Default · d Details"));
     assert!(text.contains("Preview"));
     assert!(text.contains("codex/gpt-5"), "{text}");

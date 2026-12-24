@@ -2,7 +2,7 @@ use serde_json::json;
 use spore_agent::AgentEvent;
 use spore_harness::{
     application::{AppError, Application},
-    config::{Config, NO_MODEL_SELECTED},
+    config::{BARE_SLASH_PROMPT, Config, NO_MODEL_SELECTED},
     settings,
 };
 use std::path::Path;
@@ -205,4 +205,64 @@ fn unselected_inventory_values_do_not_report_codex() {
         assert_eq!(entry.value, "");
         assert_eq!(entry.default, serde_json::Value::Null);
     }
+}
+
+/// A lone slash names no command. It must fail admission before any provider
+/// request, like a missing model does, and never become a billed turn.
+#[tokio::test]
+async fn a_bare_slash_prompt_is_blocked_before_the_model_runs() {
+    let root = tempfile::tempdir().unwrap();
+    let work = workspace(root.path());
+    let script = root.path().join("script.json");
+    std::fs::write(
+        &script,
+        serde_json::to_vec(&json!([{
+            "reply": {
+                "text": "must not be requested",
+                "tool_calls": [],
+                "usage": {
+                    "input_tokens": 1,
+                    "output_tokens": 1,
+                    "cache_read_tokens": 0,
+                    "cache_write_tokens": 0
+                },
+                "stop_reason": "end_turn"
+            }
+        }]))
+        .unwrap(),
+    )
+    .unwrap();
+    let config = Config {
+        workspace: work,
+        state_dir: root.path().join("state"),
+        backend: "none".into(),
+        delegation_enabled: false,
+        script: Some(script),
+        ..Default::default()
+    };
+    let mut app = Application::open(config, std::env::current_exe().unwrap(), None)
+        .await
+        .unwrap();
+    for text in ["/", "  /  ", "/\n"] {
+        let (tx, mut rx) = mpsc::channel(8);
+        let error = app
+            .prompt(text, tx, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, AppError::Config(ref message) if message == BARE_SLASH_PROMPT));
+        let events = events(&mut rx);
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::Finished { text, status, .. })
+                if text.as_str() == BARE_SLASH_PROMPT && status == "failed"
+        ));
+    }
+    assert!(
+        app.display_records()
+            .iter()
+            .all(|record| record["type"] != "message"),
+        "no turn was journaled"
+    );
+    app.shutdown().await.unwrap();
 }

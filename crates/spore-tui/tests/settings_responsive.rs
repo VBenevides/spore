@@ -85,7 +85,10 @@ fn focus_toggles_between_sections_and_fields_and_editors_own_letters() {
     assert_eq!(w.focus, Focus::Sections);
     w.key(key(KeyCode::Enter));
     assert_eq!(w.focus, Focus::Fields);
-    w.selected = 1;
+    // The free-text route row lives in `Routing`, which sorts before the model
+    // section, so select it by name instead of by position.
+    w.select_section("Routing");
+    w.selected = 0;
     w.key(key(KeyCode::Enter));
     for c in ['a', 'm', 'l', 'd'] {
         assert!(matches!(w.key(key(KeyCode::Char(c))), Effect::None));
@@ -167,17 +170,22 @@ fn switch_tabs_from_any_pane_and_keep_the_section_selection() {
     assert_eq!(TAB_INTERFACE, 0, "General owns the Interface section");
     assert_eq!(TAB_LABELS[TAB_INTERFACE], "General");
     assert!(!TAB_LABELS.contains(&"Interface"));
-    assert_eq!(GROUPS.len(), 6, "protocol groups stay unchanged");
-    assert_eq!(TAB_LABELS.len(), 4);
-    assert_eq!(GROUPS[4], "Compaction");
+    assert_eq!(GROUPS.len(), 8, "extensions join the protocol groups");
+    assert_eq!(TAB_LABELS.len(), 7);
+    assert_eq!(TAB_LABELS[5], "Extensions");
+    assert_eq!(TAB_LABELS[6], "Experimental");
+    assert_eq!(GROUPS[5], "Compaction");
     assert!(!TAB_LABELS.contains(&"Compaction"));
-    assert_eq!(GROUPS[5], "API Proxy");
-    assert_eq!(TAB_LABELS[3], "API Proxy");
+    assert_eq!(GROUPS[6], "API Proxy");
+    assert_eq!(TAB_LABELS[4], "API Proxy");
+    // Sandbox has its own tab between the tools and the proxy.
+    assert_eq!(TAB_LABELS[3], "Sandbox");
+    assert_eq!(GROUPS[3], "Sandbox");
     let mut w = window();
     w.group = TAB_INTERFACE;
     w.section = 0;
     w.key(key(KeyCode::Left));
-    assert_eq!(w.group, 3);
+    assert_eq!(w.group, 6, "the last tab is Experimental");
     assert_eq!(w.section, 0);
     w.focus = Focus::Sections;
     w.key(key(KeyCode::Right));

@@ -201,10 +201,12 @@ fn profiles_remain_available_without_a_modal() {
         update.changes["tools"],
         json!([
             "read",
+            "search",
             "write",
             "edit",
             "bash",
             "jobs",
+            "service",
             "discover_tools",
             "ask_user_question",
             "web_search",
@@ -287,6 +289,7 @@ fn current_invocation_is_separate_from_next_launch_preferences() {
     assert!(expanded.contains("Next launch: Agent visible: [ ] · User visible: [ ]"));
     assert!(expanded.contains("Current invocation: manual"));
     assert!(expanded.contains("Invocation controls do not block file reads"));
+    window.key(key(KeyCode::Char('f')));
     for c in "invocation".chars() {
         window.key(key(KeyCode::Char(c)));
     }
@@ -417,6 +420,7 @@ fn reactivating_an_inactive_skill_does_not_enable_the_other_checkbox() {
 #[test]
 fn search_results_for_visibility_land_on_the_skill_row() {
     let mut window = skills();
+    window.key(key(KeyCode::Char('f')));
     for c in "agent_visible".chars() {
         window.key(key(KeyCode::Char(c)));
     }

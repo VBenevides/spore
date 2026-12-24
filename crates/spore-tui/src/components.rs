@@ -8,6 +8,7 @@ use crate::{
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
+    style::Modifier,
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
@@ -234,6 +235,7 @@ pub fn panel(frame: &mut Frame, rect: Rect, title: &str, theme: Theme, border: T
     frame.render_widget(Clear, rect);
     let block = Block::default()
         .title(format!(" {} ", sanitize(title)))
+        .title_style(theme.style(border).add_modifier(Modifier::BOLD))
         .borders(Borders::ALL)
         .style(theme.surface())
         .border_style(theme.style(border));
@@ -276,30 +278,54 @@ pub fn picker_mouse_index(
     (index < visible_len).then_some(index)
 }
 pub fn picker_rows(picker: &Picker, capacity: usize, theme: Theme) -> Vec<Line<'static>> {
+    picker_rows_with(picker, capacity, theme, true)
+}
+
+/// Picker rows. `header` false skips the "n/m | title" line, for a caller that
+/// already draws a title or a tab bar.
+pub fn picker_rows_with(
+    picker: &Picker,
+    capacity: usize,
+    theme: Theme,
+    header: bool,
+) -> Vec<Line<'static>> {
     let visible = picker.visible();
     let selected = picker.selected.min(visible.len().saturating_sub(1));
-    let mut rows = vec![Line::styled(
-        format!(
-            "{}/{} | {}",
-            if visible.is_empty() { 0 } else { selected + 1 },
-            visible.len(),
-            sanitize(&picker.title)
-        ),
-        theme.style(Token::Cyan),
-    )];
+    let mut rows = if header {
+        vec![Line::styled(
+            format!(
+                "{}/{} | {}",
+                if visible.is_empty() { 0 } else { selected + 1 },
+                visible.len(),
+                sanitize(&picker.title)
+            ),
+            theme.style(Token::Cyan),
+        )]
+    } else {
+        Vec::new()
+    };
     if visible.is_empty() {
         rows.push(Line::from("No matching entries"));
         return rows;
     }
-    let count = capacity.saturating_sub(1).max(1);
+    let count = if header {
+        capacity.saturating_sub(1).max(1)
+    } else {
+        capacity.max(1)
+    };
     let start = selected.saturating_sub(count - 1);
     for (index, item) in visible.iter().enumerate().skip(start).take(count) {
         let chosen = index == selected;
+        let entry = &picker.items[*item];
+        // Only a model that the workspace catalog holds has a delete action.
+        let saved = picker.kind == PickerKind::Models
+            && entry.model.as_ref().is_some_and(|meta| meta.catalog);
+        let marker = if saved { " · saved" } else { "" };
         rows.push(Line::styled(
             format!(
-                "{} {}",
+                "{} {}{marker}",
                 if chosen { theme.marker() } else { " " },
-                sanitize(&picker.items[*item].label)
+                sanitize(&entry.label)
             ),
             if chosen {
                 theme.selected()
@@ -745,6 +771,124 @@ fn draw_model_picker(frame: &mut Frame, area: Rect, picker: &Picker, theme: Them
     );
 }
 
+/// Draw the permission menu: a fixed tab bar on its own line, then the rows of
+/// the open list. The bar never scrolls, and each tab name is a click target.
+fn draw_permissions_menu(
+    frame: &mut Frame,
+    interaction: &Interaction,
+    rows: &[Rect],
+    picker: &Picker,
+    theme: Theme,
+) -> (String, &'static str) {
+    let area = rows[0];
+    interaction.permission_tab_hits.borrow_mut().clear();
+    let Some(menu) = &interaction.permissions else {
+        return draw_picker_body(frame, rows, picker, theme);
+    };
+    let input = format!("Search: {}", sanitize(&picker.filter));
+    if area.height == 0 || area.width == 0 {
+        return (input, picker_hint(picker.kind, area.width));
+    }
+    let mut spans = Vec::new();
+    let mut column = area.x;
+    for (index, list) in crate::commands::permissions::List::ALL.iter().enumerate() {
+        let label = if index == menu.list_index() {
+            format!("[{}]", list.tab())
+        } else {
+            format!(" {} ", list.tab())
+        };
+        let width = label.chars().count() as u16;
+        if column >= area.x.saturating_add(area.width) {
+            break;
+        }
+        let visible = width.min(area.x.saturating_add(area.width) - column);
+        interaction
+            .permission_tab_hits
+            .borrow_mut()
+            .push((Rect::new(column, area.y, visible, 1), index));
+        // The active list reads as a filled chip while the rows own the keys.
+        // With the prompt open the input owns focus, so the chip drops its fill
+        // and keeps only the accent color.
+        let style = if index != menu.list_index() {
+            theme.style(Token::Muted)
+        } else if menu.prompt_open() {
+            theme.accent()
+        } else {
+            theme
+                .style(Token::Bg)
+                .bg(theme.color(Token::Emerald))
+                .add_modifier(Modifier::BOLD)
+        };
+        let style = if menu.has_conflict(*list)
+            && theme.color(Token::Error) != ratatui::style::Color::Reset
+        {
+            style
+                .bg(ratatui::style::Color::Red)
+                .fg(ratatui::style::Color::Black)
+        } else {
+            style
+        };
+        spans.push(Span::styled(sanitize(&label), style));
+        column = column.saturating_add(width);
+        if index + 1 < crate::commands::permissions::List::ALL.len()
+            && column < area.x.saturating_add(area.width)
+        {
+            spans.push(Span::styled("│", theme.style(Token::Muted)));
+            column = column.saturating_add(1);
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)),
+        Rect { height: 1, ..area },
+    );
+    // The counter has its own line, because the panel title already names the
+    // menu and a second copy would duplicate it.
+    let visible = picker.visible();
+    let selected = picker.selected.min(visible.len().saturating_sub(1));
+    let counter = format!(
+        "{}/{}",
+        if visible.is_empty() { 0 } else { selected + 1 },
+        visible.len()
+    );
+    if area.height >= 2 {
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::raw(" "),
+                Span::styled(counter, theme.style(Token::Cyan)),
+            ])),
+            Rect {
+                y: area.y.saturating_add(1),
+                height: 1,
+                ..area
+            },
+        );
+    }
+    if area.height >= 3 {
+        let list_area = Rect {
+            y: area.y.saturating_add(2),
+            height: area.height.saturating_sub(2),
+            ..area
+        };
+        let capacity = usize::from(list_area.height);
+        let mut lines = crate::components::picker_rows_with(picker, capacity, theme, false);
+        let start = selected.saturating_sub(capacity.max(1) - 1);
+        for (line, item) in lines.iter_mut().zip(visible.iter().skip(start)) {
+            if let Some((winner, _)) = menu.display_conflict(*item)
+                && theme.color(Token::Error) != ratatui::style::Color::Reset
+            {
+                let background = if winner {
+                    ratatui::style::Color::Yellow
+                } else {
+                    ratatui::style::Color::LightRed
+                };
+                line.style = line.style.bg(background).fg(ratatui::style::Color::Black);
+            }
+        }
+        frame.render_widget(Paragraph::new(lines), list_area);
+    }
+    (input, picker_hint(picker.kind, rows[3].width))
+}
+
 /// Draw the rows of a picker and return its input line and key hint.
 fn draw_picker_body(
     frame: &mut Frame,
@@ -813,16 +957,34 @@ fn picker_hint(kind: PickerKind, width: u16) -> &'static str {
         PickerKind::Goals => {
             "Enter select · Space expand · a save current · e edit · d delete · Esc back"
         }
-        PickerKind::Models if width >= 73 => {
-            "←/→ providers · ↑↓ models · Enter select · / search · a add · Esc back"
+        PickerKind::Permissions => {
+            "Tab/click switch list · ↑/↓ move · a add · e edit · d delete · r reset · Esc back"
         }
-        PickerKind::Models => "←/→ · ↑↓ · Enter select · Esc back",
+        PickerKind::Models if width >= 73 => {
+            "←/→ providers · ↑↓ models · Enter select · / search · + add · d delete · Esc back"
+        }
+        PickerKind::Models => "←/→ · ↑↓ · Enter select · / search · d delete · Esc back",
         _ => "Esc back | Enter select | arrows | / search",
     }
 }
 
+/// Rows needed by the branch confirmation. A short prompt needs five rows:
+/// one prompt row, two explanations, and two border rows.
+pub fn confirmation_rows(prompt: &str, screen_width: u16) -> u16 {
+    let width = usize::from(theme::modal_width(screen_width))
+        .saturating_sub(2)
+        .max(1);
+    let rows: usize = sanitize(prompt)
+        .lines()
+        .map(|line| line.chars().count().saturating_add(width - 1) / width)
+        .map(|rows| rows.max(1))
+        .sum();
+    u16::try_from(rows.max(1) + 4).unwrap_or(u16::MAX)
+}
+
 fn draw_branch_confirmation(frame: &mut Frame, prompt: &str, theme: Theme) {
-    let rect = theme::panel_below(frame.area(), 22, theme::MODAL_RESERVED_TOP);
+    let rows = confirmation_rows(prompt, frame.area().width);
+    let rect = theme::content_modal_below(frame.area(), rows, theme::MODAL_RESERVED_TOP);
     let inner = panel(frame, rect, "Confirm branch", theme, Token::Warning);
     if inner.width < 16 || inner.height < 3 {
         frame.render_widget(
@@ -860,6 +1022,9 @@ fn draw_mode_body(
     theme: Theme,
 ) -> (String, &'static str) {
     match &interaction.mode {
+        Mode::Picker(p) if p.kind == PickerKind::Permissions => {
+            draw_permissions_menu(frame, interaction, rows, p, theme)
+        }
         Mode::Picker(p) => draw_picker_body(frame, rows, p, theme),
         Mode::Waiting(message) => {
             frame.render_widget(
@@ -871,7 +1036,13 @@ fn draw_mode_body(
                 "Esc back",
             )
         }
-        Mode::Login { url, .. } => {
+        Mode::Login {
+            provider,
+            url,
+            automatic,
+            ..
+        } => {
+            let visible_endpoint = provider == "openai-compatible" && *automatic && url.is_none();
             let instructions = interaction.instructions();
             frame.render_widget(
                 Paragraph::new(login_instruction_lines(&instructions, rows[0].width, theme)),
@@ -884,10 +1055,12 @@ fn draw_mode_body(
                 "Enter submits · Esc cancel"
             };
             interaction.add_login_hits(login_hint_hits(rows[3], hint));
-            (
-                format!("> {}", "*".repeat(editor.text().chars().count().min(128))),
-                hint,
-            )
+            let input = if visible_endpoint {
+                sanitize(&editor.text())
+            } else {
+                "*".repeat(editor.text().chars().count().min(128))
+            };
+            (format!("> {input}"), hint)
         }
         _ => {
             frame.render_widget(
@@ -915,6 +1088,12 @@ fn draw_mode_cursor(frame: &mut Frame, interaction: &Interaction, editor: &Edito
     use unicode_width::UnicodeWidthStr;
     let cursor = match &interaction.mode {
         Mode::Picker(p) if p.searching => Some(8 + p.filter.width()),
+        Mode::Login {
+            provider,
+            url: None,
+            automatic: true,
+            ..
+        } if provider == "openai-compatible" => Some(2 + editor.before_cursor().width()),
         Mode::Login { .. } => Some(2 + editor.before_cursor().chars().count().min(128)),
         Mode::ModelInput { .. } => Some(2 + editor.before_cursor().width()),
         _ => None,
@@ -983,7 +1162,19 @@ pub fn draw(frame: &mut Frame, interaction: &Interaction, editor: &Editor, state
         Mode::Waiting(_) => "Request pending",
         Mode::Chat => unreachable!(),
     };
-    let inner = panel(frame, rect, title, theme, Token::Border);
+    // A permission prompt owns the keys, so its panel border and title carry the
+    // accent color. A grey title reads as inert text and hides the open editor.
+    let prompt_open = matches!(&interaction.mode, Mode::Picker(picker) if picker.kind == PickerKind::Permissions)
+        && interaction
+            .permissions
+            .as_ref()
+            .is_some_and(|menu| menu.prompt_open());
+    let border = if prompt_open {
+        Token::Emerald
+    } else {
+        Token::Border
+    };
+    let inner = panel(frame, rect, title, theme, border);
     if inner.width < 16 || inner.height < 5 {
         frame.render_widget(
             Paragraph::new("Resize terminal. Esc back.").wrap(Wrap { trim: false }),

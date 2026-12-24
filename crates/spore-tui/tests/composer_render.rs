@@ -1,7 +1,11 @@
 //! Composer rendering regression: a wrapped line must show each character once.
 
 use ratatui::{Terminal, backend::TestBackend};
-use spore_tui::{ClientState, Editor, commands::Interaction};
+use spore_tui::{
+    ClientState, Editor,
+    commands::Interaction,
+    theme::{ColorMode, Theme},
+};
 
 fn rows(width: u16, height: u16, state: &ClientState, editor: &Editor) -> Vec<String> {
     let ui = Interaction::default();
@@ -229,7 +233,16 @@ fn selected_composer_text_renders_with_a_selection_background() {
     let ui = Interaction::default();
     let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
     terminal
-        .draw(|frame| spore_tui::ui::draw_interactive(frame, &state, &editor, 0, &ui))
+        .draw(|frame| {
+            spore_tui::ui::draw_interactive_with_theme(
+                frame,
+                &state,
+                &editor,
+                0,
+                &ui,
+                Theme::new(ColorMode::TrueColor, false),
+            )
+        })
         .unwrap();
     let buffer = terminal.backend().buffer();
     let row = (0..20)

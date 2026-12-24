@@ -203,6 +203,8 @@ pub struct ClientState {
     /// First Esc armed cancellation; the next Esc interrupts.
     pub cancel_prompt: bool,
     pub cancellation_requested: bool,
+    /// A `/compact` request has no reply yet. It can outlive a turn.
+    pub manual_compaction: bool,
     pub ready: bool,
     /// Capabilities the server advertised during `initialize`.
     pub capabilities: BTreeSet<String>,
@@ -221,6 +223,8 @@ pub struct ClientState {
     /// Reader-owned shell output. It never enters the transcript, the session
     /// journal, or a model turn, and each block stays on the page it ran on.
     pub execs: Vec<execs::ExecBlock>,
+    /// Submitted shell commands waiting for their start event and server id.
+    pub(crate) pending_exec_origins: VecDeque<(String, execs::ExecOrigin)>,
     /// Mouse selection in terminal cells. Rendered as a highlight and copied
     /// when the drag ends.
     pub selection: Option<((u16, u16), (u16, u16))>,
@@ -262,6 +266,8 @@ pub struct ClientState {
     pub proxy_polling: bool,
     pub queued: VecDeque<QueuedPrompt>,
     pub question: Option<crate::question::Form>,
+    /// Waits for the event loop to hand it to the desktop worker.
+    pub desktop_requests: Vec<crate::clipboard::DesktopRequest>,
     /// Screen rectangle painted by the question form in the last frame.
     pub question_area: std::cell::Cell<Option<ratatui::layout::Rect>>,
     pub approval: Option<spore_protocol::ApprovalRequest>,
@@ -280,7 +286,13 @@ pub struct ClientState {
     /// Live quota windows of the active account, from the last usage fetch.
     /// The status line shows 5h and 7d from here before the snapshot summary.
     pub quota: Option<crate::usage_panel::ActiveQuota>,
+    /// Every account from the usage replies, with its last known windows.
+    pub usage_accounts: Vec<spore_protocol::UsageAccount>,
     pub agents: Vec<AgentRow>,
+    /// Running background jobs in the current session, from `JobsState`.
+    pub running_jobs: usize,
+    /// Running services in the current session, from `JobsState`.
+    pub running_services: usize,
     pub skills: Vec<completion::SkillSpec>,
     pub show_agents: bool,
     pub agent_scroll: u16,
@@ -343,10 +355,14 @@ pub struct ClientState {
     pub(crate) transcript_window: usize,
     /// When the newest notice stops showing. Notices are transient by design.
     pub(crate) notice_deadline: Option<std::time::Instant>,
-    /// Summary activity has its own clock, including manual compaction without a turn.
-    pub(crate) compaction_started: Option<std::time::Instant>,
-    /// Current summary phase reported by the host.
-    pub(crate) compaction_stage: Option<String>,
+    /// Manual summary activity has its own clock and survives turn events.
+    pub(crate) manual_compaction_started: Option<std::time::Instant>,
+    /// Current manual summary phase reported by the host.
+    pub(crate) manual_compaction_stage: Option<String>,
+    /// Turn-owned summary activity, kept separate from manual compaction.
+    pub(crate) turn_compaction_started: Option<std::time::Instant>,
+    /// Current turn-owned summary phase reported by the host.
+    pub(crate) turn_compaction_stage: Option<String>,
     pub(crate) sequence: u64,
     /// Prompts submitted by this client. A page response captured before a
     /// later submission describes output the new turn already replaced.
@@ -599,6 +615,27 @@ impl ClientState {
         }
         self.transcript_anchor = Some(bottom);
     }
+    /// Load a page the server returned. When the page replaces the live view
+    /// of a reader who scrolled back, the page keeps that offset from the last
+    /// line. A new page starts at the end, so without this the reader would
+    /// jump to the end of the answer when the turn saves its page.
+    pub fn load_page(
+        &mut self,
+        value: &Value,
+        follow_latest: bool,
+        session: Option<String>,
+    ) -> Result<(), &'static str> {
+        let held = if self.page_selected() {
+            0
+        } else {
+            self.transcript_scroll
+        };
+        self.pages.load_from(value, follow_latest, session)?;
+        if held > 0 && self.page_selected() && self.pages.scroll == 0 {
+            self.pages.scroll = held;
+        }
+        Ok(())
+    }
     /// Move the current viewport up by a fixed number of transcript rows.
     /// Oversized sentinels from `scroll_page_top` collapse to the real bound
     /// first, so one press moves one increment instead of staying pinned.
@@ -710,22 +747,33 @@ impl ClientState {
     }
 
     pub fn is_compacting(&self) -> bool {
-        self.compaction_started.is_some()
+        self.manual_compaction_started.is_some() || self.turn_compaction_started.is_some()
     }
 
     /// Current compaction phase reported by the host, when one is active.
     pub fn compaction_stage(&self) -> Option<&str> {
-        self.compaction_stage.as_deref()
+        if self.manual_compaction_started.is_some() {
+            self.manual_compaction_stage.as_deref()
+        } else {
+            self.turn_compaction_stage.as_deref()
+        }
     }
 
     pub fn working_status(&self, now: std::time::Instant) -> String {
         // The clock may not have started yet (turn start not received, or a
         // reattached turn); the phase still shows with a zero clock.
         if self.busy || self.is_compacting() {
-            let elapsed = self.compaction_started.map_or_else(
-                || self.activity.elapsed(now),
-                |started| now.saturating_duration_since(started),
-            );
+            let phase = self.working_phase();
+            // A turn that runs beside a compaction keeps its own clock.
+            let compaction_started = self
+                .manual_compaction_started
+                .or(self.turn_compaction_started);
+            let elapsed = compaction_started
+                .filter(|_| !self.busy || phase == "Compacting Context")
+                .map_or_else(
+                    || self.activity.elapsed(now),
+                    |started| now.saturating_duration_since(started),
+                );
             let theme = crate::theme::Theme::current(self.preferences.colors);
             let frames = if theme.ascii {
                 ["|", "/", "-", "\\"]
@@ -737,7 +785,6 @@ impl ClientState {
             } else {
                 ""
             };
-            let phase = self.working_phase();
             // "Working - " marks active model or tool work only. Waiting,
             // retry, approval, and cancel phases show the bare phase.
             let active = [
@@ -754,8 +801,7 @@ impl ClientState {
             let elapsed = crate::activity::format_elapsed(elapsed);
             let status = if phase == "Compacting Context" && self.is_compacting() {
                 let stage = self
-                    .compaction_stage
-                    .as_deref()
+                    .compaction_stage()
                     .map(|stage| format!(" ({stage})"))
                     .unwrap_or_default();
                 format!("Compacting Context{stage} - {elapsed}")
@@ -776,7 +822,7 @@ impl ClientState {
     /// Handle Esc after modal and completion handlers. Never change the draft.
     /// Return true only when a second press requests cancellation.
     pub fn composer_escape(&mut self, guard: &mut crate::CancelGuard, now_ms: u64) -> bool {
-        if !self.busy {
+        if !self.can_cancel() {
             self.cancel_prompt = false;
             guard.reset();
             return false;
@@ -785,13 +831,37 @@ impl ClientState {
         self.cancel_prompt = !cancel;
         cancel
     }
+    /// A turn or a compaction runs, so a cancel request has a target.
+    pub fn can_cancel(&self) -> bool {
+        self.busy || self.is_compacting()
+    }
+    pub(crate) fn compaction_answered(&mut self) {
+        self.manual_compaction = false;
+        self.manual_compaction_started = None;
+        self.manual_compaction_stage = None;
+        // A turn owns its own compaction status, for example when the server
+        // refuses `/compact` during an automatic one.
+        if !self.busy {
+            self.cancellation_requested = false;
+            self.cancel_prompt = false;
+            self.status = if self.is_compacting() {
+                "Compacting context".into()
+            } else {
+                "Ready".into()
+            };
+        }
+    }
     pub fn request_cancellation(&mut self) {
         self.cancellation_requested = true;
         self.cancel_prompt = false;
         self.status = "Cancellation requested".into();
     }
     pub fn disconnected(&mut self) {
-        self.compaction_started = None;
+        self.manual_compaction_started = None;
+        self.manual_compaction_stage = None;
+        self.turn_compaction_started = None;
+        self.turn_compaction_stage = None;
+        self.manual_compaction = false;
         self.activity.finish(std::time::Instant::now());
         self.busy = false;
         self.cancel_prompt = false;
@@ -1018,7 +1088,16 @@ impl ClientState {
             ));
         }
         if self.snapshot["session"] != snapshot["session"] {
-            self.compaction_started = None;
+            self.manual_compaction = false;
+            self.manual_compaction_started = None;
+            self.manual_compaction_stage = None;
+            self.turn_compaction_started = None;
+            self.turn_compaction_stage = None;
+            self.cancellation_requested = false;
+            self.cancel_prompt = false;
+            if !self.busy {
+                self.status = "Ready".into();
+            }
             self.context_tokens = 0;
             self.interaction_context_start = 0;
             self.cache_route.clear();
@@ -1034,6 +1113,8 @@ impl ClientState {
             self.proxy_status = None;
             self.proxy_scroll = 0;
             self.tool_names.clear();
+            self.running_jobs = 0;
+            self.running_services = 0;
             self.activity = activity::Activity::default();
             if !self.busy {
                 self.status = "Ready".into();
@@ -1069,12 +1150,16 @@ impl ClientState {
         // the streaming answer and its thinking blocks, and the durable history
         // already covers everything before this turn, so replacing them would
         // blank the rest of the turn until a page load re-rendered it.
-        if !self.busy {
+        // A rebuild also loses formatted tool blocks, because history keeps the
+        // raw tool text and no tool call. Replace only an empty transcript or a
+        // different session.
+        let session_changed = self.snapshot["session"] != snapshot["session"];
+        if !self.busy && (self.entries.is_empty() || session_changed) {
             self.entries = entries;
         }
         self.accept_snapshot_pages(&snapshot);
-        let session_changed = self.snapshot["session"] != snapshot["session"];
         self.snapshot = snapshot;
+        self.select_quota();
         if session_changed {
             self.load_command_output();
         }
@@ -1117,6 +1202,9 @@ impl ClientState {
         }
     }
     fn on_text_delta(&mut self, turn: &str, text: &str) {
+        if self.pages.stream_delta(turn, text, false) {
+            return;
+        }
         if self.side_turn.as_deref() == Some(turn) {
             return;
         }
@@ -1127,6 +1215,9 @@ impl ClientState {
         self.move_answer_last(turn);
     }
     fn on_reasoning_delta(&mut self, turn: String, text: String) {
+        if self.pages.stream_delta(&turn, &text, true) {
+            return;
+        }
         if self.side_turn.as_deref() == Some(turn.as_str()) {
             return;
         }
@@ -1148,6 +1239,26 @@ impl ClientState {
             });
         }
     }
+    /// Remove a prompt that the server withdrew after a quick cancellation.
+    /// A following state snapshot owns the remaining durable history.
+    fn on_prompt_withdrawn(&mut self, turn: &str, _prompt_id: u64) {
+        if let Some(index) = self.entries.iter().rposition(|entry| entry.role == "user") {
+            self.entries.truncate(index);
+        }
+        self.entries
+            .retain(|entry| entry.turn.as_deref() != Some(turn));
+        self.busy = false;
+        self.active_turn = None;
+        self.cancel_prompt = false;
+        self.cancellation_requested = false;
+        self.status = "Cancelled".into();
+        if self.pages.follow_latest {
+            self.pages.prompt_id = None;
+            self.pages.index = None;
+            self.pages.text = None;
+            self.pages.sections.clear();
+        }
+    }
     /// End a turn. Returns the final text and status for the caller.
     fn on_turn_finished(
         &mut self,
@@ -1157,13 +1268,19 @@ impl ClientState {
         prompt_id: Option<u64>,
         elapsed_ms: Option<u64>,
     ) -> Option<(String, String)> {
+        let text = if status == "failed" && text.trim().is_empty() {
+            "Interaction failed without a diagnostic from the server.".to_owned()
+        } else {
+            text
+        };
+        self.pages.finish_stream(&turn, &text);
         if self.detached_turn.as_deref() == Some(turn.as_str()) {
             self.detached_turn = None;
         }
         if self.side_turn.as_deref() == Some(turn.as_str()) {
             // The detached answer now lives on its own page; nothing of it
-            // belongs in the live view of the primary turn. A failure has no
-            // page, so its reason has to surface here.
+            // belongs in the live view of the primary turn. A failure can leave
+            // only a pending question, so also surface its reason as a notice.
             self.side_turn = None;
             self.entries
                 .retain(|entry| entry.turn.as_deref() != Some(turn.as_str()));
@@ -1179,7 +1296,8 @@ impl ClientState {
             return Some((text, status));
         }
         self.approval = None;
-        self.compaction_started = None;
+        self.turn_compaction_started = None;
+        self.turn_compaction_stage = None;
         self.busy = false;
         // A durable page fetched while the turn ran stops at the output it
         // already had. Keep the live entries, which own the answer, until a
@@ -1192,7 +1310,11 @@ impl ClientState {
         self.cancellation_requested = false;
         self.active_turn = None;
         self.activity.finish(std::time::Instant::now());
-        self.status = status.clone();
+        self.status = if self.is_compacting() {
+            "Compacting context".into()
+        } else {
+            status.clone()
+        };
         if status == "failed" {
             self.show_failure(&turn, &text);
         }
@@ -1257,6 +1379,9 @@ impl ClientState {
         self.status = format!("Running {name}");
         self.track_tool(&id, &name);
         let text = spore_protocol::preview::tool_preview(&name, arguments).unwrap_or_else(|| {
+            if name == "delegate" {
+                return spore_protocol::preview::delegate_call(arguments);
+            }
             format!(
                 "{name}{} · running",
                 arguments["command"]
@@ -1304,15 +1429,24 @@ impl ClientState {
         if diff_tool {
             finish_diff_entry(entry, tracked.as_deref() == Some("edit"), is_error, &output);
         } else {
-            let name = entry
-                .text
-                .strip_suffix(" · running")
-                .unwrap_or(&entry.text)
-                .to_owned();
-            entry.text = format!(
-                "{name} · {}\n{output}",
-                if is_error { "failed" } else { "completed" }
-            );
+            let text = entry.text.clone();
+            let (first, rest) = text.split_once('\n').unwrap_or((text.as_str(), ""));
+            let name = first.strip_suffix(" · running").unwrap_or(first).to_owned();
+            let output = if is_error {
+                output
+            } else {
+                spore_protocol::preview::readable_output(
+                    tracked.as_deref().unwrap_or_default(),
+                    &output,
+                )
+                .unwrap_or(output)
+            };
+            let status = if is_error { "failed" } else { "completed" };
+            entry.text = if rest.is_empty() {
+                format!("{name} · {status}\n{output}")
+            } else {
+                format!("{name} · {status}\n{rest}\n{output}")
+            };
             if is_error && entry.role != "exec" {
                 entry.role = "error".into();
             }
@@ -1374,7 +1508,7 @@ impl ClientState {
                 self.pages.read_detached_next();
                 if let Some((current, shown_total, ordinal)) = self.pages.latest_detached_label() {
                     self.note(format!(
-                        "Side answer saved: Page {current}/{shown_total} - Detached [{ordinal}]."
+                        "Side question: Page {current}/{shown_total} - Detached [{ordinal}]."
                     ));
                 }
             }
@@ -1396,6 +1530,7 @@ impl ClientState {
     }
 
     fn discard_response(&mut self, turn: &str, text_bytes: usize, reasoning_bytes: usize) {
+        self.pages.discard_stream(turn, text_bytes, reasoning_bytes);
         self.transcript.discard(turn, text_bytes);
         let mut remaining = reasoning_bytes;
         for entry in self
@@ -1428,11 +1563,11 @@ impl ClientState {
         }
         let context = approval_context(&request);
         let name = if request.name.is_empty() {
-            "unknown"
+            "unknown".to_owned()
         } else {
-            &request.name
+            crate::sanitize(&request.name.chars().take(64).collect::<String>())
         };
-        self.note(format!("Tool approval pending{context}. Review {name} arguments: {}. Up and Down move the highlight, Enter answers the highlighted choice: Allow once, Allow and remember, or Deny. Ctrl+Y allows this call once. Ctrl+A or Ctrl+Shift+Y always allows this exact command or path. Ctrl+N, Ctrl+C, or Escape denies. The prompt waits until you answer or cancel.", request.arguments));
+        self.note(format!("Tool approval pending{context}. Review {name} arguments in the approval dialog. Argument values are omitted from notices. Up and Down move the highlight, Enter answers the highlighted choice: Allow once, Allow and remember, or Deny. Ctrl+Y allows this call once. Ctrl+A or Ctrl+Shift+Y always allows this exact command or path. Ctrl+N, Ctrl+C, or Escape denies. The prompt waits until you answer or cancel."));
         self.approval_cursor = 0;
         self.approval = Some(request);
     }
@@ -1498,6 +1633,17 @@ impl ClientState {
         }
     }
 
+    /// A turn that nobody submitted while a recorded goal is active: the server
+    /// continued the goal on its own. A user prompt or a resume marks the client
+    /// busy first, so only an idle client reaches this.
+    fn automatic_goal_turn(&self) -> bool {
+        !self.busy
+            && self
+                .goal
+                .as_ref()
+                .is_some_and(|goal| goal["status"] == "active")
+    }
+
     fn on_turn_started(&mut self, turn: String) {
         // A side turn never owns the composer, even after the primary turn ends.
         if self.side_turn.as_deref() == Some(turn.as_str()) {
@@ -1507,6 +1653,17 @@ impl ClientState {
         if primary && self.goal_resume_page {
             self.goal_resume_page = false;
             self.submitted("Continue your goal");
+        } else if primary && self.automatic_goal_turn() {
+            // The server started this turn by itself. A reader who scrolled
+            // back stays on the page being read, and the new page is added
+            // behind it. Any other reader gets a fresh live page.
+            if self.scrolled_back() > 0 {
+                if self.page_selected() {
+                    self.pages.follow_latest = false;
+                }
+            } else {
+                self.submitted("Continue your goal");
+            }
         }
         self.busy = true;
         if primary {
@@ -1552,17 +1709,27 @@ impl ClientState {
         if !turn.is_empty() && self.active_turn.as_deref() != Some(turn) {
             return;
         }
+        let (started, current_stage) = if turn.is_empty() {
+            (
+                &mut self.manual_compaction_started,
+                &mut self.manual_compaction_stage,
+            )
+        } else {
+            (
+                &mut self.turn_compaction_started,
+                &mut self.turn_compaction_stage,
+            )
+        };
         if active {
-            self.compaction_started
-                .get_or_insert_with(std::time::Instant::now);
+            started.get_or_insert_with(std::time::Instant::now);
             if let Some(stage) = stage {
-                self.compaction_stage = Some(stage.into());
+                *current_stage = Some(stage.into());
             }
         } else {
-            self.compaction_started = None;
-            self.compaction_stage = None;
+            *started = None;
+            *current_stage = None;
         }
-        self.status = if active {
+        self.status = if self.is_compacting() {
             "Compacting context"
         } else if self.busy {
             "Waiting for model"
@@ -1701,6 +1868,15 @@ impl ClientState {
         self.sequence = event.sequence;
         let turn = event.turn_id.unwrap_or_default();
         self.recover_turn_activity(&event.kind, &turn);
+        if matches!(
+            event.kind,
+            EventKind::TurnStarted
+                | EventKind::TurnFinished { .. }
+                | EventKind::ToolFinished { .. }
+                | EventKind::ExecFinished { .. }
+        ) {
+            self.expire_footer_git();
+        }
         match event.kind {
             EventKind::ToolApprovalRequested { request } => self.on_approval_requested(request),
             EventKind::SteeringApplied { id, text, .. } => self.on_steering_applied(id, text),
@@ -1763,6 +1939,9 @@ impl ClientState {
                 context_tokens,
             } => self.on_route(provider, model, role, thinking, context_tokens),
             EventKind::TurnStarted => self.on_turn_started(turn),
+            EventKind::PromptWithdrawn { prompt_id } => {
+                self.on_prompt_withdrawn(&turn, prompt_id);
+            }
             EventKind::TextDelta { text } => self.on_text_delta(&turn, &text),
             EventKind::ReasoningDelta { text } => self.on_reasoning_delta(turn, text),
             EventKind::TurnFinished {
@@ -1798,6 +1977,8 @@ impl ClientState {
             } => self.on_tool_finished(id, is_error, output),
             EventKind::RequestStarted { purpose, .. } => self.on_request_started(&turn, &purpose),
             EventKind::ToolTiming { .. }
+            | EventKind::VerificationEvidence { .. }
+            | EventKind::RequestComposition { .. }
             | EventKind::RequestSent { .. }
             | EventKind::RequestHeaders { .. }
             | EventKind::RequestFirstResponse { .. }
@@ -1823,7 +2004,28 @@ impl ClientState {
                 question,
             } => self.on_question_state(session_id, question)?,
             EventKind::AccountsState { accounts } => self.accounts = accounts,
-            EventKind::JobsState { .. } => {}
+            EventKind::JobsState { session_id, jobs } => {
+                if self.snapshot["session"].as_str() == Some(session_id.as_str()) {
+                    self.running_jobs = jobs
+                        .iter()
+                        .filter(|job| {
+                            job.kind == spore_protocol::JobKind::Job
+                                && matches!(
+                                    job.status,
+                                    spore_protocol::JobStatus::Running
+                                        | spore_protocol::JobStatus::Stalled
+                                )
+                        })
+                        .count();
+                    self.running_services = jobs
+                        .iter()
+                        .filter(|job| {
+                            job.kind == spore_protocol::JobKind::Service
+                                && job.status == spore_protocol::JobStatus::Running
+                        })
+                        .count();
+                }
+            }
             EventKind::JobCompleted { job } => {
                 if self.snapshot["session"] == job.session_id {
                     self.note(format!("Job {}: {:?}", job.id, job.status));

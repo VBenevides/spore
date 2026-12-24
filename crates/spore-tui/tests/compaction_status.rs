@@ -430,3 +430,51 @@ fn delayed_compaction_events_do_not_replace_a_finished_status() {
     assert_eq!(state.status, "failed");
     assert!(!state.busy);
 }
+
+#[test]
+fn manual_compaction_report_shows_elapsed_and_usage_once() {
+    let mut state = ClientState::default();
+    let notes = state.notes.len();
+    apply(
+        &mut state,
+        1,
+        "",
+        EventKind::ContextCompaction {
+            active: true,
+            stage: Some("summarizing request 1 of 2".into()),
+        },
+    );
+    let stage = state.compaction_stage().unwrap();
+    assert!(stage.contains("request 1 of 2"), "{stage}");
+    apply(
+        &mut state,
+        2,
+        "",
+        EventKind::CompactionReport {
+            elapsed_ms: 1_500,
+            input_tokens: 50,
+            output_tokens: 10,
+            cache_read_tokens: 7,
+            reused: false,
+            fallback: false,
+            discarded: false,
+        },
+    );
+    assert_eq!(state.notes.len(), notes + 1);
+    let note = state.notes.back().unwrap();
+    assert!(note.contains("00h 00m 01s"), "{note}");
+    assert!(note.contains("50 in / 10 out"), "{note}");
+    assert!(note.contains("cache read 7"), "{note}");
+    apply(
+        &mut state,
+        3,
+        "",
+        EventKind::ContextCompaction {
+            active: false,
+            stage: Some("complete".into()),
+        },
+    );
+    assert!(!state.is_compacting());
+    assert!(state.compaction_stage().is_none());
+    assert_eq!(state.status, "Ready");
+}

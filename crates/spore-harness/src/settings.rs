@@ -1,5 +1,6 @@
 //! Settings metadata and trusted update validation.
 use crate::config::Config;
+use crate::path_permissions::List as spore_harness_list;
 use serde_json::Value;
 use spore_protocol::settings::{self, Setting, Snapshot};
 
@@ -21,7 +22,8 @@ pub fn authorize(
     update.validate()
 }
 
-const EDITABLE_KEYS: [&str; 30] = [
+const EDITABLE_KEYS: &[&str] = &[
+    "agent_backend",
     "provider",
     "pinned_model",
     "model",
@@ -32,23 +34,31 @@ const EDITABLE_KEYS: [&str; 30] = [
     "defer_optional_tools",
     "modules",
     "delegation_enabled",
-    "max_agents",
+    "max_subagents",
     "provider_rotation",
     "auto_continue_on_quota",
-    "automatic_job_response",
+    "job_budget_ms",
     "fallback",
     "adhd",
     "compact_threshold_percent",
     "compact_after_tokens",
     "compact_keep_recent_tokens",
     "compact_summary_tokens",
-    "compact_parallel_prepare",
-    "compact_background",
     "sandbox_network",
+    "sandbox_ssh_agent",
+    "web_network",
     "sandbox_read_only_home",
+    "sandbox_cpu_cores",
+    "sandbox_memory_mb",
+    "sandbox_scratch_mb",
+    "credentials_aws",
+    "credentials_gcloud",
+    "credentials_kubernetes",
     "read_only_roots",
+    "writable_roots",
     "session_retention_days",
     "archived_tool_limit_kb",
+    "job_budget_ms",
     "git.name",
     "git.email",
     "quota",
@@ -58,6 +68,9 @@ const EDITABLE_KEYS: [&str; 30] = [
 fn display_value(config: &Config, values: &Value, key: &str) -> Value {
     let text = |value: String| Value::String(value);
     match key {
+        "agent_backend" => {
+            serde_json::to_value(config.agent_backend.preset).expect("serializable backend")
+        }
         "pinned_model" => text(
             config
                 .pinned_model
@@ -127,10 +140,10 @@ fn display_value(config: &Config, values: &Value, key: &str) -> Value {
 }
 
 fn application_text(key: &str) -> &'static str {
-    if settings::RESTART_KEYS.contains(&key) {
-        "applied by an automatic restart"
-    } else if key == "state_dir" {
+    if key == "state_dir" {
         "new trusted launch"
+    } else if settings::RESTART_KEYS.contains(&key) {
+        "applied by an automatic restart"
     } else if settings::STORAGE_KEYS.contains(&key) {
         "next automatic cleanup or /storage clean"
     } else {
@@ -141,10 +154,19 @@ fn application_text(key: &str) -> &'static str {
 fn confirmation_text(key: &str) -> Option<String> {
     match key {
             "delegation_enabled" => Some("Delegation can incur extra provider usage. Child results require review. This setting changes on the restart that Apply performs.".into()),
-            "backend" => Some("Sandbox defaults change on the restart that Apply performs. The none backend has no filesystem or network isolation; Bubblewrap isolates both.".into()),
+            "backend" => Some("This changes the default backend for sessions without a stored choice. To change only the current session, cancel and use /sandbox. The none backend has no filesystem or network isolation; Bubblewrap isolates both. This setting changes on the restart that Apply performs.".into()),
+            "sandbox_ssh_agent" => Some("Enabling the sandbox SSH agent lets sandbox commands authenticate and sign with loaded keys. Private keys are not exposed, but this access is not GitHub-scoped: commands can use any loaded key wherever it is accepted. Enable only for commands you trust. This setting changes on the restart that Apply performs.".into()),
             "sandbox_network" => Some("Sandbox network shares the host network inside Bubblewrap isolation. It changes on the restart that Apply performs and is separate from web tool network access.".into()),
-            "sandbox_read_only_home" => Some("Read-only home exposes the host HOME inside the sandbox for inspection but keeps it read-only. The workspace stays writable at /workspace, Spore state stays readable, and the account store plus known credentials are masked. Not available with the none backend.".into()),
+            "web_network" => Some("Web network lets the web_search and url_context tools send queries and URLs to public servers. It changes on the restart that Apply performs and is separate from sandbox network access. Do not submit secrets.".into()),
+            "sandbox_cpu_cores" => Some("A shell command may use at most this many cores. Zero keeps every core. The limit applies to each command and changes on the restart that Apply performs.".into()),
+            "sandbox_scratch_mb" => Some("The private scratch of one session may use at most this much disk space. Zero removes the limit. The host measures the size every two seconds while a command runs, so a fast writer can pass the limit by a large margin before the next check. This is a guard against a runaway command and not a hard ceiling. A command over the limit ends with a named error. This setting changes on the restart that Apply performs.".into()),
+            "sandbox_memory_mb" => Some("A shell command may use at most this much memory. Zero removes the limit. The kernel stops a command over the bound, and a host without a delegated cgroup refuses the command. This setting changes on the restart that Apply performs.".into()),
+            "credentials_aws" => Some("The agent can read the AWS access key and secret, and any sandboxed command can read them too. The value becomes part of the session journal. This setting changes on the restart that Apply performs.".into()),
+            "credentials_gcloud" => Some("The agent can read the Google Cloud application default credentials, and any sandboxed command can read them too. The refresh token becomes part of the session journal. This setting changes on the restart that Apply performs.".into()),
+            "credentials_kubernetes" => Some("The agent can read the Kubernetes client configuration, and any sandboxed command can read it too. The cluster credentials become part of the session journal. This setting changes on the restart that Apply performs.".into()),
+            "sandbox_read_only_home" => Some("Make home visible shows the real host HOME inside the sandbox as read-only at its real path, and HOME and `~` name that path. The workspace stays writable at its host path and at /workspace, Spore state stays readable, and the account store plus known credentials are masked. Not available with the none backend.".into()),
             "read_only_roots" => Some("Read-only paths expose host files to sandboxed tools on the restart that Apply performs. Mount only directories that are safe to read; the paths remain read-only.".into()),
+            "writable_roots" => Some("Writable project roots stay writable inside Bubblewrap at their host paths, so one session can work across projects. .git/hooks, .git/config, and .spore inside a root stay read-only, and denied paths stay masked. The none backend ignores the mount and keeps the guard rules.".into()),
             "mode" => Some("Tool mode changes immediately after Apply. ACT permits configured write and execution tools; ASK restricts mutations. Existing policy checks remain active.".into()),
             "permission_mode" => Some("Permission mode changes the command approval posture on the restart that Apply performs. Strict is hard ASK, guarded applies deterministic guard decisions with one-call approvals, permissive keeps current ACT behavior, and yolo disables approvals. The sandbox backend does not change.".into()),
             "tools" => Some("Enabled tools change on the restart that Apply performs. Write, edit, and bash can change files or execute commands. The active sandbox and policy do not change now.".into()),
@@ -154,19 +176,72 @@ fn confirmation_text(key: &str) -> Option<String> {
     }
 }
 
+/// One action row per permission list. Each row names its list and shows how
+/// many rows it holds, so a click opens the tab the user means.
+fn push_path_permissions(config: &Config, entries: &mut Vec<Setting>) {
+    let rows = crate::path_permissions::current(&config.state_dir);
+    for (order, (list, name, count)) in [
+        (
+            spore_harness_list::DenyRead,
+            "Blocked paths",
+            rows.deny_read.len(),
+        ),
+        (
+            spore_harness_list::DenyWrite,
+            "Read-only paths",
+            rows.deny_write.len(),
+        ),
+        (
+            spore_harness_list::AllowExceptions,
+            "Allowed exceptions",
+            rows.allow_exceptions.len(),
+        ),
+        (
+            spore_harness_list::WritableRoots,
+            "Extra writable roots",
+            rows.writable_roots.len(),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        entries.push(Setting {
+            key: format!("permissions.{}", list.name()),
+            group: spore_protocol::settings::GROUP_SANDBOX.into(),
+            value: Value::String(format!("{count} row(s)")),
+            saved: None,
+            source: "default".into(),
+            scope: "user default".into(),
+            application: "applied by an automatic restart".into(),
+            restriction: None,
+            choices: vec![],
+            confirmation: None,
+            kind: "action".into(),
+            description: format!(
+                "Open the {name} list. A add, E edit, D delete, R reset every list, Esc back."
+            ),
+            default: Value::Null,
+            max_length: 0,
+            order: 905 + order as u32,
+        });
+    }
+}
+
 fn config_entry(config: &Config, values: &Value, key: &str) -> Setting {
     let editable = EDITABLE_KEYS.contains(&key);
     let value = display_value(config, values, key);
     // Sandbox defaults that only the Bubblewrap backend consumes stay
     // greyed out instead of blocking a backend switch with edits.
-    let inapplicable = (matches!(key, "sandbox_network" | "sandbox_read_only_home")
-        && config.backend != "bubblewrap")
-        .then(|| {
-            format!(
-                "Not used by the {} backend; sandbox network and read-only home apply only to Bubblewrap",
-                config.backend
-            )
-        });
+    let inapplicable = (matches!(
+        key,
+        "sandbox_network" | "sandbox_ssh_agent" | "sandbox_read_only_home" | "sandbox_scratch_mb"
+    ) && config.backend != "bubblewrap")
+    .then(|| {
+        format!(
+            "Not used by the {} backend; sandbox network, the SSH agent, the visible home, and the scratch limit apply only to Bubblewrap",
+            config.backend
+        )
+    });
     Setting {
         key: key.into(),
         group: settings::group(key).into(),
@@ -200,7 +275,7 @@ fn push_default_models(config: &Config, entries: &mut Vec<Setting>) {
         let slot = key.strip_prefix("default_models.").expect("slot key");
         entries.push(Setting {
             key: key.into(),
-            group: settings::GROUPS[1].into(),
+            group: settings::GROUP_AUTH.into(),
             value: defaults[slot].clone(),
             saved: None,
             source: "active configuration".into(),
@@ -233,9 +308,16 @@ fn proxy_reasoning_choices(config: &Config) -> Vec<Value> {
     let mut choices = vec![Value::String("default".into())];
     if let Some((kind, model)) = route {
         choices.extend(
-            crate::reasoning::reasoning_levels(kind, &config.state_dir, &model)
-                .into_iter()
-                .map(|level| Value::String(level.as_str().into())),
+            crate::reasoning::cached_reasoning_levels_for_endpoint(
+                kind,
+                &config.state_dir,
+                &model,
+                (config.provider == Some(kind))
+                    .then_some(config.endpoint.as_deref())
+                    .flatten(),
+            )
+            .into_iter()
+            .map(|level| Value::String(level.as_str().into())),
         );
     }
     choices
@@ -247,7 +329,7 @@ fn push_proxy(config: &Config, entries: &mut Vec<Setting>) {
         let field = key.strip_prefix("api_proxy.").expect("proxy key");
         entries.push(Setting {
             key: key.into(),
-            group: settings::GROUPS[5].into(),
+            group: settings::GROUP_API_PROXY.into(),
             value: proxy[field].clone(),
             saved: None,
             source: "active configuration".into(),
@@ -312,7 +394,7 @@ fn push_skills(config: &Config, entries: &mut Vec<Setting>) {
                 );
                 entries.push(Setting {
                 key: format!("skills.{}.invocation", skill.name),
-                group: settings::GROUPS[2].into(),
+                group: settings::GROUP_AI.into(),
                 value: Value::String(invocation.into()), saved: None, source: source.into(),
                 scope: "user default".into(), application: "current runtime".into(),
                 restriction: Some("Effective invocation is determined by the running configuration, frontmatter, and file verification. It is not a file-access permission.".into()),
@@ -332,7 +414,7 @@ fn push_skills(config: &Config, entries: &mut Vec<Setting>) {
                 ] {
                     entries.push(Setting {
                 key: format!("skills.{}.{field}", skill.name),
-                group: settings::GROUPS[2].into(),
+                group: settings::GROUP_AI.into(),
                 value: Value::Bool(value), saved: None, source: source.into(),
                 scope: "user default".into(), application: "next trusted launch".into(),
                 restriction: None, choices: vec![], kind: "boolean".into(),
@@ -345,7 +427,7 @@ fn push_skills(config: &Config, entries: &mut Vec<Setting>) {
         }
         Err(error) => entries.push(Setting {
             key: "skills.discovery_error".into(),
-            group: settings::GROUPS[2].into(),
+            group: settings::GROUP_AI.into(),
             value: Value::String(error.to_string()),
             saved: None,
             source: "discovery".into(),
@@ -390,7 +472,7 @@ fn push_git(config: &Config, entries: &mut Vec<Setting>) {
     {
         entries.push(Setting {
             key: key.into(),
-            group: settings::GROUPS[0].into(),
+            group: settings::GROUP_GENERAL.into(),
             value: value.map(Value::String).unwrap_or(Value::Null),
             saved: None,
             source: if overridden {
@@ -427,7 +509,7 @@ fn push_interface(entries: &mut Vec<Setting>) {
         let default = settings::default_value(key);
         entries.push(Setting {
             key: key.into(),
-            group: settings::GROUPS[4].into(),
+            group: settings::GROUP_INTERFACE.into(),
             value: default.clone(),
             saved: None,
             source: "default".into(),
@@ -445,11 +527,28 @@ fn push_interface(entries: &mut Vec<Setting>) {
     }
 }
 
+/// Configuration keys the settings page leaves out. A row for one of these
+/// either duplicates an authoritative row or shows a switch that no code reads,
+/// so the page would mislead instead of inform. The configuration file still
+/// accepts all of them.
+pub const HIDDEN_KEYS: [&str; 4] = [
+    // `path-permissions.json` owns writable roots, so the File Permissions row
+    // is the only editor and the two lists cannot disagree.
+    "writable_roots",
+    // Legacy approval switch. Nothing reads it, and `permission_mode` decides.
+    "tool_approvals",
+    // Summary of the seven `default_models.*` rows on the Auth & Models tab.
+    "default_models",
+    // Compatibility override of `context_prune.max_chars`. It wins silently, so
+    // a second read-only row would hide the real control.
+    "stale_tool_chars",
+];
+
 pub fn inventory(config: &Config) -> Snapshot {
     let values = serde_json::to_value(config).expect("serializable configuration");
     let mut entries: Vec<Setting> = settings::CONFIG_KEYS
         .into_iter()
-        .filter(|key| !key.starts_with("git."))
+        .filter(|key| !key.starts_with("git.") && !HIDDEN_KEYS.contains(key))
         .map(|key| config_entry(config, &values, key))
         .collect();
     push_git(config, &mut entries);
@@ -457,6 +556,36 @@ pub fn inventory(config: &Config) -> Snapshot {
     push_proxy(config, &mut entries);
     push_skills(config, &mut entries);
     push_interface(&mut entries);
+    push_path_permissions(config, &mut entries);
+    for (order, name) in spore_protocol::extensions::NAMES.into_iter().enumerate() {
+        let key = format!("extensions.{name}");
+        let enabled = Setting {
+            group: settings::GROUP_EXTENSIONS.into(),
+            value: Value::Bool(config.extensions.enabled(name)),
+            saved: None,
+            source: "active configuration".into(),
+            scope: "user default".into(),
+            application: "applies now; automatic installation runs at startup".into(),
+            restriction: None,
+            choices: vec![],
+            confirmation: None,
+            kind: "boolean".into(),
+            description: spore_protocol::extensions::description(name).into(),
+            default: Value::Bool(true),
+            max_length: 0,
+            order: order as u32,
+            key: key.clone(),
+        };
+        entries.push(Setting {
+            key: format!("{key}.installed"),
+            value: Value::Bool(crate::extensions::installed(name, &config.workspace)),
+            kind: "status".into(),
+            restriction: Some("Installation status is read-only. Use i to install.".into()),
+            default: Value::Null,
+            ..enabled.clone()
+        });
+        entries.push(enabled);
+    }
     Snapshot {
         revision: 0,
         entries,

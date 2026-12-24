@@ -38,7 +38,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .stream(
             Request {
                 system: "Reply briefly.".into(),
-                messages: vec![Message::user("Reply with the word ready.")],
+                messages: vec![Message::user("Reply with the word ready.")].into(),
                 tools: vec![],
                 max_output_tokens: 32,
             },

@@ -14,17 +14,20 @@ pub fn load(config: &Config) -> io::Result<String> {
                 "project instructions must be UTF-8",
             )
         })?;
-        if text.contains('\0') || result.len() + text.len() + 512 > 32_768 {
+        let quoted = serde_json::to_string(&text).map_err(io::Error::other)?;
+        let entry = format!(
+            "\nProject reference file: {}\nSHA-256: {digest}\n{quoted}\n",
+            file.display()
+        );
+        // Bound the escaped entry, not the raw text. JSON quoting can grow a
+        // control character to six bytes and push the prompt past its budget.
+        if text.contains('\0') || result.len() + entry.len() > 32_768 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "project instructions exceed text bounds",
             ));
         }
-        result.push_str(&format!(
-            "\nProject reference file: {}\nSHA-256: {digest}\n{}\n",
-            file.display(),
-            serde_json::to_string(&text).map_err(io::Error::other)?
-        ));
+        result.push_str(&entry);
     }
     if result.is_empty() {
         return Ok(result);

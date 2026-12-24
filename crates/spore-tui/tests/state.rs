@@ -54,6 +54,34 @@ fn final_snapshot_does_not_duplicate_streamed_text() {
 }
 
 #[test]
+fn a_withdrawn_prompt_leaves_the_live_transcript() {
+    let mut state = ClientState::default();
+    state.submitted("forget me");
+    state
+        .apply(Event {
+            sequence: 1,
+            turn_id: Some("turn".into()),
+            kind: EventKind::TurnStarted,
+        })
+        .unwrap();
+    state
+        .apply(Event {
+            sequence: 2,
+            turn_id: Some("turn".into()),
+            kind: EventKind::PromptWithdrawn { prompt_id: 1 },
+        })
+        .unwrap();
+    assert!(
+        !state.display().contains("forget me"),
+        "the withdrawn prompt stayed visible: {}",
+        state.display()
+    );
+    assert!(state.entries.is_empty());
+    assert!(!state.busy);
+    assert!(state.active_turn.is_none());
+}
+
+#[test]
 fn rejected_event_sequences_cannot_start_activity_or_update_usage() {
     let mut state = ClientState::default();
     state
@@ -423,7 +451,10 @@ fn a_snapshot_mid_turn_keeps_the_streaming_answer_visible() {
         "the finished answer stayed hidden: {}",
         state.display()
     );
-    // Idle snapshots still rebuild the transcript from the durable history.
+    let live_display = state.display();
+    assert!(live_display.contains("THINKMARK"), "{live_display}");
+    // Same-session idle snapshots update durable history without replacing the
+    // live answer and thinking blocks that own the visible transcript.
     state
         .apply(Event {
             sequence: 7,
@@ -440,7 +471,8 @@ fn a_snapshot_mid_turn_keeps_the_streaming_answer_visible() {
             },
         })
         .unwrap();
-    assert!(state.display().contains("DURABLE"), "{}", state.display());
+    assert_eq!(state.snapshot["messages"][1]["text"], "DURABLE");
+    assert_eq!(state.display(), live_display);
 }
 
 #[test]
@@ -655,7 +687,7 @@ fn a_detached_page_state_keeps_the_main_total_and_the_view() {
     assert_eq!(state.pages.latest_detached_label(), Some((5, 5, 1)));
     assert_eq!(
         state.notes.back().map(String::as_str),
-        Some("Side answer saved: Page 5/5 - Detached [1].")
+        Some("Side question: Page 5/5 - Detached [1].")
     );
     assert!(state.command_note.is_none());
     assert!(!state.entries.iter().any(|entry| entry.role == "command"));
@@ -1030,4 +1062,127 @@ fn a_failure_replaces_the_empty_row_with_the_reason() {
         [("error", "quota exhausted for codex")],
         "one row names the reason and nothing repeats it"
     );
+}
+
+#[test]
+fn active_job_counts_include_stalled_processes_and_empty_updates_clear_counters() {
+    for (status, expected) in [
+        (JobStatus::Running, 1),
+        (JobStatus::Stalled, 1),
+        (JobStatus::Succeeded, 0),
+        (JobStatus::Failed, 0),
+        (JobStatus::TimedOut, 0),
+        (JobStatus::Blocked, 0),
+        (JobStatus::Cancelled, 0),
+        (JobStatus::Interrupted, 0),
+    ] {
+        let mut state = ClientState::default();
+        state.accept_snapshot(json!({"session":"s1"}));
+        let job = JobSummary {
+            session_id: "s1".into(),
+            id: "build".into(),
+            owner_turn: String::new(),
+            kind: spore_protocol::JobKind::Job,
+            status,
+            sequence: 0,
+            exit_code: None,
+            truncated: false,
+            cancellation_pending: false,
+        };
+        let service = JobSummary {
+            id: "db".into(),
+            kind: spore_protocol::JobKind::Service,
+            status: JobStatus::Running,
+            ..job.clone()
+        };
+        state
+            .apply(Event {
+                sequence: 1,
+                turn_id: None,
+                kind: EventKind::JobsState {
+                    session_id: "s1".into(),
+                    jobs: vec![job, service],
+                },
+            })
+            .unwrap();
+        assert_eq!(state.running_jobs, expected, "{status:?}");
+        assert_eq!(state.running_services, 1, "{status:?}");
+        state
+            .apply(Event {
+                sequence: 2,
+                turn_id: None,
+                kind: EventKind::JobsState {
+                    session_id: "s1".into(),
+                    jobs: vec![],
+                },
+            })
+            .unwrap();
+        assert_eq!(state.running_jobs, 0, "{status:?}");
+        assert_eq!(state.running_services, 0, "{status:?}");
+    }
+}
+
+#[test]
+fn running_jobs_count_only_the_current_session() {
+    let job = |id: &str, status| JobSummary {
+        session_id: "s1".into(),
+        id: id.into(),
+        owner_turn: String::new(),
+        kind: spore_protocol::JobKind::Job,
+        status,
+        sequence: 0,
+        exit_code: None,
+        truncated: false,
+        cancellation_pending: false,
+    };
+    let service = |id: &str, status| JobSummary {
+        session_id: "s1".into(),
+        id: id.into(),
+        owner_turn: String::new(),
+        kind: spore_protocol::JobKind::Service,
+        status,
+        sequence: 0,
+        exit_code: None,
+        truncated: false,
+        cancellation_pending: false,
+    };
+    let mut state = ClientState::default();
+    state.accept_snapshot(json!({"session": "s1"}));
+    state
+        .apply(Event {
+            sequence: 1,
+            turn_id: None,
+            kind: EventKind::JobsState {
+                session_id: "s1".into(),
+                jobs: vec![
+                    job("one", JobStatus::Running),
+                    job("two", JobStatus::Running),
+                    job("done", JobStatus::Succeeded),
+                    service("db", JobStatus::Running),
+                ],
+            },
+        })
+        .unwrap();
+    assert_eq!(state.running_jobs, 2);
+    assert_eq!(state.running_services, 1, "a service is not a job");
+
+    state
+        .apply(Event {
+            sequence: 2,
+            turn_id: None,
+            kind: EventKind::JobsState {
+                session_id: "s2".into(),
+                jobs: vec![job("other", JobStatus::Running)],
+            },
+        })
+        .unwrap();
+    assert_eq!(
+        state.running_jobs, 2,
+        "another session must not alter the count"
+    );
+    assert_eq!(state.running_services, 1);
+
+    state.accept_snapshot(json!({"session": "s2"}));
+    assert_eq!(state.running_jobs, 0, "a session change clears the count");
+    assert_eq!(state.running_services, 0, "services clear as well");
 }

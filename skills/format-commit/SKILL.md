@@ -1,6 +1,7 @@
 ---
 name: format-commit
 description: "Format commit messages with the project type(scope) style. Explicit invocation also creates the requested commit unless the user requests message-only output."
+disable-model-invocation: true
 ---
 
 # Format Commit
@@ -42,16 +43,52 @@ Use this format:
 ```text
 type(scope): short imperative phrase
 
-- change 1: description 1 - reason 1
-- change 2: description 2 - reason 2
-- change 3: description 3 - reason 3
+- topic: imperative change - reason
+
+  One to three sentences about the cause, the tradeoff, or the evidence.
+
+- topic: imperative change - reason
+
+  One to three sentences about the cause, the tradeoff, or the evidence.
 ```
 
 Select an applicable type: `feat`, `fix`, `docs`, `refactor`, `test`, `build`,
 `ci`, `perf`, or `chore`. Replace `scope` with the affected project component.
-Use a short imperative subject.
 
-If implementation or test details help, add a blank line and short bullets.
+Subject rules:
+
+1. Keep the subject at 72 characters or fewer.
+2. Describe one topic. Split unrelated work into separate commits.
+3. Start the phrase with an imperative verb.
+
+Body rules:
+
+1. Write one bullet for each part of the change.
+2. Use the form `topic: imperative change - reason`.
+   The reason explains why the part exists.
+3. Add one paragraph after each bullet. Indent the paragraph by two spaces so
+   it stays inside the list item. Limit the paragraph to three sentences.
+4. Use the paragraph for the detail that the bullet cannot carry: the cause,
+   the tradeoff, or the evidence. Do not repeat the bullet.
+5. Keep the body readable without the diff.
+
+Optional footers go after a blank line, one line for each footer:
+
+```text
+Verified: <command> -> <result>
+Refs: #<issue>
+```
+
+Add `Verified:` only when the command ran. Add `Refs:` or `Closes:` only for a
+tracked issue. Do not point a footer at `TODO.md`, because an ignored TODO file
+does not live in the commit.
+
+Do not put these items in the message:
+
+- a restatement of the diff or an inventory of changed files.
+- reviewer instructions or task assignments.
+- an AI attribution or a generated-by line.
+- a claim about a check that did not run.
 
 ## Breaking changes
 
@@ -67,7 +104,13 @@ changes; any commit type can introduce a breaking change.
 feat(api): require explicit request versions
 
 - request validation: require a version field - prevent ambiguous requests
+
+  Clients sent a different body shape in each release. The new check rejects a
+  request that omits the field.
+
 - tests: cover missing versions - verify rejection behavior
+
+  The suite sends an empty version and a numeric one. Both calls must fail.
 
 BREAKING CHANGE: Requests without a version field are rejected. Add a version field to every request.
 ```
@@ -87,8 +130,9 @@ use `git commit -F -` with a quoted heredoc:
 git commit -F - <<'EOF'
 type(scope): short imperative phrase
 
-- change 1: description 1 - reason 1
-- change 2: description 2 - reason 2
+- topic: imperative change - reason
+
+  One to three sentences about the cause, the tradeoff, or the evidence.
 EOF
 ```
 

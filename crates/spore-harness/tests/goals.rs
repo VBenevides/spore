@@ -15,6 +15,23 @@ fn reopen(root: &tempfile::TempDir) -> Goals {
 }
 
 #[test]
+fn loading_an_absent_state_directory_does_not_create_it() {
+    let root = dir();
+    let missing = root.path().join("absent-state");
+    let goals = Goals::new(missing.clone());
+    assert!(goals.load().unwrap().is_none());
+    assert!(!missing.exists());
+    goals
+        .start("create state explicitly", Budget::default(), None)
+        .unwrap();
+    assert!(missing.is_dir());
+    assert_eq!(
+        goals.load().unwrap().unwrap().objective,
+        "create state explicitly"
+    );
+}
+
+#[test]
 fn a_goal_survives_a_restart_and_needs_durable_output_to_complete() {
     let root = dir();
     let goals = reopen(&root);
@@ -135,6 +152,41 @@ fn changed_tasks_and_uncertain_effects_need_a_user_decision() {
     assert_eq!(cancelled.status, Status::Stopped);
     assert!(goals.stop("again").is_err());
     assert!(goals.complete(&["x".into()]).is_err());
+}
+
+#[test]
+fn uncertain_stop_persists_the_resume_guard_and_rejects_invalid_transitions() {
+    for paused in [false, true] {
+        let root = dir();
+        let goals = reopen(&root);
+        goals
+            .start("uncertain operation", Budget::default(), None)
+            .unwrap();
+        if paused {
+            goals.pause().unwrap();
+        }
+        let before = std::fs::read(goals.path()).unwrap();
+        for reason in ["".to_owned(), " ".to_owned(), "x".repeat(201)] {
+            assert!(goals.stop_uncertain(&reason).is_err());
+            assert_eq!(std::fs::read(goals.path()).unwrap(), before);
+        }
+        let stopped = goals.stop_uncertain("  effect is uncertain  ").unwrap();
+        let restored = reopen(&root).load().unwrap().unwrap();
+        assert_eq!(restored, stopped);
+        assert_eq!(restored.status, Status::Stopped);
+        assert_eq!(restored.stop_reason.as_deref(), Some("effect is uncertain"));
+        assert!(restored.resume_forbidden);
+        assert!(reopen(&root).resume().is_err());
+        let before = std::fs::read(goals.path()).unwrap();
+        assert!(goals.stop_uncertain("again").is_err());
+        assert_eq!(std::fs::read(goals.path()).unwrap(), before);
+
+        goals.start("completed", Budget::default(), None).unwrap();
+        goals.complete(&["output".into()]).unwrap();
+        let before = std::fs::read(goals.path()).unwrap();
+        assert!(goals.stop_uncertain("too late").is_err());
+        assert_eq!(std::fs::read(goals.path()).unwrap(), before);
+    }
 }
 
 #[test]
@@ -316,11 +368,36 @@ fn only_one_goal_is_open_and_inputs_are_bounded() {
     );
     goals.start("first", Budget::default(), None).unwrap();
     assert!(goals.start("second", Budget::default(), None).is_err());
-    // A denied action on an unknown goal reports instead of creating state.
-    let empty = Goals::new(dir().path().to_path_buf());
-    assert!(empty.record_turn(1).is_err());
-    assert!(empty.complete(&["out".into()]).is_err());
+    // A denied action on an unknown goal reports instead of creating a goal.
+    let empty_dir = dir();
+    let empty = Goals::new(empty_dir.path().to_path_buf());
+    assert!(empty_dir.path().is_dir());
+    assert!(
+        empty
+            .record_turn(1)
+            .unwrap_err()
+            .to_string()
+            .contains("no goal is recorded")
+    );
+    assert!(empty_dir.path().is_dir());
+    assert!(
+        empty
+            .complete(&["out".into()])
+            .unwrap_err()
+            .to_string()
+            .contains("no goal is recorded")
+    );
+    assert!(empty_dir.path().is_dir());
     assert!(empty.load().unwrap().is_none());
+    empty
+        .start("valid fixture control", Budget::default(), None)
+        .unwrap();
+    assert_eq!(empty.record_turn(1).unwrap().turns, 1);
+    assert_eq!(
+        empty.complete(&["durable output".into()]).unwrap().status,
+        Status::Completed
+    );
+    assert!(empty_dir.path().is_dir());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

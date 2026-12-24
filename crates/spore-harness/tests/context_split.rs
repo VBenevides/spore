@@ -55,7 +55,7 @@ fn messages(groups: usize, chars: usize) -> Vec<Message> {
 fn request(messages: Vec<Message>) -> Request {
     Request {
         system: "Keep all host checks.".into(),
-        messages,
+        messages: messages.into(),
         tools: vec![],
         max_output_tokens: 1024,
     }
@@ -69,8 +69,7 @@ fn fixture(steps: Vec<Step>) -> (ContextManager, Arc<ScriptedProvider>) {
         })
         .with_compact_threshold_percent(80)
         .with_compact_after_tokens(512_000)
-        .with_compact_keep_recent_tokens(20_000)
-        .with_compact_parallel_prepare(false);
+        .with_compact_keep_recent_tokens(20_000);
     (manager, script)
 }
 fn summary() -> Step {
@@ -413,4 +412,323 @@ async fn oversized_single_group_and_failed_summary_do_not_create_a_loop_or_check
         Err(ModelError::Cancelled)
     ));
     assert_eq!(script.requests().len(), 1);
+}
+
+fn raw_session(messages: &[Message]) -> Vec<Value> {
+    let mut records = vec![json!({"type":"session","page_context_version":1})];
+    for message in messages {
+        records.push(json!({"type":"message","message":message}));
+    }
+    records
+}
+
+fn summary_text(text: &str) -> Step {
+    Step {
+        reply: Reply {
+            text: text.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn repeated_compaction_drops_older_archived_users_but_keeps_loaded_context() {
+    let (manager, script) = fixture(vec![
+        summary_text("first summary facts"),
+        summary_text("second summary facts"),
+    ]);
+    let old = vec![
+        Message::user("old loaded instruction"),
+        Message::assistant_text("old answer"),
+    ];
+    let current = vec![
+        Message::user("current loaded question"),
+        Message::assistant_text("current answer"),
+    ];
+    let mut history = old.clone();
+    history.extend(current.clone());
+    let mut records = raw_session(&history);
+
+    manager.observe(&Usage {
+        input_tokens: 400_000,
+        ..Default::default()
+    });
+    let first = manager
+        .prepare(request(history.clone()), CancellationToken::new())
+        .await
+        .0
+        .unwrap();
+    assert_eq!(first.messages[1], old[0]);
+    assert_eq!(&first.messages[2..], current.as_slice());
+    assert!(
+        first
+            .messages
+            .iter()
+            .any(|m| m.role == "user" && m.text == old[0].text)
+    );
+    // The first summary covers the replaced prefix and keeps the complete
+    // current interaction as the retained suffix.
+    let first_summary_request = &script.requests()[0];
+    let serialized = serde_json::to_string(first_summary_request).unwrap();
+    assert!(serialized.contains("old answer"), "{serialized}");
+    assert!(
+        first_summary_request
+            .messages
+            .iter()
+            .any(|m| m.role == "assistant" && m.text == "old answer")
+    );
+    records.push(checkpoint_record(&records, &history, &first.messages));
+    assert_eq!(pages::restore(&records).unwrap(), first.messages);
+
+    let new_interaction = vec![
+        Message::user("new current question"),
+        Message::assistant_text("new answer"),
+    ];
+    for message in &new_interaction {
+        records.push(json!({"type":"message","message":message}));
+    }
+    let loaded = pages::restore(&records).unwrap();
+    assert_eq!(
+        loaded,
+        first
+            .messages
+            .iter()
+            .cloned()
+            .chain(new_interaction.clone())
+            .collect::<Vec<_>>()
+    );
+
+    manager.observe(&Usage {
+        input_tokens: 410_000,
+        ..Default::default()
+    });
+    let second = manager
+        .prepare(request(loaded.clone()), CancellationToken::new())
+        .await
+        .0
+        .unwrap();
+    let second_serialized = serde_json::to_string(&second).unwrap();
+    assert!(
+        !second_serialized.contains("old loaded instruction"),
+        "older archived user returned: {second_serialized}"
+    );
+    assert!(
+        second.messages[0].text.contains("second summary facts"),
+        "{:?}",
+        second.messages
+    );
+    assert!(
+        second
+            .messages
+            .iter()
+            .any(|m| m.role == "user" && m.text == "current loaded question")
+    );
+    assert!(
+        second.messages.ends_with(&new_interaction),
+        "{:?}",
+        second.messages
+    );
+    let second_summary = &script.requests()[1];
+    let summary_input = serde_json::to_string(second_summary).unwrap();
+    assert!(
+        summary_input.contains("first summary facts"),
+        "{summary_input}"
+    );
+    assert!(
+        summary_input.contains("new current question"),
+        "{summary_input}"
+    );
+    assert!(
+        !summary_input.contains("old loaded instruction"),
+        "archived user text entered the second summary: {summary_input}"
+    );
+
+    records.push(checkpoint_record(&records, &loaded, &second.messages));
+    assert_eq!(pages::restore(&records).unwrap(), second.messages);
+    assert!(
+        !second
+            .messages
+            .iter()
+            .any(|m| m.text == "old loaded instruction"),
+        "{:?}",
+        second.messages
+    );
+}
+
+#[tokio::test]
+async fn repeated_compaction_rejects_an_oversized_current_interaction() {
+    let (manager, script) = fixture(vec![
+        summary_text("first summary facts"),
+        summary_text("second summary facts"),
+    ]);
+    let original = vec![
+        Message::user("old instruction"),
+        Message::assistant_text("old answer"),
+        Message::user("loaded question"),
+        Message::assistant_text("loaded answer"),
+    ];
+    let mut records = raw_session(&original);
+    manager.observe(&Usage {
+        input_tokens: 400_000,
+        ..Default::default()
+    });
+    let first = manager
+        .prepare(request(original.clone()), CancellationToken::new())
+        .await
+        .0
+        .unwrap();
+    records.push(checkpoint_record(&records, &original, &first.messages));
+    let mut loaded = pages::restore(&records).unwrap();
+    loaded.push(Message::user("u".repeat(2_000_000)));
+    manager.observe(&Usage {
+        input_tokens: 410_000,
+        ..Default::default()
+    });
+    let error = manager
+        .prepare(request(loaded), CancellationToken::new())
+        .await
+        .0
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("compacted context and output reservation"),
+        "{error}"
+    );
+    assert_eq!(script.requests().len(), 2);
+    assert_eq!(
+        records
+            .iter()
+            .filter(|record| record["type"] == "context_checkpoint")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn repeated_compaction_keeps_a_loaded_continuation_message() {
+    let (manager, _script) = fixture(vec![
+        summary_text("first summary"),
+        summary_text("second summary"),
+    ]);
+    let original = vec![
+        Message::user("first task"),
+        Message::assistant_text("first answer"),
+        Message::user("Continue the interrupted work"),
+        Message::assistant_text("continued answer"),
+    ];
+    let records = vec![
+        json!({"type":"session","page_context_version":1}),
+        json!({"type":"message","message":original[0]}),
+        json!({"type":"message","message":original[1]}),
+        spore_agent::continuation::record("Continue the interrupted work"),
+        json!({"type":"message","message":original[3]}),
+    ];
+    manager.observe(&Usage {
+        input_tokens: 400_000,
+        ..Default::default()
+    });
+    let first = manager
+        .prepare(request(original.clone()), CancellationToken::new())
+        .await
+        .0
+        .unwrap();
+    let mut committed = records;
+    committed.push(checkpoint_record(&committed, &original, &first.messages));
+    assert_eq!(pages::restore(&committed).unwrap(), first.messages);
+    let new_interaction = vec![
+        Message::user("next question"),
+        Message::assistant_text("next answer"),
+    ];
+    for message in &new_interaction {
+        committed.push(json!({"type":"message","message":message}));
+    }
+    let loaded = pages::restore(&committed).unwrap();
+    manager.observe(&Usage {
+        input_tokens: 410_000,
+        ..Default::default()
+    });
+    let second = manager
+        .prepare(request(loaded.clone()), CancellationToken::new())
+        .await
+        .0
+        .unwrap();
+    assert!(
+        second
+            .messages
+            .iter()
+            .any(|m| m.text == "Continue the interrupted work")
+    );
+    assert!(
+        second.messages.ends_with(&new_interaction),
+        "{:?}",
+        second.messages
+    );
+    committed.push(checkpoint_record(&committed, &loaded, &second.messages));
+    assert_eq!(pages::restore(&committed).unwrap(), second.messages);
+}
+
+#[tokio::test]
+async fn large_archived_loaded_user_is_dropped_before_the_next_record_limit() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("session.jsonl");
+    let mut session = Session::create_new(&path).unwrap();
+    session
+        .append(json!({"type":"session","page_context_version":1}))
+        .unwrap();
+    let huge = "u".repeat(1_600_000);
+    let history = vec![
+        Message::user(huge.clone()),
+        Message::assistant_text("old answer"),
+        Message::user("current question"),
+        Message::assistant_text("current answer"),
+    ];
+    for message in &history {
+        session
+            .append(json!({"type":"message","message":message}))
+            .unwrap();
+    }
+    let (manager, _script) = fixture(vec![
+        summary_text("first summary"),
+        summary_text("second summary"),
+    ]);
+    manager.observe(&Usage {
+        input_tokens: 400_000,
+        ..Default::default()
+    });
+    let first = manager
+        .prepare(request(history.clone()), CancellationToken::new())
+        .await
+        .0
+        .unwrap();
+    let first_checkpoint = checkpoint_record(session.records(), &history, &first.messages);
+    assert!(serde_json::to_vec(&first_checkpoint).unwrap().len() < 2 * 1024 * 1024);
+    session.append(first_checkpoint).unwrap();
+    let new_interaction = vec![
+        Message::user("new question"),
+        Message::assistant_text("new answer"),
+    ];
+    for message in &new_interaction {
+        session
+            .append(json!({"type":"message","message":message}))
+            .unwrap();
+    }
+    let loaded = session.history().unwrap();
+    assert!(loaded.iter().any(|message| message.text == huge));
+    manager.observe(&Usage {
+        input_tokens: 410_000,
+        ..Default::default()
+    });
+    let second = manager
+        .prepare(request(loaded.clone()), CancellationToken::new())
+        .await
+        .0
+        .unwrap();
+    assert!(!second.messages.iter().any(|message| message.text == huge));
+    let second_checkpoint = checkpoint_record(session.records(), &loaded, &second.messages);
+    let serialized = serde_json::to_vec(&second_checkpoint).unwrap();
+    assert!(serialized.len() < 64 * 1024, "{}", serialized.len());
+    session.append(second_checkpoint).unwrap();
+    assert_eq!(session.history().unwrap(), second.messages);
 }

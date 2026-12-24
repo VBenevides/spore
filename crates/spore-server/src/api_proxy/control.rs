@@ -6,17 +6,22 @@ use std::{path::PathBuf, sync::Arc};
 
 pub struct Control {
     owner: Option<runtime::Owner>,
+    reports: Option<runtime::Reports>,
     state_dir: PathBuf,
 }
 impl Control {
     pub fn new(config: &Config) -> Self {
         Self {
             owner: None,
+            reports: None,
             state_dir: config.state_dir.clone(),
         }
     }
     /// Show the running listener values and lock edits while it runs.
     pub fn annotate(&self, snapshot: &mut spore_protocol::settings::Snapshot) {
+        if let Some(reports) = &self.reports {
+            reports.flush();
+        }
         let report = runtime::report(&self.state_dir).ok().flatten();
         let active = report
             .as_ref()
@@ -49,6 +54,9 @@ impl Control {
         runtime::running(&self.state_dir).unwrap_or(true)
     }
     pub fn status(&self, config: &Config) -> Value {
+        if let Some(reports) = &self.reports {
+            reports.flush();
+        }
         match runtime::report(&self.state_dir) {
             Ok(Some(mut status)) => {
                 status["configuration"] = json!(config.api_proxy);
@@ -64,6 +72,25 @@ impl Control {
             }
         }
     }
+    /// Stop the shared listener. The future does not borrow the control, so
+    /// the server loop can continue while it waits.
+    pub fn stop_request(&self) -> impl Future<Output = Result<(), &'static str>> + Send + use<> {
+        let state_dir = self.state_dir.clone();
+        async move {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                runtime::stop_shared(&state_dir),
+            )
+            .await
+            .map_err(|_| "API proxy stop timed out")?
+            .map_err(|_| "API proxy could not stop")
+        }
+    }
+    /// Release the local listener after the shared listener stopped.
+    pub async fn release(&mut self) {
+        self.stop().await;
+        self.reports = None;
+    }
     pub async fn execute(
         &mut self,
         action: Action,
@@ -75,14 +102,8 @@ impl Control {
         match action {
             Action::Status | Action::Log => {}
             Action::Disable => {
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(3),
-                    runtime::stop_shared(&self.state_dir),
-                )
-                .await
-                .map_err(|_| "API proxy stop timed out")?
-                .map_err(|_| "API proxy could not stop")?;
-                self.stop().await;
+                self.stop_request().await?;
+                self.release().await;
             }
             Action::Enable if self.enabled() => {}
             Action::Enable => {
@@ -122,7 +143,7 @@ impl Control {
                     key,
                     handler,
                     Limits::from_config(&config.api_proxy),
-                    Some((reports, route)),
+                    Some((reports.clone(), route)),
                 )
                 .await
                 .map_err(|e| match e.kind() {
@@ -131,6 +152,7 @@ impl Control {
                     }
                     _ => "API proxy listener could not start".into(),
                 })?;
+                self.reports = Some(reports);
                 self.owner = Some(
                     runtime::Owner::start(&self.state_dir, lease, listener)
                         .await

@@ -7,8 +7,11 @@ tasks are hidden-test checks: each task's verify.py decides accuracy.
 Examples:
   python3 benchmarks/run.py --list
   python3 benchmarks/run.py --startup --idle
-  python3 benchmarks/run.py --all --model provider/model
-  python3 benchmarks/run.py --tasks --model provider/model --reps 2
+  python3 benchmarks/run.py --all
+  python3 benchmarks/run.py --tasks --reps 2
+
+The default route is commandcode/deepseek/deepseek-v4.1-flash at low.
+Pass --model and --thinking-level to measure another route.
 """
 
 from __future__ import annotations
@@ -16,6 +19,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
+import logging
 import os
 import pty
 import select
@@ -34,9 +38,12 @@ from pathlib import Path
 from statistics import median
 
 ROOT = Path(__file__).resolve().parent
+LOGGER = logging.getLogger(__name__)
 TASKS = ROOT / "tasks"
 RESULTS = ROOT / "results"
 DEFAULT_STATE = Path.home() / ".spore"
+DEFAULT_MODEL = "commandcode/deepseek/deepseek-v4.1-flash"
+DEFAULT_THINKING_LEVEL = "low"
 THINKING_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 
 
@@ -114,6 +121,7 @@ def probe(harness: Harness) -> None:
     try:
         result = subprocess.run(
             [*harness.command, *harness.startup_args],
+            check=False,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             stdin=subprocess.DEVNULL,
@@ -136,6 +144,7 @@ def startup_benchmark(harness: Harness, runs: int) -> dict:
         try:
             result = subprocess.run(
                 [*harness.command, *harness.startup_args],
+                check=False,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 stdin=subprocess.DEVNULL,
@@ -204,7 +213,8 @@ def _idle_environment(harness: Harness, state_dir: str | None) -> dict:
     env.setdefault("LINES", "40")
     if harness.adapter != "spore":
         return env
-    env["SPORE_STATE_DIR"] = state_dir
+    if state_dir is not None:
+        env["SPORE_STATE_DIR"] = state_dir
     return env
 
 
@@ -281,24 +291,46 @@ def idle_memory(harness: Harness, seconds: float) -> dict:
         _stop_idle(process, master, work_dir, state_dir)
 
 
-def read_json_line(stream, deadline: float) -> dict | None:
+_STDOUT_BUFFERS: dict[int, bytes] = {}
+
+
+def read_json_line(stream, deadline: float, stats: dict | None = None) -> dict | None:
+    # Read the raw descriptor. A TextIOWrapper can buffer a second line after
+    # readline(), which makes select() report the descriptor as idle and drops
+    # the buffered event.
+    descriptor = stream.fileno()
     while time.monotonic() < deadline:
+        buffer = _STDOUT_BUFFERS.get(descriptor, b"")
+        line, separator, rest = buffer.partition(b"\n")
+        if separator:
+            _STDOUT_BUFFERS[descriptor] = rest
+            try:
+                frame = json.loads(line)
+            except json.JSONDecodeError:
+                frame = None
+            if isinstance(frame, dict):
+                return frame
+            if stats is not None:
+                stats["invalid_frames"] = stats.get("invalid_frames", 0) + 1
+            continue
         remaining = deadline - time.monotonic()
-        ready, _, _ = select.select([stream], [], [], min(remaining, 0.2))
+        ready, _, _ = select.select([descriptor], [], [], min(remaining, 0.2))
         if not ready:
             continue
-        line = stream.readline()
-        if not line:
-            return None
         try:
-            return json.loads(line)
-        except json.JSONDecodeError:
-            continue
+            chunk = os.read(descriptor, 65536)
+        except OSError:
+            return None
+        if not chunk:
+            _STDOUT_BUFFERS.pop(descriptor, None)
+            return None
+        _STDOUT_BUFFERS[descriptor] = buffer + chunk
     return None
 
 
 def _spore_server_path(harness: Harness) -> str | None:
-    if harness.name == "spore":
+    # Any harness that runs the Spore adapter may sit next to its own server.
+    if harness.adapter == "spore":
         sibling = Path(harness.command[0]).resolve().with_name("spore-server")
         if sibling.is_file():
             return str(sibling)
@@ -332,8 +364,12 @@ def _server_args(
         str(cwd),
         "--state-dir",
         str(state),
+        # Commands stay inside the sandbox. Approvals are off so that no
+        # request waits for an answer that the runner never sends.
         "--backend",
-        "none",
+        "bubblewrap",
+        "--approval-policy",
+        "off",
         "--tools-profile",
         "minimal",
         "--no-delegate",
@@ -355,6 +391,7 @@ def _server_args(
 
 
 def _initialize(process: subprocess.Popen, timeout: float) -> None:
+    assert process.stdin is not None
     request = {
         "jsonrpc": "2.0",
         "id": "1",
@@ -367,6 +404,8 @@ def _initialize(process: subprocess.Popen, timeout: float) -> None:
     while True:
         response = read_json_line(process.stdout, deadline)
         if response is None:
+            if time.monotonic() < deadline:
+                raise RuntimeError("server exited before initialize response")
             raise TimeoutError("initialize response timed out")
         if response.get("id") != "1":
             continue
@@ -376,7 +415,13 @@ def _initialize(process: subprocess.Popen, timeout: float) -> None:
 
 
 def _send_prompt(process: subprocess.Popen, prompt: str) -> None:
-    request = {"jsonrpc": "2.0", "id": "2", "method": "prompt", "params": {"text": prompt}}
+    assert process.stdin is not None
+    request = {
+        "jsonrpc": "2.0",
+        "id": "2",
+        "method": "prompt",
+        "params": {"text": prompt},
+    }
     process.stdin.write(json.dumps(request) + "\n")
     process.stdin.flush()
 
@@ -388,32 +433,77 @@ def _add_tokens(tokens: dict[str, int], data: dict) -> None:
     tokens["cache_write"] += int(data.get("cache_write_tokens", 0) or 0)
 
 
-def _consume_frame(frame: dict, tokens: dict[str, int]) -> str | None:
+def _record_event(trail: dict, kind: object) -> None:
+    # The trail keeps event names and counts only. It never keeps frame data.
+    if not isinstance(kind, str):
+        return
+    events = trail.setdefault("events", {})
+    events[kind] = events.get(kind, 0) + 1
+    trail["last_event"] = kind
+
+
+def _consume_frame(
+    frame: dict, tokens: dict[str, int], trail: dict | None = None
+) -> str | None:
     if frame.get("id") == "2" and "error" in frame:
         raise RuntimeError(frame["error"].get("message", "prompt failed"))
-    params = frame.get("params") or {}
+    params = frame.get("params")
+    if not isinstance(params, dict):
+        # A response frame (has an id) is normal. Anything else is invalid.
+        if trail is not None and "id" not in frame:
+            trail["invalid_frames"] = trail.get("invalid_frames", 0) + 1
+        return None
     kind = params.get("event")
     data = params.get("data") or {}
+    if trail is not None:
+        _record_event(trail, kind)
     if kind == "usage":
         _add_tokens(tokens, data)
         return None
+    if kind == "tool_approval_requested":
+        raise RuntimeError("tool approval requested and not answered")
     if kind == "turn_finished":
-        return data.get("text", "") or ""
+        status = data.get("status")
+        text = data.get("text", "") or ""
+        if status not in (None, "completed"):
+            detail = f": {text[:200]}" if text else ""
+            raise RuntimeError(f"turn {status}{detail}")
+        return text
     if kind == "question_state" and data.get("question"):
         raise RuntimeError("task asked the benchmark a question")
     return None
 
 
+def _last_event_note(trail: dict) -> str:
+    last = trail.get("last_event")
+    return f" (last event: {last})" if last else " (no event received)"
+
+
 def _collect_turn(
-    process: subprocess.Popen, prompt: str, timeout: float, tokens: dict[str, int]
+    process: subprocess.Popen,
+    prompt: str,
+    timeout: float,
+    tokens: dict[str, int],
+    trail: dict | None = None,
 ) -> str:
+    trail = trail if trail is not None else {}
     _send_prompt(process, prompt)
     deadline = time.monotonic() + timeout
     while True:
-        frame = read_json_line(process.stdout, deadline)
+        frame = read_json_line(process.stdout, deadline, trail)
         if frame is None:
-            raise TimeoutError("turn timed out")
-        text = _consume_frame(frame, tokens)
+            if time.monotonic() < deadline:
+                # The stream closed before the deadline: the server exited.
+                try:
+                    code = process.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    code = None
+                raise RuntimeError(
+                    f"server exited (code {code}) before turn_finished"
+                    + _last_event_note(trail)
+                )
+            raise TimeoutError("turn timed out" + _last_event_note(trail))
+        text = _consume_frame(frame, tokens, trail)
         if text is not None:
             return text
 
@@ -425,9 +515,10 @@ def _finish(
     error: str | None,
 ) -> str | None:
     try:
-        process.stdin.close()
-    except Exception:  # noqa: BLE001
-        pass
+        if process.stdin is not None:
+            process.stdin.close()
+    except Exception:  # cleanup is best effort
+        LOGGER.debug("failed to close benchmark input", exc_info=True)
     try:
         process.wait(timeout=3)
     except subprocess.TimeoutExpired:
@@ -440,7 +531,7 @@ def _finish(
 
 
 def _start_server(args: list[str], cwd: Path) -> subprocess.Popen:
-    return subprocess.Popen(
+    process = subprocess.Popen(
         args,
         cwd=cwd,
         env=os.environ.copy(),
@@ -450,16 +541,18 @@ def _start_server(args: list[str], cwd: Path) -> subprocess.Popen:
         text=True,
         bufsize=1,
     )
+    if process.stdout is not None:
+        _STDOUT_BUFFERS.pop(process.stdout.fileno(), None)
+    return process
 
 
 def _drain_stderr(process: subprocess.Popen, lines: list[str]) -> None:
     if process.stderr is None:
         return
     try:
-        for line in process.stderr:
-            lines.append(line)
+        lines.extend(process.stderr)
     except (OSError, ValueError):
-        pass
+        LOGGER.debug("failed to read benchmark stderr", exc_info=True)
 
 
 def _run_turn(
@@ -471,12 +564,13 @@ def _run_turn(
     stderr_reader: threading.Thread,
     stderr_lines: list[str],
     state: Path,
+    trail: dict | None = None,
 ) -> tuple[str, str | None, float]:
     final_text = ""
     error = None
     try:
         _initialize(process, timeout)
-        final_text = _collect_turn(process, prompt, timeout, tokens)
+        final_text = _collect_turn(process, prompt, timeout, tokens, trail)
     except Exception as exc:  # noqa: BLE001 - benchmark records every failure
         error = str(exc)
     finally:
@@ -508,12 +602,22 @@ def run_spore_task(
     )
     stderr_reader.start()
     tokens = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
+    trail: dict = {}
     final_text, error, elapsed = _run_turn(
-        process, prompt, timeout, tokens, started, stderr_reader, stderr_lines, state
+        process,
+        prompt,
+        timeout,
+        tokens,
+        started,
+        stderr_reader,
+        stderr_lines,
+        state,
+        trail,
     )
     return {
         "elapsed_s": round(elapsed, 3),
         "tokens": tokens,
+        "event_trail": trail,
         "total_tokens": tokens["input"] + tokens["output"],
         "final_text": final_text[-500:],
         "error": error,
@@ -622,10 +726,10 @@ def run_pi_task(
     try:
         result = subprocess.run(
             args,
+            check=False,
             cwd=cwd,
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            capture_output=True,
             text=True,
             timeout=timeout,
         )
@@ -669,7 +773,9 @@ def run_task(
     try:
         shutil.copytree(repo, work, dirs_exist_ok=True)
         if harness.adapter == "spore":
-            outcome = run_spore_task(harness, prompt, work, model, timeout, thinking_level)
+            outcome = run_spore_task(
+                harness, prompt, work, model, timeout, thinking_level
+            )
         elif harness.adapter == "pi":
             outcome = run_pi_task(harness, prompt, work, model, timeout, thinking_level)
         else:
@@ -691,6 +797,7 @@ def run_task(
         environment["PYTHONPATH"] = str(work)
         verified = subprocess.run(
             [sys.executable, str(verify)],
+            check=False,
             cwd=work,
             env=environment,
             stdin=subprocess.DEVNULL,
@@ -713,60 +820,180 @@ def run_task(
         shutil.rmtree(work, ignore_errors=True)
 
 
+def build_baseline(commit: str) -> Harness:
+    """Build the Spore binaries of `commit` and return them as one harness.
+
+    The tree is extracted with `git archive`, so the working copy stays clean and
+    the commit is measured exactly as it was. The build directory is kept for
+    inspection, and each invocation builds into a new one.
+    """
+    root = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    archive = subprocess.run(
+        ["git", "-C", root, "archive", commit],
+        capture_output=True,
+        check=True,
+    ).stdout
+    work = Path(tempfile.mkdtemp(prefix=f"spore-baseline-{commit[:7]}-"))
+    subprocess.run(["tar", "-x", "-C", str(work)], input=archive, check=True)
+    env = os.environ.copy()
+    env["CARGO_TARGET_DIR"] = str(work / "target")
+    print(f"building baseline {commit} in {work}", file=sys.stderr)
+    subprocess.run(
+        [
+            "cargo",
+            "build",
+            "--locked",
+            "-p",
+            "spore-tui",
+            "-p",
+            "spore-server",
+        ],
+        cwd=work,
+        env=env,
+        check=True,
+    )
+    binary = work / "target" / "debug" / "spore-tui"
+    return Harness(
+        name=f"baseline-{commit[:7]}",
+        command=[str(binary)],
+        adapter="spore",
+        startup_args=["--version"],
+        idle_args=[],
+    )
+
+
+def token_summary(results: dict) -> list[dict]:
+    """Tokens per harness, in run order, so two versions compare like for like.
+
+    `per_solved` is the token cost of one solved task. It is the number to
+    compare when the two versions solve a different share of the tasks.
+    """
+    order = [harness["name"] for harness in results.get("harnesses", [])]
+    summary = []
+    for name in order:
+        rows = [row for row in results["tasks"] if row["harness"] == name]
+        if not rows:
+            continue
+        tokens = [row.get("total_tokens", 0) or 0 for row in rows]
+        solved = sum(1 for row in rows if row.get("solved"))
+        total = sum(tokens)
+        summary.append(
+            {
+                "harness": name,
+                "runs": len(rows),
+                "solved": solved,
+                "total": total,
+                "median": int(median(tokens)),
+                "per_solved": (total / solved) if solved else None,
+            }
+        )
+    base = next((entry["per_solved"] for entry in summary if entry["per_solved"]), None)
+    for entry in summary:
+        cost = entry["per_solved"]
+        if base and cost is not None and entry is not summary[0]:
+            entry["vs"] = f"{(cost - base) / base * 100:+.1f}%"
+        else:
+            entry["vs"] = "-"
+    return summary
+
+
 def print_table(title: str, rows: list[dict], columns: list[str]) -> None:
     print(f"\n{title}")
     if not rows:
         print("  (no data)")
         return
-    width = {name: max(len(name), *(len(str(row.get(name, "-"))) for row in rows)) for name in columns}
+    width = {
+        name: max(len(name), *(len(str(row.get(name, "-"))) for row in rows))
+        for name in columns
+    }
     print("  " + "  ".join(name.ljust(width[name]) for name in columns))
     for row in rows:
-        print("  " + "  ".join(str(row.get(name, "-")).ljust(width[name]) for name in columns))
+        print(
+            "  "
+            + "  ".join(str(row.get(name, "-")).ljust(width[name]) for name in columns)
+        )
 
 
-def _parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--harness", action="append", default=[], help="name=command; repeatable")
-    parser.add_argument("--adapter", action="append", default=[], help="name=spore|pi|opencode; repeatable")
-    parser.add_argument("--list", action="store_true", help="list detected harnesses and exit")
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument(
+        "--harness", action="append", default=[], help="name=command; repeatable"
+    )
+    parser.add_argument(
+        "--adapter",
+        action="append",
+        default=[],
+        help="name=spore|pi|opencode; repeatable",
+    )
+    parser.add_argument(
+        "--list", action="store_true", help="list detected harnesses and exit"
+    )
     parser.add_argument("--startup", action="store_true")
     parser.add_argument("--idle", action="store_true")
     parser.add_argument("--tasks", action="store_true")
     parser.add_argument("--all", action="store_true")
-    parser.add_argument("--model", help="provider/model for task runs")
+    parser.add_argument(
+        "--model", default=DEFAULT_MODEL, help="provider/model for task runs"
+    )
     parser.add_argument(
         "--thinking-level",
         choices=THINKING_LEVELS,
-        default=None,
-        help="requested reasoning level for task runs; omit for the provider default",
+        default=DEFAULT_THINKING_LEVEL,
+        help="requested reasoning level for task runs; omit for the default of the benchmark route",
     )
     parser.add_argument("--runs", type=int, default=5, help="startup repetitions")
     parser.add_argument("--idle-seconds", type=float, default=3.0)
-    parser.add_argument("--reps", type=int, default=1, help="repetitions per coding task")
+    parser.add_argument(
+        "--reps", type=int, default=1, help="repetitions per coding task"
+    )
     parser.add_argument("--timeout", type=float, default=300.0)
     parser.add_argument("--json-out", help="write results JSON here")
-    return parser.parse_args()
+    parser.add_argument(
+        "--baseline-commit",
+        help="git commit to build and measure as a second harness, for example df2fa592",
+    )
+    return parser
+
+
+def _parse_args() -> argparse.Namespace:
+    return _build_parser().parse_args()
 
 
 def _load_harnesses(args: argparse.Namespace) -> list[Harness]:
     harnesses = parse_harnesses(args.harness)
     adapters = {
-        name: command
-        for name, command in (item.split("=", 1) for item in args.adapter)
+        name: command for name, command in (item.split("=", 1) for item in args.adapter)
     }
     for harness in harnesses:
         if harness.name in adapters:
             harness.adapter = adapters[harness.name]
         probe(harness)
+    if args.baseline_commit:
+        # First, so the token table compares every later harness with it.
+        baseline = build_baseline(args.baseline_commit)
+        probe(baseline)
+        harnesses.insert(0, baseline)
     return harnesses
 
 
 def _list_harnesses(harnesses: list[Harness]) -> int:
     for harness in harnesses:
         status = "available" if harness.available else f"skipped: {harness.reason}"
-        print(f"{harness.name:10} {harness.adapter:8} {' '.join(harness.command):40} {status}")
+        print(
+            f"{harness.name:10} {harness.adapter:8} {' '.join(harness.command):40} {status}"
+        )
     if not harnesses:
-        print("No harnesses detected on PATH. Use --harness name=command.", file=sys.stderr)
+        print(
+            "No harnesses detected on PATH. Use --harness name=command.",
+            file=sys.stderr,
+        )
         return 1
     return 0
 
@@ -826,7 +1053,9 @@ def _print_results(harnesses: list[Harness], results: dict) -> None:
             ["harness", "median_ms", "min_ms", "failures"],
         )
     if results["idle"]:
-        print_table("Idle memory", results["idle"], ["harness", "rss_mb", "processes", "reason"])
+        print_table(
+            "Idle memory", results["idle"], ["harness", "rss_mb", "processes", "reason"]
+        )
     if not results["tasks"]:
         return
     print_table(
@@ -854,6 +1083,28 @@ def _print_results(harnesses: list[Harness], results: dict) -> None:
         print(
             f"  {harness.name:10} {solved}/{len(rows)} solved  "
             f"{seconds:.1f}s  {tokens} tokens"
+        )
+    summary = token_summary(results)
+    if len(summary) > 1:
+        print_table(
+            "Tokens per harness",
+            [
+                {
+                    "harness": entry["harness"],
+                    "runs": entry["runs"],
+                    "solved": entry["solved"],
+                    "total": entry["total"],
+                    "median": entry["median"],
+                    "per_solved": (
+                        f"{entry['per_solved']:.0f}"
+                        if entry["per_solved"] is not None
+                        else "-"
+                    ),
+                    "vs": entry["vs"],
+                }
+                for entry in summary
+            ],
+            ["harness", "runs", "solved", "total", "median", "per_solved", "vs"],
         )
 
 
@@ -892,7 +1143,9 @@ def main() -> int:
     path.write_text(json.dumps(results, indent=2) + "\n")
     print(f"\nwrote {path}")
     if not (results["startup"] or results["idle"] or results["tasks"]):
-        print("No benchmark ran. Check the harness names and arguments.", file=sys.stderr)
+        print(
+            "No benchmark ran. Check the harness names and arguments.", file=sys.stderr
+        )
         return 1
     return 0
 

@@ -249,7 +249,8 @@ async fn section_size_uses_a_token_budget_rather_than_a_byte_budget() {
             Message::user("preserve me"),
             Message::assistant_text("history ".repeat(24_000)),
             Message::user("current task"),
-        ],
+        ]
+        .into(),
         tools: vec![],
         max_output_tokens: 100,
     };
@@ -280,7 +281,8 @@ async fn section_recovery_has_a_hard_request_budget() {
             Message::user("preserve me"),
             Message::assistant_text("large transcript ".repeat(70_000)),
             Message::user("current task"),
-        ],
+        ]
+        .into(),
         tools: vec![],
         max_output_tokens: 100,
     };
@@ -327,7 +329,7 @@ fn history_with_stale_tools() -> Request {
     }
     messages.push(Message::user("Current task stays verbatim."));
     Request {
-        messages,
+        messages: messages.into(),
         max_output_tokens: 100,
         system: "Current system instructions".into(),
         tools: vec![],
@@ -336,7 +338,7 @@ fn history_with_stale_tools() -> Request {
 
 #[tokio::test]
 async fn every_compaction_path_summarizes_the_same_pruned_model_view() {
-    for mode in ["manual", "automatic", "forced", "speculative"] {
+    for mode in ["manual", "automatic", "forced"] {
         let provider = Arc::new(TypedProvider::new(vec![answer(
             "Keep every user constraint.",
             10,
@@ -366,20 +368,7 @@ async fn every_compaction_path_summarizes_the_same_pruned_model_view() {
                 let (result, usage) = manager.recover(request, CancellationToken::new()).await;
                 (result.map(|request| request.unwrap()), usage)
             }
-            _ => {
-                manager.observe(&Usage {
-                    input_tokens: 22_000,
-                    ..Default::default()
-                });
-                let (prepared, _usage) =
-                    manager.speculate(&request, CancellationToken::new()).await;
-                assert_eq!(prepared.unwrap(), Some(split));
-                manager.compact_next();
-                let (result, reused_usage) =
-                    manager.prepare(request, CancellationToken::new()).await;
-                assert_eq!(reused_usage.len(), 1);
-                (result, reused_usage)
-            }
+            other => panic!("unknown mode {other}"),
         };
         let recovered = result.unwrap();
         assert_eq!(usage.len(), 1, "{mode}");
@@ -448,7 +437,7 @@ async fn disabled_pruning_preserves_full_summary_input() {
 
 #[tokio::test]
 async fn summary_text_excludes_provider_replay_without_changing_normal_requests() {
-    for speculative in [false, true] {
+    {
         let provider = Arc::new(TypedProvider::new(vec![answer("summary", 10, 2)]));
         let manager = ContextManager::new(provider.clone()).with_compact_reserve_tokens(0);
         let replay = json!([
@@ -465,7 +454,8 @@ async fn summary_text_excludes_provider_replay_without_changing_normal_requests(
                 old,
                 Message::user("Current task."),
                 current,
-            ],
+            ]
+            .into(),
             max_output_tokens: 100,
             system: "System instructions".into(),
             tools: vec![],
@@ -475,33 +465,12 @@ async fn summary_text_excludes_provider_replay_without_changing_normal_requests(
             manager.model_view(request.clone()).unwrap().messages,
             original.messages
         );
-        let recovered = if speculative {
-            manager.observe(&Usage {
-                input_tokens: 22_000,
-                ..Default::default()
-            });
-            assert!(
-                manager
-                    .speculate(&request, CancellationToken::new())
-                    .await
-                    .0
-                    .unwrap()
-                    .is_some()
-            );
-            manager.compact_next();
-            manager
-                .prepare(request, CancellationToken::new())
-                .await
-                .0
-                .unwrap()
-        } else {
-            manager
-                .recover(request, CancellationToken::new())
-                .await
-                .0
-                .unwrap()
-                .unwrap()
-        };
+        let recovered = manager
+            .recover(request, CancellationToken::new())
+            .await
+            .0
+            .unwrap()
+            .unwrap();
         let calls = provider.requests();
         assert_eq!(calls.len(), 1);
         let prefix = manager.model_view(original.clone()).unwrap();
@@ -520,11 +489,8 @@ async fn summary_text_excludes_provider_replay_without_changing_normal_requests(
 }
 
 #[tokio::test]
-async fn speculative_summary_is_not_reused_after_effective_pruning_changes() {
-    let provider = Arc::new(TypedProvider::new(vec![
-        answer("old view", 10, 2),
-        answer("new view", 10, 2),
-    ]));
+async fn a_changed_pruned_view_is_summarized_from_the_current_request() {
+    let provider = Arc::new(TypedProvider::new(vec![answer("new view", 10, 2)]));
     let manager = ContextManager::new(provider.clone())
         .with_stale_tool_chars(Some(64))
         .with_compact_reserve_tokens(0);
@@ -533,14 +499,6 @@ async fn speculative_summary_is_not_reused_after_effective_pruning_changes() {
         input_tokens: 22_000,
         ..Default::default()
     });
-    assert!(
-        manager
-            .speculate(&request, CancellationToken::new())
-            .await
-            .0
-            .unwrap()
-            .is_some()
-    );
     request.messages.push(Message::assistant(&Reply {
         tool_calls: vec![ToolCall {
             id: "new-call".into(),
@@ -557,11 +515,10 @@ async fn speculative_summary_is_not_reused_after_effective_pruning_changes() {
     manager.compact_next();
     let (result, usage) = manager.prepare(request, CancellationToken::new()).await;
     assert!(result.unwrap().messages[0].text.contains("new view"));
-    assert_eq!(usage.len(), 2);
+    assert_eq!(usage.len(), 1, "one summary is billed");
     let calls = provider.requests();
-    assert_eq!(calls.len(), 2);
-    assert_ne!(calls[0].messages, calls[1].messages);
-    assert_eq!(calls[1].messages[..split], expected.messages[..split]);
+    assert_eq!(calls.len(), 1, "the current view is summarized once");
+    assert_eq!(calls[0].messages[..split], expected.messages[..split]);
 }
 
 #[tokio::test]
@@ -632,7 +589,8 @@ async fn a_single_oversized_history_message_fails_without_truncating_it() {
                 messages: vec![
                     Message::user("indivisible constraints"),
                     Message::user("current"),
-                ],
+                ]
+                .into(),
                 max_output_tokens: 100,
                 system: String::new(),
                 tools: vec![],
@@ -723,7 +681,8 @@ async fn replay_metadata_does_not_trigger_startup_compaction() {
             Message::user("Earlier task"),
             old,
             Message::user("Current task"),
-        ],
+        ]
+        .into(),
     };
     let original = request.clone();
     let (tx, mut rx) = mpsc::channel(8);
@@ -742,11 +701,11 @@ async fn replay_metadata_does_not_trigger_startup_compaction() {
 
 #[tokio::test]
 async fn summary_activity_brackets_success_and_failure_without_transcript_notices() {
-    for mode in ["prepare", "recover", "speculate"] {
+    for mode in ["prepare", "recover"] {
         for outcome in [answer("summary", 10, 2), Outcome::ContextLimit] {
             let succeeded = matches!(&outcome, Outcome::Reply(_));
             let mut outcomes = vec![outcome];
-            if !succeeded && mode != "speculate" {
+            if !succeeded {
                 outcomes.extend(vec![Outcome::ContextLimit; 65]);
             }
             let provider = Arc::new(TypedProvider::new(outcomes));
@@ -762,16 +721,7 @@ async fn summary_activity_brackets_success_and_failure_without_transcript_notice
                 "recover" => {
                     let _ = manager.recover_with_events(request, cancel, tx).await;
                 }
-                _ => {
-                    manager.observe(&Usage {
-                        input_tokens: 22_000,
-                        ..Default::default()
-                    });
-                    let _ = manager
-                        .speculate_with_events(&request, cancel.clone(), tx)
-                        .await;
-                    manager.wait_speculation().await;
-                }
+                other => panic!("unknown mode {other}"),
             }
             assert!(
                 matches!(
@@ -1672,7 +1622,7 @@ async fn pruning_relieved_pressure_skips_compaction_end_to_end() {
 }
 
 #[tokio::test]
-async fn an_interaction_that_starts_over_the_limit_is_compacted_before_it_starts() {
+async fn an_interaction_that_starts_over_the_limit_compacts_while_it_runs() {
     let prompt = "p".repeat(80_000);
     let completion = Arc::new(TypedProvider::with_model(
         vec![answer("started under the limit", 5, 1)],
@@ -1695,20 +1645,27 @@ async fn an_interaction_that_starts_over_the_limit_is_compacted_before_it_starts
     let (result, events) = run(&agent, &mut history, &mut store, &prompt).await;
     assert_eq!(result.unwrap(), "started under the limit");
 
-    // The first request is already the compacted view of the older interaction.
+    // The iteration starts with the live history while the summary runs in
+    // parallel. It commits the compacted older prefix plus the full current
+    // interaction when the turn finishes.
     assert_eq!(completion.requests().len(), 1);
     let sent = &completion.requests()[0];
-    assert_eq!(sent.messages[0].role, "assistant");
-    assert!(sent.messages[0].text.contains("never delete user files"));
-    assert_eq!(sent.messages[1].text, "Never delete user files.");
-    assert_eq!(sent.messages[2].text, prompt);
+    assert_eq!(sent.messages.len(), 4);
+    assert_eq!(sent.messages[0], old_history()[0]);
     assert!(
-        !sent
-            .messages
+        sent.messages
             .iter()
             .any(|message| message.text == "old output")
     );
+    assert_eq!(sent.messages.last().unwrap().text, prompt);
     assert_eq!(summaries.requests().len(), 1);
+    assert!(
+        !summaries.requests()[0]
+            .messages
+            .iter()
+            .any(|message| message.text == prompt),
+        "the background summary covers only the older interaction"
+    );
     assert_eq!(
         store
             .records()
@@ -1719,6 +1676,8 @@ async fn an_interaction_that_starts_over_the_limit_is_compacted_before_it_starts
         "the finished interaction fits, so the boundary pass adds nothing"
     );
     assert_eq!(history.len(), 4);
+    assert_eq!(history[0].role, "assistant");
+    assert!(history[0].text.contains("never delete user files"));
     assert_eq!(history[1], old_history()[0]);
     assert_eq!(history[2].text, prompt);
     assert_eq!(history[3].text, "started under the limit");
@@ -1815,4 +1774,68 @@ async fn a_finished_interaction_compacts_before_the_turn_reports_completion() {
         event,
         AgentEvent::Finished { status, .. } if status == "completed"
     )));
+}
+
+#[tokio::test]
+async fn saved_evidence_references_survive_compaction_restart_and_cancellation() {
+    let provider = Arc::new(TypedProvider::new(vec![answer(
+        "summary with evidence",
+        10,
+        2,
+    )]));
+    let manager = ContextManager::new(provider.clone())
+        .with_stale_tool_chars(Some(64))
+        .with_compact_reserve_tokens(0);
+    let request = history_with_stale_tools();
+    let original = request.clone();
+    let view = manager.model_view(request.clone()).unwrap();
+    assert!(
+        view.messages
+            .iter()
+            .any(|message| message.text.contains("evidence sha256:"))
+    );
+    let split = request.messages.len() - 1;
+
+    let (result, usage) = manager
+        .recover(request.clone(), CancellationToken::new())
+        .await;
+    let recovered = result.unwrap().unwrap();
+    assert_eq!(usage.len(), 1);
+    assert_eq!(recovered.messages.last(), original.messages.last());
+    let calls = provider.requests();
+    assert_eq!(calls.len(), 1, "compaction must not execute tools");
+    assert_eq!(calls[0].messages[..split], view.messages[..split]);
+    assert!(
+        calls[0].messages[..split]
+            .iter()
+            .any(|message| message.text.contains("evidence sha256:"))
+    );
+    assert_eq!(request.messages, original.messages);
+    assert_eq!(request.system, original.system);
+    assert!(request.tools.is_empty());
+    assert_eq!(request.max_output_tokens, original.max_output_tokens);
+
+    let restarted = ContextManager::new(Arc::new(TypedProvider::new(vec![])))
+        .with_stale_tool_chars(Some(64))
+        .with_compact_reserve_tokens(0);
+    let restarted_view = restarted.model_view(request.clone()).unwrap();
+    assert_eq!(restarted_view.messages, view.messages);
+    assert_eq!(restarted_view.system, view.system);
+    assert!(restarted_view.tools.is_empty());
+    assert_eq!(restarted_view.max_output_tokens, view.max_output_tokens);
+
+    let cancelled_provider = Arc::new(TypedProvider::new(vec![]));
+    let cancelled = ContextManager::new(cancelled_provider.clone())
+        .with_stale_tool_chars(Some(64))
+        .with_compact_reserve_tokens(0);
+    let token = CancellationToken::new();
+    token.cancel();
+    let (result, usage) = cancelled.prepare(request.clone(), token).await;
+    assert!(matches!(result, Err(ModelError::Cancelled)));
+    assert!(usage.is_empty());
+    assert!(cancelled_provider.requests().is_empty());
+    assert_eq!(request.messages, original.messages);
+    assert_eq!(request.system, original.system);
+    assert!(request.tools.is_empty());
+    assert_eq!(request.max_output_tokens, original.max_output_tokens);
 }

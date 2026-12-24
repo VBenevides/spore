@@ -227,6 +227,52 @@ impl Tool for GatedTool {
     }
 }
 
+/// Records actual execution boundaries, rather than ordered result events.
+struct BatchTool {
+    name: &'static str,
+    read_only: bool,
+    failure: Option<&'static str>,
+    events: Arc<Mutex<Vec<String>>>,
+    barrier: Option<Arc<Barrier>>,
+}
+#[async_trait]
+impl Tool for BatchTool {
+    fn definition(&self) -> ToolDefinition {
+        definition(self.name)
+    }
+    fn read_only(&self) -> bool {
+        self.read_only
+    }
+    fn parallel_safe(&self) -> bool {
+        self.read_only
+    }
+    async fn execute(
+        &self,
+        _: Value,
+        _: &dyn ExecutionEnvironment,
+        _: CancellationToken,
+    ) -> Result<String, ExecutionError> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("{}:start", self.name));
+        if let Some(barrier) = &self.barrier {
+            tokio::time::timeout(Duration::from_secs(2), barrier.wait())
+                .await
+                .expect("following readers did not overlap");
+        }
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("{}:end", self.name));
+        match self.failure {
+            Some("denied") => Err(ExecutionError::Denied("execution denied".into())),
+            Some(_) => Err(ExecutionError::Failed("edit failed".into())),
+            None => Ok("done".into()),
+        }
+    }
+}
+
 struct FailingTool {
     name: &'static str,
     fail: bool,
@@ -359,6 +405,7 @@ struct EarlyProvider {
     call: ToolCall,
     started: Arc<Notify>,
     requests: AtomicUsize,
+    truncated: bool,
 }
 #[async_trait]
 impl Provider for EarlyProvider {
@@ -388,20 +435,21 @@ impl Provider for EarlyProvider {
             .map_err(|_| ModelError::Cancelled)?;
         tokio::select! {
             _ = cancel.cancelled() => return Err(ModelError::Cancelled),
-            _ = self.started.notified() => {}
-            _ = tokio::time::sleep(Duration::from_secs(2)) => {
-                return Err(ModelError::Invalid("early tool did not start".into()));
+            _ = self.started.notified() => {
+                return Err(ModelError::Invalid("tool started before the final stop reason".into()));
             }
+            _ = tokio::time::sleep(Duration::from_millis(30)) => {}
         }
         Ok(Reply {
             tool_calls: vec![self.call.clone()],
+            truncated: self.truncated,
             ..Default::default()
         })
     }
 }
 
 #[tokio::test]
-async fn eligible_tool_starts_while_the_response_streams_and_is_adopted_once() {
+async fn eligible_tool_waits_for_the_final_stop_reason_and_runs_once() {
     let started = Arc::new(Notify::new());
     let executed = Arc::new(AtomicUsize::new(0));
     let tool = Arc::new(EarlyTool {
@@ -412,6 +460,7 @@ async fn eligible_tool_starts_while_the_response_streams_and_is_adopted_once() {
         call: call("early", "search"),
         started,
         requests: AtomicUsize::new(0),
+        truncated: false,
     });
     let agent = Agent::new(
         provider,
@@ -449,6 +498,59 @@ async fn eligible_tool_starts_while_the_response_streams_and_is_adopted_once() {
             .as_str()
             .unwrap()
             .contains("early result")
+    );
+}
+
+#[tokio::test]
+async fn truncated_stream_never_starts_a_ready_read_only_tool() {
+    let started = Arc::new(Notify::new());
+    let executed = Arc::new(AtomicUsize::new(0));
+    let provider = Arc::new(EarlyProvider {
+        call: call("truncated", "search"),
+        started: started.clone(),
+        requests: AtomicUsize::new(0),
+        truncated: true,
+    });
+    let agent = Agent::new(
+        provider,
+        vec![Arc::new(EarlyTool {
+            started,
+            executed: executed.clone(),
+        })],
+        Arc::new(FakeEnvironment::default()),
+        ToolPolicy::new(Mode::Act, ["search"]),
+    )
+    .unwrap();
+    let (tx, _rx) = mpsc::channel(128);
+    let mut history = vec![];
+    let mut store = Memory::default();
+    let result = agent
+        .run(
+            Turn {
+                system: "fixture",
+                prompt: "work",
+                history: &mut history,
+                store: &mut store,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result, "done");
+    assert_eq!(executed.load(Ordering::SeqCst), 0);
+    assert!(!store.0.iter().any(|record| record["type"] == "tool_intent"));
+    let outcome = store
+        .0
+        .iter()
+        .find(|record| record["type"] == "tool_outcome")
+        .unwrap();
+    assert_eq!(outcome["message"]["is_error"], true);
+    assert!(
+        outcome["message"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("arguments may be truncated")
     );
 }
 
@@ -633,6 +735,85 @@ async fn completion_order_does_not_change_journal_finalization_or_events() {
     assert_eq!(timing, ["a", "b"]);
 }
 
+struct DelayedOutcomeTool(u8);
+#[async_trait]
+impl Tool for DelayedOutcomeTool {
+    fn definition(&self) -> ToolDefinition {
+        definition("read")
+    }
+    fn read_only(&self) -> bool {
+        true
+    }
+    async fn execute(
+        &self,
+        _: Value,
+        _: &dyn ExecutionEnvironment,
+        _: CancellationToken,
+    ) -> Result<String, ExecutionError> {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        match self.0 {
+            0 => Ok("read result".into()),
+            1 => Err(ExecutionError::Failed("fixture failure".into())),
+            _ => Err(ExecutionError::Cancelled),
+        }
+    }
+}
+
+#[tokio::test]
+async fn delayed_native_success_failure_and_cancel_return_one_measured_outcome() {
+    for outcome in 0..3 {
+        let agent = Agent::new(
+            Arc::new(ScriptedProvider::new(vec![
+                tool_step(vec![call("delayed", "read")]),
+                final_step("done"),
+            ])),
+            vec![Arc::new(DelayedOutcomeTool(outcome))],
+            Arc::new(FakeEnvironment::default()),
+            ToolPolicy::new(Mode::Act, ["read"]),
+        )
+        .unwrap();
+        let (tx, mut rx) = mpsc::channel(128);
+        let mut history = vec![];
+        let mut store = Memory::default();
+        agent
+            .run(
+                Turn {
+                    system: "fixture",
+                    prompt: "work",
+                    history: &mut history,
+                    store: &mut store,
+                },
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let mut finishes = 0;
+        let mut timings = 0;
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                AgentEvent::ToolFinished { id, is_error, .. } => {
+                    assert_eq!(id, "delayed");
+                    assert_eq!(is_error, outcome != 0);
+                    finishes += 1;
+                }
+                AgentEvent::ToolTiming {
+                    id,
+                    name,
+                    duration_ms,
+                } => {
+                    assert_eq!(id, "delayed");
+                    assert_eq!(name, "read");
+                    assert!(duration_ms >= 10, "native timer lost the controlled delay");
+                    timings += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!((finishes, timings), (1, 1));
+    }
+}
+
 #[tokio::test]
 async fn mutations_are_barriers_between_parallel_read_groups() {
     let read_a_started = Arc::new(AtomicUsize::new(0));
@@ -722,6 +903,182 @@ async fn mutations_are_barriers_between_parallel_read_groups() {
     assert_eq!(result.unwrap(), "done");
     assert_eq!(ids(&store.0, "tool_intent"), ["a", "m", "b"]);
     assert_eq!(ids(&store.0, "tool_outcome"), ["a", "m", "b"]);
+}
+
+#[tokio::test]
+async fn a_batched_check_waits_for_successful_failed_and_denied_edits() {
+    for failure in [None, Some("failed"), Some("denied")] {
+        let events = Arc::new(Mutex::new(vec![]));
+        let tools: Vec<Arc<dyn Tool>> = vec![
+            Arc::new(BatchTool {
+                name: "edit",
+                read_only: false,
+                failure,
+                events: events.clone(),
+                barrier: None,
+            }),
+            Arc::new(BatchTool {
+                name: "bash",
+                read_only: false,
+                failure: None,
+                events: events.clone(),
+                barrier: None,
+            }),
+        ];
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            tool_step(vec![call("edit-1", "edit"), call("check-1", "bash")]),
+            final_step("done"),
+        ]));
+        let agent = Agent::new(
+            provider.clone(),
+            tools,
+            Arc::new(FakeEnvironment::default()),
+            ToolPolicy::new(Mode::Act, ["edit", "bash"]),
+        )
+        .unwrap();
+        let (tx, _rx) = mpsc::channel(128);
+        let mut history = vec![];
+        let mut store = Memory::default();
+        agent
+            .run(
+                Turn {
+                    system: "fixture",
+                    prompt: "work",
+                    history: &mut history,
+                    store: &mut store,
+                },
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["edit:start", "edit:end", "bash:start", "bash:end"]
+        );
+        let outcomes = store
+            .0
+            .iter()
+            .filter(|record| record["type"] == "tool_outcome")
+            .collect::<Vec<_>>();
+        assert_eq!(outcomes.len(), 2);
+        assert_eq!(outcomes[0]["message"]["is_error"], failure.is_some());
+        assert_eq!(outcomes[1]["message"]["is_error"], false);
+        provider.assert_finished().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_preflight_denied_edit_does_not_run_the_batched_check() {
+    let events = Arc::new(Mutex::new(vec![]));
+    let tools: Vec<Arc<dyn Tool>> = vec![
+        Arc::new(BatchTool {
+            name: "edit",
+            read_only: false,
+            failure: None,
+            events: events.clone(),
+            barrier: None,
+        }),
+        Arc::new(BatchTool {
+            name: "bash",
+            read_only: false,
+            failure: None,
+            events: events.clone(),
+            barrier: None,
+        }),
+    ];
+    let provider = Arc::new(ScriptedProvider::new(vec![tool_step(vec![
+        call("edit-1", "edit"),
+        call("check-1", "bash"),
+    ])]));
+    let hook_events = Arc::new(Mutex::new(vec![]));
+    let agent = Agent::new(
+        provider.clone(),
+        tools,
+        Arc::new(FakeEnvironment::default()),
+        ToolPolicy::new(Mode::Act, ["edit", "bash"]),
+    )
+    .unwrap();
+    agent.set_hooks(vec![Arc::new(RecordingHook {
+        events: hook_events.clone(),
+        deny: true,
+    })]);
+    let (tx, _rx) = mpsc::channel(128);
+    let mut history = vec![];
+    let mut store = Memory::default();
+    let error = agent
+        .run(
+            Turn {
+                system: "fixture",
+                prompt: "work",
+                history: &mut history,
+                store: &mut store,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("hook denied"));
+    assert!(events.lock().unwrap().is_empty());
+    assert_eq!(*hook_events.lock().unwrap(), ["before:edit"]);
+    assert!(ids(&store.0, "tool_intent").is_empty());
+    provider.assert_finished().unwrap();
+}
+
+#[tokio::test]
+async fn following_readers_overlap_only_after_the_mutation_ends() {
+    let events = Arc::new(Mutex::new(vec![]));
+    let barrier = Arc::new(Barrier::new(2));
+    let tools: Vec<Arc<dyn Tool>> = ["edit", "read_a", "read_b"]
+        .into_iter()
+        .map(|name| {
+            let read_only = name != "edit";
+            Arc::new(BatchTool {
+                name,
+                read_only,
+                failure: None,
+                events: events.clone(),
+                barrier: read_only.then(|| barrier.clone()),
+            }) as Arc<dyn Tool>
+        })
+        .collect();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        tool_step(vec![
+            call("m", "edit"),
+            call("a", "read_a"),
+            call("b", "read_b"),
+        ]),
+        final_step("done"),
+    ]));
+    let agent = Agent::new(
+        provider.clone(),
+        tools,
+        Arc::new(FakeEnvironment::default()),
+        ToolPolicy::new(Mode::Act, ["edit", "read_a", "read_b"]),
+    )
+    .unwrap();
+    let (tx, _rx) = mpsc::channel(128);
+    let mut history = vec![];
+    let mut store = Memory::default();
+    agent
+        .run(
+            Turn {
+                system: "fixture",
+                prompt: "work",
+                history: &mut history,
+                store: &mut store,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let events = events.lock().unwrap();
+    assert_eq!(&events[..2], ["edit:start", "edit:end"]);
+    assert!(events[2..4].iter().all(|event| event.ends_with(":start")));
+    assert!(events[4..].iter().all(|event| event.ends_with(":end")));
+    provider.assert_finished().unwrap();
 }
 
 #[tokio::test]
@@ -946,4 +1303,245 @@ async fn a_before_hook_can_fail_closed_before_intent_and_execution() {
             .is_some_and(|text| text.contains("tool call not executed")),
         "{outcome}"
     );
+}
+
+/// Early tool that ignores cancellation until released by the test.
+struct StubbornTool {
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+    executed: Arc<AtomicUsize>,
+    name: &'static str,
+    early: bool,
+    cooperative: bool,
+    dropped: Arc<AtomicUsize>,
+}
+struct DropCount(Arc<AtomicUsize>);
+impl Drop for DropCount {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+#[async_trait]
+impl Tool for StubbornTool {
+    fn definition(&self) -> ToolDefinition {
+        definition(self.name)
+    }
+    fn read_only(&self) -> bool {
+        true
+    }
+    fn parallel_safe(&self) -> bool {
+        true
+    }
+    fn early_start(&self) -> bool {
+        self.early
+    }
+    async fn execute(
+        &self,
+        _: Value,
+        _: &dyn ExecutionEnvironment,
+        cancel: CancellationToken,
+    ) -> Result<String, ExecutionError> {
+        let _guard = DropCount(self.dropped.clone());
+        self.executed.fetch_add(1, Ordering::SeqCst);
+        self.started.notify_one();
+        if self.cooperative {
+            cancel.cancelled().await;
+            return Err(ExecutionError::Failed("cancelled".into()));
+        }
+        self.release.notified().await;
+        Ok(format!("{} result", self.name))
+    }
+}
+
+struct MixedProvider {
+    calls: Vec<ToolCall>,
+    started: Arc<Notify>,
+    requests: AtomicUsize,
+}
+#[async_trait]
+impl Provider for MixedProvider {
+    fn model(&self) -> ModelInfo {
+        ModelInfo::default()
+    }
+    async fn stream(
+        &self,
+        _: Request,
+        events: mpsc::Sender<ModelEvent>,
+        cancel: CancellationToken,
+    ) -> Result<Reply, ModelError> {
+        if self.requests.fetch_add(1, Ordering::SeqCst) > 0 {
+            return Ok(Reply {
+                text: "done".into(),
+                ..Default::default()
+            });
+        }
+        events
+            .send(ModelEvent::FirstResponse)
+            .await
+            .map_err(|_| ModelError::Cancelled)?;
+        events
+            .send(ModelEvent::ToolCallReady(self.calls[0].clone()))
+            .await
+            .map_err(|_| ModelError::Cancelled)?;
+        tokio::select! {
+            _ = cancel.cancelled() => return Err(ModelError::Cancelled),
+            _ = self.started.notified() => return Err(ModelError::Invalid("tool started before final reply".into())),
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+        }
+        Ok(Reply {
+            tool_calls: self.calls.clone(),
+            ..Default::default()
+        })
+    }
+}
+
+struct Adopted {
+    agent: Agent,
+    executed: Arc<AtomicUsize>,
+    release: Arc<Notify>,
+    dropped: Arc<AtomicUsize>,
+    sibling_dropped: Arc<AtomicUsize>,
+}
+fn adopted_agent(mixed: bool) -> Adopted {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let executed = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let sibling_dropped = Arc::new(AtomicUsize::new(0));
+    let mut tools: Vec<Arc<dyn Tool>> = vec![Arc::new(StubbornTool {
+        started: started.clone(),
+        release: release.clone(),
+        executed: executed.clone(),
+        name: "search",
+        early: true,
+        cooperative: false,
+        dropped: dropped.clone(),
+    })];
+    let mut calls = vec![call("early", "search")];
+    let mut allowed = vec!["search"];
+    if mixed {
+        tools.push(Arc::new(StubbornTool {
+            started: Arc::new(Notify::new()),
+            release: release.clone(),
+            executed: Arc::new(AtomicUsize::new(0)),
+            name: "sibling",
+            early: false,
+            cooperative: true,
+            dropped: sibling_dropped.clone(),
+        }));
+        calls.push(call("regular", "sibling"));
+        allowed.push("sibling");
+    }
+    let provider = Arc::new(MixedProvider {
+        calls,
+        started,
+        requests: AtomicUsize::new(0),
+    });
+    let agent = Agent::new(
+        provider,
+        tools,
+        Arc::new(FakeEnvironment::default()),
+        ToolPolicy::new(Mode::Act, allowed),
+    )
+    .unwrap();
+    Adopted {
+        agent,
+        executed,
+        release,
+        dropped,
+        sibling_dropped,
+    }
+}
+
+async fn run_adopted(
+    adopted: &Adopted,
+    cancel: CancellationToken,
+) -> (Result<String, AgentError>, Vec<Value>) {
+    let (tx, _rx) = mpsc::channel(128);
+    let mut history = vec![];
+    let mut store = Memory::default();
+    let result = adopted
+        .agent
+        .run(
+            Turn {
+                system: "fixture",
+                prompt: "work",
+                history: &mut history,
+                store: &mut store,
+            },
+            tx,
+            cancel,
+        )
+        .await;
+    (result, store.0)
+}
+
+#[tokio::test]
+async fn cancellation_releases_a_single_noncooperative_adopted_tool() {
+    let adopted = adopted_agent(false);
+    let cancel = CancellationToken::new();
+    let trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        trigger.cancel();
+    });
+    let (result, records) =
+        tokio::time::timeout(Duration::from_secs(2), run_adopted(&adopted, cancel))
+            .await
+            .expect("cancellation must release the engine");
+    assert!(matches!(result, Err(AgentError::Stopped(_))));
+    assert_eq!(adopted.executed.load(Ordering::SeqCst), 1);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(adopted.dropped.load(Ordering::SeqCst), 1, "task aborted");
+    assert!(records.iter().all(|r| r["type"] != "tool_outcome"));
+}
+
+#[tokio::test]
+async fn cancellation_aborts_and_joins_siblings_of_an_adopted_tool() {
+    let adopted = adopted_agent(true);
+    let cancel = CancellationToken::new();
+    let trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        trigger.cancel();
+    });
+    let (result, records) =
+        tokio::time::timeout(Duration::from_secs(2), run_adopted(&adopted, cancel))
+            .await
+            .expect("cancellation must release the mixed group");
+    assert!(matches!(result, Err(AgentError::Stopped(_))));
+    assert_eq!(adopted.dropped.load(Ordering::SeqCst), 1);
+    assert_eq!(adopted.sibling_dropped.load(Ordering::SeqCst), 1, "joined");
+    assert!(records.iter().all(|r| r["type"] != "tool_outcome"));
+}
+
+#[tokio::test]
+async fn a_completion_racing_with_cancellation_keeps_its_real_result() {
+    let adopted = adopted_agent(false);
+    let cancel = CancellationToken::new();
+    let trigger = cancel.clone();
+    let release = adopted.release.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        release.notify_one();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        trigger.cancel();
+    });
+    let (result, records) =
+        tokio::time::timeout(Duration::from_secs(2), run_adopted(&adopted, cancel))
+            .await
+            .expect("run finishes");
+    assert_eq!(result.unwrap(), "done");
+    let outcomes: Vec<_> = records
+        .iter()
+        .filter(|r| r["type"] == "tool_outcome")
+        .collect();
+    assert_eq!(outcomes.len(), 1);
+    assert!(
+        outcomes[0]["message"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("search result")
+    );
+    assert_eq!(adopted.executed.load(Ordering::SeqCst), 1);
 }

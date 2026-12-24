@@ -5,7 +5,7 @@ const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01]
 fn request(text: &str, max_output_tokens: usize) -> Request {
     Request {
         system: "system".into(),
-        messages: vec![Message::user(text)],
+        messages: vec![Message::user(text)].into(),
         tools: vec![],
         max_output_tokens,
     }

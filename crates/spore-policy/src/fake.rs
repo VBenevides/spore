@@ -1,20 +1,54 @@
 //! Execution fixture. No operation is dispatched to host files or processes.
 use crate::{ExecutionEnvironment, ExecutionError, ExecutionOutput, Isolation, Operation};
 use async_trait::async_trait;
-use std::{collections::VecDeque, sync::Mutex};
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 use tokio_util::sync::CancellationToken;
 
-#[derive(Default)]
 pub struct FakeEnvironment {
     operations: Mutex<Vec<Operation>>,
     outputs: Mutex<VecDeque<ExecutionOutput>>,
+    capture_paths: Option<(PathBuf, PathBuf)>,
+    _captures: Option<tempfile::TempDir>,
 }
+
+impl Default for FakeEnvironment {
+    fn default() -> Self {
+        let captures = tempfile::Builder::new()
+            .prefix("spore-fake-captures-")
+            .tempdir()
+            .ok();
+        let capture_paths = captures.as_ref().map(|directory| {
+            let path = directory.path().to_path_buf();
+            (path.clone(), path)
+        });
+        Self {
+            operations: Mutex::new(vec![]),
+            outputs: Mutex::new(VecDeque::new()),
+            capture_paths,
+            _captures: captures,
+        }
+    }
+}
+
 impl FakeEnvironment {
     pub fn with_outputs(outputs: Vec<ExecutionOutput>) -> Self {
         Self {
-            operations: Mutex::new(vec![]),
             outputs: Mutex::new(outputs.into()),
+            ..Self::default()
         }
+    }
+    pub fn with_capture_paths(
+        mut self,
+        host: impl Into<PathBuf>,
+        visible: impl Into<PathBuf>,
+    ) -> Self {
+        self.capture_paths = Some((host.into(), visible.into()));
+        self._captures = None;
+        self
     }
     pub fn operations(&self) -> Vec<Operation> {
         self.operations.lock().expect("fixture lock").clone()
@@ -35,6 +69,11 @@ impl ExecutionEnvironment for FakeEnvironment {
             filesystem: false,
             network: false,
         }
+    }
+    fn capture_directory(&self) -> Option<(&Path, &Path)> {
+        self.capture_paths
+            .as_ref()
+            .map(|(host, visible)| (host.as_path(), visible.as_path()))
     }
     async fn execute(
         &self,
