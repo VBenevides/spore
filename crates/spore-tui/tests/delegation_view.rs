@@ -9,7 +9,7 @@ fn delegation_view_lists_agents_and_closes_when_none_remain() {
         "session": "session",
         "delegation": {
             "enabled": true,
-            "max_agents": 2,
+            "max_subagents": 2,
             "agents": [
                 {
                     "id": "agent-1",

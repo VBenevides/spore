@@ -41,12 +41,13 @@ sha256sum -c spore-v0.1.0-linux-x86_64.tar.gz.sha256
 | `~/.spore/bin/spore-tui` | Archive `bin/spore-tui` | User through the `spore` symlink | Installer replaces the executable without compiling |
 | `~/.spore/bin/spore-server` | Archive `bin/spore-server` | TUI child process over JSON-RPC stdio | Must remain beside the TUI executable |
 | `~/.local/bin/spore` | Installer-created symlink | Shell through `PATH` | Installer refuses to replace an unrelated command |
-| `~/.spore/skills/<name>/` | Archive `skills/`, including references | Native skill discovery | Missing skills are copied privately; existing skills are preserved |
+| Built-in skills and references | Embedded binary resources | Skill discovery and explicit invocation | Updated with the binaries; no loose skill files are installed |
+| `~/.spore/skills/<name>/` | User-installed files or local overrides | Native skill discovery | Existing files and permissions are preserved |
 | Sessions, configuration, and credentials | Runtime state | Server and harness | Installer preserves contents; runtime retention still applies |
 
 The installer creates `bin`, `sessions`, `agent`, `skills`, `auth`, and `requests` with owner-only directory permissions. It rejects symlinked installation subdirectories and symlinked destination executables.
 
-Run the newer archive's installer to update the binaries. Existing skills are not refreshed automatically. Review bundled skill changes separately.
+Run the newer archive's installer to update the binaries and their embedded skills. Local skill files can override built-in skills and remain unchanged. Copies left by older installers are not deleted automatically. Review local customizations before moving obsolete copies outside the skill discovery root.
 
 `SPORE_HOME` overrides the installation root, and `LOCAL_BIN` overrides the command directory. These are installer settings, not runtime state selectors. For a custom state location, configure `SPORE_STATE_DIR` separately as described in [state resolution](state.md#resolution-order).
 
@@ -55,6 +56,36 @@ Static binaries do not include external programs. The default backend still need
 ## Generate a release
 
 The generator requires Git, Make, Cargo, Rust, GNU `readelf`, `tar`, and `sha256sum`. Static compilation also requires the musl target and either Zig or `x86_64-linux-musl-gcc`.
+
+### Ouro pin check
+
+The server installs Ouro on request. The committed Ouro pin has four constants in `crates/spore-harness/src/extensions.rs`: `OURO_VERSION`, `OURO_COMMIT`, `OURO_INSTALLER`, and `OURO_INSTALLER_SHA256`.
+
+The release generator runs `scripts/check_ouro.sh` before the build. The check does these steps:
+
+1. Read the latest stable Ouro release from the GitHub API. Skip drafts and pre-releases.
+2. Resolve the release tag to one commit with `git ls-remote`.
+3. Build the `install.sh` URL at that commit and compute its SHA-256.
+4. Compare the version, commit, URL, and hash with the constants.
+5. Run the installer in a temporary directory and require an executable `ouro`.
+
+A stale pin stops the release before the build. The error prints the expected values and the update command.
+
+The generator writes `target/releases/<name>.release-notes.md`. The file contains the changelog entry and the four checked pin values. A published GitHub release uses the same text. An offline build writes that the pin was not checked.
+
+The reuse path for an existing tag and archive runs `scripts/check_ouro.sh --pin-only`. It checks the pin but does not run the installer smoke test. The existing archive checksum is still verified before publication.
+
+Use `--offline` only for a local build with no network:
+
+```sh
+./scripts/generate_release.sh --offline
+```
+
+The flag prints a warning and skips the pin check. The local artifact can contain a stale Ouro pin. The release notes state that the pin was not checked. `--offline` is rejected with `--publish`.
+
+Run `scripts/update_ouro.sh` to resolve the latest stable release and update all four constants in one write. Then run `scripts/check_ouro.sh`, review the diff, and commit the constants.
+
+The scripts need `curl`, `git`, `python3`, and `sha256sum`. The release host must have network access unless you use `--offline`.
 
 1. Set the release version in the root `VERSION` file.
 2. Add its release heading to `CHANGELOG.md`, such as `## [0.1.0] - 2026-11-30`.
@@ -80,9 +111,17 @@ target/releases/spore-v0.1.0-linux-x86_64.tar.gz
 target/releases/spore-v0.1.0-linux-x86_64.tar.gz.sha256
 ```
 
-The archive contains both binaries, skills and references, `install.sh`, `VERSION`, and `CHANGELOG.md`.
+The archive contains both binaries, `install.sh`, `VERSION`, and `CHANGELOG.md`. Default skills and references are embedded in the binaries, not exported as loose files.
 
 The generator creates the local annotated tag `v0.1.0` after packaging. Existing tags or output files cause failure. Repository changes during the build also stop tag creation. If output publication fails after tagging, inspect the tag and output directory before retrying.
+
+To regenerate a local release, use `--force`:
+
+```sh
+./scripts/generate_release.sh --force
+```
+
+Force deletes the local tag `v<VERSION>` and the archive and checksum for that version, then it runs again. It keeps other versions in `target/releases/` and never touches the remote. Force is not available with `--publish`.
 
 No push, GitHub release creation, or asset upload happens without `--publish`.
 
@@ -98,7 +137,7 @@ Prerequisites: `gh` is installed and authenticated, and `origin` is a GitHub SSH
 2. It builds the release as described above. If the local tag already points at the current commit and the archive and checksum exist, it reuses them.
 3. It verifies the archive against its checksum file.
 4. It pushes only `refs/tags/v<VERSION>`, without force. Git rejects a different tag already on the remote.
-5. It creates the GitHub release with the archive and checksum attached. The release notes are one install sentence followed by the changelog entry of `VERSION`. The entry is every line between its `## [<VERSION>]` heading and the next `##` heading.
+5. It creates the GitHub release with the archive and checksum attached. The release notes are one install sentence, the checked Ouro pin values, and the changelog entry of `VERSION`. The entry is every line between its `## [<VERSION>]` heading and the next `##` heading.
 
 The script never pushes `main` and never overwrites a release. If the push or release step fails, fix the cause and run the command again.
 
@@ -123,7 +162,7 @@ sequenceDiagram
     opt Matching checksum file exists
         Installer->>Archive: Verify archive checksum
     end
-    Installer->>Home: Copy binaries and missing skills
+    Installer->>Home: Copy binaries with embedded skills
     Installer->>Home: Create spore symlink
 ```
 

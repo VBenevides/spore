@@ -41,7 +41,7 @@ flowchart LR
 
 ## Server components and resources
 
-The harness and proxy run inside the server process. The proxy handles model requests without agent tools or journal access. The harness controls agent turns and execution policy.
+The harness and proxy run inside the server process. The proxy handles model requests without agent tools or journal access. The harness controls agent turns and execution policy. At server startup, it also starts the model catalog refresh and the Ouro skill check in the background.
 
 ```mermaid
 flowchart LR
@@ -50,6 +50,10 @@ flowchart LR
     Harness -->|"Model requests"| Models
     Harness -->|"Policy-controlled tools"| Execution["Execution environment"]
     Harness -->|"Journal records"| Journals["Session store"]
+    Catalog["Model catalog refresh"] -->|"HTTPS GET without credentials"| Public["Public model catalog"]
+    Catalog -->|"Atomic write"| Stored["model-catalog.json"]
+    Sync["Ouro skill check"] -->|"Run ouro skill"| Ouro["Ouro executable"]
+    Sync -->|"Replace a different file"| Skill["Local ouro-quality skill"]
     Cleanup["Startup or explicit cleanup"] -->|"Lock idle journals"| Journals
     Cleanup -->|"Delete expired owned data"| Scratch["Session scratch and saved payloads"]
 ```
@@ -62,7 +66,10 @@ flowchart LR
 | Harness | [Application](../crates/spore-harness/src/application.rs) | Server commands and model events | Owns the session route and execution environment |
 | Journals | [Session store](../crates/spore-harness/src/sessions.rs) | Harness and maintenance lock | Private durable files, retained while open |
 | Cleanup | [Storage policy](../crates/spore-harness/src/storage.rs) | Startup and `clean_storage` | Deletes expired idle sessions and owned data, including favorites |
-| Installation | [Installer](../scripts/install_release.sh) | Prebuilt archive files | Copies binaries and missing skills without compilation |
+| Model catalog | [Refresh](../crates/spore-harness/src/model_catalog.rs) | Server startup and `spore-server catalog` | Additive entries in `model-catalog.json`, see [model discovery](model-discovery.md) |
+| Ouro skill check | [Check](../crates/spore-harness/src/ouro_skill.rs) | Server startup | Changes only an existing regular `SKILL.md` and keeps `SKILL.md.bak` |
+| Goals | [Goal records and templates](../crates/spore-harness/src/goals.rs) | `/goal` commands and the server | One private record for each session |
+| Installation | [Installer](../scripts/install_release.sh) | Prebuilt archive files | Copies binaries with embedded skills without compilation |
 
 See [release packaging](releases.md) for the installation sequence, [state storage](state.md) for persistence, and [API proxy](api-proxy.md) for HTTP boundaries.
 

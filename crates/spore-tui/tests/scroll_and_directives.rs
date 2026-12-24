@@ -124,7 +124,7 @@ fn a_trailing_send_queue_queues_the_message_without_changing_the_mode() {
     );
     assert_eq!(
         interaction.send_mode(),
-        SendMode::Queue,
+        SendMode::Steer,
         "a trailing directive must not change the persistent mode"
     );
 }
@@ -164,21 +164,16 @@ fn a_single_slash_mention_inside_a_sentence_stays_text() {
 
     let action = interaction
         .submit("the parser drops /send-queue here", &mut state)
-        .expect("a mid-sentence mention is plain text");
-
-    assert!(action.is_none(), "plain Enter queues while a turn runs");
-    assert_eq!(
-        state
-            .queued
-            .iter()
-            .map(|queued| queued.text.as_str())
-            .collect::<Vec<_>>(),
-        ["the parser drops /send-queue here"],
-        "the mention stays in the message text"
-    );
+        .expect("a mid-sentence mention is plain text")
+        .expect("plain Enter steers while a turn runs");
+    let spore_protocol::Command::Steer(input) = action.command else {
+        panic!("expected steering");
+    };
+    assert_eq!(input.text, "the parser drops /send-queue here");
+    assert!(state.queued.is_empty());
     assert_eq!(
         interaction.send_mode(),
-        SendMode::Queue,
+        SendMode::Steer,
         "the persistent mode must not change"
     );
 }
@@ -192,19 +187,15 @@ fn an_own_line_single_slash_command_still_needs_the_double_slash_after_text() {
     state.snapshot = json!({"session": "session-1"});
     let mut interaction = Interaction::default();
 
-    interaction
+    let action = interaction
         .submit("explain the parser\n/send-queue", &mut state)
-        .expect("the line is ordinary text");
-
-    assert_eq!(
-        state
-            .queued
-            .iter()
-            .map(|queued| queued.text.as_str())
-            .collect::<Vec<_>>(),
-        ["explain the parser\n/send-queue"],
-        "the slash line travels with the message"
-    );
+        .expect("the line is ordinary text")
+        .expect("ordinary text steers");
+    let spore_protocol::Command::Steer(input) = action.command else {
+        panic!("expected steering");
+    };
+    assert_eq!(input.text, "explain the parser\n/send-queue");
+    assert!(state.queued.is_empty());
 }
 
 #[test]
@@ -214,7 +205,7 @@ fn send_commands_without_a_message_do_not_change_the_mode() {
     let mut interaction = Interaction::default();
     for command in ["/send-queue", "/send-steer"] {
         assert!(interaction.submit(command, &mut state).is_err());
-        assert_eq!(interaction.send_mode(), SendMode::Queue);
+        assert_eq!(interaction.send_mode(), SendMode::Steer);
     }
     assert!(state.queued.is_empty());
 }
@@ -227,6 +218,9 @@ fn a_trailing_send_steer_steers_one_message_while_queue_mode_is_active() {
     state.active_turn = Some("turn-1".into());
     state.snapshot = json!({"session": "session-1"});
     let mut interaction = Interaction::default();
+    interaction
+        .submit("/send-queue always", &mut state)
+        .unwrap();
     let action = interaction
         .submit("be brief\n//send-steer", &mut state)
         .expect("a trailing steer directive is accepted")

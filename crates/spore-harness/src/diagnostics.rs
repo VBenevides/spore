@@ -38,6 +38,10 @@ struct Diagnostics {
     inner: Arc<dyn Tool>,
     config: Config,
 }
+struct Collected {
+    items: Vec<Value>,
+    warning: Option<String>,
+}
 impl Diagnostics {
     async fn collect(
         &self,
@@ -45,7 +49,7 @@ impl Diagnostics {
         path: &str,
         environment: &dyn ExecutionEnvironment,
         cancel: CancellationToken,
-    ) -> Result<Vec<Value>, ExecutionError> {
+    ) -> Result<Collected, ExecutionError> {
         spore_policy::ToolPolicy::new(self.config.mode, self.config.tools.clone())
             .authorize("lsp", false, &cancel)?;
         let output = Lsp::new(self.config.clone())
@@ -78,7 +82,14 @@ impl Diagnostics {
                 return Err(ExecutionError::Failed("invalid diagnostic item".into()));
             }
         }
-        Ok(items.clone())
+        let warning = output["server_stderr"]
+            .as_str()
+            .filter(|stderr| !stderr.is_empty())
+            .map(str::to_owned);
+        Ok(Collected {
+            items: items.clone(),
+            warning,
+        })
     }
 }
 
@@ -93,61 +104,107 @@ impl Tool for Diagnostics {
     fn read_only(&self) -> bool {
         self.inner.read_only()
     }
+    fn prompt_snippet(&self) -> Option<&'static str> {
+        self.inner.prompt_snippet()
+    }
     async fn execute(
         &self,
         arguments: Value,
         environment: &dyn ExecutionEnvironment,
         cancel: CancellationToken,
     ) -> Result<String, ExecutionError> {
-        let path = arguments.get("path").and_then(Value::as_str);
-        let server = path
-            .and_then(|path| Path::new(path).extension())
-            .and_then(|extension| extension.to_str())
-            .and_then(|extension| self.config.post_edit_diagnostics.get(extension));
-        let (Some(path), Some(server)) = (path, server) else {
-            return self.inner.execute(arguments, environment, cancel).await;
+        let batch = arguments.get("files").and_then(Value::as_array);
+        let paths: Vec<_> = match batch {
+            Some(files) => files
+                .iter()
+                .filter_map(|file| file.get("path").and_then(Value::as_str))
+                .collect(),
+            None => arguments
+                .get("path")
+                .and_then(Value::as_str)
+                .into_iter()
+                .collect(),
         };
-        let baseline = self
-            .collect(server, path, environment, cancel.clone())
-            .await;
+        let mut seen = BTreeSet::new();
+        let mut baselines = Vec::new();
+        for path in paths {
+            let server = Path::new(path)
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .and_then(|extension| self.config.post_edit_diagnostics.get(extension));
+            if let Some(server) = server
+                && seen.insert(path)
+            {
+                let baseline = self
+                    .collect(server, path, environment, cancel.clone())
+                    .await;
+                baselines.push((path.to_owned(), server, baseline));
+            }
+        }
+        let is_batch = batch.is_some();
+        if baselines.is_empty() {
+            return self.inner.execute(arguments, environment, cancel).await;
+        }
         if cancel.is_cancelled() {
             return Err(ExecutionError::Cancelled);
         }
-        let path = path.to_owned();
         // The mutation runs exactly once. Diagnostic errors below never change its outcome.
         let written = self
             .inner
             .execute(arguments, environment, cancel.clone())
             .await?;
-        let report = match self.collect(server, &path, environment, cancel).await {
-            Ok(current) => {
-                let (known, baseline_error) = match baseline {
-                    Ok(items) => (
-                        Some(
-                            items
-                                .into_iter()
-                                .map(|item| item.to_string())
-                                .collect::<BTreeSet<_>>(),
+        // Preserve the original mutation error (including partial-write details) above.
+        let mut reports = Vec::new();
+        for (path, server, baseline) in baselines {
+            let mut report = match self
+                .collect(server, &path, environment, cancel.clone())
+                .await
+            {
+                Ok(Collected {
+                    items: current,
+                    warning,
+                }) => {
+                    let (known, baseline_error) = match baseline {
+                        Ok(Collected { items, .. }) => (
+                            Some(
+                                items
+                                    .into_iter()
+                                    .map(|item| item.to_string())
+                                    .collect::<BTreeSet<_>>(),
+                            ),
+                            None,
                         ),
-                        None,
-                    ),
-                    Err(error) => (None, Some(error.to_string())),
-                };
-                let mut added = Vec::new();
-                let mut existing = 0;
-                let mut unclassified = Vec::new();
-                for item in current {
-                    match &known {
-                        Some(known) if known.contains(&item.to_string()) => existing += 1,
-                        Some(_) => added.push(item),
-                        None => unclassified.push(item),
+                        Err(error) => (None, Some(error.to_string())),
+                    };
+                    let mut added = Vec::new();
+                    let mut existing = 0;
+                    let mut unclassified = Vec::new();
+                    for item in current {
+                        match &known {
+                            Some(known) if known.contains(&item.to_string()) => existing += 1,
+                            Some(_) => added.push(item),
+                            None => unclassified.push(item),
+                        }
                     }
+                    let mut report = json!({"write_succeeded":true,"new":added,"existing_count":existing,"unclassified":unclassified,"baseline_error":baseline_error});
+                    if let Some(warning) = warning {
+                        report["diagnostics_warning"] = json!(warning);
+                    }
+                    report
                 }
-                json!({"write_succeeded":true,"new":added,"existing_count":existing,"unclassified":unclassified,"baseline_error":baseline_error})
+                Err(error) => {
+                    json!({"write_succeeded":true,"diagnostics_unavailable":error.to_string()})
+                }
+            };
+            if is_batch {
+                report["path"] = json!(path);
             }
-            Err(error) => {
-                json!({"write_succeeded":true,"diagnostics_unavailable":error.to_string()})
-            }
+            reports.push(report);
+        }
+        let report = if is_batch {
+            json!({"write_succeeded":true,"files":reports})
+        } else {
+            reports.pop().expect("one configured file")
         };
         let report = report.to_string();
         let report = if report.len() > 12_000 {

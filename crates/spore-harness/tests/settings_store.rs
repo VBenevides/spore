@@ -11,6 +11,127 @@ fn config_path(root: &std::path::Path) -> std::path::PathBuf {
 }
 
 #[test]
+fn backend_presets_persist_reset_and_replace_mixed_component_overrides() {
+    use spore_agent::native::{Composition, PARTS, Source};
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::new(root.path().join("settings.json"));
+    let mut config = Config {
+        state_dir: root.path().into(),
+        agent_backend: Composition {
+            context: Some(Source::Pi),
+            pi_sdk: Some("/unused/sdk".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    config.save_yaml(&config_path(root.path())).unwrap();
+    for (revision, value, expected) in [
+        (0, json!("spore-slim"), Source::Pi),
+        (1, json!("spore-regular"), Source::Spore),
+        (2, json!(null), Source::Spore),
+        (3, json!("pi-rewrite"), Source::Pi),
+        (4, json!("spore-native"), Source::Spore),
+        (5, json!("pi-native"), Source::Pi),
+    ] {
+        store
+            .apply(&update(revision, json!({"agent_backend":value})))
+            .unwrap();
+        config = Config::load(&config_path(root.path())).unwrap();
+        assert_eq!(config.agent_backend.preset, expected);
+        assert!(config.agent_backend.pi_sdk.is_none());
+        for part in PARTS {
+            assert_eq!(config.agent_backend.source(part), expected);
+        }
+        assert_eq!(
+            serde_json::to_value(&config.agent_backend).unwrap(),
+            serde_json::to_value(Composition {
+                preset: expected,
+                ..Default::default()
+            })
+            .unwrap()
+        );
+        let entry = Store::new(root.path().join("settings.json"))
+            .snapshot(&config)
+            .unwrap()
+            .entries
+            .into_iter()
+            .find(|entry| entry.key == "agent_backend")
+            .unwrap();
+        let name = serde_json::to_value(expected).unwrap();
+        assert_eq!(entry.value, name);
+        assert_eq!(entry.saved, Some(name));
+        assert!(!store.load().unwrap().values.contains_key("agent_backend"));
+    }
+}
+
+#[test]
+fn invalid_backend_values_fail_without_a_save_and_untrusted_changes_stay_rejected() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::new(root.path().join("settings.json"));
+    for value in [
+        json!(""),
+        json!(false),
+        json!(0),
+        json!({}),
+        json!({"preset":"spore-slim"}),
+        json!("spore-slim "),
+    ] {
+        assert!(
+            store
+                .apply(&update(0, json!({"agent_backend":value})))
+                .is_err()
+        );
+        assert!(!config_path(root.path()).exists());
+        assert_eq!(store.load().unwrap().revision, 0);
+    }
+    let config = Config {
+        provider: Some(spore_models::http::Kind::Codex),
+        ..Default::default()
+    };
+    let change = update(0, json!({"agent_backend":"spore-slim"}));
+    assert!(spore_harness::settings::authorize(&change, 0, false).is_err());
+    assert!(spore_harness::settings_store::validate_config_update(&config, &change).is_ok());
+    assert!(
+        spore_harness::settings_store::validate_config_update(
+            &config,
+            &update(
+                0,
+                json!({"provider":"commandcode","agent_backend":"spore-slim"})
+            )
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn backend_changes_preserve_every_registered_provider_and_model() {
+    for name in spore_protocol::providers::names() {
+        let root = tempfile::tempdir().unwrap();
+        let kind = serde_json::from_value(json!(name)).unwrap();
+        let config = Config {
+            provider: Some(kind),
+            model: Some("selected-model".into()),
+            state_dir: root.path().into(),
+            ..Default::default()
+        };
+        config.save_yaml(&config_path(root.path())).unwrap();
+        let store = Store::new(root.path().join("settings.json"));
+        for (revision, preset) in ["spore-slim", "spore-regular"].into_iter().enumerate() {
+            let change = update(revision as u64, json!({"agent_backend":preset}));
+            spore_harness::settings_store::validate_config_update(&config, &change).unwrap();
+            store.apply(&change).unwrap();
+            let saved = Config::load(&config_path(root.path())).unwrap();
+            assert_eq!(saved.provider, Some(kind), "{name}");
+            assert_eq!(saved.model.as_deref(), Some("selected-model"), "{name}");
+            assert_eq!(
+                serde_json::to_value(saved.agent_backend.preset).unwrap(),
+                preset
+            );
+        }
+    }
+}
+
+#[test]
 fn composer_line_numbers_persist_as_a_local_interface_setting() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("settings.json");
@@ -22,7 +143,13 @@ fn composer_line_numbers_persist_as_a_local_interface_setting() {
     Store::new(path.clone()).apply(&changes).unwrap();
     let store = Store::new(path);
     assert_eq!(store.load().unwrap().values[key], true);
-    let snapshot = store.snapshot(&Config::default()).unwrap();
+    // The credential summary of `snapshot` locks a file below `state_dir`. The
+    // default state directory lives below HOME, which can be read-only.
+    let config = Config {
+        state_dir: root.path().join("state"),
+        ..Config::default()
+    };
+    let snapshot = store.snapshot(&config).unwrap();
     let entry = snapshot
         .entries
         .iter()
@@ -46,7 +173,11 @@ fn vim_composer_setting_persists_and_resets_without_engine_restart() {
         store.load().unwrap().values["interface.composer_mode"],
         "vim"
     );
-    let snapshot = store.snapshot(&Config::default()).unwrap();
+    let config = Config {
+        state_dir: root.path().join("state"),
+        ..Config::default()
+    };
+    let snapshot = store.snapshot(&config).unwrap();
     let entry = snapshot
         .entries
         .iter()
@@ -473,18 +604,13 @@ fn a_failed_save_reports_the_real_validation_message() {
     let root = tempfile::tempdir().unwrap();
     let store = Store::new(root.path().join("settings.json"));
     let error = store
-        .apply(&update(
-            0,
-            json!({"backend":"none","delegation_enabled":true}),
-        ))
+        .apply(&update(0, json!({"writable_roots":["/"]})))
         .err()
-        .expect("the isolation conflict is refused");
+        .expect("the dangerous writable root is refused");
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     assert!(
-        error
-            .to_string()
-            .contains("delegation requires an isolated execution backend"),
-        "the isolation reason survives: {error}"
+        error.to_string().contains("writable root is refused"),
+        "the configuration reason survives: {error}"
     );
     assert!(
         !config_path(root.path()).exists(),
@@ -523,7 +649,22 @@ fn providers_belong_only_to_auth_and_models() {
         .iter()
         .filter(|entry| entry.key.starts_with("auth."))
         .collect();
-    assert_eq!(providers.len(), 6);
+    assert_eq!(providers.len(), 9);
+    assert!(
+        providers
+            .iter()
+            .any(|provider| provider.key == "auth.openai-compatible")
+    );
+    assert!(
+        providers
+            .iter()
+            .any(|provider| provider.key == "auth.commandcode")
+    );
+    assert!(
+        providers
+            .iter()
+            .any(|provider| provider.key == "auth.commandcode-sub")
+    );
     for provider in providers {
         assert_eq!(provider.group, spore_protocol::settings::GROUPS[1]);
     }

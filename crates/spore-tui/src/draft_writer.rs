@@ -95,6 +95,13 @@ impl DraftWriter {
     pub fn history(&self) -> &[String] {
         self.memory.history()
     }
+    /// Select the session whose prompt history the composer browses. Returns the
+    /// new history when the identity changed, so the caller reloads the editor.
+    pub fn select_session(&mut self, session: &str) -> Option<Vec<String>> {
+        self.memory
+            .set_session(session)
+            .then(|| self.memory.history().to_vec())
+    }
     pub fn set_workspace(&mut self, workspace: &Path) -> Option<String> {
         self.memory.set_workspace(workspace)
     }
@@ -248,6 +255,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut memory = Persistence::load_at(root.path());
         memory.set_workspace(root.path());
+        memory.set_session("SessionAAA");
         let (started_tx, started_rx) = mpsc::channel();
         let (release, gate) = mpsc::channel();
         let mut first = true;
@@ -288,6 +296,7 @@ mod tests {
         writer.flush(Duration::from_secs(2)).unwrap();
         let mut reloaded = Persistence::load_at(root.path());
         assert_eq!(reloaded.set_workspace(root.path()), None);
+        reloaded.set_session("SessionAAA");
         assert_eq!(reloaded.history(), &["submitted"]);
     }
     #[test]

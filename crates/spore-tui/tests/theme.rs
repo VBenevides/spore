@@ -101,7 +101,11 @@ fn modal_width_is_shared_and_bounded() {
     assert_eq!(modal_width(200), 160);
     assert_eq!(modal_width(100), 80);
     assert_eq!(modal_width(80), 64);
+    assert_eq!(modal_width(60), 48);
+    assert_eq!(modal_width(56), 56);
     assert_eq!(modal_width(40), 40);
+    assert_eq!(modal_width(30), 30);
+    assert_eq!(modal_width(1), 1);
 }
 
 #[test]

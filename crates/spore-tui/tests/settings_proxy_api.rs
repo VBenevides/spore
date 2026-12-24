@@ -1,7 +1,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend};
 use serde_json::{Value, json};
-use spore_protocol::settings::{GROUPS, Setting, Snapshot};
+use spore_protocol::settings::{GROUP_API_PROXY, Setting, Snapshot};
 use spore_tui::settings::{Effect, TAB_LABELS, Window};
 
 fn key(code: KeyCode) -> KeyEvent {
@@ -16,7 +16,7 @@ fn setting(
 ) -> Setting {
     Setting {
         key: key.into(),
-        group: GROUPS[5].into(),
+        group: GROUP_API_PROXY.into(),
         value,
         saved,
         source: "test".into(),

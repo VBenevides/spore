@@ -34,7 +34,7 @@ async fn run(kind: Kind, body: String) -> Reply {
     .unwrap();
     let request = Request {
         system: "test".into(),
-        messages: vec![Message::user("read")],
+        messages: vec![Message::user("read")].into(),
         tools: vec![ToolDefinition {
             name: "read".into(),
             description: "read".into(),

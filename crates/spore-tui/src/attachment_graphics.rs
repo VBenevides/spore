@@ -39,6 +39,8 @@ struct Placement {
     width: u32,
     height: u32,
     digest: u64,
+    /// The pixels that `digest` was made from.
+    rgba: std::sync::Arc<[u8]>,
     uploaded: bool,
     uploading: bool,
     placed: bool,
@@ -58,7 +60,13 @@ fn reconcile(
     placement: &mut Placement,
     image: &NativeImage,
 ) -> io::Result<bool> {
-    let digest = fingerprint(image);
+    // Each frame asks for the same buffer again. Hash only a new one.
+    let digest = if std::sync::Arc::ptr_eq(&placement.rgba, &image.rgba) {
+        placement.digest
+    } else {
+        fingerprint(image)
+    };
+    placement.rgba = image.rgba.clone();
     // A partial upload from a failed write must be restarted, not placed as if
     // its data were complete.
     let changed = !placement.uploaded
@@ -66,9 +74,9 @@ fn reconcile(
         || placement.width != image.width
         || placement.height != image.height
         || placement.uploading;
+    placement.digest = digest;
     if changed {
         remove_image(output, placement)?;
-        placement.digest = digest;
         placement.width = image.width;
         placement.height = image.height;
         upload(output, placement, &image.rgba)?;
@@ -89,9 +97,15 @@ fn reconcile(
 
 impl AttachmentGraphics {
     pub fn new(enabled: bool) -> Self {
+        Self::with_placeholders(enabled, std::env::var_os("TMUX").is_some())
+    }
+
+    /// Build with an explicit tmux decision. Tests use it so the ambient
+    /// `TMUX` value cannot change their expected bytes.
+    pub fn with_placeholders(enabled: bool, placeholders: bool) -> Self {
         Self {
             enabled,
-            placeholders: std::env::var_os("TMUX").is_some(),
+            placeholders,
             next_id: ID_BASE,
             placements: Vec::new(),
         }
@@ -136,6 +150,7 @@ impl AttachmentGraphics {
             width: image.width,
             height: image.height,
             digest: fingerprint(image),
+            rgba: image.rgba.clone(),
             uploaded: false,
             uploading: false,
             placed: false,
@@ -282,13 +297,18 @@ fn upload(output: &mut impl Write, placement: &mut Placement, rgba: &[u8]) -> io
         if index == 0 {
             write_command(
                 output,
+                placement.placeholders,
                 format_args!(
                     "\x1b_Ga=t,f=32,s={},v={},i={},q=2,m={more};{payload}\x1b\\",
                     placement.width, placement.height, placement.id
                 ),
             )?;
         } else {
-            write_command(output, format_args!("\x1b_Gq=2,m={more};{payload}\x1b\\"))?;
+            write_command(
+                output,
+                placement.placeholders,
+                format_args!("\x1b_Gq=2,m={more};{payload}\x1b\\"),
+            )?;
         }
     }
     placement.uploading = false;
@@ -309,6 +329,7 @@ fn remove_placement(output: &mut impl Write, placement: &mut Placement) -> io::R
     }
     write_command(
         output,
+        placement.placeholders,
         format_args!("\x1b_Ga=d,d=i,i={},q=2\x1b\\", placement.id),
     )?;
     placement.placed = false;
@@ -320,13 +341,18 @@ fn remove_placement(output: &mut impl Write, placement: &mut Placement) -> io::R
 fn remove_image(output: &mut impl Write, placement: &mut Placement) -> io::Result<bool> {
     let mut wrote = false;
     if placement.uploading {
-        write_command(output, format_args!("\x1b\\\x1b_Gm=0,q=2;\x1b\\"))?;
+        write_command(
+            output,
+            placement.placeholders,
+            format_args!("\x1b\\\x1b_Gm=0,q=2;\x1b\\"),
+        )?;
         placement.uploading = false;
         wrote = true;
     }
     if placement.uploaded {
         write_command(
             output,
+            placement.placeholders,
             format_args!("\x1b_Ga=d,d=I,i={},q=2\x1b\\", placement.id),
         )?;
         placement.uploaded = false;
@@ -354,8 +380,7 @@ mod tests {
 
     #[test]
     fn tmux_previews_use_virtual_placements_with_stable_cell_ids() {
-        let mut graphics = AttachmentGraphics::new(true);
-        graphics.placeholders = true;
+        let mut graphics = AttachmentGraphics::with_placeholders(true, true);
         let mut image = sample("preview", Rect::new(2, 3, 4, 2), 1);
         let mut buffer = Buffer::empty(Rect::new(0, 0, 20, 10));
         let mut out = Vec::new();
@@ -409,7 +434,7 @@ mod tests {
 
     #[test]
     fn uploads_in_chunks_and_places_at_the_area() {
-        let mut graphics = AttachmentGraphics::new(true);
+        let mut graphics = AttachmentGraphics::with_placeholders(true, false);
         assert!(graphics.enabled());
         let image = NativeImage {
             key: "shot".into(),
@@ -452,7 +477,7 @@ mod tests {
 
     #[test]
     fn unchanged_placement_is_a_no_op() {
-        let mut graphics = AttachmentGraphics::new(true);
+        let mut graphics = AttachmentGraphics::with_placeholders(true, false);
         let image = sample("a", Rect::new(2, 3, 4, 2), 1);
         let mut out = Vec::new();
         graphics
@@ -466,7 +491,7 @@ mod tests {
 
     #[test]
     fn moving_an_area_replaces_only_the_placement() {
-        let mut graphics = AttachmentGraphics::new(true);
+        let mut graphics = AttachmentGraphics::with_placeholders(true, false);
         let image = sample("a", Rect::new(2, 3, 4, 2), 1);
         let mut out = Vec::new();
         graphics
@@ -490,7 +515,7 @@ mod tests {
 
     #[test]
     fn changed_image_deletes_and_reuploads() {
-        let mut graphics = AttachmentGraphics::new(true);
+        let mut graphics = AttachmentGraphics::with_placeholders(true, false);
         let image = sample("a", Rect::new(2, 3, 4, 2), 1);
         let mut out = Vec::new();
         graphics
@@ -508,7 +533,7 @@ mod tests {
 
     #[test]
     fn removal_deletes_only_the_missing_key() {
-        let mut graphics = AttachmentGraphics::new(true);
+        let mut graphics = AttachmentGraphics::with_placeholders(true, false);
         let first = sample("a", Rect::new(0, 0, 4, 2), 1);
         let second = sample("b", Rect::new(4, 0, 4, 2), 2);
         let mut out = Vec::new();
@@ -530,7 +555,7 @@ mod tests {
 
     #[test]
     fn clear_removes_every_placement_once() {
-        let mut graphics = AttachmentGraphics::new(true);
+        let mut graphics = AttachmentGraphics::with_placeholders(true, false);
         let mut out = Vec::new();
         graphics
             .show(
@@ -552,7 +577,7 @@ mod tests {
 
     #[test]
     fn invalidation_forces_a_fresh_upload() {
-        let mut graphics = AttachmentGraphics::new(true);
+        let mut graphics = AttachmentGraphics::with_placeholders(true, false);
         let image = sample("a", Rect::new(2, 3, 4, 2), 1);
         let mut out = Vec::new();
         graphics
@@ -570,7 +595,7 @@ mod tests {
 
     #[test]
     fn disabled_graphics_write_nothing() {
-        let mut graphics = AttachmentGraphics::new(false);
+        let mut graphics = AttachmentGraphics::with_placeholders(false, false);
         assert!(!graphics.enabled());
         let mut out = Vec::new();
         graphics
@@ -584,7 +609,7 @@ mod tests {
 
     #[test]
     fn attachment_ids_start_after_the_greeting_range() {
-        let mut graphics = AttachmentGraphics::new(true);
+        let mut graphics = AttachmentGraphics::with_placeholders(true, false);
         let mut out = Vec::new();
         graphics
             .show(

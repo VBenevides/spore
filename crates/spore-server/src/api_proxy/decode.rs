@@ -502,7 +502,7 @@ pub fn decode(protocol: Protocol, value: &Value) -> Result<Decoded> {
     Ok(Decoded {
         request: Request {
             system,
-            messages,
+            messages: messages.into(),
             tools,
             max_output_tokens,
         },

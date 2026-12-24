@@ -17,6 +17,7 @@ use std::{
 
 mod attachments;
 mod login;
+pub mod permissions;
 mod pickers;
 mod session;
 
@@ -63,6 +64,8 @@ pub enum CommandContext {
 }
 
 /// Commands that stay available while a turn is running.
+/// Commands that read state or change only their own view. They run while a
+/// turn owns the session.
 const BUSY_COMMANDS: &[CommandKind] = &[
     CommandKind::Settings,
     CommandKind::Storage,
@@ -70,6 +73,7 @@ const BUSY_COMMANDS: &[CommandKind] = &[
     CommandKind::Usage,
     CommandKind::Accounts,
     CommandKind::Jobs,
+    CommandKind::Services,
     CommandKind::Agents,
     CommandKind::Branch,
     CommandKind::Rewind,
@@ -77,10 +81,31 @@ const BUSY_COMMANDS: &[CommandKind] = &[
     CommandKind::SendQueue,
     CommandKind::SendSteer,
     CommandKind::Profiling,
+    CommandKind::Help,
+    CommandKind::Hotkeys,
+    CommandKind::Fs,
+    CommandKind::Clear,
+    CommandKind::Attach,
+    CommandKind::Session,
+    CommandKind::Goal,
+    CommandKind::Login,
+    CommandKind::ApiProxy,
+    // The read half of `/sandbox` answers from the snapshot. Its write half is
+    // refused in the command itself, because a rebuild cannot run mid-turn.
+    CommandKind::Sandbox,
+];
+
+/// Settings the server saves now and applies when the current turn ends. The
+/// running turn keeps the values it started with.
+const DEFERRED_COMMANDS: &[CommandKind] = &[
+    CommandKind::Mode,
+    CommandKind::ApprovalPolicy,
+    CommandKind::Adhd,
+    CommandKind::Delegate,
 ];
 
 fn command_allowed_while_busy(kind: CommandKind) -> bool {
-    BUSY_COMMANDS.contains(&kind)
+    BUSY_COMMANDS.contains(&kind) || DEFERRED_COMMANDS.contains(&kind)
 }
 
 /// Dispatch identity for a slash command.
@@ -95,6 +120,7 @@ pub enum CommandKind {
     Storage,
     ApiProxy,
     Jobs,
+    Services,
     Agents,
     Attach,
     Clear,
@@ -104,6 +130,7 @@ pub enum CommandKind {
     Hotkeys,
     Mode,
     ApprovalPolicy,
+    Sandbox,
     Session,
     Usage,
     Compact,
@@ -124,7 +151,7 @@ pub enum CommandKind {
 
 impl CommandKind {
     /// Every dispatch path must have at most one advertised command.
-    pub const ALL: [Self; 33] = [
+    pub const ALL: [Self; 35] = [
         Self::New,
         Self::Resume,
         Self::Model,
@@ -134,6 +161,7 @@ impl CommandKind {
         Self::Storage,
         Self::ApiProxy,
         Self::Jobs,
+        Self::Services,
         Self::Agents,
         Self::Attach,
         Self::Clear,
@@ -143,6 +171,7 @@ impl CommandKind {
         Self::Hotkeys,
         Self::Mode,
         Self::ApprovalPolicy,
+        Self::Sandbox,
         Self::Session,
         Self::Usage,
         Self::Compact,
@@ -173,7 +202,7 @@ pub struct CommandSpec {
     pub aliases: &'static [&'static str],
 }
 
-pub const COMMAND_SPECS: [CommandSpec; 34] = [
+pub const COMMAND_SPECS: [CommandSpec; 36] = [
     CommandSpec {
         kind: CommandKind::New,
         name: "/new",
@@ -247,6 +276,14 @@ pub const COMMAND_SPECS: [CommandSpec; 34] = [
         aliases: &[],
     },
     CommandSpec {
+        kind: CommandKind::Services,
+        name: "/services",
+        usage: "/services",
+        description: "List long-running services across sessions",
+        context: CommandContext::Chat,
+        aliases: &[],
+    },
+    CommandSpec {
         kind: CommandKind::Agents,
         name: "/agents",
         usage: "/agents",
@@ -315,6 +352,14 @@ pub const COMMAND_SPECS: [CommandSpec; 34] = [
         name: "/approval-policy",
         usage: "/approval-policy [status|off|lax|strict|profile]",
         description: "Show or set the approval policy, or read the command profile",
+        context: CommandContext::Chat,
+        aliases: &[],
+    },
+    CommandSpec {
+        kind: CommandKind::Sandbox,
+        name: "/sandbox",
+        usage: "/sandbox [status|none|bubblewrap|docker|podman|default]",
+        description: "Show or set the sandbox backend of this session",
         context: CommandContext::Chat,
         aliases: &[],
     },
@@ -484,6 +529,7 @@ fn requires_solo_prompt(kind: CommandKind) -> bool {
             | CommandKind::ApprovalPolicy
             | CommandKind::Accounts
             | CommandKind::Jobs
+            | CommandKind::Services
             | CommandKind::Agents
             | CommandKind::Branch
             | CommandKind::Rewind
@@ -524,6 +570,25 @@ fn has_skill_token(text: &str) -> bool {
         word.strip_prefix("/skill:")
             .is_some_and(|name| !name.is_empty())
     })
+}
+
+fn valid_skill_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
+}
+
+fn solo_skill_name(text: &str) -> Option<&str> {
+    let mut words = text.split_whitespace();
+    let token = words.next()?;
+    if words.next().is_some() {
+        return None;
+    }
+    token
+        .strip_prefix("/skill:")
+        .filter(|name| valid_skill_name(name))
 }
 
 /// Remove exactly one slash from a `//` escape, preserving surrounding text.
@@ -792,10 +857,14 @@ fn parse_trailing_commands(text: &str) -> ParsedInput {
     let mut directives = prefix_directives;
     directives.extend(lower_directives.into_iter().rev());
     // Preserve the prompt's internal indentation and blank lines; only the
-    // directive boundary and outer whitespace are trimmed.
-    while lines.first().is_some_and(|line| line.trim().is_empty()) {
-        lines.remove(0);
-    }
+    // directive boundary and outer whitespace are trimmed. Drop the leading
+    // blank lines in one pass; removing the first element in a loop shifts the
+    // whole vector for every line.
+    let first = lines
+        .iter()
+        .position(|line| !line.trim().is_empty())
+        .unwrap_or(lines.len());
+    lines.drain(..first);
     let prompt = lines.join("\n").trim_end().to_owned();
     ParsedInput { prompt, directives }
 }
@@ -835,6 +904,63 @@ pub fn help(context: CommandContext) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     format!("Commands:\n{rows}\n\nPrompt syntax: /skill:NAME applies a skill.")
+}
+
+fn command_like(token: &str) -> bool {
+    token.strip_prefix('/').is_some_and(|name| {
+        !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    })
+}
+
+fn unknown_command_error(command: &str, state: &ClientState) -> String {
+    let commands = filter_suggestions(command, CommandContext::Chat);
+    let name = command.trim_start_matches('/');
+    let skills = state
+        .skills
+        .iter()
+        .filter(|skill| skill.name.starts_with(name))
+        .take(2)
+        .collect::<Vec<_>>();
+    let hint = match commands.as_slice() {
+        [command] => format!(" Did you mean {command}?"),
+        [first, second, ..] => format!(" Did you mean {first} or {second}?"),
+        [] => match skills.as_slice() {
+            [skill] => format!(" Did you mean /skill:{}?", skill.name),
+            [first, second] => format!(
+                " Did you mean /skill:{} or /skill:{}?",
+                first.name, second.name
+            ),
+            _ => String::new(),
+        },
+    };
+    format!(
+        "Unknown command {command}.{hint} Type /help to list commands. Use //{name} to send it as text."
+    )
+}
+
+fn bare_slash_error() -> String {
+    "A bare / names no command. Type /help to list commands.".into()
+}
+
+fn unknown_skill_error(name: &str, state: &ClientState) -> String {
+    let suggestions = state
+        .skills
+        .iter()
+        .map(|skill| skill.name.as_str())
+        .filter(|skill| skill.starts_with(name))
+        .take(2)
+        .collect::<Vec<_>>();
+    let hint = match suggestions.as_slice() {
+        [one] => format!(" Did you mean /skill:{one}?"),
+        [first, second] => format!(" Did you mean /skill:{first} or /skill:{second}?"),
+        _ => String::new(),
+    };
+    format!(
+        "Unknown skill /skill:{name}.{hint} Press Tab to accept a completion. Add text to send it as a prompt."
+    )
 }
 
 /// Prefix suggestions for the composer, derived from the same table as help.
@@ -1005,7 +1131,7 @@ pub const HOTKEYS: [HotkeySpec; 34] = [
     HotkeySpec {
         context: "Composer",
         keys: "Ctrl+Y",
-        action: "yank the kill buffer at the cursor",
+        action: "copy the selection to the clipboard, or yank the kill buffer when nothing is selected",
     },
     HotkeySpec {
         context: "Chat",
@@ -1060,6 +1186,7 @@ pub fn hotkeys() -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpsKind {
     Jobs,
+    Services,
     Agents,
 }
 
@@ -1067,6 +1194,7 @@ impl OpsKind {
     pub fn title(self) -> &'static str {
         match self {
             Self::Jobs => "Jobs",
+            Self::Services => "Services",
             Self::Agents => "Agents",
         }
     }
@@ -1212,11 +1340,19 @@ impl OpsPanel {
 }
 
 fn sort_ops_rows(rows: &mut [OpsRow]) {
+    // Services form their own group above jobs: a service outlives the turn and
+    // must stay visible without scrolling past finished work.
+    let rank = |row: &OpsRow| match row {
+        OpsRow::Job(job) if job.kind == spore_protocol::JobKind::Service => 0,
+        _ => 1,
+    };
     rows.sort_by(|left, right| {
-        right
-            .started_at()
-            .cmp(&left.started_at())
-            .then_with(|| left.id().cmp(right.id()))
+        rank(left).cmp(&rank(right)).then_with(|| {
+            right
+                .started_at()
+                .cmp(&left.started_at())
+                .then_with(|| left.id().cmp(right.id()))
+        })
     });
 }
 
@@ -1266,17 +1402,16 @@ fn restore_selection(panel: &mut OpsPanel, selected_key: Option<String>) {
 
 fn parse_ops_rows(value: &Value, kind: OpsKind) -> Option<Vec<OpsRow>> {
     match kind {
-        OpsKind::Jobs => {
+        OpsKind::Jobs | OpsKind::Services => {
             let items = value["jobs"].as_array()?;
+            let service = kind == OpsKind::Services;
             Some(
                 items
                     .iter()
+                    .filter_map(|item| serde_json::from_value::<JobEntry>(item.clone()).ok())
+                    .filter(|entry| (entry.kind == spore_protocol::JobKind::Service) == service)
                     .take(1024)
-                    .filter_map(|item| {
-                        serde_json::from_value::<JobEntry>(item.clone())
-                            .ok()
-                            .map(OpsRow::Job)
-                    })
+                    .map(OpsRow::Job)
                     .collect(),
             )
         }
@@ -1375,6 +1510,10 @@ pub struct Interaction {
     /// When the open output of a running job is next re-read.
     job_refresh_at: Option<Instant>,
     initial_settings_requested: bool,
+    /// A login page the client opens in the browser once, without a key press.
+    open_login_url: Option<String>,
+    /// Session whose goal the client already read silently.
+    goal_synced: Option<String>,
     favorite_session: Option<String>,
     ignored_login_reply: Option<String>,
     return_picker: Option<Picker>,
@@ -1401,6 +1540,9 @@ pub struct Interaction {
     /// Workspace-relative or `spore-session://` image labels that the server
     /// validates for the next prompt.
     attachments: Vec<String>,
+    /// Prompt whose turn request is awaiting a reply. A rejected request
+    /// returns it to the composer instead of losing the draft.
+    submitted_prompt: Option<(String, Vec<String>)>,
     /// What plain Enter does while a turn is active.
     send_mode: SendMode,
     /// Automatic queued main prompt: never routed to a detached page.
@@ -1431,11 +1573,20 @@ pub struct Interaction {
     quota_refresh_at: Option<Instant>,
     /// Background quota request, independent of interactive command replies.
     quota_pending: Option<String>,
+    /// The request id and command text of a manual compaction. It runs for as
+    /// long as a model request, so it must not hold `pending` and block input.
+    compact_pending: Option<(String, Option<String>)>,
     /// Click regions registered by the current draw. Interior mutability keeps
     /// rendering borrows shared while the event loop remains the sole router.
     login_hits: RefCell<Vec<LoginHit>>,
     /// Row targets for the jobs/agents overlay.
     ops_hits: RefCell<Vec<OpsHit>>,
+    /// File Permissions menu state while it is open.
+    pub permissions: Option<permissions::State>,
+    /// Tab the settings row asked for, applied when the lists arrive.
+    pub permission_start: Option<usize>,
+    /// Click areas of the permission tab bar, registered by the current draw.
+    pub permission_tab_hits: RefCell<Vec<(ratatui::layout::Rect, usize)>>,
 }
 #[derive(Default)]
 pub enum Mode {
@@ -1741,6 +1892,7 @@ enum ChoiceAction {
     LoginCategory(LoginCategory),
     DefaultModel(String, Value),
     StartupProfile(crate::profiling::Profile),
+    Permission,
     Goal {
         name: String,
         builtin: bool,
@@ -1789,10 +1941,9 @@ pub enum SendMode {
 }
 
 impl Default for SendMode {
-    /// Plain Enter holds the text until the active turn finishes. Steering is
-    /// the explicit choice: Alt+Enter or `/send-steer`.
+    /// Plain Enter steers the active turn. Queueing requires an explicit choice.
     fn default() -> Self {
-        Self::Queue
+        Self::Steer
     }
 }
 
@@ -1803,6 +1954,10 @@ pub enum Pending {
     Turn,
     Exec,
     Settings,
+    /// A silent read of the session goal, so the client knows an active goal.
+    GoalSync,
+    /// A `/sandbox` read or write; the result carries the backend names.
+    Sandbox,
     /// An explicit `/storage clean` pass; the result carries its report.
     Storage,
     ApiProxy,
@@ -1847,6 +2002,10 @@ pub enum Pending {
     GoalSave,
     GoalUpdate,
     GoalDelete,
+    /// A path permission list read in flight.
+    PermissionList,
+    /// A path permission list save in flight.
+    Permissions,
     Delegate,
     Steer,
     Mode,
@@ -1857,10 +2016,11 @@ pub enum Pending {
     Stats,
     RewindPicker,
     Jobs,
+    Services,
     Agents,
     AgentDetail,
     JobOutput,
-    JobFollowUp,
+    JobCancel,
 }
 pub struct Action {
     pub command: Command,
@@ -1871,6 +2031,214 @@ pub struct Confirmation {
     pub action: Action,
 }
 impl Interaction {
+    /// The permission tab under a screen position, when the last draw placed one
+    /// there.
+    pub fn permission_tab_at(&self, column: u16, row: u16) -> Option<usize> {
+        self.permission_tab_hits
+            .borrow()
+            .iter()
+            .find_map(|(rect, index)| {
+                (column >= rect.x && column < rect.x.saturating_add(rect.width) && row == rect.y)
+                    .then_some(*index)
+            })
+    }
+
+    /// One key inside the permissions menu. Returns a command to send when the
+    /// key saves a change.
+    pub fn permission_key(&mut self, key: crossterm::event::KeyEvent) -> Option<Action> {
+        use crossterm::event::KeyCode;
+        let Some(menu) = &mut self.permissions else {
+            self.mode = Mode::Chat;
+            return None;
+        };
+        let prompt_open = !matches!(menu.prompt, permissions::Prompt::None);
+        match key.code {
+            KeyCode::Esc => {
+                if prompt_open {
+                    menu.cancel_prompt();
+                    self.refresh_permission_picker();
+                } else {
+                    self.permissions = None;
+                    self.mode = Mode::Chat;
+                    return None;
+                }
+                None
+            }
+            KeyCode::Enter => {
+                if let permissions::Prompt::Input(_) = menu.prompt {
+                    menu.submit_input().map(|command| Action {
+                        command,
+                        pending: Pending::Permissions,
+                    })
+                } else if let permissions::Prompt::ConfirmWiden { .. } = menu.prompt {
+                    menu.confirm_widen().map(|command| Action {
+                        command,
+                        pending: Pending::Permissions,
+                    })
+                } else if let permissions::Prompt::ConfirmDelete { .. } = menu.prompt {
+                    menu.confirm_delete().map(|command| Action {
+                        command,
+                        pending: Pending::Permissions,
+                    })
+                } else {
+                    None
+                }
+            }
+            KeyCode::Char('a') if !prompt_open => {
+                menu.begin_add();
+                self.refresh_permission_picker();
+                None
+            }
+            KeyCode::Char('e') if !prompt_open => {
+                menu.begin_edit();
+                self.refresh_permission_picker();
+                None
+            }
+            KeyCode::Char('d') if !prompt_open => {
+                menu.begin_delete();
+                self.refresh_permission_picker();
+                None
+            }
+            KeyCode::Char('r') if !prompt_open => {
+                let command = menu.reset();
+                Some(Action {
+                    command,
+                    pending: Pending::Permissions,
+                })
+            }
+            KeyCode::Tab if prompt_open => {
+                if let permissions::Prompt::Input(_) = menu.prompt {
+                    menu.complete_path();
+                    self.refresh_permission_picker();
+                }
+                None
+            }
+            KeyCode::Tab if !prompt_open => {
+                menu.next_section();
+                self.refresh_permission_picker();
+                None
+            }
+            KeyCode::BackTab if !prompt_open => {
+                menu.previous_section();
+                self.refresh_permission_picker();
+                None
+            }
+            KeyCode::Up if !prompt_open => {
+                menu.up();
+                self.refresh_permission_picker();
+                None
+            }
+            KeyCode::Down if !prompt_open => {
+                menu.down();
+                self.refresh_permission_picker();
+                None
+            }
+            KeyCode::Backspace if prompt_open => {
+                menu.backspace();
+                self.refresh_permission_picker();
+                None
+            }
+            KeyCode::Char(c) if prompt_open && !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                menu.type_char(c);
+                self.refresh_permission_picker();
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Rebuild the picker from the menu state after a local key.
+    pub fn refresh_permission_picker(&mut self) {
+        let (rows, selected) = match &self.permissions {
+            Some(menu) => (menu.display_rows(), menu.selected_display_index()),
+            None => return,
+        };
+        let Mode::Picker(picker) = &mut self.mode else {
+            return;
+        };
+        picker.items = rows
+            .iter()
+            .map(|(label, _row)| Choice {
+                label: label.clone(),
+                model: None,
+                action: ChoiceAction::Permission,
+            })
+            .collect();
+        picker.selected = selected.min(picker.items.len().saturating_sub(1));
+        picker.title = match self.permissions.as_ref().map(|menu| &menu.prompt) {
+            Some(permissions::Prompt::Input(input)) => match input.index {
+                Some(_) => format!("Edit {}: {}_", input.list.name(), sanitize(&input.text)),
+                None => format!("Add to {}: {}_", input.list.name(), sanitize(&input.text)),
+            },
+            Some(permissions::Prompt::ConfirmDelete { row, .. }) => {
+                format!("Delete {row}? Enter confirms, Esc keeps it")
+            }
+            Some(permissions::Prompt::ConfirmWiden { value, .. }) => {
+                format!("{value} widens access. Enter confirms, Esc keeps it")
+            }
+            _ => "File Permissions".into(),
+        };
+    }
+
+    /// Show the permission lists in the picker, keeping the menu state.
+    fn open_permissions(&mut self, state: &mut ClientState) {
+        let rows = match &self.permissions {
+            Some(menu) => menu.display_rows(),
+            None => return,
+        };
+        let selected = self
+            .permissions
+            .as_ref()
+            .map(|menu| menu.selected_display_index())
+            .unwrap_or(0);
+        let mut picker = Picker {
+            title: "File Permissions".into(),
+            items: rows
+                .iter()
+                .map(|(label, _row)| Choice {
+                    label: label.clone(),
+                    model: None,
+                    action: ChoiceAction::Permission,
+                })
+                .collect(),
+            selected,
+            kind: PickerKind::Permissions,
+            filter: String::new(),
+            searching: false,
+            rail: Rail::default(),
+            focus: RailFocus::default(),
+            usage: None,
+            expanded: false,
+        };
+        picker.selected = picker.selected.min(picker.items.len().saturating_sub(1));
+        if let Some(menu) = &self.permissions
+            && let Some(text) = &menu.message
+        {
+            state.command_note(text.clone());
+        }
+        self.mode = Mode::Picker(picker);
+    }
+
+    /// Feedback for one permission save.
+    fn receive_permissions(&mut self, value: &Value, state: &mut ClientState) {
+        let Some(menu) = &mut self.permissions else {
+            return;
+        };
+        let payload = &value["permissions"];
+        if payload.is_object() {
+            menu.apply_result(payload);
+        }
+        menu.message = Some(
+            if payload["restart_pending"].as_bool().unwrap_or(false) {
+                "saved; Spore will restart automatically when the interaction and jobs finish"
+            } else {
+                "saved; no restart is pending"
+            }
+            .into(),
+        );
+        self.open_permissions(state);
+    }
+
     /// Current behavior for Enter while a turn is active.
     pub fn send_mode(&self) -> SendMode {
         self.send_mode
@@ -1878,6 +2246,11 @@ impl Interaction {
     /// Pending images for the next prompt, for the composer preview.
     pub fn pending_attachments(&self) -> &[String] {
         &self.attachments
+    }
+    /// Remember the prompt sent with a turn request until the server accepts
+    /// or rejects it.
+    pub fn prompt_submitted(&mut self, text: String, attachments: Vec<String>) {
+        self.submitted_prompt = Some((text, attachments));
     }
     /// Consume a local `/clear` request. The caller clears the editor.
     pub fn take_clear_composer(&mut self) -> bool {
@@ -2087,28 +2460,29 @@ impl Interaction {
             panel.sync_scroll();
         }
     }
-    /// Pause, resume, or cancel the follow-up of the selected finished job. A
-    /// running job has no completion, so the row yields no action.
-    pub fn selected_follow_up(&mut self, action: &str) -> Option<Action> {
+    /// Cancel the selected running job in the panel's own session.
+    pub fn selected_job_cancel(&mut self) -> Option<Action> {
         if self.pending.is_some() {
             return None;
         }
         let panel = self.ops_panel.as_ref()?;
-        if panel.kind != OpsKind::Jobs {
+        if panel.kind == OpsKind::Agents {
             return None;
         }
         let OpsRow::Job(job) = panel.selected_row()? else {
             return None;
         };
-        if job.status == JobStatus::Running || job.follow_up == "none" {
+        if job.status != JobStatus::Running
+            || panel.session.as_deref() != Some(job.session_id.as_str())
+        {
             return None;
         }
         Some(Action {
-            command: Command::JobFollowUp {
-                action: action.into(),
-                event: job.id.clone(),
+            command: Command::JobCancel {
+                session: job.session_id.clone(),
+                id: job.id.clone(),
             },
-            pending: Pending::JobFollowUp,
+            pending: Pending::JobCancel,
         })
     }
     pub fn open_selected_agent(&mut self) -> Option<Action> {
@@ -2167,7 +2541,7 @@ impl Interaction {
         let Some(panel) = self.ops_panel.as_mut() else {
             return;
         };
-        if panel.kind != OpsKind::Jobs {
+        if panel.kind == OpsKind::Agents {
             return;
         }
         let selected_key = panel.selected_row().map(OpsRow::key);
@@ -2330,6 +2704,40 @@ impl Interaction {
     pub fn can_add_model(&self) -> bool {
         matches!(&self.mode, Mode::Picker(p) if p.kind == PickerKind::Models && !p.searching)
     }
+    /// Ask before deleting a saved model. A discovered model has no delete path,
+    /// because only the workspace catalog stores explicit additions.
+    pub fn remove_selected_model(&mut self) -> Result<(), String> {
+        let (provider, model, label) = {
+            let Mode::Picker(picker) = &self.mode else {
+                return Err("No model is selected.".into());
+            };
+            if picker.kind != PickerKind::Models || picker.searching {
+                return Err("No model is selected.".into());
+            }
+            let index = *picker
+                .visible()
+                .get(picker.selected)
+                .ok_or("No model is selected.")?;
+            let choice = picker.items.get(index).ok_or("No model is selected.")?;
+            let meta = choice.model.as_ref().ok_or("No model is selected.")?;
+            if !meta.catalog {
+                return Err("Only a model you added can be removed.".into());
+            }
+            (
+                meta.provider.clone(),
+                meta.model_id.clone(),
+                choice.label.clone(),
+            )
+        };
+        self.confirmation = Some(Confirmation {
+            prompt: format!("Remove the saved model '{label}' from this workspace?"),
+            action: Action {
+                command: Command::RemoveModel { provider, model },
+                pending: Pending::Models,
+            },
+        });
+        Ok(())
+    }
     /// Mark the highlighted model as the fallback route, or clear the slot.
     /// Model search text is never captured because the caller uses Ctrl+F.
     pub fn set_fallback_selected(&mut self, clear: bool) -> Option<Action> {
@@ -2420,12 +2828,6 @@ impl Interaction {
             } else {
                 p.searching = true;
             }
-        } else if p.kind == PickerKind::Models && !character.is_control() {
-            let focus = p.selected_model();
-            p.searching = true;
-            p.filter.push(character);
-            p.selected = 0;
-            p.restore_model_focus(focus);
         }
     }
     /// Insert pasted text into an open picker's search. Paste always searches,
@@ -2644,6 +3046,30 @@ impl Interaction {
         })
     }
 
+    /// Read the session goal once, without a transcript note, so an automatic
+    /// goal turn after a restart is recognized. The read waits for a idle chat.
+    pub fn goal_sync_request(&mut self, state: &ClientState) -> Option<Action> {
+        let session = state.snapshot["session"]
+            .as_str()
+            .filter(|s| !s.is_empty())?;
+        if !state.ready
+            || state.busy
+            || !matches!(self.mode, Mode::Chat)
+            || self.pending.is_some()
+            || self.goal_synced.as_deref() == Some(session)
+        {
+            return None;
+        }
+        self.goal_synced = Some(session.to_owned());
+        Some(Action {
+            command: Command::GoalStatus,
+            pending: Pending::GoalSync,
+        })
+    }
+    /// Take the login page that must open on its own. It returns once for each login.
+    pub fn take_login_open(&mut self) -> Option<String> {
+        self.open_login_url.take()
+    }
     pub fn refresh_settings(&mut self) -> Option<Action> {
         if !matches!(self.mode, Mode::Chat) || self.pending.is_some() {
             return None;
@@ -2704,8 +3130,24 @@ impl Interaction {
         self.quota_refresh_at_time(state, Instant::now())
     }
 
+    /// Wakes an idle client for the next refresh.
+    pub fn quota_refresh_deadline(&self, state: &ClientState) -> Option<Instant> {
+        let due = state.ready
+            && self.quota_pending.is_none()
+            && !state.snapshot["provider"]
+                .as_str()
+                .unwrap_or_default()
+                .is_empty();
+        self.quota_refresh_at.filter(|_| due)
+    }
+
     fn quota_refresh_at_time(&mut self, state: &ClientState, now: Instant) -> Option<Action> {
-        if !state.ready || self.quota_pending.is_some() {
+        if !state.ready {
+            // A restarting server never answers what the old one was asked.
+            self.quota_pending = None;
+            return None;
+        }
+        if self.quota_pending.is_some() {
             return None;
         }
         let provider = state.snapshot["provider"].as_str().unwrap_or_default();
@@ -2776,10 +3218,28 @@ impl Interaction {
         !matches!(self.mode, Mode::Chat) && self.pending_window_deadline().is_none()
     }
 
+    /// A modal with its own input precedence. `/help` must not draw over it.
+    pub fn blocking_modal_open(&self) -> bool {
+        self.confirmation.is_some()
+            || self.ops_panel.is_some()
+            || self.settings.is_some()
+            || self.agent_view.is_some()
+            || self.mode_panel_visible()
+    }
+
     /// Whether one command response is still outstanding. Background pollers
     /// check this before they queue more work.
     pub fn has_pending(&self) -> bool {
         self.pending.is_some()
+    }
+
+    /// Drop in-flight manual compaction state after the server connection closes.
+    pub fn disconnected(&mut self) {
+        self.compact_pending = None;
+        self.submitted_command = None;
+        self.pending_command = None;
+        self.pending = None;
+        self.submitted_prompt = None;
     }
 
     pub fn track(&mut self, id: String, pending: Pending) {
@@ -2789,6 +3249,10 @@ impl Interaction {
         }
         if matches!(pending, Pending::QuotaRefresh) {
             self.quota_pending = Some(id);
+            return;
+        }
+        if matches!(pending, Pending::Compact) {
+            self.compact_pending = Some((id, self.submitted_command.take()));
             return;
         }
         self.pending_command = self
@@ -2817,7 +3281,7 @@ impl Interaction {
                 | Pending::AccountLogout
                 | Pending::AgentDetail
                 | Pending::JobOutput
-                | Pending::JobFollowUp
+                | Pending::JobCancel
                 | Pending::Delegate
                 | Pending::Steer
                 | Pending::Mode
@@ -3224,6 +3688,11 @@ impl Interaction {
                 self.mode = Mode::ModelInput { provider };
                 None
             }
+            // A permission row is acted on with A, E, or D, not with Enter.
+            ChoiceAction::Permission => {
+                self.mode = Mode::Picker(picker);
+                None
+            }
             ChoiceAction::LoginCategory(category) => {
                 self.return_picker = Some(picker);
                 self.mode = Mode::Picker(Picker {
@@ -3538,12 +4007,27 @@ impl Interaction {
         state: &mut ClientState,
     ) -> Result<Option<Action>, String> {
         let trimmed = text.trim();
+        if let Some(name) = solo_skill_name(trimmed)
+            && !state.skills.iter().any(|skill| skill.name == name)
+        {
+            return Err(unknown_skill_error(name, state));
+        }
         if has_skill_token(trimmed) {
             return self.send_prompt(text, state);
         }
-        // Unknown slash input is ordinary prompt text. Known commands still execute.
-        let first = trimmed.split_whitespace().next().unwrap_or_default();
+        // A solo unknown slash command is an error. With arguments, unknown
+        // slash input stays ordinary prompt text. Known commands still execute.
+        let mut words = trimmed.split_whitespace();
+        let first = words.next().unwrap_or_default();
         if trimmed.starts_with('/') && command_spec(first).is_none() {
+            if command_like(first) && words.next().is_none() {
+                return Err(unknown_command_error(first, state));
+            }
+            // A lone slash names no command. Reject it in the composer like any
+            // other unknown command, so it never becomes a billed prompt.
+            if trimmed == "/" {
+                return Err(bare_slash_error());
+            }
             return self.send_prompt(text, state);
         }
         self.submit_core(text, state)
@@ -3694,8 +4178,10 @@ impl Interaction {
                 | CommandKind::Delegate
                 | CommandKind::Mode
                 | CommandKind::ApprovalPolicy
+                | CommandKind::Sandbox
                 | CommandKind::Accounts
                 | CommandKind::Jobs
+                | CommandKind::Services
                 | CommandKind::Agents
                 | CommandKind::Branch
                 | CommandKind::Rewind
@@ -3945,14 +4431,20 @@ impl Interaction {
             );
         }
         if self.masked() {
-            if text.trim().is_empty() || text.len() > 16384 {
+            let compatible = matches!(&self.mode, Mode::Login { provider, .. } if provider == "openai-compatible");
+            let endpoint_stage = matches!(&self.mode, Mode::Login { provider, automatic: true, .. } if provider == "openai-compatible");
+            if (text.trim().is_empty() && (!compatible || endpoint_stage)) || text.len() > 16384 {
                 return Err("Enter the requested login input (at most 16 KiB).".into());
             }
             return Ok(Some(Action {
                 command: Command::LoginComplete {
                     input: SensitiveInput::new(text.into()),
                 },
-                pending: Pending::Login,
+                pending: if endpoint_stage {
+                    Pending::Challenge
+                } else {
+                    Pending::Login
+                },
             }));
         }
         let trimmed = text.trim();
@@ -3991,7 +4483,7 @@ impl Interaction {
     fn exec_command(
         spec: &CommandSpec,
         trimmed: &str,
-        state: &ClientState,
+        state: &mut ClientState,
     ) -> Result<(Command, Pending), String> {
         if !state.supports("exec") {
             return Err("This server does not support /exec.".into());
@@ -4000,6 +4492,7 @@ impl Interaction {
         if command.is_empty() || command.len() > 16_384 || command.contains('\0') {
             return Err("Enter a command after /exec or ! (at most 16 KiB, without NUL).".into());
         }
+        state.submit_exec(command);
         Ok((
             Command::Exec {
                 command: command.into(),
@@ -4231,6 +4724,7 @@ impl Interaction {
         if matches!(
             spec.kind,
             CommandKind::Jobs
+                | CommandKind::Services
                 | CommandKind::Agents
                 | CommandKind::Clear
                 | CommandKind::Profiling
@@ -4244,6 +4738,7 @@ impl Interaction {
         }
         let (command, pending) = match spec.kind {
             CommandKind::Jobs => (Command::ListJobs { session: None }, Pending::Jobs),
+            CommandKind::Services => (Command::ListJobs { session: None }, Pending::Services),
             CommandKind::Agents => (Command::ListAgents { session: None }, Pending::Agents),
             CommandKind::Clear => {
                 self.clear_composer = true;
@@ -4331,6 +4826,36 @@ impl Interaction {
                 ),
                 _ => return Err(format!("Usage: {}", spec.usage)),
             },
+            CommandKind::Sandbox => match words.as_slice() {
+                [_] | [_, "status"] => (
+                    Command::SetSandbox {
+                        backend: None,
+                        reset: false,
+                    },
+                    Pending::Sandbox,
+                ),
+                [_, _] if state.busy => {
+                    return Err(
+                        "Cancel or finish the active turn before changing the sandbox backend."
+                            .into(),
+                    );
+                }
+                [_, "default"] => (
+                    Command::SetSandbox {
+                        backend: None,
+                        reset: true,
+                    },
+                    Pending::Sandbox,
+                ),
+                [_, backend @ ("none" | "bubblewrap" | "docker" | "podman")] => (
+                    Command::SetSandbox {
+                        backend: Some((*backend).into()),
+                        reset: false,
+                    },
+                    Pending::Sandbox,
+                ),
+                _ => return Err(format!("Usage: {}", spec.usage)),
+            },
             CommandKind::Session => match words.as_slice() {
                 [_] => {
                     let summary = session_summary(state);
@@ -4353,7 +4878,16 @@ impl Interaction {
                 self.settings_section = Some("Usage");
                 (Command::GetSettings, Pending::Settings)
             }
-            CommandKind::Compact => (Command::Compact, Pending::Compact),
+            CommandKind::Compact => {
+                if self.compact_pending.is_some() && state.manual_compaction {
+                    return Err("Compaction is in progress.".into());
+                }
+                self.compact_pending = None;
+                state.manual_compaction = true;
+                state.manual_compaction_started = Some(std::time::Instant::now());
+                state.manual_compaction_stage = None;
+                (Command::Compact, Pending::Compact)
+            }
             _ => return self.submit_c(spec, words, trimmed, state),
         };
         self.finish_command(spec, command, pending, state)
@@ -4697,7 +5231,22 @@ impl Interaction {
                 )
             {
                 state.remember_quota(&accounts);
+                if let Some(window) = self.settings.as_mut() {
+                    window.update_usage(&state.usage_accounts);
+                }
             }
+            return;
+        }
+        if self
+            .compact_pending
+            .as_ref()
+            .is_some_and(|(id, _)| message["id"].as_str() == Some(id.as_str()))
+        {
+            let command = self.compact_pending.take().and_then(|(_, command)| command);
+            let previous = std::mem::replace(&mut state.command_source, command);
+            state.compaction_answered();
+            self.receive_compact(message, state, Pending::Compact);
+            state.command_source = previous;
             return;
         }
         if message["id"].as_str() != self.pending.as_ref().map(|p| p.0.as_str()) {
@@ -4775,12 +5324,15 @@ impl Interaction {
             Pending::Delegate => self.receive_delegate(message, state, pending),
             Pending::Steer => self.receive_steer(message, state, pending),
             Pending::ApprovalPolicy => self.receive_approval_policy(message, state, pending),
+            Pending::Sandbox => self.receive_sandbox(message, state),
             Pending::Thinking => self.receive_thinking(message, state, pending),
             Pending::Mode => self.receive_mode(message, state, pending),
             Pending::Tree | Pending::RewindPicker => self.receive_tree(message, state, pending),
-            Pending::Jobs | Pending::Agents => self.receive_operations(message, state, pending),
+            Pending::Jobs | Pending::Services | Pending::Agents => {
+                self.receive_operations(message, state, pending)
+            }
             Pending::JobOutput => self.receive_job_output(message, state, pending),
-            Pending::JobFollowUp => self.receive_job_follow_up(message, state),
+            Pending::JobCancel => self.receive_job_cancel(message, state),
             Pending::AgentDetail => self.receive_agent_detail(message, state, pending),
             _ => self.receive_result(message, state, pending),
         }
@@ -4844,7 +5396,7 @@ impl Interaction {
                         .unwrap_or("History request failed"),
                 );
             } else {
-                if let Err(error) = state.pages.load_from(&message["result"], latest, session) {
+                if let Err(error) = state.load_page(&message["result"], latest, session) {
                     state.note(error);
                     return;
                 }
@@ -4959,7 +5511,7 @@ impl Interaction {
                         // Keep the active windows so the status line can show
                         // them next to the route that spends them.
                         state.remember_quota(&accounts);
-                        window.set_usage(accounts);
+                        window.set_usage(state.usage_accounts.clone());
                         window.message.clear();
                     }
                     Err(_) => window.message = "Account quota response is invalid".into(),
@@ -4985,6 +5537,7 @@ impl Interaction {
                 }
             };
             state.remember_quota(&accounts);
+            let accounts = state.usage_accounts.clone();
             self.mode = Mode::Picker(Picker {
                 title: "Usage".into(),
                 items: Vec::new(),
@@ -5012,6 +5565,8 @@ impl Interaction {
             let result = &message["result"];
             if result["accepted"] == true {
                 state.command_note("Compaction started.");
+            } else if result["compacted"] == true && result["projected"] == true {
+                state.command_note("Context compacted.");
             } else if result["compacted"] == true {
                 state.command_note(format!(
                     "Context compacted through page {}.",
@@ -5144,6 +5699,40 @@ impl Interaction {
             });
         }
     }
+    /// Report the running backend, the stored choice, and the configured
+    /// default. The running backend keeps its environment, so the stored
+    /// choice binds the next session or resume.
+    fn receive_sandbox(&mut self, message: &Value, state: &mut ClientState) {
+        if let Some(error) = message.get("error") {
+            state.note(
+                error["message"]
+                    .as_str()
+                    .unwrap_or("Sandbox backend change failed"),
+            );
+            return;
+        }
+        let value = &message["result"];
+        let running = value["backend"].as_str().unwrap_or("unknown");
+        let next = value["next"].as_str().unwrap_or(running);
+        let configured = value["configured"].as_str().unwrap_or("unknown");
+        if value["applied"] == true {
+            // The environment was rebuilt, so the transcript is reloaded from
+            // the journal and the footer takes the new isolation value.
+            self.history_requested = false;
+            state.command_note(format!(
+                "Sandbox backend: {running}. Configured default: {configured}."
+            ));
+            return;
+        }
+        let text = if running == next {
+            format!("Sandbox backend: {running}. Configured default: {configured}.")
+        } else {
+            format!(
+                "Sandbox backend: {running}. Stored choice: {next}. Configured default: {configured}. The running backend could not be replaced; retry with /sandbox {next}."
+            )
+        };
+        state.command_note(text);
+    }
     fn receive_approval_policy(
         &mut self,
         message: &Value,
@@ -5232,7 +5821,7 @@ impl Interaction {
         }
     }
     fn receive_operations(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
-        if matches!(pending, Pending::Jobs | Pending::Agents) {
+        if matches!(pending, Pending::Jobs | Pending::Services | Pending::Agents) {
             if let Some(error) = message.get("error") {
                 state.note(
                     error["message"]
@@ -5241,10 +5830,10 @@ impl Interaction {
                 );
                 return;
             }
-            let kind = if matches!(pending, Pending::Jobs) {
-                OpsKind::Jobs
-            } else {
-                OpsKind::Agents
+            let kind = match pending {
+                Pending::Jobs => OpsKind::Jobs,
+                Pending::Services => OpsKind::Services,
+                _ => OpsKind::Agents,
             };
             let Some(rows) = parse_ops_rows(&message["result"], kind) else {
                 state.note(format!("Invalid {} response.", kind.title().to_lowercase()));
@@ -5254,39 +5843,21 @@ impl Interaction {
             self.rebuild_ops(kind, rows, session);
         }
     }
-    /// Apply a follow-up control reply. The selected row keeps its place, and
-    /// the panel reloads so the waiting marker matches the stored state.
-    fn receive_job_follow_up(&mut self, message: &Value, state: &mut ClientState) {
+    /// Report a user-requested job cancellation. The job completion carries
+    /// the instruction that the agent must not retry the work.
+    fn receive_job_cancel(&mut self, message: &Value, state: &mut ClientState) {
         if let Some(error) = message.get("error") {
             state.note(
                 error["message"]
                     .as_str()
-                    .unwrap_or("Follow-up request failed"),
+                    .unwrap_or("Job cancel request failed"),
             );
             return;
         }
-        let delivery = message["result"]["delivery"]
-            .as_str()
-            .unwrap_or("unchanged");
-        state.note(format!("Follow-up {delivery}"));
-        let Some(panel) = self.ops_panel.as_mut() else {
-            return;
-        };
-        if panel.kind != OpsKind::Jobs {
-            return;
-        }
-        let Some(OpsRow::Job(selected)) = panel.selected_row() else {
-            return;
-        };
-        let (session_id, id) = (selected.session_id.clone(), selected.id.clone());
-        for row in &mut panel.rows {
-            if let OpsRow::Job(entry) = row
-                && entry.session_id == session_id
-                && entry.id == id
-            {
-                entry.follow_up = delivery.into();
-            }
-        }
+        let id = message["result"]["job"]["id"].as_str().unwrap_or("job");
+        state.note(format!(
+            "Job {id} cancel requested by the user. It must not retry on its own."
+        ));
     }
     fn receive_job_output(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
         if !matches!(pending, Pending::JobOutput) {
@@ -5314,11 +5885,12 @@ impl Interaction {
             (Some((summary, ..)), _) => Some(JobEntry {
                 session_id: summary.session_id.clone(),
                 id: summary.id.clone(),
+                kind: spore_protocol::JobKind::Job,
                 status: JobStatus::Running,
+                exit_code: None,
                 command: summary.task.clone(),
                 started_at: summary.started_at,
                 finished_at: summary.finished_at,
-                follow_up: "none".into(),
             }),
             (None, Some(panel)) => panel.selected_row().and_then(|row| match row {
                 OpsRow::Job(job) => Some(job.clone()),
@@ -5473,6 +6045,9 @@ impl Interaction {
             // A detached continuation is rejected at the composer until this
             // turn finishes, even while its page stays on screen.
             state.detached_turn = Some(turn_id.to_owned());
+            if let Some(session) = value["session"].as_str() {
+                state.pages.begin_stream(session, turn_id);
+            }
         }
         if let Some(turn_id) = value["turn_id"].as_str()
             && !turn_id.is_empty()
@@ -5493,8 +6068,19 @@ impl Interaction {
     /// Handle the reply of a request that has no dedicated handler.
     fn receive_result(&mut self, message: &Value, state: &mut ClientState, pending: Pending) {
         if message.get("error").is_some() {
+            if matches!(pending, Pending::Turn)
+                && let Some((text, attachments)) = self.submitted_prompt.take()
+            {
+                self.pending_composer = Some(text);
+                if self.attachments.is_empty() {
+                    self.attachments = attachments;
+                }
+            }
             self.result_failed(state, pending, message);
             return;
+        }
+        if matches!(pending, Pending::Turn) {
+            self.submitted_prompt = None;
         }
         let value = &message["result"];
         self.receive_turn_identity(value, state, pending);
@@ -5519,12 +6105,14 @@ impl Interaction {
             | Pending::Mode
             | Pending::Thinking
             | Pending::ApprovalPolicy
+            | Pending::Sandbox
             | Pending::Tree
             | Pending::RewindPicker
             | Pending::Jobs
+            | Pending::Services
             | Pending::Agents
             | Pending::JobOutput
-            | Pending::JobFollowUp
+            | Pending::JobCancel
             | Pending::AgentDetail => {}
             Pending::Stats => {
                 let report = stats_report(value);
@@ -5560,6 +6148,9 @@ impl Interaction {
                 if resume && value["status"] == "active" {
                     state.goal_resume_page = true;
                 }
+            }
+            Pending::GoalSync => {
+                state.goal = value["status"].is_string().then(|| value.clone());
             }
             Pending::GoalList => {
                 let goals = value["goals"].as_array().cloned().unwrap_or_default();
@@ -5614,6 +6205,19 @@ impl Interaction {
                 self.goal_completion_requested = false;
                 let name = value["deleted"].as_str().unwrap_or("goal");
                 state.command_note(format!("Goal template deleted: {name}"));
+            }
+            Pending::Permissions => self.receive_permissions(value, state),
+            Pending::PermissionList => {
+                let payload = value["permissions"].clone();
+                let mut menu = permissions::State::from_result(&payload);
+                menu.message = None;
+                if let Some(list) = self.permission_start.take() {
+                    menu.set_tab(
+                        permissions::List::ALL[list.min(permissions::List::ALL.len() - 1)],
+                    );
+                }
+                self.permissions = Some(menu);
+                self.open_permissions(state);
             }
             Pending::Branch | Pending::Rewind => {
                 self.history_requested = false;
@@ -5714,7 +6318,7 @@ impl Interaction {
         state.command_block(note);
         if set && status == "active" {
             self.deferred_prompt = Some(format!(
-                "{objective}\n\n<goal-controller>\nContinue working autonomously until the objective is complete or a real blocker prevents progress. Do not ask for confirmation between steps and do not end the turn after one item. When the objective is complete, end your final response with exactly `GOAL_COMPLETE: <durable output>`. If a real blocker prevents progress, end with exactly `GOAL_BLOCKED: <short reason>`.\n</goal-controller>"
+                "{objective}\n\n<goal-controller>\nContinue working autonomously until the objective is complete or a real blocker prevents progress. Do not ask for confirmation between steps. Context-window pressure, a large scope, and unfinished coverage are not blockers. Save progress, evidence, and the next step in a durable checkpoint. The host compacts context automatically and continues active goals across turns. No model-callable compaction tool is required. If a turn must end with work pending, emit neither terminal marker. The host will start the next turn. Resume from the checkpoint after compaction. Do not confuse the context window with the cumulative goal token budget. Preserve goal budgets and security controls. Report an actual compaction failure with its observed error, not a predicted lack of context. A blocked subtask does not block independent work. Record its blocker and continue other authorized steps. Emit GOAL_BLOCKED only when no further authorized progress is possible. If the user asks to stop, pause, or finish this iteration and then stop, honor the request. Answer the message and save a checkpoint. End with `GOAL_PAUSED: <reason>` on the final line. Do not pause for quoted examples or requests to continue. When the objective is complete, end your final response with exactly `GOAL_COMPLETE: <durable output>`.  Use `GOAL_BLOCKED: <short reason>` only for an observed blocker that prevents further authorized progress, such as missing access, approval, credentials, hardware, or a user-only decision.\n</goal-controller>"
             ));
         }
     }
@@ -5741,10 +6345,14 @@ impl Interaction {
         if let Some(notice) = value["notice"].as_str() {
             state.note(notice);
         }
+        if matches!(provider, "commandcode" | "commandcode-sub") {
+            self.open_login_url = url.clone();
+        }
         self.mode = Mode::Login {
             provider: provider.into(),
             url,
-            automatic: value["automatic"].as_bool().unwrap_or(false),
+            automatic: value["method"] == "compatible_endpoint"
+                || value["automatic"].as_bool().unwrap_or(false),
             user_code,
             expires_in,
         };
@@ -5856,6 +6464,16 @@ impl Interaction {
             Mode::Login {
                 provider,
                 url: Some(url),
+                user_code: None,
+                ..
+            } if provider == "commandcode" || provider == "commandcode-sub" => vec![
+                "Log in to Command Code · sign in on the site, then copy a Provider API key".into(),
+                format!("Open: {url}"),
+                "Paste the API key below. Input is hidden. O open · X copy · Esc cancel".into(),
+            ],
+            Mode::Login {
+                provider,
+                url: Some(url),
                 automatic,
                 ..
             } => vec![
@@ -5863,6 +6481,13 @@ impl Interaction {
                 url.clone(),
                 if *automatic { "Waiting for browser approval. You can also paste the redirect URL below. Input is hidden." } else { "Paste the full redirect URL or code#state below. Input is hidden." }.into(),
             ],
+            Mode::Login { provider, url: None, automatic, .. } if provider == "openai-compatible" => {
+                if *automatic {
+                    vec!["Enter the OpenAI-compatible API endpoint below. Esc cancels.".into(), "Use HTTPS, or HTTP for localhost.".into()]
+                } else {
+                    vec!["Enter the optional API key below. Input is hidden.".into(), "Press Enter without a key to continue. Esc cancels.".into()]
+                }
+            }
             Mode::Login {
                 provider,
                 url: None,
@@ -5907,7 +6532,15 @@ type ChallengeTarget = (Option<String>, Option<String>, Option<u64>);
 /// the note to show when the reply is not valid.
 fn challenge_target(value: &Value) -> Result<ChallengeTarget, &'static str> {
     match value["method"].as_str() {
-        Some("api_key") => Ok((None, None, None)),
+        Some("api_key")
+            if matches!(
+                value["provider"].as_str(),
+                Some("commandcode" | "commandcode-sub")
+            ) && value["url"] == "https://commandcode.ai/studio" =>
+        {
+            Ok((Some("https://commandcode.ai/studio".into()), None, None))
+        }
+        Some("api_key" | "compatible_endpoint" | "compatible_key") => Ok((None, None, None)),
         Some("device") => {
             let url = ["url", "verification_url"]
                 .into_iter()
@@ -6279,6 +6912,10 @@ mod quota_refresh_tests {
         };
         let start = Instant::now();
         assert!(ui.quota_refresh_at_time(&state, start).is_some());
+        assert_eq!(
+            ui.quota_refresh_deadline(&state),
+            Some(start + Duration::from_secs(60))
+        );
         assert!(
             ui.quota_refresh_at_time(&state, start + Duration::from_secs(59))
                 .is_none()
@@ -6289,6 +6926,7 @@ mod quota_refresh_tests {
         );
         ui.track("quota".into(), Pending::QuotaRefresh);
         // An in-flight refresh prevents another request, even when due.
+        assert!(ui.quota_refresh_deadline(&state).is_none());
         assert!(
             ui.quota_refresh_at_time(&state, start + Duration::from_secs(120))
                 .is_none()
@@ -6303,6 +6941,26 @@ mod quota_refresh_tests {
         );
         assert!(
             ui.quota_refresh_at_time(&state, start + Duration::from_secs(120))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_server_restart_drops_the_unanswered_refresh() {
+        let mut ui = Interaction::default();
+        let mut state = ClientState {
+            ready: true,
+            snapshot: json!({"provider": "claude"}),
+            ..ClientState::default()
+        };
+        let start = Instant::now();
+        assert!(ui.quota_refresh_at_time(&state, start).is_some());
+        ui.track("lost".into(), Pending::QuotaRefresh);
+        state.ready = false;
+        assert!(ui.quota_refresh_at_time(&state, start).is_none());
+        state.ready = true;
+        assert!(
+            ui.quota_refresh_at_time(&state, start + Duration::from_secs(60))
                 .is_some()
         );
     }

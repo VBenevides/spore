@@ -61,6 +61,49 @@ fn render(window: &Window, width: u16, height: u16) -> String {
 }
 
 #[test]
+fn ai_capabilities_general_offers_both_backends_and_applies_the_selected_preset() {
+    use spore_protocol::settings::{choices, default_value, kind};
+    use spore_tui::settings::TAB_CAPABILITIES;
+    for (current, selected, navigation) in [
+        ("spore-regular", "spore-slim", KeyCode::Home),
+        ("spore-slim", "spore-regular", KeyCode::End),
+    ] {
+        let mut backend = setting("agent_backend", GROUPS[2], json!(current));
+        backend.kind = kind("agent_backend").into();
+        backend.choices = choices("agent_backend");
+        backend.default = default_value("agent_backend");
+        let mut window = Window::default();
+        window.load(Snapshot {
+            revision: 9,
+            entries: vec![
+                setting("job_budget_ms", GROUPS[2], json!(0)),
+                setting("tools", GROUPS[2], json!(["read"])),
+                backend,
+            ],
+        });
+        window.open_group(TAB_CAPABILITIES);
+        assert_eq!(window.sections(), ["General", "Automation", "Tools"]);
+        assert_eq!(window.active_section(), Some("General"));
+        let text = render(&window, 120, 32);
+        assert!(text.contains("Backend") && text.contains(current), "{text}");
+        window.focus = Focus::Fields;
+        window.key(key(KeyCode::Enter));
+        assert_eq!(
+            window.menu.as_ref().unwrap().choices,
+            choices("agent_backend")
+        );
+        window.key(key(navigation));
+        let Effect::Apply(update) = window.key(key(KeyCode::Enter)) else {
+            panic!("backend selection must save");
+        };
+        assert_eq!(update.revision, 9);
+        assert_eq!(update.changes.len(), 1);
+        assert_eq!(update.changes["agent_backend"], selected);
+        update.validate().unwrap();
+    }
+}
+
+#[test]
 fn window_has_separate_drafts_and_requires_discard_confirmation() {
     let mut w = Window::default();
     w.load(snapshot());
@@ -97,7 +140,10 @@ fn full_screen_sheet_renders_tab_bar_section_rail_and_value_pane() {
         assert!(text.contains(tab), "tab bar shows {tab}");
     }
     assert!(text.contains("General"), "tab bar shows General");
-    assert!(text.contains("Other"), "section rail shows Other");
+    assert!(
+        text.contains("Model"),
+        "section rail shows the model section"
+    );
     assert!(text.contains("Model"), "right pane shows the Model row");
     assert!(text.contains("gpt-5"), "value is rendered");
     assert!(text.contains("Enter change · Tab sections"));
@@ -555,28 +601,4 @@ fn ctrl_v_targets_the_settings_window_before_the_composer() {
     assert!(ui.menu_accepts_paste());
     // With no active field the text is consumed, not sent to the hidden composer.
     assert!(ui.paste_into_menu("read_only_roots"));
-}
-
-#[test]
-fn jc06_e6_automatic_job_response_lives_in_the_capabilities_other_section() {
-    let mut w = Window::default();
-    w.load(Snapshot {
-        revision: 1,
-        entries: vec![setting("automatic_job_response", GROUPS[2], json!(true))],
-    });
-    // AI Capabilities is tab 2. The key has no dedicated section, so it lands
-    // in Other, which is where the setting was requested.
-    w.group = 2;
-    assert_eq!(w.sections(), ["Other"]);
-    w.select_section("Other");
-    assert_eq!(
-        w.entries()
-            .iter()
-            .map(|entry| entry.key.as_str())
-            .collect::<Vec<_>>(),
-        ["automatic_job_response"]
-    );
-    let text = render(&w, 110, 30);
-    assert!(text.contains("Automatic job response"), "{text}");
-    assert!(text.contains("true"), "{text}");
 }

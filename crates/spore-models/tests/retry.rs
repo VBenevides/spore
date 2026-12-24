@@ -70,7 +70,7 @@ fn provider(url: &str, retries: usize) -> HttpProvider {
 fn request() -> Request {
     Request {
         system: "fixture".into(),
-        messages: vec![Message::user("work")],
+        messages: vec![Message::user("work")].into(),
         tools: vec![],
         max_output_tokens: 10,
     }

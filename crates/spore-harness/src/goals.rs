@@ -101,26 +101,41 @@ pub struct GoalTemplate {
     pub builtin: bool,
 }
 
-const BUILTINS: [(&str, &str, &str); 4] = [
+const BUILTINS: [(&str, &str, &str); 7] = [
     (
         "solve",
         "Solve the TODO",
-        "Use /skill:todo-solver to complete every pending item in the active TODO file until every item is complete or blocked. Do not wait for user decisions. When a decision is required, choose the smallest safe default, record every decision and its reason in the active TODO.md, and continue. End with GOAL_COMPLETE or GOAL_BLOCKED.",
+        "Use /skill:todo-solver to complete every pending item in the active TODO file until every item is complete or blocked. Do not wait for user decisions. When a decision is required, choose the smallest safe default, record every decision and its reason in the active TODO.md, and continue. A blocked item does not stop independent items. Use GOAL_COMPLETE only when every item is complete, or GOAL_BLOCKED when no executable item remains and unresolved blockers prevent completion. For context pressure, save a checkpoint and continue across compaction without either terminal marker.",
     ),
     (
         "quality",
         "Pass the quality gate",
-        "Check whether /skill:ouro-quality is available and was loaded. Use it when available. Report any skill-loading failure. Run the Ouro quality gate with the deep stage and continue authorized remediation until the result is PASS. A PASS result is not sufficient by itself: require bugs = 0, vulnerabilities = 0, and security issues = 0. Code smells do not block completion. If any threshold is above the limit, continue remediation and rerun the same deep stage. Do not suppress warnings, weaken gates, change thresholds, or exclude code. If the skill or the ouro executable is unavailable, run the project's linters, formatters, and SAST tools, make the repository conform, and state that the SonarQube thresholds could not be verified. Do not claim unverified results.",
+        "Check whether /skill:ouro-quality is available and was loaded. Use it when available. Report any skill-loading failure. Run the Ouro quality gate with the complete stage (ouro quality --stage complete) and continue authorized remediation until PASS. A PASS result is not sufficient by itself: require bugs = 0, vulnerabilities = 0, and security issues = 0. Code smells do not block completion. Do not suppress warnings, weaken gates, change thresholds, or exclude code. If the skill or the ouro executable is unavailable, report the blocker and do not claim completion. Use only Ouro for this quality goal; do not substitute another workflow. A failed report publication blocks completion. Do not claim unverified results.",
     ),
     (
-        "review",
-        "Review the code",
-        "Check whether /skill:code-analysis is available and was loaded. If unavailable, report the limitation and use available local checks without claiming the skill ran. When available, use it to find correctness, security, performance, and maintainability problems. Identify hot paths and optimization opportunities, then implement safe, evidence-backed optimizations. Product code changes for these optimizations are explicitly authorized. Preserve behavior and security controls. Run the affected tests and measure performance before and after each optimization when feasible. Report measurement limits and do not claim unverified gains. Write the findings and implemented improvements to a report with severity, evidence, and verification results. Code smells do not block completion.",
+        "security-analysis",
+        "Analyze security",
+        "Use /skill:engineering-audit focus=security depth=deep for a security analysis. Check that it is available and was loaded. If unavailable, report it without claiming the skill ran; missing checklist coverage blocks completion. Build a reusable flow graph from entry points. Inventory all files and review file by file, tracing callers, callees, data flow, normal and error paths. Follow the delegated-review and single-reviewer fallback rules. Assess every applicable check, not representative samples. Keep a durable coverage ledger with files, checklist IDs, evidence, exclusions, unresolved findings, and the next batch to resume across turns. Use /skill:todo-planner to write .agent-work/todo-planner/SECURITY_ANALYSIS_TODO.md in its format. List every open point that needs fixing, why it matters, how to test it, and how to validate its performance impact when it applies. Record questions there; do not wait for answers. Repeat complete passes until a full pass finds no new evidence-backed findings. Do not modify product code. Do not report GOAL_COMPLETE while coverage or confirmation is pending. If access, permissions, or the cumulative goal token budget prevent progress, report the blocker and remaining work, not success. Context pressure is not a blocker: checkpoint and let the host compact and continue.",
+    ),
+    (
+        "performance-analysis",
+        "Analyze performance",
+        "Use /skill:engineering-audit focus=performance depth=deep for a performance analysis. Check that it is available and was loaded. If unavailable, report it without claiming the skill ran; missing checklist coverage blocks completion. Build a reusable flow graph from entry points. Inventory all files and review file by file, tracing callers, callees, data flow, normal and error paths. Follow the delegated-review and single-reviewer fallback rules. Assess every applicable check, not representative samples. Keep a durable coverage ledger with files, checklist IDs, evidence, exclusions, unresolved findings, and the next batch to resume across turns. Use /skill:todo-planner to write .agent-work/todo-planner/PERFORMANCE_ANALYSIS_TODO.md in its format. List every open point that needs fixing, why it matters, how to test it, and how to validate its performance impact when it applies. Record questions there; do not wait for answers. Repeat complete passes until a full pass finds no new evidence-backed findings. Do not modify product code. Do not report GOAL_COMPLETE while coverage or confirmation is pending. If access, permissions, or the cumulative goal token budget prevent progress, report the blocker and remaining work, not success. Context pressure is not a blocker: checkpoint and let the host compact and continue.",
+    ),
+    (
+        "architecture-analysis",
+        "Analyze architecture",
+        "Use /skill:engineering-audit focus=architecture depth=deep for an architecture analysis. Check that it is available and was loaded. If unavailable, report it without claiming the skill ran; missing checklist coverage blocks completion. Build a reusable flow graph from entry points. Inventory all files and review file by file, tracing callers, callees, data flow, normal and error paths. Follow the delegated-review and single-reviewer fallback rules. Assess every applicable check, not representative samples. Keep a durable coverage ledger with files, checklist IDs, evidence, exclusions, unresolved findings, and the next batch to resume across turns. Use /skill:todo-planner to write .agent-work/todo-planner/ARCHITECTURE_ANALYSIS_TODO.md in its format. List every open point that needs fixing, why it matters, how to test it, and how to validate its performance impact when it applies. Record questions there; do not wait for answers. Repeat complete passes until a full pass finds no new evidence-backed findings. Do not modify product code. Do not report GOAL_COMPLETE while coverage or confirmation is pending. If access, permissions, or the cumulative goal token budget prevent progress, report the blocker and remaining work, not success. Context pressure is not a blocker: checkpoint and let the host compact and continue.",
+    ),
+    (
+        "full-analysis",
+        "Analyze everything",
+        "Use /skill:engineering-audit focus=all depth=deep for a full-scope review, or the user's explicit focus. Check that it is available and was loaded. If unavailable, report it without claiming the skill ran; missing checklist coverage blocks completion. Build a reusable flow graph from entry points. Inventory all files and review file by file, tracing callers, callees, data flow, normal and error paths. Follow the delegated-review and single-reviewer fallback rules. Assess every applicable check, not representative samples. Keep a durable coverage ledger with files, paths, checklist IDs, evidence, exclusions, unresolved findings, and the next batch to resume across turns. Use /skill:todo-planner to write .agent-work/todo-planner/FULL_ANALYSIS_TODO.md in its format. List every open point that needs fixing, why it matters, how to test it, and how to validate its performance impact when it applies. Record questions there; do not wait for answers. Repeat complete passes until a full pass finds no new evidence-backed findings. The first pass alone is not sufficient. Deduplicate known findings. After changes, recheck affected paths and restart the confirmation pass. Do not report GOAL_COMPLETE while coverage or confirmation is pending. If access, permissions, or the cumulative goal token budget prevent progress, report the blocker and remaining work, not success. Context pressure is not a blocker: checkpoint and let the host compact and continue. Identify hot paths and optimization opportunities, then implement safe, evidence-backed optimizations. These product code changes are explicitly authorized. Preserve behavior and security controls. Run affected tests and measure performance before and after each optimization when feasible. Report measurement limits and do not claim unverified gains. Use compact checkpoints and complete pass reports. Optimize after initial coverage. No new findings does not mean no unresolved findings. Code smells do not block completion.",
     ),
     (
         "document",
         "Update the documentation",
-        "Use the update-changelog and update-docs skills. Analyze the code and the current changes, then create or update the required documentation and changelog entries. Do not invent behavior or claim unverified results.",
+        "Use /skill:update-changelog and /skill:update-docs for documentation maintenance. Analyze the code and the current changes, then create or update the required documentation and changelog entries. Keep docs/, README.md, and the other Markdown files of the project up to date. Do not invent behavior or claim unverified results.",
     ),
 ];
 
@@ -329,7 +344,11 @@ fn private_directory(path: &Path) -> io::Result<()> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
-            fs::DirBuilder::new().mode(0o700).create(path)?;
+            match fs::DirBuilder::new().mode(0o700).create(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => {}
+                Err(error) => return Err(error),
+            }
         }
         #[cfg(not(unix))]
         fs::create_dir_all(path)?;
@@ -372,6 +391,42 @@ impl Goals {
     }
     pub fn path(&self) -> &Path {
         &self.path
+    }
+    /// Serialize mutations on a stable sidecar, not the atomically replaced
+    /// record inode. Closing this descriptor releases ownership after errors.
+    fn mutation_lock(&self) -> io::Result<File> {
+        let parent = self
+            .path
+            .parent()
+            .ok_or_else(|| invalid("goal path needs a parent"))?;
+        private_directory(parent)?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = options.open(self.path.with_extension("lock"))?;
+        if !file.metadata()?.is_file() {
+            return Err(invalid("goal lock must be a regular file"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = file.metadata()?;
+            // SAFETY: geteuid has no preconditions.
+            if metadata.mode() & 0o077 != 0
+                || metadata.uid() != unsafe { libc::geteuid() }
+                || metadata.nlink() != 1
+            {
+                return Err(invalid("goal lock must be private and owned"));
+            }
+        }
+        file.lock()?;
+        Ok(file)
     }
     fn read(&self) -> io::Result<Saved> {
         let mut options = OpenOptions::new();
@@ -463,6 +518,7 @@ impl Goals {
             return Err(invalid("goal objective must contain 1 to 2000 characters"));
         }
         budget.validate()?;
+        let _lock = self.mutation_lock()?;
         let mut saved = self.read()?;
         if !replace
             && saved
@@ -496,6 +552,7 @@ impl Goals {
         })
     }
     fn update(&self, change: impl FnOnce(&mut Goal) -> io::Result<()>) -> io::Result<Goal> {
+        let _lock = self.mutation_lock()?;
         let mut saved = self.read()?;
         let goal = saved
             .goal
@@ -599,6 +656,9 @@ impl Goals {
     }
     /// Stop the goal for a stated reason. Cancellation uses the same path.
     pub fn stop(&self, reason: &str) -> io::Result<Goal> {
+        self.stop_inner(reason, false)
+    }
+    fn stop_inner(&self, reason: &str, resume_forbidden: bool) -> io::Result<Goal> {
         if reason.trim().is_empty() || reason.len() > 200 {
             return Err(invalid("goal stop reason must contain 1 to 200 characters"));
         }
@@ -608,20 +668,13 @@ impl Goals {
             }
             goal.status = Status::Stopped;
             goal.stop_reason = Some(reason.trim().into());
+            goal.resume_forbidden |= resume_forbidden;
             Ok(())
         })
     }
     /// An uncertain mutation stops the goal and forbids an automatic resume.
     pub fn stop_uncertain(&self, reason: &str) -> io::Result<Goal> {
-        let goal = self.stop(reason)?;
-        self.update(|goal| {
-            goal.resume_forbidden = true;
-            Ok(())
-        })
-        .map(|_| Goal {
-            resume_forbidden: true,
-            ..goal
-        })
+        self.stop_inner(reason, true)
     }
     /// Count one bounded retry. The retry budget is separate from the token budget.
     pub fn record_retry(&self) -> io::Result<Goal> {
@@ -653,6 +706,7 @@ impl Goals {
     }
     /// Clear the durable goal record. Clearing an absent goal is a no-op success.
     pub fn clear(&self) -> io::Result<()> {
+        let _lock = self.mutation_lock()?;
         let mut saved = self.read()?;
         if saved.goal.is_none() {
             return Ok(());
@@ -665,6 +719,35 @@ impl Goals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_goal_write_preserves_record_and_releases_mutation_lock() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let goals = Goals::new(root.path().to_path_buf());
+        goals
+            .start("previous record", Budget::default(), None)
+            .unwrap();
+        let previous = fs::read(goals.path()).unwrap();
+        // Permission-based failure injection requires a non-root test process.
+        if unsafe { libc::geteuid() } != 0 {
+            let result = goals.update(|goal| {
+                goal.turns += 1;
+                fs::set_permissions(root.path(), fs::Permissions::from_mode(0o500))?;
+                Ok(())
+            });
+            fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(result.is_err());
+            assert_eq!(fs::read(goals.path()).unwrap(), previous);
+        }
+        assert_eq!(goals.record_turn(2).unwrap().turns, 1);
+        assert!(goals.complete(&[]).is_err());
+        assert_eq!(goals.record_turn(2).unwrap().turns, 2);
+        goals.clear().unwrap();
+        assert!(goals.pause().is_err());
+        goals.start("next record", Budget::default(), None).unwrap();
+    }
 
     #[test]
     fn legacy_time_and_turn_limits_no_longer_block_resume_or_continuation() {
@@ -733,7 +816,18 @@ mod tests {
             .into_iter()
             .map(|goal| goal.name)
             .collect();
-        assert_eq!(names, vec!["solve", "quality", "review", "document"]);
+        assert_eq!(
+            names,
+            vec![
+                "solve",
+                "quality",
+                "security-analysis",
+                "performance-analysis",
+                "architecture-analysis",
+                "full-analysis",
+                "document"
+            ]
+        );
         assert!(
             templates
                 .get("solve")
@@ -742,6 +836,18 @@ mod tests {
                 .objective
                 .contains("/skill:todo-solver")
         );
+
+        let solve = templates.get("solve").unwrap().unwrap();
+        for rule in [
+            "A blocked item does not stop independent items",
+            "no executable item remains",
+            "save a checkpoint and continue across compaction without either terminal marker",
+        ] {
+            assert!(solve.objective.contains(rule), "{rule}");
+        }
+        let skill = include_str!("../../../skills/todo-solver/SKILL.md");
+        assert!(skill.contains("Context-window pressure is not a blocker"));
+        assert!(skill.contains("emit neither terminal marker"));
 
         let saved = templates
             .save(
@@ -778,12 +884,121 @@ mod tests {
     }
 
     #[test]
+    fn focused_analyses_use_their_focus_and_change_no_product_code() {
+        let root = tempfile::tempdir().unwrap();
+        let templates = GoalTemplates::new(root.path().to_path_buf());
+        for focus in ["security", "performance", "architecture"] {
+            let goal = templates
+                .get(&format!("{focus}-analysis"))
+                .unwrap()
+                .unwrap();
+            let skill = format!("/skill:engineering-audit focus={focus} depth=deep");
+            assert!(goal.objective.contains(&skill), "{focus}");
+            assert!(goal.objective.contains("Do not modify product code"));
+            assert!(goal.objective.contains("/skill:todo-planner"));
+            let todo = format!("{}_ANALYSIS_TODO.md", focus.to_uppercase());
+            assert!(goal.objective.contains(&todo), "{focus}");
+            assert!(goal.objective.chars().count() <= MAX_OBJECTIVE_CHARS);
+        }
+    }
+
+    #[test]
+    fn review_repeats_full_coverage_until_no_new_findings() {
+        let root = tempfile::tempdir().unwrap();
+        let review = GoalTemplates::new(root.path().to_path_buf())
+            .get("full-analysis")
+            .unwrap()
+            .unwrap();
+        for requirement in [
+            "full-scope review, or the user's explicit focus",
+            "review file by file",
+            "tracing callers, callees, data flow, normal and error paths",
+            "every applicable check",
+            "durable coverage ledger",
+            "next batch to resume across turns",
+            "/skill:todo-planner",
+            "FULL_ANALYSIS_TODO.md",
+            "every open point that needs fixing",
+            "why it matters",
+            "how to test it",
+            "how to validate its performance impact",
+            "full pass finds no new evidence-backed findings",
+            "first pass alone is not sufficient",
+            "Deduplicate known findings",
+            "restart the confirmation pass",
+            "Do not report GOAL_COMPLETE while coverage or confirmation is pending",
+            "report the blocker and remaining work, not success",
+            "cumulative goal token budget",
+            "Context pressure is not a blocker: checkpoint and let the host compact and continue",
+            "No new findings does not mean no unresolved findings",
+        ] {
+            assert!(review.objective.contains(requirement), "{requirement}");
+        }
+        let skill = include_str!("../../../skills/engineering-audit/SKILL.md");
+        for requirement in [
+            "override representative sampling",
+            "otherwise use `focus=all`",
+            "every in-scope file",
+            "every applicable checklist ID",
+            "Resume pending coverage across turns",
+            "full confirmation pass finds no new evidence-backed findings",
+            "Remediation still requires separate authorization",
+            "context-window pressure are unfinished work, not blockers",
+            "The host compacts context automatically",
+            "No model-callable compaction tool is required",
+            "Resume from the checkpoint after compaction",
+            "emit neither terminal marker",
+            "cumulative goal token budget",
+            "Do not predict a compaction failure from task size",
+            "Host budgets and safety controls remain authoritative",
+        ] {
+            assert!(skill.contains(requirement), "{requirement}");
+        }
+    }
+
+    #[test]
+    fn review_uses_flow_maps_and_optional_read_only_reviewers() {
+        let root = tempfile::tempdir().unwrap();
+        let review = GoalTemplates::new(root.path().to_path_buf())
+            .get("full-analysis")
+            .unwrap()
+            .unwrap();
+        for requirement in [
+            "reusable flow graph from entry points",
+            "delegated-review and single-reviewer fallback rules",
+            "compact checkpoints and complete pass reports",
+            "Optimize after initial coverage",
+        ] {
+            assert!(review.objective.contains(requirement), "{requirement}");
+        }
+        let skill = include_str!("../../../skills/engineering-audit/references/review-workflow.md");
+        for requirement in [
+            "link shared dependencies instead of duplicating nodes",
+            "Reconcile the graph with the full inventory",
+            "Cached conclusions do not replace fresh confirmation inspection",
+            "use one reviewer: the current agent executes the same branches sequentially",
+            "Do not enable delegation, change configuration, increase limits",
+            "Split the work into disjoint flows first",
+            "concurrent children (default 2, plus the coordinator) within remaining budgets",
+            "Do not assume the child inherits activated skills or references",
+            "Children must not edit product code, the shared map, ledger, or reports",
+            "Reject stale or unsupported conclusions",
+            "Inspect cross-branch contracts centrally",
+            "Do not apply child workspace changes",
+            "Finish initial coverage before implementing authorized optimizations",
+        ] {
+            assert!(skill.contains(requirement), "{requirement}");
+        }
+        assert!(review.objective.chars().count() <= MAX_OBJECTIVE_CHARS);
+    }
+
+    #[test]
     fn review_authorizes_verified_hot_path_optimizations() {
         let root = tempfile::tempdir().unwrap();
         let templates = GoalTemplates::new(root.path().to_path_buf());
-        let review = templates.get("review").unwrap().unwrap();
+        let review = templates.get("full-analysis").unwrap().unwrap();
         assert!(review.builtin);
-        assert!(review.objective.contains("/skill:code-analysis"));
+        assert!(review.objective.contains("/skill:engineering-audit"));
         assert!(review.objective.contains("is available and was loaded"));
         assert!(review.objective.contains("without claiming the skill ran"));
         assert!(
@@ -824,6 +1039,22 @@ mod tests {
             .get("quality")
             .unwrap()
             .unwrap();
+        assert!(!quality.objective.contains("engineering-audit"));
+        assert!(
+            quality
+                .objective
+                .contains("Use only Ouro for this quality goal")
+        );
+        assert!(
+            quality
+                .objective
+                .contains("do not substitute another workflow")
+        );
+        assert!(quality.objective.contains(
+            "If the skill or the ouro executable is unavailable, report the blocker and do not claim completion"
+        ));
+        assert!(quality.objective.contains("ouro quality --stage complete"));
+        assert!(quality.objective.chars().count() <= MAX_OBJECTIVE_CHARS);
         assert!(quality.objective.contains("/skill:ouro-quality"));
         assert!(quality.objective.contains("is available and was loaded"));
         assert!(

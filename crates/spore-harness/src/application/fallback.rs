@@ -305,7 +305,7 @@ mod tests {
     fn request() -> Request {
         Request {
             system: "test".into(),
-            messages: vec![],
+            messages: vec![].into(),
             tools: vec![],
             max_output_tokens: 16,
         }
@@ -323,7 +323,8 @@ mod tests {
             messages: vec![
                 Message::user("look").with_image(image),
                 Message::user("plain"),
-            ],
+            ]
+            .into(),
             tools: vec![],
             max_output_tokens: 16,
         }
@@ -440,6 +441,26 @@ mod tests {
                 .iter()
                 .all(|message| message.images.is_empty())
         );
+    }
+
+    #[tokio::test]
+    async fn both_attempts_of_a_fallback_receive_the_same_request() {
+        let (primary, first) = CapturingProvider::provider("primary", Outcome::Quota, true);
+        let (secondary, second) =
+            CapturingProvider::provider("secondary", Outcome::Reply("secondary reply"), true);
+        let (fallback, _) = QuotaFallbackProvider::new(primary, secondary);
+        let (events, _receiver) = mpsc::channel(4);
+        fallback
+            .stream(request_with_image(), events, CancellationToken::new())
+            .await
+            .unwrap();
+
+        let (first, second) = (first.lock().unwrap(), second.lock().unwrap());
+        assert_eq!(
+            serde_json::to_value(&first[0]).unwrap(),
+            serde_json::to_value(&second[0]).unwrap()
+        );
+        assert!(second[0].has_images());
     }
 
     #[tokio::test]

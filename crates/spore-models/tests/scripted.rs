@@ -5,7 +5,7 @@ use tokio_util::sync::CancellationToken;
 fn request() -> Request {
     Request {
         system: String::new(),
-        messages: vec![],
+        messages: vec![].into(),
         tools: vec![],
         max_output_tokens: 10,
     }

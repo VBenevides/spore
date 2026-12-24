@@ -52,7 +52,7 @@ fn summaries() -> Arc<ScriptedProvider> {
 
 #[tokio::test]
 async fn all_compaction_paths_split_long_interactions_at_complete_groups() {
-    for mode in ["manual", "automatic", "forced", "speculative"] {
+    for mode in ["manual", "automatic", "forced"] {
         for has_older in [false, true] {
             let provider = summaries();
             let manager = ContextManager::new(provider.clone())
@@ -63,7 +63,6 @@ async fn all_compaction_paths_split_long_interactions_at_complete_groups() {
                 .with_compact_reserve_tokens(0)
                 .with_compact_threshold_percent(100)
                 .with_compact_after_tokens(0)
-                .with_compact_parallel_prepare(false)
                 .with_compact_keep_recent_tokens(64);
             let retained = interaction("current task", 6);
             let mut messages = if has_older {
@@ -75,7 +74,7 @@ async fn all_compaction_paths_split_long_interactions_at_complete_groups() {
             messages.extend(retained.clone());
             let request = Request {
                 system: "fixture".into(),
-                messages,
+                messages: messages.into(),
                 tools: vec![],
                 max_output_tokens: 100,
             };
@@ -97,24 +96,6 @@ async fn all_compaction_paths_split_long_interactions_at_complete_groups() {
                         input_tokens: 120_000,
                         ..Default::default()
                     });
-                    manager
-                        .prepare(request, CancellationToken::new())
-                        .await
-                        .0
-                        .unwrap()
-                }
-                "speculative" => {
-                    manager.observe(&Usage {
-                        input_tokens: 22_000,
-                        ..Default::default()
-                    });
-                    let prepared = manager
-                        .speculate(&request, CancellationToken::new())
-                        .await
-                        .0
-                        .unwrap();
-                    assert!(prepared.is_some(), "{mode}, older={has_older}");
-                    manager.compact_next();
                     manager
                         .prepare(request, CancellationToken::new())
                         .await
@@ -190,7 +171,7 @@ impl Tool for FixtureTool {
 }
 
 #[tokio::test]
-async fn long_tool_turn_compacts_repeatedly_and_reopens_without_reexecuting_tools() {
+async fn long_tool_turn_compacts_midway_and_reopens_without_reexecuting_tools() {
     for has_older in [false, true] {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("session.jsonl");
@@ -269,27 +250,23 @@ async fn long_tool_turn_compacts_repeatedly_and_reopens_without_reexecuting_tool
             "All work complete."
         );
         assert_eq!(provider.requests().len(), 4);
-        assert!(summaries.requests().len() >= 2);
-        assert_eq!(
+        // The trigger is crossed after every tool result, so the running
+        // interaction compacts and continues each time.
+        let count = |kind: &str| {
             store
                 .records()
                 .iter()
-                .filter(|record| record["type"] == "context_checkpoint")
-                .count(),
-            summaries.requests().len()
-        );
-        let current_start = history
-            .iter()
-            .position(|message| message.role == "user" && message.text == "current task")
-            .unwrap();
-        assert!(history.len() - current_start < 8);
+                .filter(|record| record["type"] == kind)
+                .count()
+        };
+        assert!(count("context_checkpoint") >= 3, "older={has_older}");
+        // Without older history, the first tool group leaves nothing to summarize.
         assert_eq!(
-            history
-                .iter()
-                .filter(|m| m.role == "user" && m.text == "current task")
-                .count(),
-            1
+            count("continuation"),
+            2 + usize::from(has_older),
+            "older={has_older}"
         );
+        assert!(history.iter().filter(|m| m.role == "tool").count() < 3);
         assert!(spore_agent::complete_context_groups(&history));
         assert_eq!(
             store

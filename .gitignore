@@ -1,6 +1,9 @@
 # Cargo build artifacts
 /target/
 
+# Explicit optional Pi SDK installation
+/pi-native/node_modules/
+
 # Rustfmt backup files
 **/*.rs.bk
 

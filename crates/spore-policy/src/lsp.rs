@@ -3,16 +3,19 @@ use crate::{
 };
 use serde_json::{Map, Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs,
     io::Read,
     path::{Component, Path, PathBuf},
     process::Stdio,
-    time::Duration,
+    sync::{Arc, Mutex as StdMutex, Weak},
+    time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    process::{ChildStdin, ChildStdout, Command},
+    io::{AsyncReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStdin, ChildStdout, Command},
+    sync::Mutex,
+    task::{AbortHandle, JoinHandle},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -34,6 +37,8 @@ const MAX_DISPLAY_BYTES: usize = 4096;
 const MAX_URI_BYTES: usize = 4096;
 const MAX_QUERY_BYTES: usize = 256;
 const MAX_NEW_NAME_BYTES: usize = 256;
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const STDERR_EXCERPT_LIMIT: usize = 16_385;
 
 fn failed(message: impl Into<String>) -> ExecutionError {
     ExecutionError::Failed(message.into())
@@ -221,25 +226,31 @@ async fn send(input: &mut ChildStdin, value: Value) -> Result<(), ExecutionError
 }
 
 struct Wire {
-    output: ChildStdout,
+    output: BufReader<ChildStdout>,
     remaining: usize,
     messages: usize,
 }
 impl Wire {
     /// Wait for the diagnostics that a server without pull support publishes.
     /// A client request from the server gets a refusal.
+    fn reset(&mut self) {
+        self.remaining = 4 * 1_048_576;
+        self.messages = 0;
+    }
+
     async fn published_diagnostics(
         &mut self,
         input: &mut ChildStdin,
         document: &str,
+        version: i64,
     ) -> Result<Value, ExecutionError> {
         loop {
             let message = self.receive().await?;
             if message["method"] == "textDocument/publishDiagnostics"
                 && message["params"]["uri"] == document
                 && message["params"]["version"]
-                    .as_u64()
-                    .is_none_or(|version| version == 1)
+                    .as_i64()
+                    .is_none_or(|published| published == version)
             {
                 return Ok(message["params"]["diagnostics"].clone());
             }
@@ -319,6 +330,395 @@ impl Wire {
                 .ok_or_else(|| failed("LSP response lacks a result"));
         }
     }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct PoolKey {
+    workspace: PathBuf,
+    program: PathBuf,
+    arguments: Vec<String>,
+}
+
+#[derive(Default)]
+struct PoolState {
+    sessions: HashMap<PoolKey, Server>,
+    warnings: HashMap<PoolKey, String>,
+}
+
+/// Reuses one initialized language server per workspace and command inside an
+/// execution environment. Servers are closed by idle timers or environment shutdown.
+pub(crate) struct LspPool {
+    inner: Arc<Mutex<PoolState>>,
+}
+
+impl LspPool {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(PoolState::default())),
+        }
+    }
+
+    pub(crate) async fn close(&self) {
+        let mut state = self.inner.lock().await;
+        let sessions = state
+            .sessions
+            .drain()
+            .map(|(_, server)| server)
+            .collect::<Vec<_>>();
+        state.warnings.clear();
+        drop(state);
+        for mut server in sessions {
+            server.close().await;
+        }
+    }
+
+    fn schedule_idle(&self, server: &mut Server, key: &PoolKey) {
+        if let Some(timer) = server.idle_timer.take() {
+            timer.abort();
+        }
+        server.generation = server.generation.wrapping_add(1);
+        let generation = server.generation;
+        let key = key.clone();
+        let inner = Arc::downgrade(&self.inner);
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep(IDLE_TIMEOUT).await;
+            let Some(inner) = Weak::upgrade(&inner) else {
+                return;
+            };
+            let mut state = inner.lock().await;
+            let expired = state
+                .sessions
+                .get(&key)
+                .is_some_and(|server| server.generation == generation);
+            if expired && let Some(mut server) = state.sessions.remove(&key) {
+                server.close().await;
+            }
+        });
+        server.idle_timer = Some(timer.abort_handle());
+    }
+}
+
+struct OpenDocument {
+    version: i64,
+    language: String,
+}
+
+struct Server {
+    child: Child,
+    input: ChildStdin,
+    wire: Wire,
+    _group: crate::process::ProcessGroup,
+    stderr: Arc<StdMutex<Vec<u8>>>,
+    stderr_task: Option<JoinHandle<()>>,
+    _home: tempfile::TempDir,
+    capabilities: Value,
+    documents: HashMap<String, OpenDocument>,
+    next_id: u64,
+    last_used: Instant,
+    generation: u64,
+    idle_timer: Option<AbortHandle>,
+}
+
+impl Server {
+    fn spawn(profile: &ExecutionProfile, key: PoolKey) -> Result<Self, ExecutionError> {
+        let home = crate::process::private_directory_in(profile.scratch.as_deref(), "spore-lsp-")?;
+        let mut command = Command::new(&key.program);
+        command
+            .args(&key.arguments)
+            .current_dir(&profile.workspace)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", home.path())
+            .env("TMPDIR", home.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        {
+            command.process_group(0);
+        }
+        let mut child = command.spawn()?;
+        let group = crate::process::ProcessGroup(
+            child.id().ok_or_else(|| failed("LSP process has no ID"))?,
+        );
+        let input = child
+            .stdin
+            .take()
+            .ok_or_else(|| failed("LSP stdin unavailable"))?;
+        let wire = Wire {
+            output: BufReader::new(
+                child
+                    .stdout
+                    .take()
+                    .ok_or_else(|| failed("LSP stdout unavailable"))?,
+            ),
+            remaining: 4 * 1_048_576,
+            messages: 0,
+        };
+        let mut stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| failed("LSP stderr unavailable"))?;
+        let buffer = Arc::new(StdMutex::new(Vec::new()));
+        let collector = buffer.clone();
+        let stderr_task = tokio::spawn(async move {
+            let mut chunk = [0_u8; 8192];
+            loop {
+                let read = match stderr.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => read,
+                };
+                let mut excerpt = collector.lock().expect("stderr buffer");
+                let room = STDERR_EXCERPT_LIMIT.saturating_sub(excerpt.len());
+                if room > 0 {
+                    excerpt.extend_from_slice(&chunk[..read.min(room)]);
+                }
+            }
+        });
+        Ok(Self {
+            child,
+            input,
+            wire,
+            _group: group,
+            stderr: buffer,
+            stderr_task: Some(stderr_task),
+            _home: home,
+            capabilities: Value::Null,
+            documents: HashMap::new(),
+            next_id: 2,
+            last_used: Instant::now(),
+            generation: 0,
+            idle_timer: None,
+        })
+    }
+
+    async fn initialize(&mut self, root: &str) -> Result<(), ExecutionError> {
+        send(
+            &mut self.input,
+            json!({
+                "jsonrpc":"2.0","id":1,"method":"initialize",
+                "params":{
+                    "processId":null,"rootUri":root,
+                    "capabilities":{
+                        "general":{"positionEncodings":["utf-16"]},
+                        "workspace":{"workspaceEdit":{"documentChanges":true}},
+                        "textDocument":{
+                            "diagnostic":{},
+                            "documentSymbol":{"hierarchicalDocumentSymbolSupport":true},
+                            "signatureHelp":{
+                                "signatureInformation":{"documentationFormat":["markdown","plaintext"]}
+                            }
+                        }
+                    },
+                    "workspaceFolders":[{"uri":root,"name":"workspace"}]
+                }
+            }),
+        )
+        .await?;
+        let initialized = self.wire.response(&mut self.input, 1).await?;
+        if initialized["capabilities"]["positionEncoding"]
+            .as_str()
+            .is_some_and(|encoding| encoding != "utf-16")
+        {
+            return Err(failed("server selected unsupported position encoding"));
+        }
+        self.capabilities = initialized["capabilities"].clone();
+        send(
+            &mut self.input,
+            json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn request(
+        &mut self,
+        action: LspAction,
+        document: &str,
+        language: &str,
+        text: &str,
+        line: u32,
+        character: u32,
+        query: &str,
+        new_name: &str,
+    ) -> Result<Value, ExecutionError> {
+        self.wire.reset();
+        let version = match self.documents.get(document) {
+            Some(open) if open.language == language => {
+                let version = open.version + 1;
+                send(
+                    &mut self.input,
+                    json!({
+                        "jsonrpc":"2.0",
+                        "method":"textDocument/didChange",
+                        "params":{
+                            "textDocument":{"uri":document,"version":version},
+                            "contentChanges":[{"text":text}]
+                        }
+                    }),
+                )
+                .await?;
+                if let Some(open) = self.documents.get_mut(document) {
+                    open.version = version;
+                }
+                version
+            }
+            Some(_) => {
+                send(
+                    &mut self.input,
+                    json!({
+                        "jsonrpc":"2.0",
+                        "method":"textDocument/didClose",
+                        "params":{"textDocument":{"uri":document}}
+                    }),
+                )
+                .await?;
+                send(
+                    &mut self.input,
+                    json!({
+                        "jsonrpc":"2.0",
+                        "method":"textDocument/didOpen",
+                        "params":{"textDocument":{
+                            "uri":document,"languageId":language,"version":1,"text":text
+                        }}
+                    }),
+                )
+                .await?;
+                self.documents.insert(
+                    document.to_owned(),
+                    OpenDocument {
+                        version: 1,
+                        language: language.to_owned(),
+                    },
+                );
+                1
+            }
+            None => {
+                send(
+                    &mut self.input,
+                    json!({
+                        "jsonrpc":"2.0",
+                        "method":"textDocument/didOpen",
+                        "params":{"textDocument":{
+                            "uri":document,"languageId":language,"version":1,"text":text
+                        }}
+                    }),
+                )
+                .await?;
+                self.documents.insert(
+                    document.to_owned(),
+                    OpenDocument {
+                        version: 1,
+                        language: language.to_owned(),
+                    },
+                );
+                1
+            }
+        };
+        let pushed_diagnostics = action == LspAction::Diagnostics
+            && self.capabilities.get("diagnosticProvider").is_none();
+        if pushed_diagnostics {
+            return self
+                .wire
+                .published_diagnostics(&mut self.input, document, version)
+                .await;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        send(
+            &mut self.input,
+            json!({
+                "jsonrpc":"2.0","id":id,"method":method(action),
+                "params":request_params(action, document, line, character, query, new_name)
+            }),
+        )
+        .await?;
+        self.wire.response(&mut self.input, id).await
+    }
+
+    async fn take_stderr(&self) -> String {
+        // Responses are written after server logs. Give the drain task a short
+        // chance to copy bytes that are already in the pipe, then snapshot.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let mut previous = self.stderr.lock().expect("stderr buffer").len();
+        while previous < STDERR_EXCERPT_LIMIT {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            let current = self.stderr.lock().expect("stderr buffer").len();
+            if current == previous {
+                break;
+            }
+            previous = current;
+        }
+        let bytes = std::mem::take(&mut *self.stderr.lock().expect("stderr buffer"));
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    async fn stop_and_excerpt(&mut self) -> (String, bool) {
+        if let Some(timer) = self.idle_timer.take() {
+            timer.abort();
+        }
+        let _ = self.child.kill().await;
+        let _ = self.child.wait().await;
+        let mut closed = true;
+        if let Some(mut task) = self.stderr_task.take()
+            && tokio::time::timeout(Duration::from_millis(200), &mut task)
+                .await
+                .is_err()
+        {
+            task.abort();
+            closed = false;
+        }
+        let mut stderr =
+            String::from_utf8_lossy(&self.stderr.lock().expect("stderr buffer")).into_owned();
+        if !closed {
+            if !stderr.is_empty() {
+                stderr.push('\n');
+            }
+            stderr.push_str("stderr did not close after process cleanup");
+        }
+        (stderr, closed)
+    }
+
+    async fn close(&mut self) {
+        if let Some(timer) = self.idle_timer.take() {
+            timer.abort();
+        }
+        if self.child.try_wait().ok().flatten().is_none() {
+            self.wire.reset();
+            let id = self.next_id;
+            self.next_id += 1;
+            let _ = tokio::time::timeout(Duration::from_millis(250), async {
+                send(
+                    &mut self.input,
+                    json!({"jsonrpc":"2.0","id":id,"method":"shutdown","params":null}),
+                )
+                .await?;
+                let _ = self.wire.response(&mut self.input, id).await;
+                send(&mut self.input, json!({"jsonrpc":"2.0","method":"exit"})).await
+            })
+            .await;
+        }
+        let _ = self.stop_and_excerpt().await;
+    }
+}
+
+fn restart_warning(stderr: &str) -> String {
+    let mut warning = String::from("warning: language server restarted after exiting unexpectedly");
+    let stderr = stderr.trim();
+    if !stderr.is_empty() {
+        warning.push_str(": ");
+        warning.push_str(&safe_text(stderr, 1024));
+    }
+    warning
+}
+
+fn append_stderr(mut stderr: String, warning: String) -> String {
+    if !stderr.is_empty() {
+        stderr.push('\n');
+    }
+    stderr.push_str(&warning);
+    stderr
 }
 
 fn safe_text(text: &str, limit: usize) -> String {
@@ -1232,6 +1632,7 @@ pub(crate) async fn run(
     operation: Operation,
     cancel: CancellationToken,
     lifetime: CancellationToken,
+    pool: &LspPool,
 ) -> Result<ExecutionOutput, ExecutionError> {
     let Operation::Lsp {
         path,
@@ -1259,123 +1660,104 @@ pub(crate) async fn run(
     let workspace = profile.workspace.canonicalize()?;
     let document = uri(&path)?;
     let root = uri(&workspace)?;
-    let home = crate::process::private_directory_in(profile.scratch.as_deref(), "spore-lsp-")?;
-    let mut command = Command::new(program);
-    command
-        .args(arguments)
-        .current_dir(&profile.workspace)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("HOME", home.path())
-        .env("TMPDIR", home.path())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    {
-        command.process_group(0);
-    }
-    let mut child = command.spawn()?;
-    let group =
-        crate::process::ProcessGroup(child.id().ok_or_else(|| failed("LSP process has no ID"))?);
-    let mut input = child
-        .stdin
-        .take()
-        .ok_or_else(|| failed("LSP stdin unavailable"))?;
-    let mut wire = Wire {
-        output: child
-            .stdout
-            .take()
-            .ok_or_else(|| failed("LSP stdout unavailable"))?,
-        remaining: 4 * 1_048_576,
-        messages: 0,
+    let key = PoolKey {
+        workspace: workspace.clone(),
+        program,
+        arguments,
     };
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| failed("LSP stderr unavailable"))?;
-    let mut stderr = tokio::spawn(async move {
-        let mut bytes = Vec::new();
-        stderr
-            .take(16_385)
-            .read_to_end(&mut bytes)
-            .await
-            .map(|_| bytes)
-    });
     let session = async {
-        send(&mut input, json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":null,"rootUri":root,"capabilities":{"general":{"positionEncodings":["utf-16"]},"workspace":{"workspaceEdit":{"documentChanges":true}},"textDocument":{"diagnostic":{},"documentSymbol":{"hierarchicalDocumentSymbolSupport":true},"signatureHelp":{"signatureInformation":{"documentationFormat":["markdown","plaintext"]}}}},"workspaceFolders":[{"uri":root,"name":"workspace"}]}})).await?;
-        let initialized = wire.response(&mut input, 1).await?;
-        if initialized["capabilities"]["positionEncoding"]
-            .as_str()
-            .is_some_and(|encoding| encoding != "utf-16")
-        {
-            return Err(failed("server selected unsupported position encoding"));
-        }
-        send(
-            &mut input,
-            json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
-        )
-        .await?;
-        send(&mut input, json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":document,"languageId":language,"version":1,"text":text}}})).await?;
-        let pushed_diagnostics = action == LspAction::Diagnostics
-            && initialized["capabilities"]
-                .get("diagnosticProvider")
-                .is_none();
-        let result = if pushed_diagnostics {
-            wire.published_diagnostics(&mut input, &document).await?
-        } else {
-            send(&mut input, json!({"jsonrpc":"2.0","id":2,"method":method(action),"params":request_params(action, &document, line, character, &query, &new_name)})).await?;
-            wire.response(&mut input, 2).await?
+        let mut state = pool.inner.lock().await;
+        let mut warning = state.warnings.remove(&key);
+        let mut server = match state.sessions.remove(&key) {
+            Some(mut old) if old.last_used.elapsed() < IDLE_TIMEOUT => {
+                if old.child.try_wait().ok().flatten().is_some() {
+                    let (stderr, _) = old.stop_and_excerpt().await;
+                    warning = Some(restart_warning(&stderr));
+                    None
+                } else {
+                    Some(old)
+                }
+            }
+            Some(mut old) => {
+                old.close().await;
+                None
+            }
+            None => None,
         };
-        send(
-            &mut input,
-            json!({"jsonrpc":"2.0","id":3,"method":"shutdown","params":null}),
-        )
-        .await?;
-        wire.response(&mut input, 3).await?;
-        send(&mut input, json!({"jsonrpc":"2.0","method":"exit"})).await?;
+        let mut server = match server.take() {
+            Some(server) => server,
+            None => {
+                let mut spawned = Server::spawn(profile, key.clone())?;
+                if let Err(error) = spawned.initialize(&root).await {
+                    let (stderr, _) = spawned.stop_and_excerpt().await;
+                    if !stderr.is_empty() {
+                        return Err(ExecutionError::LanguageServer {
+                            source: Box::new(error),
+                            stderr,
+                        });
+                    }
+                    return Err(error);
+                }
+                spawned
+            }
+        };
+        let result = match server
+            .request(
+                action, &document, &language, &text, line, character, &query, &new_name,
+            )
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                let (stderr, closed) = server.stop_and_excerpt().await;
+                if !matches!(error, ExecutionError::Cancelled) {
+                    state.warnings.insert(key.clone(), restart_warning(&stderr));
+                }
+                return Err(if !stderr.is_empty() {
+                    ExecutionError::LanguageServer {
+                        source: Box::new(error),
+                        stderr,
+                    }
+                } else if !closed {
+                    ExecutionError::LanguageServer {
+                        source: Box::new(error),
+                        stderr: "stderr did not close after process cleanup".into(),
+                    }
+                } else {
+                    error
+                });
+            }
+        };
         if source(&path)? != text {
+            let _ = server.stop_and_excerpt().await;
             return Err(failed(
                 "LSP source changed during the request; result is stale",
             ));
         }
-        lsp_output(action, &result, &workspace, &query)
+        let output = match lsp_output(action, &result, &workspace, &query) {
+            Ok(output) => output,
+            Err(error) => {
+                let _ = server.stop_and_excerpt().await;
+                return Err(error);
+            }
+        };
+        let mut output = output;
+        let excerpt = server.take_stderr().await;
+        if !excerpt.is_empty() {
+            output.stderr = append_stderr(output.stderr, excerpt);
+        }
+        if let Some(warning) = warning {
+            output.stderr = append_stderr(output.stderr, warning);
+        }
+        server.last_used = Instant::now();
+        pool.schedule_idle(&mut server, &key);
+        state.sessions.insert(key, server);
+        Ok(output)
     };
-    let result = tokio::select! {
+    tokio::select! {
         result = session => result,
         _ = cancel.cancelled() => Err(ExecutionError::Cancelled),
         _ = lifetime.cancelled() => Err(ExecutionError::Cancelled),
         _ = tokio::time::sleep(Duration::from_secs(3)) => Err(failed("LSP request timed out")),
-    };
-    drop(input);
-    drop(group);
-    let _ = child.kill().await;
-    child.wait().await?;
-    let stderr = match tokio::time::timeout(Duration::from_millis(200), &mut stderr).await {
-        Ok(result) => result.map_err(|error| failed(error.to_string()))??,
-        Err(_) => {
-            stderr.abort();
-            return Err(ExecutionError::LanguageServer {
-                source: Box::new(
-                    result
-                        .err()
-                        .unwrap_or_else(|| failed("LSP cleanup timed out")),
-                ),
-                stderr: "stderr did not close after process cleanup".into(),
-            });
-        }
-    };
-    match result {
-        Ok(mut output) => {
-            output.stderr = String::from_utf8_lossy(&stderr).into_owned();
-            Ok(output)
-        }
-        Err(ExecutionError::Cancelled) => Err(ExecutionError::Cancelled),
-        Err(error) if !stderr.is_empty() => Err(ExecutionError::LanguageServer {
-            source: Box::new(error),
-            stderr: String::from_utf8_lossy(&stderr).into_owned(),
-        }),
-        Err(error) => Err(error),
     }
 }

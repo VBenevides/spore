@@ -1,6 +1,32 @@
 use super::*;
 use crate::jobs::Manager;
 use spore_policy::{ExecutionProfile, Mode, select_backend};
+use std::sync::Mutex;
+
+#[tokio::test]
+async fn checker_wrappers_preserve_explicit_tool_guidance() {
+    let (_work, _state, env, manager, checks) = setup("exit 0", "source").await;
+    let tools = spore_tools::builtins();
+    let wrapped = wrap(&checks, tools.clone());
+    for name in ["edit", "write"] {
+        let original = tools
+            .iter()
+            .find(|tool| tool.definition().name == name)
+            .unwrap();
+        let tool = wrapped
+            .iter()
+            .find(|tool| tool.definition().name == name)
+            .unwrap();
+        assert!(original.prompt_snippet().is_some());
+        assert_eq!(tool.prompt_snippet(), original.prompt_snippet());
+        assert_eq!(
+            spore_agent::tool_description(tool.as_ref()),
+            spore_agent::tool_description(original.as_ref())
+        );
+    }
+    manager.shutdown().await.unwrap();
+    env.shutdown().await.unwrap();
+}
 
 async fn setup(
     script: &str,
@@ -169,6 +195,48 @@ async fn relevant_edits_schedule_checks_and_report_new_failures() {
         .unwrap();
     assert!(!output.contains("background-checks"));
     assert_eq!(checks.jobs.list("session").await.unwrap().len(), count);
+    manager.shutdown().await.unwrap();
+    env.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_single_file_edit_schedules_the_check() {
+    let (work, _state, env, manager, checks) = setup("printf x >> count\n# old\n", "good").await;
+    let tools = wrap(&checks, spore_tools::builtins());
+    let editor = tools
+        .iter()
+        .find(|tool| tool.definition().name == "edit")
+        .unwrap();
+    editor
+        .execute(
+            json!({"path":"source.txt","old_text":"good","new_text":"bad"}),
+            env.as_ref(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    settle(&checks).await;
+    assert_eq!(
+        std::fs::read_to_string(work.path().join("source.txt")).unwrap(),
+        "bad"
+    );
+    let first = std::fs::read_to_string(work.path().join("count")).unwrap();
+    assert!(!first.is_empty(), "the edit scheduled the check");
+    // A second edit of a watched input schedules another pass.
+    editor
+        .execute(
+            json!({"path":"check.sh","old_text":"# old","new_text":"# new"}),
+            env.as_ref(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    settle(&checks).await;
+    let second = std::fs::read_to_string(work.path().join("count")).unwrap();
+    assert!(
+        second.len() > first.len(),
+        "the second edit scheduled another check: {first:?} then {second:?}"
+    );
     manager.shutdown().await.unwrap();
     env.shutdown().await.unwrap();
 }
@@ -706,6 +774,204 @@ async fn unknown_detected_check_fails_closed() {
             .is_err()
     );
     assert!(checks.jobs.list("session").await.unwrap().is_empty());
+    manager.shutdown().await.unwrap();
+    env.shutdown().await.unwrap();
+}
+
+/// Writes `after` over a workspace that held `before`. The edit hook runs the
+/// baseline on `before`, then schedules the check on `after`.
+async fn classify_after_write(script: &str, before: &str, after: &str) -> Value {
+    let (_work, _state, env, manager, checks) = setup(script, before).await;
+    let tools = wrap(&checks, spore_tools::builtins());
+    let writer = tools
+        .iter()
+        .find(|tool| tool.definition().name == "write")
+        .unwrap();
+    writer
+        .execute(
+            json!({"path":"source.txt","content":after}),
+            env.as_ref(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    settle(&checks).await;
+    let report = status(&checks, env.as_ref()).await;
+    manager.shutdown().await.unwrap();
+    env.shutdown().await.unwrap();
+    report
+}
+
+const SCRIPT: &str = "if grep -q slow source.txt; then exit 124; fi\n\
+if grep -q killed source.txt; then exit 130; fi\n\
+if grep -q usage source.txt; then exit 125; fi\n\
+if grep -q huge source.txt; then head -c 70000 /dev/zero | tr '\\0' x; exit 1; fi\n\
+if grep -q hang source.txt; then sleep 10; fi\n\
+if grep -q bad source.txt; then printf regression; exit 1; fi\n\
+if grep -q other source.txt; then printf different; exit 1; fi\n\
+if grep -q old source.txt; then printf regression; exit 1; fi\n";
+
+#[tokio::test]
+async fn baseline_that_timed_out_is_not_compared() {
+    let report = classify_after_write(SCRIPT, "slow", "bad").await;
+    assert_eq!(report["classification"], "unclassified");
+    assert!(
+        report["baseline_problem"]
+            .as_str()
+            .is_some_and(|problem| problem.contains("124"))
+    );
+}
+
+#[tokio::test]
+async fn cancelled_baseline_is_not_compared() {
+    let report = classify_after_write(SCRIPT, "killed", "bad").await;
+    assert_eq!(report["classification"], "unclassified");
+    assert!(report["baseline_problem"].is_string());
+}
+
+#[tokio::test]
+async fn baseline_with_exit_code_125_is_not_compared() {
+    let report = classify_after_write(SCRIPT, "usage", "bad").await;
+    assert_eq!(report["classification"], "unclassified");
+    assert!(
+        report["baseline_problem"]
+            .as_str()
+            .is_some_and(|problem| problem.contains("125"))
+    );
+}
+
+#[tokio::test]
+async fn truncated_baseline_stays_unclassified() {
+    let report = classify_after_write(SCRIPT, "huge", "bad").await;
+    assert_eq!(report["classification"], "unclassified");
+}
+
+#[tokio::test]
+async fn successful_baseline_gives_new_failure() {
+    let report = classify_after_write(SCRIPT, "good", "bad").await;
+    assert_eq!(report["classification"], "new_failure");
+    assert!(report.get("baseline_problem").is_none());
+}
+
+#[tokio::test]
+async fn same_valid_failure_is_existing() {
+    let report = classify_after_write(SCRIPT, "old", "bad").await;
+    assert_eq!(report["classification"], "existing_failure");
+}
+
+#[tokio::test]
+async fn different_valid_failure_is_changed() {
+    let report = classify_after_write(SCRIPT, "old", "other").await;
+    assert_eq!(report["classification"], "changed_failure");
+    assert!(report.get("baseline_problem").is_none());
+}
+
+#[tokio::test]
+async fn current_job_that_timed_out_stays_unclassified() {
+    let report = classify_after_write(SCRIPT, "old", "slow").await;
+    assert_eq!(report["classification"], "unclassified");
+}
+
+#[tokio::test]
+async fn missing_baseline_stays_unclassified() {
+    let (_work, _state, env, manager, checks) = setup(SCRIPT, "bad").await;
+    let identity = checks
+        .identity("compile", env.as_ref(), CancellationToken::new())
+        .await
+        .unwrap();
+    let session = checks.jobs.session().unwrap();
+    let id = format!("check-compile-{}-{}", identity.revision, identity.input);
+    checks
+        .jobs
+        .start(&session, &id, &identity.shell, identity.timeout_ms)
+        .await
+        .unwrap();
+    settle(&checks).await;
+    let report = status(&checks, env.as_ref()).await;
+    assert_eq!(report["classification"], "unclassified");
+    assert!(report.get("baseline_problem").is_none());
+    manager.shutdown().await.unwrap();
+    env.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn successful_current_check_is_clean_after_a_failed_baseline() {
+    let report = classify_after_write(SCRIPT, "old", "good").await;
+    assert_eq!(report["classification"], "clean");
+}
+
+struct CountingEnvironment {
+    inner: Arc<dyn ExecutionEnvironment>,
+    operations: Mutex<Vec<spore_policy::Operation>>,
+}
+
+#[async_trait::async_trait]
+impl ExecutionEnvironment for CountingEnvironment {
+    fn isolation(&self) -> spore_policy::Isolation {
+        self.inner.isolation()
+    }
+    fn workspace(&self) -> Option<&std::path::Path> {
+        self.inner.workspace()
+    }
+    async fn execute(
+        &self,
+        operation: spore_policy::Operation,
+        cancel: CancellationToken,
+    ) -> Result<spore_policy::ExecutionOutput, ExecutionError> {
+        self.operations.lock().unwrap().push(operation.clone());
+        self.inner.execute(operation, cancel).await
+    }
+    async fn shutdown(&self) -> Result<(), ExecutionError> {
+        self.inner.shutdown().await
+    }
+}
+
+#[tokio::test]
+async fn sixty_four_check_inputs_use_one_batch_operation_and_detect_changes() {
+    let (work, _state, env, manager, mut checks) = setup("exit 0", "source").await;
+    let inputs: Vec<String> = (0..64)
+        .map(|index| {
+            let name = format!("input-{index}.txt");
+            std::fs::write(work.path().join(&name), format!("value-{index}")).unwrap();
+            name
+        })
+        .collect();
+    checks
+        .config
+        .background_checks
+        .get_mut("compile")
+        .unwrap()
+        .inputs = inputs.clone();
+    let counting = CountingEnvironment {
+        inner: env.clone(),
+        operations: Mutex::new(vec![]),
+    };
+    let started = std::time::Instant::now();
+    let first = checks
+        .fingerprint(&inputs, &counting, CancellationToken::new())
+        .await
+        .unwrap();
+    let first_elapsed = started.elapsed();
+    assert_eq!(first.len(), 16);
+    let operations = counting.operations.lock().unwrap().clone();
+    assert_eq!(operations.len(), 1);
+    assert!(matches!(
+        &operations[0],
+        spore_policy::Operation::ReadBatch { requests } if requests.len() == 64
+    ));
+    std::fs::write(work.path().join(&inputs[12]), "changed").unwrap();
+    let started = std::time::Instant::now();
+    let second = checks
+        .fingerprint(&inputs, &counting, CancellationToken::new())
+        .await
+        .unwrap();
+    let second_elapsed = started.elapsed();
+    assert_ne!(first, second);
+    assert_eq!(counting.operations.lock().unwrap().len(), 2);
+    eprintln!(
+        "F-012 batch fingerprint: first={first_elapsed:?} second={second_elapsed:?} operations={}",
+        counting.operations.lock().unwrap().len()
+    );
     manager.shutdown().await.unwrap();
     env.shutdown().await.unwrap();
 }

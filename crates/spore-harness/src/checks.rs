@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use spore_agent::Tool;
 use spore_models::ToolDefinition;
 use spore_policy::{ExecutionEnvironment, ExecutionError, Operation, ToolPolicy};
-use spore_protocol::JobStatus;
+use spore_protocol::{JobStatus, JobSummary};
 use std::{collections::BTreeSet, fs, io::Read, path::Path, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
@@ -671,21 +671,24 @@ impl Checks {
         }
         detection
     }
-    fn detected(&self, name: &str) -> Result<DetectedCheck, ExecutionError> {
+    fn detected_in(
+        &self,
+        detection: &Detection,
+        name: &str,
+    ) -> Result<DetectedCheck, ExecutionError> {
         if !self.config.background_checks.is_empty() {
             return Err(ExecutionError::Denied("unknown configured check".into()));
         }
-        let detection = self.detection();
         detection
             .checkers
-            .into_iter()
+            .iter()
             .find(|check| check.name == name)
+            .cloned()
             .ok_or_else(|| {
-                let available = self
-                    .detection()
+                let available = detection
                     .checkers
-                    .into_iter()
-                    .map(|check| check.name)
+                    .iter()
+                    .map(|check| check.name.clone())
                     .collect::<Vec<_>>();
                 if available.is_empty() {
                     ExecutionError::Denied("no detected checks are available".into())
@@ -704,19 +707,52 @@ impl Checks {
         cancel: CancellationToken,
     ) -> Result<String, ExecutionError> {
         let mut hash = Sha256::new();
-        for path in paths {
+        if !paths.is_empty() {
             if cancel.is_cancelled() {
                 return Err(ExecutionError::Cancelled);
             }
-            hash.update((path.len() as u64).to_le_bytes());
-            hash.update(path.as_bytes());
+            let requests = paths
+                .iter()
+                .map(|path| spore_policy::ReadBatchRequest::fingerprint(path.clone()))
+                .collect();
             let output = environment
-                .execute(
-                    Operation::Fingerprint { path: path.clone() },
-                    cancel.clone(),
-                )
+                .execute(Operation::ReadBatch { requests }, cancel.clone())
                 .await?;
-            hash.update(output.stdout);
+            if cancel.is_cancelled() {
+                return Err(ExecutionError::Cancelled);
+            }
+            if output.exit_code != 0 {
+                return Err(ExecutionError::Failed(format!(
+                    "batch fingerprint exited with code {}",
+                    output.exit_code
+                )));
+            }
+            let entries: Vec<spore_policy::ReadBatchEntry> = serde_json::from_str(&output.stdout)
+                .map_err(|error| {
+                ExecutionError::Failed(format!("invalid batch fingerprint result: {error}"))
+            })?;
+            if entries.len() != paths.len() {
+                return Err(ExecutionError::Failed(
+                    "batch fingerprint returned the wrong entry count".into(),
+                ));
+            }
+            for (path, entry) in paths.iter().zip(entries) {
+                if let Some(error) = entry.error {
+                    return Err(if entry.denied {
+                        ExecutionError::Denied(error)
+                    } else {
+                        ExecutionError::Failed(error)
+                    });
+                }
+                let Some(value) = entry.hash else {
+                    return Err(ExecutionError::Failed(
+                        "batch fingerprint returned no hash".into(),
+                    ));
+                };
+                hash.update((path.len() as u64).to_le_bytes());
+                hash.update(path.as_bytes());
+                hash.update(value.as_bytes());
+            }
         }
         Ok(format!("{:x}", hash.finalize())[..16].into())
     }
@@ -725,6 +761,15 @@ impl Checks {
         name: &str,
         environment: &dyn ExecutionEnvironment,
         cancel: CancellationToken,
+    ) -> Result<Identified, ExecutionError> {
+        self.identity_with(name, environment, cancel, None).await
+    }
+    async fn identity_with(
+        &self,
+        name: &str,
+        environment: &dyn ExecutionEnvironment,
+        cancel: CancellationToken,
+        detection: Option<&Detection>,
     ) -> Result<Identified, ExecutionError> {
         self.policy(&cancel)?;
         if let Some(check) = self.config.background_checks.get(name) {
@@ -756,7 +801,15 @@ impl Checks {
                 scope: "explicit_files",
             });
         }
-        let check = self.detected(name)?;
+        let owned_detection;
+        let detection = match detection {
+            Some(detection) => detection,
+            None => {
+                owned_detection = self.detection();
+                &owned_detection
+            }
+        };
+        let check = self.detected_in(detection, name)?;
         let mut hash = Sha256::new();
         hash.update(b"spore-auto-check-v1\0");
         hash.update(check.command.as_bytes());
@@ -780,22 +833,13 @@ impl Checks {
         let identity = self.identity(name, environment, cancel.clone()).await?;
         let session = self.jobs.session()?;
         let prefix = format!("base-{name}-{}-", identity.revision);
-        let existing = self
-            .jobs
-            .list(&session)
-            .await?
-            .into_iter()
-            .find(|job| job.id.starts_with(&prefix));
-        let id = existing
-            .map(|job| job.id)
-            .unwrap_or_else(|| format!("{prefix}{}", identity.input));
-        if !self
-            .jobs
-            .list(&session)
-            .await?
+        let jobs = self.jobs.list(&session).await?;
+        let existing = jobs
             .iter()
-            .any(|job| job.id == id)
-        {
+            .find(|job| job.id.starts_with(&prefix))
+            .map(|job| job.id.clone());
+        let id = existing.unwrap_or_else(|| format!("{prefix}{}", identity.input));
+        if !jobs.iter().any(|job| job.id == id) {
             self.jobs
                 .start(&session, &id, &identity.shell, identity.timeout_ms)
                 .await?;
@@ -836,15 +880,18 @@ impl Checks {
         environment: &dyn ExecutionEnvironment,
         cancel: CancellationToken,
     ) -> Result<Value, ExecutionError> {
-        let identity = self.identity(name, environment, cancel).await?;
         let detection = self.detection();
+        let identity = self
+            .identity_with(name, environment, cancel, Some(&detection))
+            .await?;
         let session = self.jobs.session()?;
         let id = format!("check-{name}-{}-{}", identity.revision, identity.input);
-        let current = self.jobs.list(&session).await?.into_iter().find(|job| {
+        let jobs = self.jobs.list(&session).await?;
+        let current = jobs.iter().find(|job| {
             job.id == id
                 || job.id == format!("base-{name}-{}-{}", identity.revision, identity.input)
         });
-        let baseline = self.jobs.list(&session).await?.into_iter().find(|job| {
+        let baseline = jobs.iter().find(|job| {
             job.id
                 .starts_with(&format!("base-{name}-{}-", identity.revision))
         });
@@ -858,28 +905,32 @@ impl Checks {
         };
         let output = self.jobs.output(&session, &current.id).await?;
         let mut classification = "unclassified";
+        let mut baseline_problem = None;
         if current.status == JobStatus::Succeeded {
             classification = "clean";
         }
         if current.status == JobStatus::Failed
             && !current.truncated
-            && current
-                .exit_code
-                .is_some_and(|code| code > 0 && ![124, 125, 130].contains(&code))
+            && valid_failure(current)
             && let Some(baseline) = baseline
         {
             if baseline.status == JobStatus::Succeeded {
                 classification = "new_failure";
-            } else if baseline.status == JobStatus::Failed && !baseline.truncated {
+            } else if baseline.status == JobStatus::Failed
+                && !baseline.truncated
+                && valid_failure(baseline)
+            {
                 let before = self.jobs.output(&session, &baseline.id).await?;
                 if before["output"] == output["output"] && before["error"] == output["error"] {
                     classification = "existing_failure";
                 } else {
                     classification = "changed_failure";
                 }
+            } else {
+                baseline_problem = Some(baseline_problem_text(baseline));
             }
         }
-        Ok(json!({
+        let mut report = json!({
             "check": name,
             "stale": false,
             "classification": classification,
@@ -887,7 +938,29 @@ impl Checks {
             "workspace_snapshot": false,
             "detection": detection.summary(),
             "job": output,
-        }))
+        });
+        if let Some(problem) = baseline_problem {
+            report["baseline_problem"] = json!(problem);
+        }
+        Ok(report)
+    }
+}
+
+/// A checker failure has a positive exit code that is not a timeout (124), a
+/// usage error (125), or a cancellation (130). Other codes say nothing about
+/// the code under check, so they cannot support a comparison.
+fn valid_failure(job: &JobSummary) -> bool {
+    job.exit_code
+        .is_some_and(|code| code > 0 && ![124, 125, 130].contains(&code))
+}
+
+fn baseline_problem_text(baseline: &JobSummary) -> String {
+    match (baseline.status, baseline.exit_code) {
+        (JobStatus::Failed, Some(code)) if !valid_failure(baseline) => {
+            format!("baseline ended with exit code {code}, so it is not a valid comparison")
+        }
+        (JobStatus::Failed, _) => "baseline output was truncated".into(),
+        (status, _) => format!("baseline ended with status {status:?}"),
     }
 }
 
@@ -921,28 +994,46 @@ impl Tool for AfterEdit {
     fn read_only(&self) -> bool {
         self.inner.read_only()
     }
+    fn prompt_snippet(&self) -> Option<&'static str> {
+        self.inner.prompt_snippet()
+    }
     async fn execute(
         &self,
         arguments: Value,
         environment: &dyn ExecutionEnvironment,
         cancel: CancellationToken,
     ) -> Result<String, ExecutionError> {
-        let path = arguments.get("path").and_then(Value::as_str).map(|path| {
-            let path = Path::new(path);
-            path.strip_prefix(&self.checks.config.workspace)
-                .unwrap_or(path)
-                .components()
-                .filter(|part| !matches!(part, std::path::Component::CurDir))
-                .collect::<std::path::PathBuf>()
-        });
+        let batch = self.inner.definition().name == "edit" && arguments.get("files").is_some();
+        let paths: Vec<_> = arguments
+            .get("path")
+            .into_iter()
+            .chain(
+                arguments
+                    .get("files")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|file| file.get("path")),
+            )
+            .filter_map(Value::as_str)
+            .map(|path| {
+                let path = Path::new(path);
+                path.strip_prefix(&self.checks.config.workspace)
+                    .unwrap_or(path)
+                    .components()
+                    .filter(|part| !matches!(part, std::path::Component::CurDir))
+                    .collect::<std::path::PathBuf>()
+            })
+            .collect();
         let names: Vec<_> = self
             .checks
             .config
             .background_checks
             .iter()
             .filter(|(_, check)| {
-                path.as_ref()
-                    .is_some_and(|path| check.inputs.iter().any(|input| Path::new(input) == path))
+                paths
+                    .iter()
+                    .any(|path| check.inputs.iter().any(|input| Path::new(input) == path))
             })
             .map(|(name, _)| name.clone())
             .collect();
@@ -966,7 +1057,13 @@ impl Tool for AfterEdit {
         let written = self
             .inner
             .execute(arguments, environment, cancel.clone())
-            .await?;
+            .await;
+        // A batch error may follow successful writes. Schedule conservatively
+        // without changing the tool's partial-result/error contract. Single-file
+        // errors retain their previous behavior.
+        if written.is_err() && !batch {
+            return written;
+        }
         for name in names {
             notes.push(
                 match self
@@ -979,6 +1076,7 @@ impl Tool for AfterEdit {
                 },
             );
         }
+        let written = written?;
         Ok(format!(
             "{written}\n[background-checks]\n{}",
             json!({"write_succeeded":true,"checks":notes})

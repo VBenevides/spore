@@ -8,13 +8,15 @@ use super::{AppError, temporary_id};
 use serde_json::{Value, json};
 use spore_models::http::Kind;
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File, OpenOptions, TryLockError},
     io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
 const CATALOG_LIMIT: usize = 128;
 const CATALOG_BYTES: u64 = 65_536;
+const LOCK_ATTEMPTS: u32 = 200;
+const LOCK_STEP: std::time::Duration = std::time::Duration::from_millis(10);
 
 fn private_open(path: &Path, create: bool) -> io::Result<File> {
     let mut options = OpenOptions::new();
@@ -94,10 +96,27 @@ fn workspace_dir(workspace: &Path, create: bool) -> io::Result<Option<PathBuf>> 
     }
 }
 
+/// Wait up to two seconds for a competing writer. A longer hold returns the
+/// existing busy error so a stuck lock cannot freeze a turn.
 fn lock(dir: &Path, name: &str) -> io::Result<File> {
     let lock = private_open(&dir.join(name), true)?;
-    lock.try_lock().map_err(io::Error::other)?;
-    Ok(lock)
+    let mut attempts = 0;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(TryLockError::WouldBlock) if attempts < LOCK_ATTEMPTS => {
+                attempts += 1;
+                std::thread::sleep(LOCK_STEP);
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "the model catalog is busy",
+                ));
+            }
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+    }
 }
 
 fn load(dir: &Path, name: &str) -> Result<Vec<(Kind, String)>, AppError> {
@@ -188,9 +207,35 @@ pub(super) fn add(workspace: &Path, kind: Kind, model: &str) -> Result<(), AppEr
         ));
     }
     models.push((kind, model.into()));
+    write_models(&dir, &models)
+}
+
+/// Remove one explicitly added pair. A pair that is not in the catalog is an
+/// error, so a discovered model cannot be deleted through this path.
+pub(super) fn remove(workspace: &Path, kind: Kind, model: &str) -> Result<(), AppError> {
+    let Some(dir) = workspace_dir(workspace, false)? else {
+        return Err(AppError::Config(
+            "Workspace model catalog directory is unavailable.".into(),
+        ));
+    };
+    let _lock = lock(&dir, ".models.lock")?;
+    let mut models = load(&dir, "models.json")?;
+    let before = models.len();
+    models.retain(|(provider, id)| !(*provider == kind && id == model));
+    if models.len() == before {
+        return Err(AppError::Config(format!(
+            "{} / {model} is not in the saved model catalog",
+            route_name(kind)
+        )));
+    }
+    write_models(&dir, &models)
+}
+
+/// Write the catalog through a private temporary file and one atomic rename.
+fn write_models(dir: &Path, models: &[(Kind, String)]) -> Result<(), AppError> {
     let entries: Vec<_> = models
-        .into_iter()
-        .map(|(kind, id)| json!({"provider":route_name(kind),"model":id}))
+        .iter()
+        .map(|(kind, id)| json!({"provider":route_name(*kind),"model":id}))
         .collect();
     let bytes =
         serde_json::to_vec(&json!({"version":1,"models":entries})).map_err(AppError::Catalog)?;
@@ -212,7 +257,7 @@ pub(super) fn add(workspace: &Path, kind: Kind, model: &str) -> Result<(), AppEr
         file.write_all(&bytes)?;
         file.sync_all()?;
         fs::rename(&temporary, dir.join("models.json"))?;
-        File::open(&dir)?.sync_all()?;
+        File::open(dir)?.sync_all()?;
         Ok(())
     })();
     if result.is_err() {

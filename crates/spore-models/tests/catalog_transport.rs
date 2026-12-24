@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 fn request() -> Request {
     Request {
         system: "Code safely.".into(),
-        messages: vec![Message::user("Hi")],
+        messages: vec![Message::user("Hi")].into(),
         tools: vec![],
         max_output_tokens: 10,
     }

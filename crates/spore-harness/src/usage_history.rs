@@ -7,6 +7,7 @@
 //! read-only state directory never fails a model turn.
 use serde::{Deserialize, Serialize};
 use spore_protocol::{LocalUsage, UsageStats};
+use std::time::{Duration, Instant};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
@@ -14,6 +15,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// The longest wait for another writer.
+const LOCK_WAIT: Duration = Duration::from_secs(2);
 const VERSION: u32 = 1;
 const FILE_NAME: &str = "usage-history.json";
 const LOCK_NAME: &str = "usage-history.lock";
@@ -61,7 +64,8 @@ impl UsageHistory {
     }
 
     /// Append one completed interaction. Invalid identities, empty/zero usage,
-    /// an unavailable lock, or an I/O failure are ignored.
+    /// an unavailable lock, or an I/O failure are ignored. This can wait for
+    /// another writer, so call it from a blocking thread.
     pub fn record(
         &self,
         at: u64,
@@ -79,8 +83,8 @@ impl UsageHistory {
             .transpose()?;
         let _lock = match self.try_lock() {
             Ok(Some(lock)) => lock,
-            // Another instance is recording. History is advisory, so this
-            // entry is skipped rather than delaying the turn.
+            // History is advisory, so a lock that stays held loses the entry
+            // rather than delaying the turn further.
             Ok(None) => return Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error),
@@ -208,10 +212,15 @@ impl UsageHistory {
             options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
         let file = options.open(&self.lock)?;
-        match file.try_lock() {
-            Ok(()) => Ok(Some(file)),
-            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-            Err(_) => Ok(None),
+        let deadline = Instant::now() + LOCK_WAIT;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Some(file)),
+                Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => return Ok(None),
+            }
         }
     }
 
@@ -252,6 +261,24 @@ fn normalize(value: &str, limit: usize) -> io::Result<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn writers_that_run_together_lose_no_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        // Each instance opens its own lock file, as two processes do.
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let history = super::UsageHistory::new(dir.path());
+                    for _ in 0..25 {
+                        history.record(1_000, "codex", None, 1, 1).unwrap();
+                    }
+                });
+            }
+        });
+        let summary = super::UsageHistory::new(dir.path()).summary("codex", None, 1_000);
+        assert_eq!(summary.thirty_days.interactions, 100);
+    }
+
     use super::*;
 
     #[test]

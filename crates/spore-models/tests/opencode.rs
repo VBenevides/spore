@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 fn request() -> Request {
     Request {
         system: "host policy".into(),
-        messages: vec![Message::user("hello")],
+        messages: vec![Message::user("hello")].into(),
         tools: vec![ToolDefinition {
             name: "read".into(),
             description: "read a file".into(),

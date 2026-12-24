@@ -19,6 +19,14 @@ pub struct ExecPage {
     pub index: usize,
 }
 
+/// Origin captured before the server acknowledges a submitted shell command.
+pub(crate) struct ExecOrigin {
+    page: Option<ExecPage>,
+    submission: u64,
+    anchor: u64,
+    after: usize,
+}
+
 /// One bounded response block owned by the reader.
 pub struct ExecBlock {
     /// Server exec id. `ExecFinished` updates the block it started.
@@ -57,18 +65,43 @@ impl ClientState {
             Some(owned) => page.as_ref() == Some(owned),
             // A live block belongs to the interaction it was written in, so a
             // later submission never inherits it either.
-            None => block.submission == submission,
+            None => page.is_none() && block.submission == submission,
         })
     }
 
-    /// Append a running shell block below everything the view holds, so it sits
-    /// where the next agent message will land above it.
-    pub(crate) fn start_exec(&mut self, id: String, command: String) {
+    fn exec_origin(&self) -> ExecOrigin {
         let blocks = self.section_blocks_shared();
-        let anchor = blocks.last().map_or(0, |block| block.content);
-        let after = blocks.len();
-        let page = self.view_page();
-        let submission = self.submissions;
+        ExecOrigin {
+            page: self.view_page(),
+            submission: self.submissions,
+            anchor: blocks.last().map_or(0, |block| block.content),
+            after: blocks.len(),
+        }
+    }
+
+    /// Remember the visible owner before a page switch can race ExecStarted.
+    pub(crate) fn submit_exec(&mut self, command: &str) {
+        let origin = self.exec_origin();
+        self.pending_exec_origins
+            .push_back((command.into(), origin));
+    }
+
+    /// Append a running shell block at its submission position. Events from
+    /// another client have no pending origin and use the current view instead.
+    pub(crate) fn start_exec(&mut self, id: String, command: String) {
+        let origin = self
+            .pending_exec_origins
+            .iter()
+            .position(|(pending, _)| pending == &command)
+            .and_then(|index| self.pending_exec_origins.remove(index))
+            .map(|(_, origin)| origin)
+            .unwrap_or_else(|| self.exec_origin());
+        let ExecOrigin {
+            page,
+            submission,
+            anchor,
+            after,
+        } = origin;
         if self.execs.len() >= MAX_EXEC_BLOCKS {
             self.execs.remove(0);
         }
@@ -110,6 +143,11 @@ impl ClientState {
             return;
         };
         let submission = self.submissions;
+        for (_, origin) in &mut self.pending_exec_origins {
+            if origin.page.is_none() && origin.submission == submission {
+                origin.page = Some(page.clone());
+            }
+        }
         for block in self.execs.iter_mut() {
             if block.page.is_none() && block.submission == submission {
                 block.page = Some(page.clone());

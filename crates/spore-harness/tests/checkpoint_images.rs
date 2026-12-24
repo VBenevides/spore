@@ -2,6 +2,15 @@ use serde_json::json;
 use spore_harness::pages;
 use spore_models::{ImagePart, Message};
 
+fn private_directory(path: &std::path::Path) {
+    std::fs::create_dir_all(path).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
 #[test]
 fn checkpoint_uses_canonical_session_image_references() {
     let mut original = Message::user("Keep this instruction and its image.");
@@ -87,4 +96,171 @@ fn a_checkpoint_may_omit_an_image_the_journal_still_references() {
     let mut changed = records.clone();
     changed[3]["preserved_users"][0]["images"][0]["media_type"] = json!("image/jpeg");
     assert!(pages::restore(&changed).is_err());
+}
+
+#[test]
+fn nested_checkpoint_and_projection_images_use_canonical_session_references() {
+    use spore_agent::SessionStore;
+    use spore_harness::sessions::Session;
+
+    const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    let root = tempfile::tempdir().unwrap();
+    let session_id = "nested-images";
+    let name = "screen.png";
+    let label = format!("spore-session://{session_id}/{name}");
+    let directory = root.path().join("sessions").join(session_id).join("images");
+    private_directory(directory.parent().unwrap());
+    private_directory(&directory);
+    std::fs::write(directory.join(name), PNG).unwrap();
+    let journal = root
+        .path()
+        .join("sessions")
+        .join(format!("{session_id}.jsonl"));
+    let mut session = Session::open(&journal).unwrap();
+
+    let image = ImagePart::new("image/png", PNG, Some(&label)).unwrap();
+    let encoded = image.data.clone();
+    let hydrated = serde_json::to_value(Message::user("keep [Image 1]").with_image(image)).unwrap();
+
+    session
+        .append(json!({
+            "type": "context_checkpoint",
+            "through": 1,
+            "active_from": 2,
+            "summary": "Earlier work",
+            "preserved_users": [hydrated.clone()]
+        }))
+        .unwrap();
+    session
+        .append(json!({
+            "type": "pi_session",
+            "identity": {"implementation": "rust-pi-v1"},
+            "history_count": 1,
+            "history_sha256": "00",
+            "data": {"entries": [{"type": "compaction", "messages": [hydrated.clone()]}]}
+        }))
+        .unwrap();
+
+    let text = std::fs::read_to_string(&journal).unwrap();
+    assert!(
+        !text.contains(&encoded),
+        "nested image payload leaked into the journal"
+    );
+    assert_eq!(text.matches("\"data\":\"\"").count(), 2);
+    assert_eq!(text.matches(&label).count(), 2);
+
+    let records = session.records();
+    assert_eq!(records[0]["preserved_users"][0]["images"][0]["data"], "");
+    assert_eq!(
+        records[1]["data"]["entries"][0]["messages"][0]["images"][0]["data"],
+        ""
+    );
+}
+
+#[test]
+fn nested_image_stripping_keeps_workspace_images_and_refuses_foreign_sessions() {
+    use spore_agent::SessionStore;
+    use spore_harness::sessions::Session;
+
+    const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    let root = tempfile::tempdir().unwrap();
+    let session_id = "nested-validation";
+    let name = "screen.png";
+    let directory = root.path().join("sessions").join(session_id).join("images");
+    private_directory(directory.parent().unwrap());
+    private_directory(&directory);
+    std::fs::write(directory.join(name), PNG).unwrap();
+    let journal = root
+        .path()
+        .join("sessions")
+        .join(format!("{session_id}.jsonl"));
+    let mut session = Session::open(&journal).unwrap();
+
+    let workspace = ImagePart::new("image/png", PNG, Some("shots/screen.png")).unwrap();
+    let workspace_data = workspace.data.clone();
+    session
+        .append(json!({
+            "type": "context_checkpoint",
+            "through": 1,
+            "active_from": 2,
+            "summary": "Earlier work",
+            "preserved_users": [Message::user("workspace").with_image(workspace)]
+        }))
+        .unwrap();
+    assert_eq!(
+        session.records()[0]["preserved_users"][0]["images"][0]["data"],
+        workspace_data
+    );
+
+    let foreign = ImagePart::new(
+        "image/png",
+        PNG,
+        Some(&format!("spore-session://other/{name}")),
+    )
+    .unwrap();
+    assert!(
+        session
+            .append(json!({
+                "type": "context_checkpoint",
+                "through": 1,
+                "active_from": 2,
+                "summary": "Earlier work",
+                "preserved_users": [Message::user("foreign").with_image(foreign)]
+            }))
+            .is_err()
+    );
+    let missing = ImagePart::new(
+        "image/png",
+        PNG,
+        Some(&format!("spore-session://{session_id}/missing.png")),
+    )
+    .unwrap();
+    assert!(
+        session
+            .append(json!({
+                "type": "pi_session",
+                "history_count": 1,
+                "history_sha256": "00",
+                "data": {"entries": [{"type": "compaction", "messages": [
+                    Message::user("missing").with_image(missing)
+                ]}]}
+            }))
+            .is_err()
+    );
+    assert_eq!(session.records().len(), 1);
+}
+
+#[test]
+fn nested_image_canonicalization_keeps_large_records_below_the_write_limit() {
+    use spore_agent::SessionStore;
+    use spore_harness::sessions::Session;
+
+    let root = tempfile::tempdir().unwrap();
+    let session_id = "nested-large";
+    let name = "large.png";
+    let label = format!("spore-session://{session_id}/{name}");
+    let directory = root.path().join("sessions").join(session_id).join("images");
+    private_directory(directory.parent().unwrap());
+    private_directory(&directory);
+    let mut bytes = vec![0u8; 1_700_000];
+    bytes[..8].copy_from_slice(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+    std::fs::write(directory.join(name), &bytes).unwrap();
+    let journal = root
+        .path()
+        .join("sessions")
+        .join(format!("{session_id}.jsonl"));
+    let mut session = Session::open(&journal).unwrap();
+    let image = ImagePart::new("image/png", &bytes, Some(&label)).unwrap();
+    assert!(image.data.len() > 2 * 1024 * 1024);
+    session
+        .append(json!({
+            "type": "pi_session",
+            "history_count": 1,
+            "history_sha256": "00",
+            "data": {"entries": [{"type": "compaction", "messages": [
+                Message::user("large [Image 1]").with_image(image)
+            ]}]}
+        }))
+        .unwrap();
+    assert!(std::fs::metadata(&journal).unwrap().len() < 2 * 1024 * 1024);
 }

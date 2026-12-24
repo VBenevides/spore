@@ -19,7 +19,7 @@ use std::{
 /// File name inside the resolved state directory.
 pub const FILE_NAME: &str = "composer.json";
 /// Current on-disk schema version.
-pub const VERSION: u64 = 1;
+pub const VERSION: u64 = 2;
 /// Largest file accepted or written. Bigger files are ignored, never parsed.
 pub const MAX_FILE_BYTES: usize = 256 * 1024;
 /// Newest history entries retained.
@@ -32,6 +32,8 @@ pub const MAX_HISTORY_BYTES: usize = 128 * 1024;
 pub const MAX_DRAFT_BYTES: usize = 32 * 1024;
 /// Drafts retained across workspaces.
 pub const MAX_DRAFTS: usize = 32;
+/// Sessions whose prompt history is retained.
+pub const MAX_HISTORY_SESSIONS: usize = 16;
 /// Combined draft payload, in UTF-8 bytes.
 pub const MAX_DRAFTS_BYTES: usize = 64 * 1024;
 /// Workspace keys longer than this are replaced by a stable hash.
@@ -180,18 +182,21 @@ pub fn persistable_composer(interaction: &Interaction) -> bool {
 
 #[derive(Default)]
 struct DiskData {
-    history: Vec<String>,
+    histories: BTreeMap<String, Vec<String>>,
     drafts: BTreeMap<String, String>,
 }
 
 #[derive(Serialize)]
 struct Disk<'a> {
     version: u64,
-    history: &'a [String],
+    history: &'a BTreeMap<String, Vec<String>>,
     drafts: &'a BTreeMap<String, String>,
 }
 
 /// Composer state attached to one state directory and one current workspace.
+///
+/// Prompt history belongs to one session, so `Up` shows the prompts of the open
+/// chat and never of another session. Drafts stay per workspace.
 ///
 /// Loading is best effort: a corrupt, oversized, symlinked, or non-private file
 /// produces an empty in-memory state. A write failure closes persistence for the
@@ -199,7 +204,8 @@ struct Disk<'a> {
 #[derive(Clone, Default)]
 pub struct Persistence {
     path: Option<PathBuf>,
-    history: Vec<String>,
+    histories: BTreeMap<String, Vec<String>>,
+    session: Option<String>,
     drafts: BTreeMap<String, String>,
     current: Option<String>,
 }
@@ -227,12 +233,16 @@ impl Persistence {
             return Self::default();
         }
         match read_disk(&path) {
-            Ok(data) => Self {
-                path: Some(path),
-                history: normalize_history(data.history),
-                drafts: prune_drafts(data.drafts, None),
-                current: None,
-            },
+            Ok(mut data) => {
+                prune_sessions(&mut data.histories, None);
+                Self {
+                    path: Some(path),
+                    histories: data.histories,
+                    session: None,
+                    drafts: prune_drafts(data.drafts, None),
+                    current: None,
+                }
+            }
             Err(_) => Self::default(),
         }
     }
@@ -246,8 +256,29 @@ impl Persistence {
         self.path.is_some()
     }
 
+    /// The prompts of the selected session. With no selected session the
+    /// composer browses no history, so a prompt from another chat never appears.
     pub fn history(&self) -> &[String] {
-        &self.history
+        self.session
+            .as_ref()
+            .and_then(|session| self.histories.get(session))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// The selected session identity, if any.
+    pub fn session(&self) -> Option<&str> {
+        self.session.as_deref()
+    }
+
+    /// Select the session whose history the composer browses. Returns `true`
+    /// only when the selection changed, so the caller reloads the editor once.
+    pub fn set_session(&mut self, session: &str) -> bool {
+        if !crate::valid_session_id(session) || self.session.as_deref() == Some(session) {
+            return false;
+        }
+        self.session = Some(session.to_owned());
+        self.histories.entry(session.to_owned()).or_default();
+        true
     }
 
     /// Select the workspace whose draft is loaded and saved. Returns a non-empty
@@ -269,8 +300,13 @@ impl Persistence {
 
     /// Remember a submitted prompt in memory. The next write, normally
     /// [`clear_draft`](Self::clear_draft) after the same submission, persists it.
+    /// A prompt submitted before the session is known is dropped.
     pub fn remember(&mut self, text: &str) {
-        remember_history(&mut self.history, text);
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let entry = self.histories.entry(session).or_default();
+        remember_history(entry, text);
     }
 
     /// Store the current workspace draft and atomically rewrite the file.
@@ -324,14 +360,16 @@ impl Persistence {
         }
     }
 
-    /// Serialize below [`MAX_FILE_BYTES`], dropping the oldest history and then
-    /// non-current drafts if escaping would otherwise cross the bound.
+    /// Serialize below [`MAX_FILE_BYTES`], dropping the oldest history of the
+    /// selected session, then a whole other session, and then non-current drafts
+    /// if escaping would otherwise cross the bound.
     fn encoded(&mut self) -> io::Result<Vec<u8>> {
+        self.prune_history();
         loop {
             let bytes = {
                 let disk = Disk {
                     version: VERSION,
-                    history: &self.history,
+                    history: &self.histories,
                     drafts: &self.drafts,
                 };
                 serde_json::to_vec(&disk)
@@ -340,8 +378,22 @@ impl Persistence {
             if bytes.len() <= MAX_FILE_BYTES {
                 return Ok(bytes);
             }
-            if !self.history.is_empty() {
-                self.history.remove(0);
+            if let Some(entries) = self
+                .session
+                .as_ref()
+                .and_then(|session| self.histories.get_mut(session))
+                .filter(|entries| !entries.is_empty())
+            {
+                entries.remove(0);
+                continue;
+            }
+            let removable = self
+                .histories
+                .keys()
+                .find(|key| Some(key.as_str()) != self.session.as_deref())
+                .cloned();
+            if let Some(key) = removable {
+                self.histories.remove(&key);
                 continue;
             }
             let removable = self
@@ -373,6 +425,26 @@ impl Persistence {
             }
             return Err(invalid("composer state exceeds size limit"));
         }
+    }
+
+    /// Keep the stored session count bounded. The selected session is never the
+    /// one dropped, so the open chat always keeps its own list.
+    fn prune_history(&mut self) {
+        prune_sessions(&mut self.histories, self.session.as_deref());
+    }
+}
+
+fn prune_sessions(histories: &mut BTreeMap<String, Vec<String>>, keep: Option<&str>) {
+    histories.retain(|_, entries| !entries.is_empty());
+    while histories.len() > MAX_HISTORY_SESSIONS {
+        let removable = histories
+            .keys()
+            .find(|key| Some(key.as_str()) != keep)
+            .cloned();
+        let Some(key) = removable else {
+            break;
+        };
+        histories.remove(&key);
     }
 }
 
@@ -470,15 +542,31 @@ pub(crate) fn read_private_bytes(path: &Path, max: usize) -> io::Result<Option<V
     Ok(Some(bytes))
 }
 
-fn parse_history(root: &serde_json::Map<String, Value>) -> Vec<String> {
-    let Some(entries) = root.get("history").and_then(Value::as_array) else {
-        return Vec::new();
+/// Read the per-session history object. An entry with an unknown session id or a
+/// non-array value is skipped, and each list is bounded like a fresh one.
+fn parse_history(root: &serde_json::Map<String, Value>) -> BTreeMap<String, Vec<String>> {
+    let mut histories = BTreeMap::new();
+    let Some(entries) = root.get("history").and_then(Value::as_object) else {
+        return histories;
     };
-    entries
-        .iter()
-        .filter_map(|entry| entry.as_str())
-        .map(str::to_owned)
-        .collect()
+    for (session, value) in entries {
+        if !crate::valid_session_id(session) {
+            continue;
+        }
+        let Some(entries) = value.as_array() else {
+            continue;
+        };
+        let history = normalize_history(
+            entries
+                .iter()
+                .filter_map(|entry| entry.as_str())
+                .map(str::to_owned),
+        );
+        if !history.is_empty() {
+            histories.insert(session.clone(), history);
+        }
+    }
+    histories
 }
 
 fn valid_draft_key(key: &str) -> bool {
@@ -512,12 +600,18 @@ fn parse_disk(bytes: &[u8]) -> DiskData {
     let Ok(Value::Object(root)) = serde_json::from_slice::<Value>(bytes) else {
         return DiskData::default();
     };
-    if root.get("version").and_then(Value::as_u64) != Some(VERSION) {
-        return DiskData::default();
-    }
-    DiskData {
-        history: normalize_history(parse_history(&root)),
-        drafts: prune_drafts(parse_drafts(&root), None),
+    match root.get("version").and_then(Value::as_u64) {
+        Some(VERSION) => DiskData {
+            histories: parse_history(&root),
+            drafts: prune_drafts(parse_drafts(&root), None),
+        },
+        // Version 1 held one flat history list that cannot be attributed to a
+        // session. Keep the drafts and drop that list.
+        Some(1) => DiskData {
+            histories: BTreeMap::new(),
+            drafts: prune_drafts(parse_drafts(&root), None),
+        },
+        _ => DiskData::default(),
     }
 }
 

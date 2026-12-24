@@ -1,0 +1,27 @@
+# Database Access & Query Performance
+
+- [ ] **DB-01** — Connection pool minimum, maximum, overflow and acquisition timeout are bounded and configurable.
+- [ ] **DB-02** — Aggregate pool capacity across maximum replicas, processes and workers fits database connection budgets.
+- [ ] **DB-03** — Transient database failures use bounded exponential backoff with jitter only where retry semantics are safe.
+- [ ] **DB-04** — Queries have appropriate execution deadlines and lock or statement timeouts where supported.
+- [ ] **DB-05** — No avoidable N+1 queries exist, including ORM lazy loading, serializers and nested relationship access.
+- [ ] **DB-06** — Every entry point has an inventory of database statements, transactions and network round trips, including loop-dependent counts.
+- [ ] **DB-07** — Opportunities to consolidate reads, prefetch relationships, batch writes or remove duplicate queries are evaluated with correctness and cardinality in mind.
+- [ ] **DB-08** — Frequently executed queries have appropriate query plans; scans are assessed against table size and selectivity rather than banned universally.
+- [ ] **DB-09** — Indexes support actual filter, join, sort and uniqueness patterns, including composite index column order where relevant.
+- [ ] **DB-10** — Redundant or low-value indexes and index write amplification are evaluated.
+- [ ] **DB-11** — Queries project only necessary columns; unnecessary SELECT * and large object retrieval are avoided.
+- [ ] **DB-12** — Pagination is bounded; keyset pagination is considered for expensive deep offsets with stable ordering requirements.
+- [ ] **DB-13** — Bulk inserts, updates and deletes use suitable bounded batches instead of avoidable per-row round trips.
+- [ ] **DB-14** — Queries remain parameterized and do not interpolate untrusted values into SQL or query syntax.
+- [ ] **DB-15** — Connection, cursor, session and transaction resources are released on all code paths.
+- [ ] **DB-16** — Transactions are short enough for workload and isolation requirements; external I/O is not performed inside them unnecessarily.
+- [ ] **DB-17** — Lock order, isolation levels, deadlocks and serialization failures are handled correctly.
+- [ ] **DB-18** — Independent operations are not grouped into a transaction merely to reduce transaction count; atomicity and lock duration are preserved.
+- [ ] **DB-19** — Read replicas are used only when staleness and read-after-write semantics permit it.
+- [ ] **DB-20** — Query result size, join row amplification, unbounded aggregation and temporary disk use are assessed.
+- [ ] **DB-21** — Database workload is observable through slow queries, pool saturation, lock waits, replication lag and error metrics.
+- [ ] **DB-22** — Schema migrations, maintenance, vacuum/compaction and statistics refresh are appropriate for the selected engine.
+- [ ] **DB-23** — NoSQL access patterns account for partition keys, hot partitions, consistency, limits, and read/write amplification where applicable.
+- [ ] **DB-24** — Expensive counts, existence checks, aggregates and repeated metadata queries use suitable access paths.
+- [ ] **DB-25** — DB time is separated from application serialization, pool wait, network and ORM overhead when profiling latency.

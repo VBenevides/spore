@@ -15,12 +15,16 @@ use ratatui::{
     text::{Line, Span},
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     hash::Hash,
     io::Cursor,
     path::{Component, Path, PathBuf},
-    sync::{Mutex, OnceLock},
-    time::UNIX_EPOCH,
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 pub const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
@@ -70,6 +74,70 @@ fn cache() -> &'static Mutex<Cache> {
     CACHE.get_or_init(|| Mutex::new(Cache::default()))
 }
 
+/// A thumbnail, or the cell box it will occupy once the worker has decoded it.
+pub enum Deferred<T> {
+    Ready(Option<T>),
+    Pending { columns: usize, rows: usize },
+}
+
+static DEFER: AtomicBool = AtomicBool::new(false);
+static FINISHED: AtomicBool = AtomicBool::new(false);
+
+/// Decode on a worker thread from now on. Only a client that redraws on
+/// [`take_finished`] may turn this on.
+pub fn defer_decoding() {
+    DEFER.store(true, Ordering::Release);
+}
+
+/// True once after the worker finished a decode.
+pub fn take_finished() -> bool {
+    FINISHED.swap(false, Ordering::AcqRel)
+}
+
+/// When to look for a finished decode again.
+pub fn decode_deadline() -> Option<Instant> {
+    let busy = FINISHED.load(Ordering::Acquire)
+        || waiting().lock().is_ok_and(|waiting| !waiting.is_empty());
+    busy.then(|| Instant::now() + Duration::from_millis(10))
+}
+
+fn file_key(
+    workspace: &Path,
+    session_images: Option<&Path>,
+    label: &str,
+    columns: usize,
+    rows: usize,
+) -> Option<Key> {
+    let path = resolve(workspace, session_images, label)?;
+    let metadata = bounded_metadata(&path)?;
+    let modified = metadata.modified().ok().map(|time| {
+        let duration = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+        (duration.as_secs(), duration.subsec_nanos())
+    });
+    Some(Key {
+        path,
+        len: metadata.len(),
+        modified,
+        columns: columns.min(u16::MAX as usize) as u16,
+        rows: rows.min(u16::MAX as usize) as u16,
+    })
+}
+
+fn cached_preview(key: &Key) -> Option<Option<Preview>> {
+    cache().lock().ok()?.entries.get(key).cloned()
+}
+
+fn decode_preview(key: Key, background: Color) -> Option<Preview> {
+    let preview = decode(&key.path, key.columns.into(), key.rows.into(), background);
+    if let Ok(mut cache) = cache().lock() {
+        if cache.entries.len() >= MAX_CACHED {
+            cache.entries.clear();
+        }
+        cache.entries.insert(key, preview.clone());
+    }
+    preview
+}
+
 /// Decode a bounded thumbnail. Workspace-relative labels resolve below
 /// `workspace`; absolute labels are refused because journals never store host
 /// paths. `spore-session://<session>/<name>` labels resolve below
@@ -82,34 +150,71 @@ pub fn preview(
     max_rows: usize,
     background: Color,
 ) -> Option<Preview> {
-    let path = resolve(workspace, session_images, label)?;
-    let metadata = bounded_metadata(&path)?;
-    let modified = metadata.modified().ok().map(|time| {
-        let duration = time.duration_since(UNIX_EPOCH).unwrap_or_default();
-        (duration.as_secs(), duration.subsec_nanos())
-    });
-    let columns = max_columns.clamp(1, 256).min(u16::MAX as usize);
-    let rows = max_rows.clamp(1, 32).min(u16::MAX as usize);
-    let key = Key {
-        path,
-        len: metadata.len(),
-        modified,
-        columns: columns as u16,
-        rows: rows as u16,
+    let key = file_key(
+        workspace,
+        session_images,
+        label,
+        max_columns.clamp(1, 256),
+        max_rows.clamp(1, 32),
+    )?;
+    cached_preview(&key).unwrap_or_else(|| decode_preview(key, background))
+}
+
+/// [`preview`] that leaves an uncached decode to the worker.
+pub fn preview_or_defer(
+    workspace: &Path,
+    session_images: Option<&Path>,
+    label: &str,
+    max_columns: usize,
+    max_rows: usize,
+    background: Color,
+) -> Deferred<Preview> {
+    let Some(key) = file_key(
+        workspace,
+        session_images,
+        label,
+        max_columns.clamp(1, 256),
+        max_rows.clamp(1, 32),
+    ) else {
+        return Deferred::Ready(None);
     };
-    if let Ok(cache) = cache().lock()
-        && let Some(cached) = cache.entries.get(&key)
-    {
-        return cached.clone();
+    if let Some(cached) = cached_preview(&key) {
+        return Deferred::Ready(cached);
     }
-    let preview = decode(&key.path, columns, rows, background);
-    if let Ok(mut cache) = cache().lock() {
-        if cache.entries.len() >= MAX_CACHED {
-            cache.entries.clear();
+    if !DEFER.load(Ordering::Acquire) {
+        return Deferred::Ready(decode_preview(key, background));
+    }
+    let Some((width, height, columns, rows)) = header_box(&key) else {
+        return Deferred::Ready(None);
+    };
+    let columns = (columns as u32).clamp(1, width) as usize;
+    let rows = (rows as u32)
+        .saturating_mul(2)
+        .clamp(2, height.max(2))
+        .div_ceil(2) as usize;
+    enqueue(key.clone(), Some(background), move || {
+        decode_preview(key, background);
+    });
+    Deferred::Pending { columns, rows }
+}
+
+fn cached_native(key: &Key) -> Option<Option<NativePreview>> {
+    native_cache().lock().ok()?.get(key).cloned()
+}
+
+fn decode_native_cached(key: Key) -> Option<NativePreview> {
+    let result = decode_native(&key.path, key.columns.into(), key.rows.into());
+    if let Ok(mut cache) = native_cache().lock() {
+        let bytes: usize = cache.values().flatten().map(|value| value.rgba.len()).sum();
+        let added = result.as_ref().map_or(0, |value| value.rgba.len());
+        if cache.len() >= MAX_CACHED || bytes.saturating_add(added) > 16 * 1024 * 1024 {
+            cache.clear();
         }
-        cache.entries.insert(key, preview.clone());
+        if added <= 16 * 1024 * 1024 {
+            cache.insert(key, result.clone());
+        }
     }
-    preview
+    result
 }
 
 /// Decode an attachment into bounded RGBA pixels for a native Kitty placement.
@@ -123,36 +228,88 @@ pub fn native(
     max_columns: usize,
     max_rows: usize,
 ) -> Option<NativePreview> {
-    let path = resolve(workspace, session_images, label)?;
-    let metadata = bounded_metadata(&path)?;
-    let modified = metadata.modified().ok().map(|time| {
-        let duration = time.duration_since(UNIX_EPOCH).unwrap_or_default();
-        (duration.as_secs(), duration.subsec_nanos())
-    });
-    let key = Key {
-        path: path.clone(),
-        len: metadata.len(),
-        modified,
-        columns: max_columns.min(u16::MAX as usize) as u16,
-        rows: max_rows.min(u16::MAX as usize) as u16,
+    let key = file_key(workspace, session_images, label, max_columns, max_rows)?;
+    cached_native(&key).unwrap_or_else(|| decode_native_cached(key))
+}
+
+/// [`native`] that leaves an uncached decode to the worker.
+pub fn native_or_defer(
+    workspace: &Path,
+    session_images: Option<&Path>,
+    label: &str,
+    max_columns: usize,
+    max_rows: usize,
+) -> Deferred<NativePreview> {
+    let Some(key) = file_key(workspace, session_images, label, max_columns, max_rows) else {
+        return Deferred::Ready(None);
     };
-    if let Ok(cache) = native_cache().lock()
-        && let Some(value) = cache.get(&key)
+    if let Some(cached) = cached_native(&key) {
+        return Deferred::Ready(cached);
+    }
+    if !DEFER.load(Ordering::Acquire) {
+        return Deferred::Ready(decode_native_cached(key));
+    }
+    let Some((_, _, columns, rows)) = header_box(&key) else {
+        return Deferred::Ready(None);
+    };
+    enqueue(key.clone(), None, move || {
+        decode_native_cached(key);
+    });
+    Deferred::Pending { columns, rows }
+}
+
+/// Source size and cell box, read from the image header alone.
+fn header_box(key: &Key) -> Option<(u32, u32, usize, usize)> {
+    let (width, height) = ImageReader::open(&key.path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let (columns, rows) = cell_size(width, height, key.columns.into(), key.rows.into())?;
+    Some((width, height, columns, rows))
+}
+
+type Job = (Key, Option<Color>);
+type Task = (Job, Box<dyn FnOnce() + Send>);
+
+fn waiting() -> &'static Mutex<HashSet<Job>> {
+    static WAITING: OnceLock<Mutex<HashSet<Job>>> = OnceLock::new();
+    WAITING.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Queue one decode. A job that already waits is not queued again.
+fn enqueue(key: Key, background: Option<Color>, work: impl FnOnce() + Send + 'static) {
+    static WORKER: OnceLock<Option<mpsc::Sender<Task>>> = OnceLock::new();
+    let Some(worker) = WORKER.get_or_init(|| {
+        let (sender, receiver) = mpsc::channel::<Task>();
+        std::thread::Builder::new()
+            .name("spore-image-decode".into())
+            .spawn(move || {
+                for (job, work) in receiver {
+                    // A panic must not leave the job waiting forever.
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+                    FINISHED.store(true, Ordering::Release);
+                    if let Ok(mut waiting) = waiting().lock() {
+                        waiting.remove(&job);
+                    }
+                }
+            })
+            .ok()
+            .map(|_| sender)
+    }) else {
+        return;
+    };
+    let job = (key, background);
+    if let Ok(mut waiting) = waiting().lock()
+        && waiting.insert(job.clone())
+        && worker.send((job.clone(), Box::new(work))).is_err()
     {
-        return value.clone();
+        waiting.remove(&job);
     }
-    let result = decode_native(&path, max_columns, max_rows);
-    if let Ok(mut cache) = native_cache().lock() {
-        let bytes: usize = cache.values().flatten().map(|value| value.rgba.len()).sum();
-        let added = result.as_ref().map_or(0, |value| value.rgba.len());
-        if cache.len() >= MAX_CACHED || bytes.saturating_add(added) > 16 * 1024 * 1024 {
-            cache.clear();
-        }
-        if added <= 16 * 1024 * 1024 {
-            cache.insert(key, result.clone());
-        }
-    }
-    result
 }
 
 fn native_cache() -> &'static Mutex<HashMap<Key, Option<NativePreview>>> {

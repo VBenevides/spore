@@ -78,18 +78,26 @@ SERVER OPTIONS
         64 entries; repeating a key on the command line is rejected. Values
         may contain '='. Only allowlisted build and toolchain keys are
         accepted. Credential-like keys such as API_KEY, TOKEN, SECRET, and
-        PASSWORD are rejected. Shell children start with a cleared
-        environment and receive only explicit entries, never the full server
-        environment or credentials. Applies to backend none; sandbox
-        backends keep their own private environment.
+        PASSWORD are rejected. Host commands inherit the launching shell's
+        environment with a fixed list of provider-key names and Spore variables
+        filtered out. Other tokens may be inherited. Explicit entries override
+        inherited values. Use --clean-env to disable inheritance.
+        Sandbox backends keep their own private environment.
 
     --shell-home PATH
         Select the stable absolute HOME and TMPDIR for shell commands under
-        backend none. The default is <state_dir>/shell, created owner-only
-        and recreated with each fresh trial state. The path must be absolute
-        and at most 4096 bytes. An existing directory is preserved and is
-        never deleted by Spore. Sandbox backends ignore it and keep a private
-        home.
+        backend none. By default, host commands preserve the launching shell's
+        HOME and TMPDIR. With --clean-env, the default is <state_dir>/shell.
+        The path must be absolute and at most 4096 bytes. An existing directory
+        is preserved. Sandbox backends ignore it and keep a private home.
+
+    --clean-env
+        Disable host shell environment inheritance. Shell commands receive
+        explicit --shell-env entries and the required baseline variables.
+
+    --sandbox-ssh-agent|--no-sandbox-ssh-agent
+        Enable or disable forwarding the SSH agent socket into supported
+        sandboxes. This does not copy private keys.
 
     --read-only DIR
         Add a read-only reference root. May be repeated, up to 32 roots.
@@ -99,6 +107,30 @@ SERVER OPTIONS
         backend none, locks ASK with no ACT, advertises only read and inspect,
         and disables edits, shell, jobs, and delegation. The footer shows
         READ-ONLY.
+
+    --agent-backend spore-regular|spore-slim
+        Select agent components independently of the execution backend.
+        Default: spore-regular. spore-slim is a Spore backend derived from
+        Pi 1.10.0. It runs in Rust and identifies as Spore. No Node or SDK is
+        required. Both use the same compaction thresholds.
+
+    --system-prompt-source spore-regular|spore-slim
+    --instructions-source spore-regular|spore-slim
+    --tools-source spore-regular|spore-slim
+    --tool-schemas-source spore-regular|spore-slim
+    --tool-output-source spore-regular|spore-slim
+    --agent-loop-source spore-regular|spore-slim
+    --context-source spore-regular|spore-slim
+    --transport-source spore-regular|spore-slim
+        Override individual components, independent of argument order.
+        Schemas/output inherit --tools-source unless explicitly overridden.
+        Presets and selectors accept legacy aliases: pi-rewrite/pi-native
+        select spore-slim; spore-native selects spore-regular.
+        Provider, model, reasoning, approvals, and sandbox stay unchanged.
+        See docs/native-backends.md.
+
+    --pi-sdk PATH
+        Deprecated compatibility option. Accepted but ignored.
 
     --backend bubblewrap|none|docker|podman
         Select the execution backend. Bubblewrap is the default. none runs
@@ -113,10 +145,12 @@ SERVER OPTIONS
         Bound the startup secret-path scan to N entries, from 1 through
         1000000. The default is 1000000.
 
-    --provider openai|anthropic|codex|claude|opencode|opencode-go
-        Select the provider route. A fresh state has no provider. With
-        --model, this selects the default route; without an explicit model,
-        the provider's built-in default model is used.
+    --provider ROUTE
+        Select a provider route: openai, openai-compatible, anthropic,
+        codex, claude, commandcode, commandcode-sub, opencode, or
+        opencode-go. A fresh state has no provider. With --model, this
+        selects the default route; without an explicit model, the
+        provider's built-in default model is used.
 
     --model ID
         Select the model identity. An explicit --model wins the default role.
@@ -128,6 +162,10 @@ SERVER OPTIONS
         it to leave the preference unset; none is explicit off, not an
         absent preference.
 
+    --reasoning-trace|--no-reasoning-trace
+        Enable or disable streaming and journaling provider-exposed reasoning.
+        The default is on. This does not change --thinking-level.
+
     --profile default|minimal|review|benchmark|yolo
         Apply a permission preset. default preserves resolved settings;
         minimal is ASK with read and search only; review is ACT with
@@ -138,10 +176,9 @@ SERVER OPTIONS
 
     --approval-policy off|lax|strict
         Set the approval policy for this session without changing the persisted
-        file. Download tools ask in every mode, including off. Saved grants
-        do not bypass download approval. off allows other calls without prompts.
-        lax asks for dangerous writes. strict also asks for
-        dangerous reads. Forced read-only host inspection always uses strict.
+        file. off attaches no approval gate and turns guard decisions into
+        allow. lax asks for dangerous writes. strict also asks for dangerous
+        reads. Forced read-only host inspection always uses strict.
         Without this flag the persisted policy applies.
 
     --permission-mode strict|guarded|permissive|yolo
@@ -151,10 +188,10 @@ SERVER OPTIONS
         never changes this value. See docs/permissions.md.
 
     --tools-profile default|minimal
-        Force the settings-UI Default tool set (read, write, edit, bash, jobs,
-        discover_tools, web_search, ask_user_question, resources) or the Minimal set
-        (read, write, edit, bash, jobs). The explicit selection beats
-        --profile.
+        Force the settings-UI Default tool set (read, search, write, edit, bash,
+        jobs, service, discover_tools, web_search, ask_user_question, resources)
+        or the Minimal set (read, search, write, edit, bash, jobs, service).
+        The selection beats --profile.
 
     --act|--ask
         Select ACT or ASK tool mode. ACT is the default; --act is accepted
@@ -166,11 +203,11 @@ SERVER OPTIONS
         prompt. The default is off.
 
     --delegate|--no-delegate
-        Enable or disable delegated child agents. Delegation is on by default
-        and requires an isolated backend. An explicit --backend none must be
-        paired with --no-delegate.
+        Enable or disable delegated child agents. Delegation is off by
+        default. Children use the selected backend. With --backend none,
+        children run with host-user privileges and no OS isolation.
 
-    --max-agents N
+    --max-subagents N
         Limit concurrent child agents, from 1 through 8. The default is 2.
         This limit excludes the main agent.
 
@@ -232,13 +269,15 @@ SLASH COMMANDS
                           Toggle delegated sub-agents for this session.
         /adhd [on|off|status]
                           Toggle ADHD-friendly presentation rules.
-        /send-queue       Make plain Enter hold messages until the turn ends
-                          (default). Queued messages show above the composer;
+        /send-queue       Queue one message. Add always to make Enter queue.
+                          Queued messages show above the composer;
                           Alt+Up recalls the newest for editing. After the first
                           word, write //send-queue to tag one message.
-        /send-steer       Make plain Enter steer the active turn instead.
+        /send-steer       Steer one message (the default send mode).
+                          Add always to restore Enter steering.
                           After the first word, write //send-steer.
-        /jobs, /agents    Open the background-job and agent panels.
+        /jobs, /services, /agents
+                          Open the job, service, and agent panels.
 
     Context and files
         /attach [PATH]    Attach an image to the next prompt; no path clears
@@ -374,7 +413,7 @@ EXAMPLES
     spore
         Start the TUI in the current workspace.
 
-    spore --workspace ~/src/project --max-agents 4
+    spore --workspace ~/src/project --max-subagents 4
         Work on one project with up to four concurrent child agents.
 
     spore --backend none --no-delegate --workspace /tmp/scratch
@@ -409,9 +448,9 @@ NOTES
     without approval dialogs unless one-call approvals are configured; --ask
     restricts mutation and shell execution.
 
-    Delegation is on by default and requires an isolated execution backend.
-    --backend none explicitly selects host-user privileges, so it must be
-    paired with --no-delegate.
+    Delegation is off by default. When enabled, children use the selected backend.
+    --backend none runs children with host-user privileges, without filesystem
+    or network isolation. Private workspace copies are not a security sandbox.
 
     A fresh state has no model. A prompt sent before selection fails with:
     \"No model is selected. Connect a provider with /login, then select a

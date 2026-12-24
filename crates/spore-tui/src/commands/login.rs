@@ -48,9 +48,14 @@ fn login_provider_label(provider: &str, category: LoginCategory) -> &'static str
     match (category, provider) {
         (LoginCategory::Subscription, "codex") => "Codex · ChatGPT subscription",
         (LoginCategory::Subscription, "claude") => "Claude · subscription",
+        (LoginCategory::Subscription, "commandcode-sub") => "Command Code · subscription",
         (LoginCategory::Subscription, "opencode-go") => "opencode-go · Go subscription (OAuth)",
         (LoginCategory::ApiKeys, "openai") => "OpenAI · API key (API billing)",
+        (LoginCategory::ApiKeys, "openai-compatible") => {
+            "OpenAI-compatible Endpoint · API key (optional)"
+        }
         (LoginCategory::ApiKeys, "anthropic") => "Anthropic · API key (API billing)",
+        (LoginCategory::ApiKeys, "commandcode") => "Command Code · API key",
         (LoginCategory::ApiKeys, "opencode") => "opencode · API key",
         (LoginCategory::ApiKeys, "opencode-go") => "opencode-go · API key",
         _ => "Unknown provider",
@@ -74,9 +79,9 @@ pub(super) fn login_provider_choices(category: LoginCategory) -> Vec<Choice> {
         .collect()
 }
 
-/// Shared provider list for the add-model menu. Only the four routes with
-/// established account labels keep descriptive text; `opencode` routes show
-/// their id and any credential state available from settings.
+/// Shared provider list for the add-model menu. Established routes keep
+/// descriptive text; other routes show their id and any credential state
+/// available from settings.
 pub(super) fn provider_choices(login: bool, auth: impl Fn(&str) -> Option<String>) -> Vec<Choice> {
     spore_protocol::providers::names()
         .map(|provider| {
@@ -84,8 +89,11 @@ pub(super) fn provider_choices(login: bool, auth: impl Fn(&str) -> Option<String
                 ("codex", true) => "Codex · ChatGPT subscription".into(),
                 ("codex", false) => "Codex · subscription".into(),
                 ("claude", _) => "Claude · subscription".into(),
+                ("commandcode", _) => "Command Code · API key".into(),
+                ("commandcode-sub", _) => "Command Code · subscription".into(),
                 ("openai", true) => "OpenAI · API key (API billing)".into(),
                 ("openai", false) => "OpenAI · API billing".into(),
+                ("openai-compatible", _) => "OpenAI-compatible Endpoint".into(),
                 ("anthropic", true) => "Anthropic · API key (API billing)".into(),
                 ("anthropic", false) => "Anthropic · API billing".into(),
                 _ => auth(provider)

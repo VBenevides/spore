@@ -60,7 +60,7 @@ async fn invalid_prefix_summary_falls_back_once_without_tools() {
     manager.compact_next();
     let request = Request {
         system: "session system".into(),
-        messages: vec![Message::user("old work"), Message::user("current")],
+        messages: vec![Message::user("old work"), Message::user("current")].into(),
         tools: vec![ToolDefinition {
             name: "read".into(),
             description: "read a file".into(),
@@ -101,7 +101,7 @@ async fn summary_reuses_the_canonical_prefix() {
     }];
     let request = Request {
         system: "session system".into(),
-        messages: vec![Message::user("old work"), Message::user("current")],
+        messages: vec![Message::user("old work"), Message::user("current")].into(),
         tools: tools.clone(),
         max_output_tokens: 100,
     };
@@ -138,7 +138,7 @@ async fn reserve_threshold_compacts_before_eighty_percent() {
     let manager = ContextManager::new(provider.clone());
     let request = Request {
         system: "test".into(),
-        messages: vec![Message::user("x".repeat(70_000)), Message::user("current")],
+        messages: vec![Message::user("x".repeat(70_000)), Message::user("current")].into(),
         tools: vec![],
         max_output_tokens: 100,
     };
@@ -178,7 +178,7 @@ async fn compaction_preserves_user_constraints_and_original_history() {
     let original = messages.clone();
     let request = Request {
         system: "test".into(),
-        messages,
+        messages: messages.into(),
         tools: vec![],
         max_output_tokens: 100,
     };
@@ -230,7 +230,7 @@ async fn automatic_compaction_retains_the_complete_current_interaction() {
         .apply(
             Request {
                 system: "protected system constraints".into(),
-                messages,
+                messages: messages.into(),
                 tools: vec![],
                 max_output_tokens: 100,
             },
@@ -256,7 +256,7 @@ async fn failed_manual_summary_is_visible() {
         .apply(
             Request {
                 system: String::new(),
-                messages: vec![Message::user("old"), Message::user("hello")],
+                messages: vec![Message::user("old"), Message::user("hello")].into(),
                 tools: vec![],
                 max_output_tokens: 10,
             },
@@ -278,7 +278,7 @@ async fn the_output_reservation_alone_never_triggers_compaction() {
     let trigger = compaction_threshold(32_000, 16_384);
     let request = Request {
         system: "test".into(),
-        messages: vec![Message::user("x".repeat(56_000)), Message::user("current")],
+        messages: vec![Message::user("x".repeat(56_000)), Message::user("current")].into(),
         tools: vec![],
         max_output_tokens: 4_096,
     };
@@ -314,7 +314,7 @@ async fn measured_context_over_the_limit_compacts_a_small_request() {
     });
     let request = Request {
         system: "test".into(),
-        messages: vec![Message::user("old"), Message::user("current")],
+        messages: vec![Message::user("old"), Message::user("current")].into(),
         tools: vec![],
         max_output_tokens: 100,
     };
@@ -343,7 +343,7 @@ async fn a_measured_context_below_the_limit_keeps_a_large_estimate() {
     });
     let request = Request {
         system: "test".into(),
-        messages: vec![Message::user("x".repeat(70_000)), Message::user("current")],
+        messages: vec![Message::user("x".repeat(70_000)), Message::user("current")].into(),
         tools: vec![],
         max_output_tokens: 100,
     };
@@ -373,7 +373,7 @@ async fn a_reply_without_a_prompt_total_leaves_the_estimate_in_force() {
     });
     let request = Request {
         system: "test".into(),
-        messages: vec![Message::user("x".repeat(70_000)), Message::user("current")],
+        messages: vec![Message::user("x".repeat(70_000)), Message::user("current")].into(),
         tools: vec![],
         max_output_tokens: 100,
     };

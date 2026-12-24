@@ -32,7 +32,9 @@ impl DefaultModel {
                 self.provider,
                 &self.model,
                 spore_models::auth::Secret::new(String::new()),
-                None,
+                (self.provider == Kind::OpenAiCompatible && config.provider == Some(self.provider))
+                    .then_some(config.endpoint.as_deref())
+                    .flatten(),
                 Some("capability-check".into()),
             )
             .map_err(|error| error.to_string())?;
@@ -44,6 +46,16 @@ impl DefaultModel {
                 )
             {
                 provider = provider.with_reasoning_plan(Some(plan));
+            } else if self.provider == Kind::OpenAiCompatible {
+                provider = provider.with_reasoning_plan(
+                    crate::model_discovery::compatible_reasoning_plan(
+                        &config.state_dir,
+                        (config.provider == Some(self.provider))
+                            .then_some(config.endpoint.as_deref())
+                            .flatten(),
+                        &self.model,
+                    ),
+                );
             }
             provider
                 .with_reasoning(Some(effort))

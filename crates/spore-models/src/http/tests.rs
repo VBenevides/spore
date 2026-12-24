@@ -4,7 +4,7 @@ use crate::Message;
 fn fixture_request(max_output_tokens: usize) -> Request {
     Request {
         system: "fixture".into(),
-        messages: vec![Message::user("hello")],
+        messages: vec![Message::user("hello")].into(),
         tools: vec![],
         max_output_tokens,
     }
@@ -19,6 +19,76 @@ fn provider(kind: Kind, model: &str) -> HttpProvider {
         Some("fixture-account".into()),
     )
     .unwrap()
+}
+
+#[test]
+fn compatible_endpoint_requires_a_url_and_uses_chat_completions() {
+    assert!(
+        HttpProvider::new(
+            Kind::OpenAiCompatible,
+            "local-model",
+            Secret::new(String::new()),
+            None,
+            None
+        )
+        .is_err()
+    );
+    for base in [
+        "http://127.0.0.1:8080",
+        "http://127.0.0.1:8080/v1/",
+        "http://127.0.0.1:8080/v1/chat/completions",
+    ] {
+        let provider = HttpProvider::new(
+            Kind::OpenAiCompatible,
+            "local-model",
+            Secret::new(String::new()),
+            Some(base),
+            None,
+        )
+        .unwrap();
+        assert_eq!(provider.endpoint.path(), "/v1/chat/completions");
+        assert_eq!(
+            provider.payload(&fixture_request(64)).unwrap()["model"],
+            "local-model"
+        );
+    }
+    assert!(
+        HttpProvider::new(
+            Kind::OpenAiCompatible,
+            "model",
+            Secret::new(String::new()),
+            Some("http://example.com/v1"),
+            None
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn compatible_endpoint_uses_optional_bearer_auth() {
+    for (key, expected) in [("", None), ("test-key", Some("Bearer test-key"))] {
+        let provider = HttpProvider::new(
+            Kind::OpenAiCompatible,
+            "model",
+            Secret::new(key),
+            Some("http://127.0.0.1:8080/v1"),
+            None,
+        )
+        .unwrap();
+        let outgoing = provider.client.post(provider.endpoint.clone());
+        let request = provider
+            .authorize(outgoing, &fixture_request(64))
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(
+            request
+                .headers()
+                .get(reqwest::header::AUTHORIZATION)
+                .map(|value| value.to_str().unwrap()),
+            expected
+        );
+    }
 }
 
 #[test]
@@ -470,7 +540,8 @@ fn go_session_is_stable_for_the_same_first_two_messages() {
             Message::user(first),
             Message::user(second),
             Message::user(third),
-        ],
+        ]
+        .into(),
         tools: vec![],
         max_output_tokens: 64,
     };
@@ -510,7 +581,7 @@ fn codex_requests_carry_a_stable_session_header() {
     .unwrap();
     let request = Request {
         system: "fixture".into(),
-        messages: vec![Message::user("one"), Message::user("two")],
+        messages: vec![Message::user("one"), Message::user("two")].into(),
         tools: vec![],
         max_output_tokens: 64,
     };
@@ -547,7 +618,8 @@ fn gpt_cache_routing_survives_checkpoints_and_http_reconstruction() {
             messages: vec![
                 Message::user("original prompt"),
                 Message::assistant_text("answer"),
-            ],
+            ]
+            .into(),
             tools: vec![],
             max_output_tokens: 64,
         };
@@ -559,7 +631,8 @@ fn gpt_cache_routing_survives_checkpoints_and_http_reconstruction() {
         compacted.messages = vec![
             Message::assistant_text("checkpoint summary"),
             Message::user("next"),
-        ];
+        ]
+        .into();
         assert_ne!(initial.session_id(&first), initial.session_id(&compacted));
         assert_eq!(
             initial.responses_payload(&compacted).unwrap()["prompt_cache_key"],
@@ -588,7 +661,7 @@ fn opencode_payload_uses_max_tokens_and_omits_empty_tools() {
         let body = provider
             .payload(&Request {
                 system: "fixture".into(),
-                messages: vec![Message::user("hello")],
+                messages: vec![Message::user("hello")].into(),
                 tools: vec![],
                 max_output_tokens: 64,
             })
@@ -609,7 +682,7 @@ fn opencode_payload_uses_max_tokens_and_omits_empty_tools() {
     let body = openai
         .payload(&Request {
             system: "fixture".into(),
-            messages: vec![Message::user("hello")],
+            messages: vec![Message::user("hello")].into(),
             tools: vec![],
             max_output_tokens: 64,
         })
@@ -838,9 +911,136 @@ fn chat_non_truncated_tool_calls_keep_the_malformed_arguments_error() {
             &json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
             &fixture_request(64),
         )
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("tool arguments are incomplete JSON"));
+        .unwrap_err();
+    assert!(matches!(error, ModelError::IncompleteToolCall(Some(_))));
+    assert_eq!(
+        error.diagnostic(),
+        json!({
+            "kind":"incomplete_tool_call",
+            "tool_arguments": {
+                "argument_bytes":8,"json_line":1,"json_column":8,"json_eof":true,"json_syntax":false,
+                "complete_json_values":0,"chat_fragments":1,"unindexed_fragments":0,
+                "id_fields":1,"name_fields":1,"argument_fragments":1,
+            }
+        })
+    );
+    assert!(!format!("{error:?} {}", error.diagnostic()).contains("path"));
+}
+
+#[test]
+fn chat_failure_diagnostics_count_framing_without_retaining_provider_text() {
+    let request = fixture_request(64);
+    for index in [None, Some(json!(null)), Some(json!(false)), Some(json!(0))] {
+        for identity in [
+            None,
+            Some(json!(null)),
+            Some(json!(false)),
+            Some(json!("private-id")),
+        ] {
+            let mut state = Accumulator::default();
+            // Establish a call first: absent/falsy continuation metadata must
+            // neither erase its identity nor appear in the diagnostic.
+            state.accept(
+                Kind::CommandCode,
+                &json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"private-base","function":{"name":"write"}}]}}]}),
+                &request,
+            ).unwrap();
+            for arguments in ["{\"private-key\":\"private-value\"}", "{}"] {
+                let mut call = json!({"function":{"arguments":arguments}});
+                if let Some(index) = &index {
+                    call["index"] = index.clone();
+                }
+                if let Some(identity) = &identity {
+                    call["id"] = identity.clone();
+                    call["function"]["name"] = identity.clone();
+                }
+                state
+                    .accept(
+                        Kind::CommandCode,
+                        &json!({"choices":[{"delta":{"tool_calls":[call]}}]}),
+                        &request,
+                    )
+                    .unwrap();
+            }
+            let error = state
+                .accept(
+                    Kind::CommandCode,
+                    &json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+                    &request,
+                )
+                .unwrap_err();
+            assert!(error.can_retry());
+            assert!(state.reply.tool_calls.is_empty());
+            let diagnostic = error.diagnostic();
+            let details = &diagnostic["tool_arguments"];
+            assert_eq!(details["complete_json_values"], 2);
+            assert_eq!(details["chat_fragments"], 3);
+            assert_eq!(details["argument_fragments"], 2);
+            assert_eq!(
+                details["unindexed_fragments"],
+                if index.as_ref().and_then(Value::as_u64).is_some() {
+                    0
+                } else {
+                    2
+                }
+            );
+            assert_eq!(
+                details["id_fields"],
+                if identity.as_ref().and_then(Value::as_str).is_some() {
+                    3
+                } else {
+                    1
+                }
+            );
+            assert_eq!(details["name_fields"], details["id_fields"]);
+            assert_eq!(details["json_eof"], false);
+            assert_eq!(details["json_syntax"], true);
+            assert!(!format!("{error:?} {error} {diagnostic}").contains("private"));
+        }
+    }
+}
+
+#[test]
+fn chat_diagnostics_preserve_independent_calls_unicode_and_falsy_arguments() {
+    let request = fixture_request(64);
+    let mut state = Accumulator::default();
+    for (index, arguments) in [
+        r#"{"value":false,"n":0,"empty":"","text":"é"}"#,
+        r#"{"value":null}"#,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (fragment, chunk) in arguments.chars().enumerate() {
+            let mut call = json!({"index":index,"function":{"arguments":chunk.to_string()}});
+            if fragment == 0 {
+                call["id"] = json!(format!("call-{index}"));
+                call["function"]["name"] = json!("read");
+            }
+            state
+                .accept(
+                    Kind::CommandCode,
+                    &json!({"choices":[{"delta":{"tool_calls":[call]}}]}),
+                    &request,
+                )
+                .unwrap();
+        }
+    }
+    let ready = state
+        .accept(
+            Kind::CommandCode,
+            &json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+            &request,
+        )
+        .unwrap();
+    assert_eq!(ready.tools.len(), 2);
+    assert_eq!(ready.tools[0].id, "call-0");
+    assert_eq!(ready.tools[1].id, "call-1");
+    assert_eq!(
+        ready.tools[0].arguments,
+        json!({"value":false,"n":0,"empty":"","text":"é"})
+    );
+    assert_eq!(ready.tools[1].arguments, json!({"value":null}));
 }
 
 #[test]
@@ -965,7 +1165,8 @@ fn reasoned_request(reply: &Reply) -> Request {
             Message::user("hello"),
             Message::assistant(reply),
             Message::tool("call-1", "result", false),
-        ],
+        ]
+        .into(),
         tools: vec![],
         max_output_tokens: 64,
     }

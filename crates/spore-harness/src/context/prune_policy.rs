@@ -122,9 +122,48 @@ struct PathEvent {
     span: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EvidenceDimension {
+    Source,
+    Configuration,
+    Dependency,
+    Environment,
+}
+
+impl EvidenceDimension {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Source => "source",
+            Self::Configuration => "configuration",
+            Self::Dependency => "dependency",
+            Self::Environment => "environment",
+        }
+    }
+}
+
+struct ChangeEvent {
+    index: usize,
+    dimension: EvidenceDimension,
+    path: Option<String>,
+}
+
 /// Reduce the provider view in place and report how many characters were saved.
+/// Prune a shared message list. It stays shared when nothing changes.
+pub fn prune_shared(messages: &mut spore_models::Messages, policy: &Policy) -> usize {
+    let decisions = decide(messages, policy);
+    if decisions.is_empty() {
+        return 0;
+    }
+    apply(messages, decisions)
+}
+
+#[cfg(test)]
 pub fn prune(messages: &mut [Message], policy: &Policy) -> usize {
     let decisions = decide(messages, policy);
+    apply(messages, decisions)
+}
+
+fn apply(messages: &mut [Message], decisions: HashMap<usize, Decision>) -> usize {
     let mut saved = 0;
     for (index, decision) in decisions {
         if let Some(message) = messages.get_mut(index) {
@@ -135,13 +174,18 @@ pub fn prune(messages: &mut [Message], policy: &Policy) -> usize {
     saved
 }
 
-/// File events by path, and the index of the last todo result.
+/// File events by path, the index of the last todo result, and state changes.
 fn index_events(
     messages: &[Message],
-    calls: &HashMap<String, ToolCall>,
-) -> (HashMap<String, Vec<PathEvent>>, Option<usize>) {
+    calls: &HashMap<&str, &ToolCall>,
+) -> (
+    HashMap<String, Vec<PathEvent>>,
+    Option<usize>,
+    Vec<ChangeEvent>,
+) {
     let mut by_path: HashMap<String, Vec<PathEvent>> = HashMap::new();
     let mut last_todo = None;
+    let mut changes = Vec::new();
     for (index, message) in messages.iter().enumerate() {
         if message.role != TOOL {
             continue;
@@ -151,11 +195,39 @@ fn index_events(
         };
         match call.name.as_str() {
             "read" | "edit" | "write" => {
-                if let Some(path) = clean_path(call) {
-                    by_path.entry(path).or_default().push(PathEvent {
+                for path in call_paths(call) {
+                    by_path.entry(path.clone()).or_default().push(PathEvent {
                         index,
                         kind: call.name.clone(),
                         span: read_span(call),
+                    });
+                    if call.name == "edit" || call.name == "write" {
+                        changes.push(ChangeEvent {
+                            index,
+                            dimension: path_dimension(&path),
+                            path: Some(path),
+                        });
+                    }
+                }
+            }
+            "bash" | "shell" => {
+                if let Some(command) = call
+                    .arguments
+                    .get("command")
+                    .and_then(|value| value.as_str())
+                    && let Some((dimension, path)) = command_change(command)
+                {
+                    if let Some(path) = &path {
+                        by_path.entry(path.clone()).or_default().push(PathEvent {
+                            index,
+                            kind: "bash".to_string(),
+                            span: String::new(),
+                        });
+                    }
+                    changes.push(ChangeEvent {
+                        index,
+                        dimension,
+                        path,
                     });
                 }
             }
@@ -163,7 +235,61 @@ fn index_events(
             _ => {}
         }
     }
-    (by_path, last_todo)
+    (by_path, last_todo, changes)
+}
+
+fn duplicate_results(
+    messages: &[Message],
+    calls: &HashMap<&str, &ToolCall>,
+) -> HashMap<usize, usize> {
+    let mut newest: HashMap<String, usize> = HashMap::new();
+    let mut duplicates = HashMap::new();
+    for index in (0..messages.len()).rev() {
+        let message = &messages[index];
+        if message.role != TOOL || message.is_error || call_for(message, calls).is_none() {
+            continue;
+        }
+        let Some(text) = plain_body(message) else {
+            continue;
+        };
+        let key = super::evidence_digest(text);
+        if let Some(newer) = newest.get(&key) {
+            duplicates.insert(index, *newer);
+        } else {
+            newest.insert(key, index);
+        }
+    }
+    duplicates
+}
+
+fn later_affecting_change(
+    index: usize,
+    call: &ToolCall,
+    path: Option<&str>,
+    changes: &[ChangeEvent],
+) -> Option<EvidenceDimension> {
+    for change in changes {
+        if change.index <= index {
+            continue;
+        }
+        let affects = if let Some(path) = path
+            && matches!(call.name.as_str(), "read" | "edit" | "write")
+        {
+            match &change.path {
+                Some(_) => false,
+                None => {
+                    change.dimension == EvidenceDimension::Environment
+                        || change.dimension == path_dimension(path)
+                }
+            }
+        } else {
+            true
+        };
+        if affects {
+            return Some(change.dimension);
+        }
+    }
+    None
 }
 
 /// Index from which tool results stay untouched. The newest groups of tool
@@ -187,7 +313,9 @@ fn tool_boundary(messages: &[Message], policy: &Policy, protected_from: usize) -
 
 fn decide(messages: &[Message], policy: &Policy) -> HashMap<usize, Decision> {
     let calls = collect_calls(messages);
-    let (by_path, last_todo) = index_events(messages, &calls);
+    let (by_path, last_todo, changes) = index_events(messages, &calls);
+    let duplicates = duplicate_results(messages, &calls);
+    let complete = super::complete_tool_results(messages);
     let protected_from = messages.len().saturating_sub(policy.keep_recent);
     let tool_protected_from = tool_boundary(messages, policy, protected_from);
 
@@ -197,7 +325,7 @@ fn decide(messages: &[Message], policy: &Policy) -> HashMap<usize, Decision> {
         if message.provider_data.is_some() || index >= tool_protected_from {
             continue;
         }
-        if message.role != TOOL {
+        if message.role != TOOL || !complete.get(index).copied().unwrap_or(false) {
             continue;
         }
         let Some(call) = call_for(message, &calls) else {
@@ -206,8 +334,32 @@ fn decide(messages: &[Message], policy: &Policy) -> HashMap<usize, Decision> {
         let Some(text) = plain_body(message) else {
             continue;
         };
-        let Some(replacement) = replacement_for(call, index, text, &by_path, last_todo, policy)
-        else {
+        let path = matches!(call.name.as_str(), "read" | "edit" | "write")
+            .then(|| clean_path(call))
+            .flatten();
+        let stale = if message.is_error {
+            None
+        } else {
+            later_affecting_change(index, call, path.as_deref(), &changes)
+        };
+        let replacement = if !message.is_error && stale.is_none() && duplicates.contains_key(&index)
+        {
+            Some(super::duplicate_result_marker(
+                message, &call.name, text, false,
+            ))
+        } else if let Some(dimension) = stale {
+            Some(stale_result_marker(message, &call.name, text, dimension))
+        } else if message.is_error
+            && matches!(
+                call.name.as_str(),
+                "bash" | "shell" | "code_search" | "code_overview" | "ast_search" | "grep" | "glob"
+            )
+        {
+            None
+        } else {
+            replacement_for(message, call, index, text, &by_path, last_todo, policy)
+        };
+        let Some(replacement) = replacement else {
             continue;
         };
         // A superseded result is replaced even when the notice is longer, because
@@ -232,6 +384,7 @@ fn decide(messages: &[Message], policy: &Policy) -> HashMap<usize, Decision> {
         tool_protected_from,
         policy,
         &mut decisions,
+        &complete,
     );
     decide_historical_results(
         messages,
@@ -239,6 +392,7 @@ fn decide(messages: &[Message], policy: &Policy) -> HashMap<usize, Decision> {
         tool_protected_from,
         policy,
         &mut decisions,
+        &complete,
     );
 
     let saved: usize = decisions.values().map(|decision| decision.saved).sum();
@@ -249,14 +403,32 @@ fn decide(messages: &[Message], policy: &Policy) -> HashMap<usize, Decision> {
     decisions
 }
 
+fn stale_result_marker(
+    message: &Message,
+    name: &str,
+    text: &str,
+    dimension: EvidenceDimension,
+) -> String {
+    let name = super::marker_label(name, 64);
+    let reference = super::evidence_reference(text);
+    let mut marker = format!(
+        "[pruned: old {name:?} result, {} bytes; status unchanged; stale after a {} change later]",
+        text.len(),
+        dimension.as_str()
+    );
+    marker.push_str(&super::evidence_note(&reference, message, text));
+    marker
+}
+
 /// Failures are reduced against their own budget, keeping head and tail of the
 /// body and the failure status untouched.
 fn decide_historical_errors(
     messages: &[Message],
-    calls: &HashMap<String, ToolCall>,
+    calls: &HashMap<&str, &ToolCall>,
     protected_from: usize,
     policy: &Policy,
     decisions: &mut HashMap<usize, Decision>,
+    complete: &[bool],
 ) {
     if policy.error_budget_bytes == 0 || policy.error_excerpt_bytes < MIN_FAILURE_BYTES {
         return;
@@ -265,7 +437,11 @@ fn decide_historical_errors(
     let mut total_bytes = 0;
     for index in (0..protected_from.min(messages.len())).rev() {
         let message = &messages[index];
-        if message.role != TOOL || !message.is_error {
+        if message.role != TOOL
+            || !message.is_error
+            || decisions.contains_key(&index)
+            || !complete.get(index).copied().unwrap_or(false)
+        {
             continue;
         }
         let Some(call) = call_for(message, calls) else {
@@ -284,7 +460,7 @@ fn decide_historical_errors(
     for (position, (index, name, text)) in failures.iter().enumerate() {
         let share = remaining / (failures.len() - position);
         let target = policy.error_excerpt_bytes.min(share).max(MIN_FAILURE_BYTES);
-        let replacement = failure_excerpt(name, text, target);
+        let replacement = failure_excerpt(&messages[*index], name, text, target);
         if replacement.len() >= text.len() {
             remaining = remaining.saturating_sub(text.len());
             continue;
@@ -307,10 +483,11 @@ fn decide_historical_errors(
 /// post-reduction target.
 fn decide_historical_results(
     messages: &[Message],
-    calls: &HashMap<String, ToolCall>,
+    calls: &HashMap<&str, &ToolCall>,
     protected_from: usize,
     policy: &Policy,
     decisions: &mut HashMap<usize, Decision>,
+    complete: &[bool],
 ) {
     if policy.result_budget_bytes == 0 {
         return;
@@ -319,7 +496,10 @@ fn decide_historical_results(
     let mut candidates: Vec<(usize, String, &str)> = Vec::new();
     for index in (0..protected_from.min(messages.len())).rev() {
         let message = &messages[index];
-        if message.role != TOOL || message.is_error {
+        if message.role != TOOL
+            || message.is_error
+            || !complete.get(index).copied().unwrap_or(false)
+        {
             continue;
         }
         let Some(call) = call_for(message, calls) else {
@@ -348,7 +528,7 @@ fn decide_historical_results(
             retained += text.len();
             continue;
         }
-        let replacement = result_marker(&name, text, policy.excerpt_cap());
+        let replacement = result_marker(&messages[index], &name, text, policy.excerpt_cap());
         if replacement.len() >= text.len() {
             retained += text.len();
             continue;
@@ -367,6 +547,7 @@ fn decide_historical_results(
 }
 
 fn replacement_for(
+    message: &Message,
     call: &ToolCall,
     index: usize,
     text: &str,
@@ -378,21 +559,59 @@ fn replacement_for(
         "read" => {
             let path = clean_path(call)?;
             let later = later_event(by_path.get(&path)?, index, &read_span(call), true)?;
-            Some(format!(
-                "[pruned: this read of {path} is out of date; {later}]"
-            ))
+            let display = super::marker_label(&path, 200);
+            let dimension = path_dimension(&path);
+            let changed = later == "the file was changed later";
+            if dimension == EvidenceDimension::Source && !changed {
+                Some(format!(
+                    "[pruned: this read of {display} is out of date; {later}]"
+                ))
+            } else {
+                let mut marker = format!(
+                    "[pruned: this read of {display} is stale after a {} change; {later}]",
+                    dimension.as_str()
+                );
+                marker.push_str(&super::evidence_note(
+                    &super::evidence_reference(text),
+                    message,
+                    text,
+                ));
+                Some(marker)
+            }
         }
         "edit" => {
             let path = clean_path(call)?;
             let later = later_event(by_path.get(&path)?, index, "", false)?;
-            Some(format!(
-                "[pruned: this edit result for {path} is out of date; {later}]"
-            ))
+            let display = super::marker_label(&path, 200);
+            let dimension = path_dimension(&path);
+            let changed = later == "the file was changed later";
+            if dimension == EvidenceDimension::Source && !changed {
+                Some(format!(
+                    "[pruned: this edit result for {display} is out of date; {later}]"
+                ))
+            } else {
+                let mut marker = format!(
+                    "[pruned: this edit result for {display} is stale after a {} change; {later}]",
+                    dimension.as_str()
+                );
+                marker.push_str(&super::evidence_note(
+                    &super::evidence_reference(text),
+                    message,
+                    text,
+                ));
+                Some(marker)
+            }
         }
         "todo" => (last_todo.is_some_and(|latest| latest > index))
             .then(|| "[pruned: a later todo result replaces this one]".to_string()),
-        "bash" => (text.len() > policy.bash_max_chars)
-            .then(|| truncate_middle(text, policy.bash_head_chars, policy.bash_tail_chars)),
+        "bash" | "shell" => (text.len() > policy.bash_max_chars).then(|| {
+            truncate_middle(
+                message,
+                text,
+                policy.bash_head_chars,
+                policy.bash_tail_chars,
+            )
+        }),
         "code_search" | "code_overview" | "ast_search" | "grep" | "glob" => {
             Some("[pruned: old search output; repeat this read-only search]".to_string())
         }
@@ -418,7 +637,7 @@ fn later_event(events: &[PathEvent], index: usize, span: &str, is_read: bool) ->
     None
 }
 
-fn collect_calls(messages: &[Message]) -> HashMap<String, ToolCall> {
+fn collect_calls(messages: &[Message]) -> HashMap<&str, &ToolCall> {
     let mut calls = HashMap::new();
     for message in messages {
         if message.role != ASSISTANT {
@@ -428,15 +647,15 @@ fn collect_calls(messages: &[Message]) -> HashMap<String, ToolCall> {
             if call.id.is_empty() {
                 continue;
             }
-            calls.insert(call.id.clone(), call.clone());
+            calls.insert(call.id.as_str(), call);
         }
     }
     calls
 }
 
-fn call_for<'a>(message: &Message, calls: &'a HashMap<String, ToolCall>) -> Option<&'a ToolCall> {
+fn call_for<'a>(message: &Message, calls: &HashMap<&str, &'a ToolCall>) -> Option<&'a ToolCall> {
     let id = message.tool_call_id.as_deref()?;
-    calls.get(id)
+    calls.get(id).copied()
 }
 
 /// Only plain, untouched bodies may be rewritten: replay-sensitive content and
@@ -454,11 +673,165 @@ fn plain_body(message: &Message) -> Option<&str> {
 }
 
 fn already_pruned(text: &str) -> bool {
-    text.starts_with("[pruned:") || text.contains(super::PRUNE_MARKER)
+    text.starts_with("[pruned:")
+        || text.starts_with("[historical ")
+        || text.contains(super::PRUNE_MARKER)
 }
 
-fn clean_path(call: &ToolCall) -> Option<String> {
-    let path = call.arguments.get("path")?.as_str()?;
+fn path_dimension(path: &str) -> EvidenceDimension {
+    let lower = path.to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    if matches!(
+        name,
+        "cargo.toml"
+            | "cargo.lock"
+            | "package.json"
+            | "package-lock.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "go.mod"
+            | "go.sum"
+            | "pyproject.toml"
+            | "poetry.lock"
+            | "requirements.txt"
+            | "gemfile"
+            | "gemfile.lock"
+            | "pom.xml"
+            | "build.gradle"
+            | "build.gradle.kts"
+    ) || name.ends_with(".lock")
+        || name.starts_with("requirements")
+    {
+        return EvidenceDimension::Dependency;
+    }
+    if name == ".env" || name.starts_with(".env.") || name == ".envrc" || lower.starts_with("env/")
+    {
+        return EvidenceDimension::Environment;
+    }
+    if name.contains("config")
+        || name.contains("setting")
+        || lower.starts_with("config/")
+        || lower.starts_with(".config/")
+        || name.ends_with(".toml")
+        || name.ends_with(".yaml")
+        || name.ends_with(".yml")
+        || name.ends_with(".ini")
+        || name.ends_with(".cfg")
+        || name.ends_with(".conf")
+    {
+        return EvidenceDimension::Configuration;
+    }
+    EvidenceDimension::Source
+}
+
+fn command_change(command: &str) -> Option<(EvidenceDimension, Option<String>)> {
+    for segment in command
+        .split([';', '&', '|', '\n'])
+        .map(str::trim)
+        .filter(|segment| !segment.is_empty())
+    {
+        let lower = segment.to_ascii_lowercase();
+        if lower.starts_with("export ")
+            || lower.starts_with("unset ")
+            || lower.starts_with("cd ")
+            || lower.starts_with("source ")
+            || lower.starts_with(". ")
+            || lower.starts_with("env ")
+            || lower.split_whitespace().next().is_some_and(|token| {
+                token.contains('=')
+                    && token.split_once('=').is_some_and(|(name, _)| {
+                        !name.is_empty()
+                            && name
+                                .bytes()
+                                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                    })
+            })
+        {
+            return Some((EvidenceDimension::Environment, None));
+        }
+        if lower.starts_with("cargo add")
+            || lower.starts_with("cargo remove")
+            || lower.starts_with("cargo update")
+            || lower.starts_with("cargo fetch")
+            || lower.starts_with("npm install")
+            || lower.starts_with("npm ci")
+            || lower.starts_with("npm uninstall")
+            || lower.starts_with("pnpm install")
+            || lower.starts_with("pnpm add")
+            || lower.starts_with("yarn add")
+            || lower.starts_with("yarn install")
+            || lower.starts_with("pip install")
+            || lower.starts_with("poetry add")
+            || lower.starts_with("uv add")
+            || lower.starts_with("go get")
+            || lower.starts_with("bundle add")
+            || lower.starts_with("bundle install")
+        {
+            return Some((EvidenceDimension::Dependency, None));
+        }
+        if lower.starts_with("git config")
+            || lower.starts_with("spore config")
+            || lower.starts_with("npm config")
+            || lower.starts_with("cargo config")
+        {
+            return Some((EvidenceDimension::Configuration, None));
+        }
+        if lower.starts_with("cargo fmt")
+            || lower.starts_with("rustfmt")
+            || lower.starts_with("gofmt")
+            || lower.starts_with("prettier")
+            || lower.starts_with("black ")
+            || lower.starts_with("eslint --fix")
+        {
+            return Some((EvidenceDimension::Source, None));
+        }
+        if let Some(change) = command_path_change(segment, &lower) {
+            return Some(change);
+        }
+    }
+    None
+}
+
+fn command_path_change(segment: &str, lower: &str) -> Option<(EvidenceDimension, Option<String>)> {
+    let clean_target = |value: &str| {
+        value
+            .trim_matches(|character| matches!(character, '\'' | '"'))
+            .to_string()
+    };
+    if let Some(index) = segment.find('>') {
+        let target = segment[index + 1..]
+            .trim_start_matches('>')
+            .split_whitespace()
+            .next()?;
+        let target = clean_target(target);
+        let dimension = command_target_dimension(&target)?;
+        return Some((dimension, normalize_path(&target)));
+    }
+    for prefix in ["sed -i", "cp ", "mv ", "rm ", "touch ", "tee "] {
+        if lower.starts_with(prefix) {
+            let rest = &segment[prefix.len()..];
+            let target = rest.split_whitespace().last()?;
+            let target = clean_target(target);
+            let dimension = command_target_dimension(&target)?;
+            return Some((dimension, normalize_path(&target)));
+        }
+    }
+    None
+}
+
+fn command_target_dimension(target: &str) -> Option<EvidenceDimension> {
+    if target.is_empty()
+        || target.starts_with('&')
+        || target.starts_with("/dev/")
+        || target.starts_with("/tmp/")
+        || target.starts_with("/var/tmp/")
+    {
+        return None;
+    }
+    Some(path_dimension(target))
+}
+
+fn normalize_path(path: &str) -> Option<String> {
     if path.is_empty() {
         return None;
     }
@@ -473,6 +846,28 @@ fn clean_path(call: &ToolCall) -> Option<String> {
         }
     }
     Some(parts.join("/"))
+}
+
+fn clean_path(call: &ToolCall) -> Option<String> {
+    normalize_path(call.arguments.get("path")?.as_str()?)
+}
+
+fn call_paths(call: &ToolCall) -> Vec<String> {
+    if let Some(path) = clean_path(call) {
+        return vec![path];
+    }
+    let Some(files) = call
+        .arguments
+        .get("files")
+        .and_then(|value| value.as_array())
+    else {
+        return Vec::new();
+    };
+    files
+        .iter()
+        .filter_map(|entry| entry.get("path").and_then(|value| value.as_str()))
+        .filter_map(normalize_path)
+        .collect()
 }
 
 fn read_span(call: &ToolCall) -> String {
@@ -490,51 +885,68 @@ fn span_part(value: Option<&impl std::fmt::Display>) -> String {
         .unwrap_or_else(|| "nil".to_string())
 }
 
-fn truncate_middle(text: &str, head: usize, tail: usize) -> String {
+fn truncate_middle(message: &Message, text: &str, head: usize, tail: usize) -> String {
     let head_end = valid_cut(text, head);
     let mut tail_start = text.len().saturating_sub(tail);
     while tail_start < text.len() && !text.is_char_boundary(tail_start) {
         tail_start += 1;
     }
+    let note = super::evidence_note(&super::evidence_reference(text), message, text);
     format!(
-        "{}\n\n[... tool result middle pruned ...]\n\n{}",
-        &text[..head_end],
-        &text[tail_start..]
+        "{}\n\n[... tool result middle pruned ...]{note}\n\n{}",
+        super::sanitize_excerpt(&text[..head_end]),
+        super::sanitize_excerpt(&text[tail_start..])
     )
 }
 
-fn failure_excerpt(name: &str, text: &str, limit: usize) -> String {
+fn failure_excerpt(message: &Message, name: &str, text: &str, limit: usize) -> String {
     if text.len() <= limit {
         return text.to_string();
     }
-    let name = &name[..valid_cut(name, NAME_LIMIT)];
+    let name = super::marker_label(name, NAME_LIMIT);
     let head = format!("[historical {name:?} failure; status unchanged; no resolution inferred]\n");
     let marker = "\n[... old failure body omitted ...]\n";
     let tail = "\n[recovery: the session journal keeps the full failure]";
-    let body_bytes = limit.saturating_sub(head.len() + marker.len() + tail.len());
+    let evidence = super::evidence_note(&super::evidence_reference(text), message, text);
+    let body_bytes = limit.saturating_sub(head.len() + marker.len() + tail.len() + evidence.len());
     let head_end = valid_cut(text, body_bytes * 2 / 3);
     let mut tail_start = text.len().saturating_sub(body_bytes / 3);
     while tail_start < text.len() && !text.is_char_boundary(tail_start) {
         tail_start += 1;
     }
     format!(
-        "{head}{}{marker}{}{tail}",
-        &text[..head_end],
-        &text[tail_start..]
+        "{head}{}{marker}{}{evidence}{tail}",
+        super::sanitize_excerpt(&text[..head_end]),
+        super::sanitize_excerpt(&text[tail_start..])
     )
 }
 
-fn result_marker(name: &str, text: &str, excerpt_bytes: usize) -> String {
-    let name = &name[..valid_cut(name, NAME_LIMIT)];
-    let marker = format!(
-        "[pruned: old {name:?} result, {} bytes; status unchanged; the session journal keeps the full result]",
+fn result_marker(message: &Message, name: &str, text: &str, excerpt_bytes: usize) -> String {
+    let name = super::marker_label(name, NAME_LIMIT);
+    let recovery = if message
+        .tool_call_id
+        .as_deref()
+        .is_some_and(|id| !id.trim().is_empty())
+    {
+        "the session journal keeps the full result"
+    } else {
+        "recovery unavailable: no stable journal reference"
+    };
+    let mut marker = format!(
+        "[pruned: old {name:?} result, {} bytes; status unchanged; {recovery}]",
         text.len()
     );
-    if excerpt_bytes == 0 {
-        return marker;
+    if excerpt_bytes > 0 {
+        let head_end = valid_cut(text, excerpt_bytes);
+        marker.push('\n');
+        marker.push_str(&super::sanitize_excerpt(&text[..head_end]));
     }
-    let head_end = valid_cut(text, excerpt_bytes);
-    format!("{marker}\n{}", &text[..head_end])
+    marker.push_str(&super::evidence_note(
+        &super::evidence_reference(text),
+        message,
+        text,
+    ));
+    marker
 }
 
 impl From<&crate::config::ContextPruneConfig> for Policy {

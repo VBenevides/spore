@@ -1,3 +1,4 @@
+use crate::limits::Limits;
 use crate::{ExecutionError, ExecutionOutput, ExecutionProfile};
 use std::{
     path::{Path, PathBuf},
@@ -82,6 +83,17 @@ fn shell_home(
 }
 
 pub(crate) struct ProcessGroup(pub(crate) u32);
+impl ProcessGroup {
+    /// Ask the group to stop before the hard kill. A well-behaved server
+    /// closes its port and flushes its state on SIGTERM.
+    fn terminate(&self) {
+        #[cfg(unix)]
+        // The identifier comes from our child after process_group(0), never user input.
+        unsafe {
+            libc::kill(-(self.0 as i32), libc::SIGTERM);
+        }
+    }
+}
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
         #[cfg(unix)]
@@ -93,6 +105,8 @@ impl Drop for ProcessGroup {
 }
 
 const HEAD_LINES: usize = 40;
+/// Time a cancelled process group gets to exit after SIGTERM.
+const CANCEL_GRACE: Duration = Duration::from_secs(5);
 const TAIL_BYTES: usize = 2 * 1024;
 const MAX_ESCAPE_BYTES: usize = 4096;
 
@@ -291,18 +305,32 @@ fn over_limit(
     Ok((visible, true))
 }
 
+/// How one output stream is captured and previewed.
+#[derive(Clone, Copy)]
+struct CaptureMode {
+    job: bool,
+    head_tail: bool,
+    follow: bool,
+    shell_output: bool,
+}
+
 async fn capture<R: AsyncRead + Unpin>(
     mut reader: R,
     path: &Path,
     stop: CancellationToken,
     visible_limit: usize,
-    job: bool,
-    head_tail: bool,
-    follow: bool,
+    mode: CaptureMode,
 ) -> Result<(String, bool), ExecutionError> {
+    let CaptureMode {
+        job,
+        head_tail,
+        follow,
+        shell_output,
+    } = mode;
     let mut log = tokio::fs::File::create(path).await?;
     let mut shell = head_tail.then(|| HeadTailCapture::new(visible_limit));
     let mut visible = Vec::new();
+    let mut tail = Vec::new();
     let mut total = 0usize;
     let mut buffer = [0u8; 8192];
     loop {
@@ -312,7 +340,7 @@ async fn capture<R: AsyncRead + Unpin>(
         }
         let chunk_start = total;
         total += count;
-        if total > 8 * 1024 * 1024 {
+        if !shell_output && total > 8 * 1024 * 1024 {
             stop.cancel();
             return over_limit(job, shell, &visible, chunk_start);
         }
@@ -320,7 +348,9 @@ async fn capture<R: AsyncRead + Unpin>(
         if follow {
             log.flush().await?;
         }
-        if let Some(shell) = shell.as_mut() {
+        if shell_output {
+            push_tail(&mut tail, &buffer[..count], visible_limit);
+        } else if let Some(shell) = shell.as_mut() {
             shell.push(&buffer[..count], chunk_start);
         } else {
             let keep = count.min(visible_limit.saturating_sub(visible.len()));
@@ -328,6 +358,27 @@ async fn capture<R: AsyncRead + Unpin>(
         }
     }
     log.flush().await?;
+    if shell_output {
+        let mut start = 0;
+        while tail.get(start).is_some_and(|byte| byte & 0xc0 == 0x80) {
+            start += 1;
+        }
+        let text = clean_shell_output(&tail[start..]);
+        let line_start = text
+            .strip_suffix('\n')
+            .unwrap_or(&text)
+            .match_indices('\n')
+            .rev()
+            .nth(1999)
+            .map_or(0, |(index, _)| index + 1);
+        let mut byte_start = text.len().saturating_sub(visible_limit);
+        while !text.is_char_boundary(byte_start) {
+            byte_start += 1;
+        }
+        let from = line_start.max(byte_start);
+        let truncated = total > tail.len() || start > 0 || from > 0;
+        return Ok((text[from..].into(), truncated));
+    }
     if let Some(shell) = shell {
         return Ok(shell.finish(total));
     }
@@ -344,13 +395,63 @@ pub(crate) async fn supervise(
     lifetime: CancellationToken,
     visible_limit: usize,
 ) -> Result<ExecutionOutput, ExecutionError> {
+    supervise_limited(
+        command,
+        timeout_ms,
+        cancel,
+        lifetime,
+        visible_limit,
+        Limits::default(),
+    )
+    .await
+}
+
+/// Run one command under the session CPU and memory limits.
+pub(crate) async fn supervise_limited(
+    command: Command,
+    timeout_ms: u64,
+    cancel: CancellationToken,
+    lifetime: CancellationToken,
+    visible_limit: usize,
+    limits: Limits,
+) -> Result<ExecutionOutput, ExecutionError> {
+    supervise_with_ceiling(
+        command,
+        timeout_ms,
+        cancel,
+        lifetime,
+        visible_limit,
+        limits,
+        false,
+    )
+    .await
+}
+
+/// Run one command under the session limits. `job` selects the longer timeout
+/// ceiling of a managed job. A sandbox worker request uses it for the outer
+/// process, because that process outlives the job timeout by a short margin.
+pub(crate) async fn supervise_with_ceiling(
+    command: Command,
+    timeout_ms: u64,
+    cancel: CancellationToken,
+    lifetime: CancellationToken,
+    visible_limit: usize,
+    limits: Limits,
+    job: bool,
+) -> Result<ExecutionOutput, ExecutionError> {
     supervise_inner(
         command,
         timeout_ms,
         cancel,
         lifetime,
         visible_limit,
-        Supervision::default(),
+        Supervision {
+            // This sets only the timeout ceiling. The worker inside the sandbox
+            // applies the real output rules of a job.
+            ceiling_job: job,
+            limits,
+            ..Default::default()
+        },
     )
     .await
 }
@@ -364,6 +465,38 @@ struct Supervision {
     head_tail: bool,
     /// Also write each stream to `<live>.stdout` and `<live>.stderr`.
     live: Option<PathBuf>,
+    /// Per-operation CPU and memory limits. Empty runs unconstrained.
+    limits: Limits,
+    /// Use the managed job timeout ceiling without the managed job output rules.
+    ceiling_job: bool,
+    /// Session-owned storage for recovery logs, when available.
+    capture_root: Option<PathBuf>,
+    /// Shell output uses a bounded tail while the complete streams stay on disk.
+    shell_output: bool,
+}
+
+/// Name the program and the directory of a command that did not start. The
+/// text holds no argument and no environment value, because an argument can
+/// hold a secret that the model must not see.
+fn launch_failure(command: &Command, error: std::io::Error) -> ExecutionError {
+    let std_command = command.as_std();
+    let program = std_command.get_program().to_string_lossy().into_owned();
+    let directory = std_command
+        .get_current_dir()
+        .map(|path| path.display().to_string());
+    let cause = match (error.kind(), &directory) {
+        // `spawn` reports the same error for a missing program and a missing
+        // working directory. Check the directory first, then the program.
+        (std::io::ErrorKind::NotFound, Some(directory)) if !Path::new(directory).is_dir() => {
+            format!("the working directory {directory} does not exist")
+        }
+        (std::io::ErrorKind::NotFound, _) => format!("the program {program} was not found"),
+        (std::io::ErrorKind::PermissionDenied, _) => {
+            format!("the program {program} cannot run: permission denied")
+        }
+        _ => format!("the program {program} did not start: {error}"),
+    };
+    ExecutionError::Failed(format!("command did not start: {cause}"))
 }
 
 async fn supervise_inner(
@@ -378,14 +511,24 @@ async fn supervise_inner(
         job,
         head_tail,
         live,
+        limits,
+        ceiling_job,
+        capture_root,
+        shell_output,
     } = options;
-    // Managed jobs may run for a day; synchronous shells stop at one hour.
-    let ceiling = if job {
+    let ceiling = if ceiling_job {
+        crate::MAX_SHELL_TIMEOUT_MS + 4000
+    } else if job {
         86_400_000
+    } else if shell_output {
+        crate::MAX_SHELL_TIMEOUT_MS
     } else {
         crate::MAX_COMMAND_TIMEOUT_MS
     };
-    if !(1..=ceiling).contains(&timeout_ms) {
+    // A managed job with timeout 0 is a service: it runs until the session
+    // ends. The job manager refuses 0 for ordinary jobs.
+    let no_deadline = timeout_ms == 0 && (ceiling_job || job || (shell_output && !job));
+    if !no_deadline && !(1..=ceiling).contains(&timeout_ms) {
         return Err(ExecutionError::Denied(format!(
             "timeout must be 1..{ceiling} milliseconds"
         )));
@@ -397,44 +540,85 @@ async fn supervise_inner(
         .kill_on_drop(true);
     #[cfg(unix)]
     command.process_group(0);
-    let logs = private_directory("spore-output-")?;
+    // A limit that this host cannot enforce stops the command before it starts.
+    let cgroup = limits.prepare()?;
+    limits.apply(command.as_std_mut(), cgroup.as_ref())?;
+    let logs = private_directory_in(capture_root.as_deref(), "spore-output-")?;
     let stop = CancellationToken::new();
-    let mut child = command.spawn()?;
+    let mut child = command
+        .spawn()
+        .map_err(|error| launch_failure(&command, error))?;
     let group = ProcessGroup(
         child
             .id()
             .ok_or_else(|| ExecutionError::Failed("child has no process id".into()))?,
     );
+    if let Some(path) = live_path(&live, "pid") {
+        // A later server process uses this id to stop an orphaned group.
+        let _ = std::fs::write(path, group.0.to_string());
+    }
+    if let Some(path) = live_path(&live, "start") {
+        // The start time survives a pid reuse, so a stale record cannot adopt
+        // an unrelated group.
+        if let Some(ticks) = crate::group_start_ticks(group.0) {
+            let _ = std::fs::write(path, ticks.to_string());
+        }
+    }
+    let mode = CaptureMode {
+        job,
+        head_tail,
+        follow: live.is_some(),
+        shell_output,
+    };
     let mut stdout = tokio::spawn(capture_owned(
         child.stdout.take().expect("piped stdout"),
         live_path(&live, "stdout").unwrap_or_else(|| logs.path().join("stdout")),
         stop.clone(),
         visible_limit,
-        job,
-        head_tail,
-        live.is_some(),
+        mode,
     ));
     let mut stderr = tokio::spawn(capture_owned(
         child.stderr.take().expect("piped stderr"),
         live_path(&live, "stderr").unwrap_or_else(|| logs.path().join("stderr")),
         stop.clone(),
         visible_limit,
-        job,
-        head_tail,
-        live.is_some(),
+        mode,
     ));
     let status = tokio::select! {
         _ = cancel.cancelled() => Err(ExecutionError::Cancelled),
         _ = lifetime.cancelled() => Err(ExecutionError::Cancelled),
         _ = stop.cancelled() => Err(ExecutionError::Failed("output capture limit exceeded".into())),
-        _ = tokio::time::sleep(Duration::from_millis(timeout_ms)) => Err(ExecutionError::Failed("command deadline exceeded".into())),
+        _ = async {
+            if no_deadline { std::future::pending::<()>().await; }
+            else { tokio::time::sleep(Duration::from_millis(timeout_ms)).await; }
+        } => Err(ExecutionError::Failed("command deadline exceeded".into())),
         result = child.wait() => result.map_err(ExecutionError::Io),
     };
-    drop(group);
     if status.is_err() {
+        // A cancel and a deadline give the group a chance to clean up. A
+        // capture overflow keeps the hard stop, because that work must not
+        // continue.
+        let deadline = matches!(
+            &status,
+            Err(ExecutionError::Failed(reason)) if reason == "command deadline exceeded"
+        );
+        if deadline || matches!(&status, Err(ExecutionError::Cancelled)) {
+            // Record a listening port before the group stops, so a caller can
+            // warn that this work is a service.
+            if let Some(path) = live_path(&live, "ports") {
+                let ports = crate::group_listeners(group.0);
+                if !ports.is_empty() {
+                    let text: Vec<String> = ports.iter().map(u16::to_string).collect();
+                    let _ = std::fs::write(path, text.join(","));
+                }
+            }
+            group.terminate();
+            let _ = tokio::time::timeout(CANCEL_GRACE, child.wait()).await;
+        }
         let _ = child.kill().await;
         let _ = child.wait().await;
     }
+    drop(group);
     let captured = tokio::time::timeout(Duration::from_secs(2), async {
         Ok::<_, ExecutionError>((
             (&mut stdout)
@@ -457,7 +641,18 @@ async fn supervise_inner(
         }
     };
     let exit_code = match status {
-        Ok(status) => status.code().unwrap_or(-1),
+        Ok(status) => status.code().unwrap_or_else(|| {
+            // A signal death reports the shell convention, 128 plus the signal.
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                128 + status.signal().unwrap_or(0)
+            }
+            #[cfg(not(unix))]
+            {
+                -1
+            }
+        }),
         Err(error) if job => {
             let code = if matches!(error, ExecutionError::Cancelled) {
                 130
@@ -506,14 +701,12 @@ async fn capture_owned<R: AsyncRead + Unpin>(
     path: PathBuf,
     stop: CancellationToken,
     visible_limit: usize,
-    job: bool,
-    head_tail: bool,
-    follow: bool,
+    mode: CaptureMode,
 ) -> Result<(String, bool), ExecutionError> {
-    capture(reader, &path, stop, visible_limit, job, head_tail, follow).await
+    capture(reader, &path, stop, visible_limit, mode).await
 }
 
-fn live_path(live: &Option<PathBuf>, stream: &str) -> Option<PathBuf> {
+pub(crate) fn live_path(live: &Option<PathBuf>, stream: &str) -> Option<PathBuf> {
     let base = live.as_ref()?;
     let mut name = base.file_name()?.to_os_string();
     name.push(format!(".{stream}"));
@@ -540,6 +733,16 @@ pub(crate) async fn shell_mode(
     live: Option<PathBuf>,
 ) -> Result<ExecutionOutput, ExecutionError> {
     let (home, _temporary_home) = shell_home(profile)?;
+    // Host commands use the launching user's home for unquoted ~ paths, even
+    // when HOME itself is private. Keep access checks and HOME overrides intact.
+    let command = if command.contains('~') {
+        let user_home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| ExecutionError::Denied("user HOME is unavailable".into()))?;
+        crate::shell_home::expand_tilde(&command, &user_home).map_err(ExecutionError::Denied)?
+    } else {
+        command
+    };
     // Prefer bash's pipefail where available so a failing stage in a pipeline
     // is not hidden by a successful `head`/`tail`. Minimal images without bash
     // keep the POSIX sh behavior.
@@ -571,7 +774,11 @@ pub(crate) async fn shell_mode(
     {
         child.env("NO_COLOR", "1");
     }
-    for (key, value) in &profile.environment {
+    for (key, value) in profile
+        .environment
+        .iter()
+        .chain(&profile.shared_environment)
+    {
         child.env(key, value);
     }
     supervise_inner(
@@ -579,11 +786,15 @@ pub(crate) async fn shell_mode(
         timeout_ms,
         cancel,
         lifetime,
-        if job { 32_768 } else { 65_536 },
+        if job { 32_768 } else { 50 * 1024 },
         Supervision {
             job,
             head_tail: true,
             live,
+            limits: profile.limits.clone(),
+            ceiling_job: false,
+            capture_root: profile.scratch.clone(),
+            shell_output: !job,
         },
     )
     .await
@@ -592,6 +803,50 @@ pub(crate) async fn shell_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn failure_text(command: &Command, kind: std::io::ErrorKind) -> String {
+        launch_failure(command, std::io::Error::from(kind)).to_string()
+    }
+
+    #[test]
+    fn sbx05_e4_a_missing_program_is_named() {
+        let mut command = Command::new("/nonexistent/spore-test-program");
+        command.current_dir(std::env::temp_dir());
+        let text = failure_text(&command, std::io::ErrorKind::NotFound);
+        assert!(
+            text.contains("the program /nonexistent/spore-test-program was not found"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn sbx05_e4_a_missing_directory_wins_over_the_program_name() {
+        let mut command = Command::new("/bin/sh");
+        command.current_dir("/nonexistent/spore-test-directory");
+        let text = failure_text(&command, std::io::ErrorKind::NotFound);
+        assert!(
+            text.contains("the working directory /nonexistent/spore-test-directory does not exist"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn sbx05_e5_the_launch_error_holds_no_argument_and_no_environment_value() {
+        let mut command = Command::new("/nonexistent/spore-test-program");
+        command
+            .arg("--token=SECRET-ARGUMENT-VALUE")
+            .env("API_KEY", "SECRET-ENVIRONMENT-VALUE")
+            .current_dir(std::env::temp_dir());
+        for kind in [
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::Other,
+        ] {
+            let text = failure_text(&command, kind);
+            assert!(!text.contains("SECRET"), "{kind:?}: {text}");
+            assert!(!text.contains("API_KEY"), "{kind:?}: {text}");
+        }
+    }
 
     #[tokio::test]
     async fn shell_sets_no_color_by_default_and_profile_choices_win() {
@@ -637,6 +892,36 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(output.stdout, "unset:1");
+    }
+
+    #[tokio::test]
+    async fn shared_environment_reaches_shell_and_managed_jobs_and_overrides_defaults() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = ExecutionProfile {
+            workspace: root.path().into(),
+            environment: [("LANG".into(), "old".into())].into(),
+            shared_environment: [
+                ("SONAR_TOKEN".into(), "test-token".into()),
+                ("LANG".into(), "shared".into()),
+                ("EMPTY".into(), String::new()),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        for job in [false, true] {
+            let output = shell_mode(
+                &profile,
+                "printf '%s:%s:%s' \"$SONAR_TOKEN\" \"$LANG\" \"${EMPTY-unset}\"".into(),
+                1000,
+                CancellationToken::new(),
+                CancellationToken::new(),
+                job,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(output.stdout, "test-token:shared:");
+        }
     }
 
     #[tokio::test]

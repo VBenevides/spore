@@ -143,9 +143,7 @@ mod tests {
         let text = report.lines().join("\n");
         assert!(text.contains("stage=input samples=10"), "{text}");
         assert!(text.contains("p95_ms=40.000"), "{text}");
-        assert!(
-            !text.contains("stage=draw samples=0 p50_ms=0.000 p95_ms=0.000 max_ms=0.000") || true
-        );
+        assert!(text.contains("stage=draw samples=0"), "{text}");
     }
     #[test]
     fn the_buffer_is_bounded_and_keeps_the_first_samples() {

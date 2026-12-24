@@ -368,6 +368,66 @@ async fn legacy_startup_fallback_does_not_replace_the_displayed_primary_default(
 }
 
 #[tokio::test]
+async fn new_sessions_do_not_reuse_another_providers_endpoint() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = config(root.path());
+    config.provider = Some(Kind::OpenAiCompatible);
+    config.model = Some("local-model".into());
+    config.endpoint = Some("http://127.0.0.1:8081".into());
+    spore_harness::state::credential_store(&config.state_dir)
+        .add_account(
+            "codex",
+            Credential::OAuth {
+                access: Secret::new("fixture-codex"),
+                refresh: Secret::new("fixture-refresh"),
+                expires_at: now() + 3600,
+                account_id: None,
+                org_id: None,
+            },
+            None,
+        )
+        .unwrap();
+    let mut app = Application::open(config, std::env::current_exe().unwrap(), None)
+        .await
+        .unwrap();
+    assert_eq!(app.config.provider, Some(Kind::Codex));
+    assert_eq!(app.config.endpoint, None);
+    let original = app.session_id().to_owned();
+    app.switch_session(None).await.unwrap();
+    assert_eq!(app.config.provider, Some(Kind::Codex));
+    assert_eq!(app.config.endpoint, None);
+    let second = app.session_id().to_owned();
+    app.switch_session(Some(&original)).await.unwrap();
+    assert_eq!(app.config.endpoint, None);
+    app.switch_session(Some(&second)).await.unwrap();
+    assert_eq!(app.config.endpoint, None);
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn new_sessions_preserve_the_matching_providers_endpoint() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = config(root.path());
+    config.provider = Some(Kind::Codex);
+    config.endpoint = Some("http://127.0.0.1:8081".into());
+    let mut app = Application::open(config, std::env::current_exe().unwrap(), None)
+        .await
+        .unwrap();
+    assert_eq!(app.config.provider, Some(Kind::Codex));
+    assert_eq!(
+        app.config.endpoint.as_deref(),
+        Some("http://127.0.0.1:8081")
+    );
+    app.switch_session(None).await.unwrap();
+    assert_eq!(app.config.provider, Some(Kind::Codex));
+    assert_eq!(
+        app.config.endpoint.as_deref(),
+        Some("http://127.0.0.1:8081")
+    );
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn manual_selection_is_restored_only_for_its_session() {
     let root = tempfile::tempdir().unwrap();
     let mut app = Application::open(config(root.path()), std::env::current_exe().unwrap(), None)

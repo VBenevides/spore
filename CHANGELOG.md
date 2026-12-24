@@ -2,6 +2,78 @@
 
 All notable changes to Spore are documented here.
 
+## [0.1.4] - 2026-12-24
+
+This release adds sandbox controls, two agent backends, long-running services, document reading, and new providers.
+
+### Features
+
+**Agent and models**
+- Added two agent backends: `spore-regular` (default) and `spore-slim`, a lean loop derived from Pi 1.10.0. Choose one with `--agent-backend` or in Settings → AI Capabilities.
+- Added the OpenAI-compatible and Command Code providers.
+- Added a model catalog that updates between releases, and six OpenCode Go models.
+- Added deletion of saved models in the model picker.
+
+**Tools**
+- Added `read` support for PDF, DOCX, and spreadsheet files.
+- Added `files[]` to `read` and `edit`. An edit returns the changed lines, and a failed match shows the nearest lines.
+- Extended `search` with multiple patterns, filters, and context lines, and enabled it in the Default and Minimal profiles.
+- Added the `service` tool and the `/services` panel for long-running processes.
+- Changed `jobs start` to wait in the turn and return the result. Jobs can depend on other jobs, and a session runs at most 10 at once.
+- Added `generate-pdf`, `clean-agent-work`, and `engineering-audit` skills, and optional Typst and Ouro installation.
+
+**Sandbox and security**
+- Added a **Sandbox** settings tab and `/sandbox` to choose the backend per session.
+- Added hard path denial (`deny_read`, `deny_write`, exceptions) that applies in every approval mode.
+- Added extra writable roots, opt-in cloud and Kubernetes credentials, SSH agent forwarding, and `environment.env` values.
+- Added a private `/tmp`, CPU and memory limits, and a download folder that cannot run programs.
+- Added redaction of sensitive environment and dotenv values in model requests and command output.
+- Let ASK mode run shell commands that are proven read-only.
+- Added a session-only YOLO switch in the **Experimental** settings tab.
+
+**Sessions and context**
+- Changed automatic compaction to run in the background and during long interactions. `/compact` shows progress and can be cancelled.
+- Removed the fixed 128000-token compaction cap. The limit now follows the model window.
+- Changed a full journal to roll over in the same session. Old message content is removed permanently.
+- Added goal pausing and security, performance, architecture, and full analysis templates.
+- A prompt cancelled within five seconds, with no reply, is now forgotten.
+
+**Interface**
+- Added Ctrl+Y to copy the composer selection, `@` completion for absolute paths, and Home/End on the drawn row.
+- Changed Enter to steer the active turn by default.
+- Changed `/help` and other panels to open as content-sized overlays.
+
+### Fixes
+
+- Copied wrapped text and table cells without screen line breaks.
+- Returned to a higher-priority model route when its quota recovers, and kept the quota display current.
+- Kept a pinned model on resume, and moved an unpinned session off a route that no default slot names.
+- Listed sessions with a very long first prompt, and kept composer history within the open session.
+- Recovered from context limits, transient stops, malformed tool calls, and cut-off summaries, and showed the error for a failed turn.
+- Applied a mode switch to the running turn.
+- Ended cancelled jobs with SIGTERM before the hard kill, and recovered job capacity at the store limit.
+- Hid sensitive arguments in approval notices and masked input in key tracing.
+- Opened the `/btw` page before the model answers.
+- Fixed settings reset, partial session and tool switches, and pasted text in queued messages.
+- Treated `cp -t` destinations as writes and rejected file reads over 64 MiB.
+- Mounted the host certificate store in the sandbox.
+
+### Performance
+
+- Reduced prompt size, repeated scans, and interface stalls during disk, network, and image work.
+
+### Breaking Changes
+
+- Delegated agents now share the parent workspace. Use `isolated: true` for a private copy.
+- With approvals off, reads outside the workspace and home are now denied.
+- The default shell timeout is now 300 seconds.
+- Removed automatic job follow-up, the `job_follow_up` command, and `jobs wait`. `automatic_job_response` has no effect.
+- Removed `compact_background` and `compact_parallel_prepare` behavior.
+- Removed the `review` goal template. Use `full-analysis`.
+- Removed the `architecture-review`, `code-analysis`, `spec-planner`, and `spec-solver` skills. Use `engineering-audit`, `todo-planner`, and `todo-solver`.
+- Renamed `max_agents` to `max_subagents` (`--max-agents` changes too).
+- Protocol clients must handle the `timed_out`, `stalled`, and `blocked` job statuses, the job `kind` field, and the new `verification_evidence` event.
+
 ## [0.1.3] - 2026-12-08
 
 This release focuses on performance. It reduces the memory that the server uses to hold session journals.

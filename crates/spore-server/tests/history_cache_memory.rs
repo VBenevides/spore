@@ -12,6 +12,10 @@ use spore_harness::{application::Application, config::Config};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
+/// The heap counter is global to this binary, so tests that run together would
+/// count each other's allocations. Each test holds this lock for its whole run.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 
@@ -180,6 +184,7 @@ fn large_journal(root: &std::path::Path, count: usize) -> (Config, std::path::Pa
 
 #[tokio::test]
 async fn a_running_turn_keeps_no_second_record_copy() {
+    let _serial = SERIAL.lock().await;
     let root = tempfile::tempdir().unwrap();
     let (config, journal) = large_journal(root.path(), 300);
     let size = std::fs::metadata(&journal).unwrap().len();
@@ -274,6 +279,7 @@ async fn a_running_turn_keeps_no_second_record_copy() {
 
 #[tokio::test]
 async fn a_record_appended_during_a_turn_is_visible_to_the_next_read() {
+    let _serial = SERIAL.lock().await;
     // E1: the turn owns the application, so a read must see what the journal
     // already holds. The server reads the confirmed records from disk.
     let root = tempfile::tempdir().unwrap();
@@ -333,6 +339,7 @@ async fn a_record_appended_during_a_turn_is_visible_to_the_next_read() {
 
 #[tokio::test]
 async fn an_empty_journal_replies_without_a_panic() {
+    let _serial = SERIAL.lock().await;
     // E4: no pages yet. The page list is empty, and a read says so.
     let root = tempfile::tempdir().unwrap();
     let workspace = root.path().join("work");
@@ -411,6 +418,7 @@ fn write_journal(root: &std::path::Path, session: &str, text: &str) -> std::path
 
 #[tokio::test]
 async fn a_session_switch_leaves_no_page_from_the_old_session() {
+    let _serial = SERIAL.lock().await;
     // E3: switching sessions must not leave the old session's pages behind. The
     // branch and delete halves of this case run in `branching.rs` and
     // `session_trash.rs`.
@@ -489,6 +497,7 @@ async fn a_session_switch_leaves_no_page_from_the_old_session() {
 
 #[test]
 fn a_read_during_an_append_never_sees_a_torn_record() {
+    let _serial = SERIAL.blocking_lock();
     // E5: a reader parses the journal while another task appends. Every read
     // succeeds, so no reply carries a half-written record.
     let root = tempfile::tempdir().unwrap();

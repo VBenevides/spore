@@ -117,7 +117,7 @@ fn menus_render_at_small_sizes_and_keep_selection_visible() {
     // Open API Keys, then select Anthropic.
     ui.move_selection(1);
     ui.choose();
-    ui.move_selection(1);
+    ui.move_selection(2);
     for (width, height) in [(1, 1), (2, 2), (40, 10), (120, 24)] {
         render(width, height, &state, &Editor::default(), &ui);
     }
@@ -176,7 +176,7 @@ fn footer_renders_three_rows_and_switches_to_streaming_hints() {
 
     state.busy = true;
     let streaming = render(120, 24, &state, &Editor::default(), &ui);
-    assert!(streaming.contains("Esc cancel · send: queue · Alt+Enter steer · Ctrl+O details"));
+    assert!(streaming.contains("Esc cancel · send: steer · Alt+Enter steer · Ctrl+O details"));
     assert!(!streaming.contains("Enter send"));
 
     state.queued.push_back("queued follow-up".into());
@@ -518,7 +518,7 @@ fn jobs_panel_renders_tabs_status_elapsed_and_keeps_conversation() {
 }
 
 #[test]
-fn agent_detail_replaces_chat_and_shows_sub_agent_header() {
+fn agent_detail_opens_over_chat_and_shows_sub_agent_header() {
     let mut state = operations_state();
     let mut ui = Interaction::default();
     let action = ui.submit("/agents", &mut state).unwrap().unwrap();
@@ -547,9 +547,10 @@ fn agent_detail_replaces_chat_and_shows_sub_agent_header() {
     assert!(text.contains("checking the logs"), "{text}");
     assert!(text.contains("rg failure"), "{text}");
     assert!(
-        !text.contains("conversation survives behind overlays"),
-        "{text}"
+        text.contains("conversation survives behind overlays"),
+        "the chat stays visible behind the detail modal: {text}"
     );
+    assert!(text.contains("Agent detail"), "{text}");
 }
 
 #[test]
@@ -619,6 +620,46 @@ fn narrow_widths_wrap_command_results_and_clip_notice_strips() {
     let rows = render_rows(12, 24, &state, &editor, &ui);
     assert!(rows.iter().any(|row| row.contains("[notice]")), "{rows:?}");
     assert!(!rows.iter().any(|row| row.contains("Approval pending")));
+}
+
+#[test]
+fn compatible_login_prompts_for_endpoint_then_accepts_an_empty_key() {
+    let mut state = ClientState::default();
+    let mut ui = Interaction::default();
+    let action = ui
+        .submit("/login openai-compatible", &mut state)
+        .unwrap()
+        .unwrap();
+    ui.track("start".into(), action.pending);
+    ui.receive(&json!({"id":"start","result":{"provider":"openai-compatible","method":"compatible_endpoint"}}), &mut state);
+    assert!(ui.instructions().join(" ").contains("endpoint"));
+    let mut editor = Editor::default();
+    for c in "http://127.0.0.1:8000/v1".chars() {
+        editor.insert(c);
+    }
+    let screen = render(120, 24, &state, &editor, &ui);
+    assert!(screen.contains("http://127.0.0.1:8000/v1"), "{screen}");
+    assert!(ui.submit("", &mut state).is_err());
+    let action = ui
+        .submit("http://127.0.0.1:8000/v1", &mut state)
+        .unwrap()
+        .unwrap();
+    ui.track("endpoint".into(), action.pending);
+    ui.receive(&json!({"id":"endpoint","result":{"provider":"openai-compatible","method":"compatible_key"}}), &mut state);
+    assert!(ui.instructions().join(" ").contains("optional API key"));
+    assert!(ui.masked());
+    let mut secret_editor = Editor::default();
+    for c in "fixture-secret".chars() {
+        secret_editor.insert(c);
+    }
+    let screen = render(120, 24, &state, &secret_editor, &ui);
+    assert!(!screen.contains("fixture-secret"), "{screen}");
+    assert!(screen.contains("********"), "{screen}");
+    let action = ui.submit("", &mut state).unwrap().unwrap();
+    assert!(matches!(
+        action.command,
+        spore_protocol::Command::LoginComplete { .. }
+    ));
 }
 
 #[test]

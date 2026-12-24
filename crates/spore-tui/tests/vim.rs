@@ -839,3 +839,24 @@ fn a_second_key_clears_the_recall_flag() {
         "the flag is consumed once, so a later keystroke is not a recall"
     );
 }
+
+#[test]
+fn repeat_count_9999_stays_bounded_and_keeps_the_capacity_limit() {
+    let (mut vim, mut editor) = setup("a");
+    keys(&mut vim, &mut editor, "yy");
+    let started = std::time::Instant::now();
+    keys(&mut vim, &mut editor, "9999p");
+    let elapsed = started.elapsed();
+    assert_eq!(editor.text().chars().count(), 19_999);
+    assert!(editor.text().chars().count() <= 65_536);
+    assert!(editor.text().chars().all(|c| c == 'a' || c == '\n'));
+    assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
+
+    let (mut vim, mut editor) = setup(&"abcdefghij".repeat(500));
+    keys(&mut vim, &mut editor, "x");
+    let started = std::time::Instant::now();
+    keys(&mut vim, &mut editor, "9999.");
+    let elapsed = started.elapsed();
+    assert_eq!(editor.text(), "");
+    assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
+}

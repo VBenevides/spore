@@ -60,6 +60,7 @@ fn cache_v2_roundtrips_reasoning_metadata_and_limits() {
             created: Some(1_700_000_000),
             context_tokens: Some(1_000_000),
             output_tokens: Some(384_000),
+            supports_images: None,
             reasoning_efforts: Some(["low", "high", "max"].map(str::to_owned).to_vec()),
             reasoning_field: Some("reasoning_content".into()),
         }]

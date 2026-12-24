@@ -4,7 +4,20 @@ use spore_tui::{
     commands::{Interaction, Mode},
     greeting::placement,
     settings::Window,
+    theme::{ColorMode, Theme},
 };
+
+fn draw_ui(frame: &mut ratatui::Frame, state: &ClientState, editor: &Editor, ui: &Interaction) {
+    let theme = Theme::new(
+        if state.preferences.colors {
+            ColorMode::TrueColor
+        } else {
+            ColorMode::None
+        },
+        false,
+    );
+    spore_tui::ui::draw_interactive_with_theme(frame, state, editor, 0, ui, theme);
+}
 #[test]
 fn portable_layouts_are_bounded_and_have_text_only_fallbacks() {
     for (width, height) in [(120, 25), (55, 12), (40, 20), (20, 5), (1, 1), (0, 0)] {
@@ -49,9 +62,7 @@ fn opaque_panels_hide_the_entire_logo_and_close_restores_the_greeter() {
     let mut terminal = Terminal::new(TestBackend::new(120, 35)).unwrap();
     for modal in [true, false, true, false] {
         ui.settings = modal.then(Window::default);
-        terminal
-            .draw(|f| spore_tui::ui::draw_interactive(f, &state, &editor, 0, &ui))
-            .unwrap();
+        terminal.draw(|f| draw_ui(f, &state, &editor, &ui)).unwrap();
         let text = terminal
             .backend()
             .buffer()
@@ -71,9 +82,7 @@ fn opaque_panels_hide_the_entire_logo_and_close_restores_the_greeter() {
         user_code: None,
         expires_in: None,
     };
-    terminal
-        .draw(|f| spore_tui::ui::draw_interactive(f, &state, &editor, 0, &ui))
-        .unwrap();
+    terminal.draw(|f| draw_ui(f, &state, &editor, &ui)).unwrap();
     let login_text = terminal
         .backend()
         .buffer()
@@ -85,9 +94,7 @@ fn opaque_panels_hide_the_entire_logo_and_close_restores_the_greeter() {
     assert!(login_text.contains('▀') || login_text.contains('▄'));
     state.preferences.colors = false;
     ui.mode = Mode::Chat;
-    terminal
-        .draw(|f| spore_tui::ui::draw_interactive(f, &state, &editor, 0, &ui))
-        .unwrap();
+    terminal.draw(|f| draw_ui(f, &state, &editor, &ui)).unwrap();
     let text = terminal
         .backend()
         .buffer()

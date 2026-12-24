@@ -6,6 +6,9 @@ use std::{borrow::Cow, io::Write};
 const MAX_INPUT_BYTES: usize = 1_048_576;
 /// Visible stdout after reduction, excluding a short recovery marker.
 const MAX_VISIBLE_BYTES: usize = 32 * 1024;
+/// Test logs recur in every later request; keep a smaller recoverable preview.
+const MAX_TEST_VISIBLE_BYTES: usize = 8 * 1024;
+const MAX_TEST_VISIBLE_LINES: usize = 120;
 /// Space reserved for the recovery marker so the final stdout stays bounded.
 const MARKER_RESERVE: usize = 512;
 /// Keep the beginning and end of long non-progress output.
@@ -20,6 +23,7 @@ pub(crate) enum Family {
     Pnpm,
     Yarn,
     Bun,
+    Mocha,
     Pytest,
     GoTest,
     Make,
@@ -58,19 +62,45 @@ impl Profile {
     }
 }
 
-/// Only a single simple invocation made from whitespace-separated safe argument
-/// tokens is recognized. This is a fixed allowlist, never a shell parser. Any
-/// pipeline, redirection, separator, substitution, quote, glob, comment, tab,
-/// newline, extra space, or leading/trailing space makes the command ineligible.
+/// Recognize one simple invocation, optionally after `cd PATH && ` with a single
+/// safe, non-option path. This is a fixed allowlist, never a shell parser. Other
+/// compounds, pipelines, redirections, substitutions, quotes, and comments stay
+/// ineligible. Simple Mocha file globs are allowed. No command is rewritten.
 pub(crate) fn classify(command: &str) -> Option<Profile> {
     if command.is_empty() || command != command.trim() || command.contains(['\n', '\r', '\t']) {
         return None;
     }
+    let command = if let Some((directory, invocation)) = command.split_once(" && ") {
+        let directory = directory.strip_prefix("cd ")?;
+        if !safe_argument(directory) || directory.starts_with('-') {
+            return None;
+        }
+        invocation
+    } else {
+        command
+    };
     let tokens = command.split(' ').collect::<Vec<_>>();
-    if tokens.iter().any(|token| !safe_argument(token)) {
+    let (name, args) = tokens.split_first()?;
+    let mocha = matches!(
+        *name,
+        "mocha" | "./node_modules/.bin/mocha" | "node_modules/.bin/mocha"
+    ) || (*name == "npx"
+        && matches!(args, ["mocha", ..] | ["--no-install", "mocha", ..]));
+    if !safe_argument(name)
+        || args.iter().any(|token| {
+            !safe_argument(token)
+                && !(mocha
+                    && !token.is_empty()
+                    && token
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.:/=+,@*?[]".contains(&b)))
+        })
+    {
         return None;
     }
-    let (name, args) = tokens.split_first()?;
+    if mocha {
+        return Some(Profile::new(Family::Mocha, Mode::Test));
+    }
     match *name {
         "cargo" => cargo(args),
         "npm" => node(Family::Npm, args, false),
@@ -96,6 +126,230 @@ pub(crate) fn classify(command: &str) -> Option<Profile> {
         "podman" => container(Family::Podman, args),
         _ => None,
     }
+}
+
+#[derive(Debug, PartialEq)]
+enum SearchToken {
+    Word(String),
+    And,
+    Pipe,
+}
+
+/// Quote-aware tokenizer for search status classification only. It rejects
+/// expansions, control characters, redirections, lists, and other operators.
+fn search_tokens(command: &str) -> Option<Vec<SearchToken>> {
+    let mut tokens = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut quote = None;
+    let mut chars = command.chars().peekable();
+    while let Some(character) = chars.next() {
+        if let Some(delimiter) = quote {
+            match character {
+                '\n' | '\r' | '\0' => return None,
+                '`' | '$' => return None,
+                '\\' => {
+                    let next = chars.next()?;
+                    if matches!(next, '\n' | '\r' | '\0') {
+                        return None;
+                    }
+                    word.push(next);
+                    in_word = true;
+                }
+                c if c == delimiter => quote = None,
+                c => {
+                    word.push(c);
+                    in_word = true;
+                }
+            }
+            continue;
+        }
+        match character {
+            '\'' | '"' => {
+                quote = Some(character);
+                in_word = true;
+            }
+            '\\' => {
+                let next = chars.next()?;
+                if matches!(next, '\n' | '\r' | '\0') {
+                    return None;
+                }
+                word.push(next);
+                in_word = true;
+            }
+            ' ' => {
+                if in_word {
+                    tokens.push(SearchToken::Word(std::mem::take(&mut word)));
+                    in_word = false;
+                }
+            }
+            '&' if chars.peek() == Some(&'&') => {
+                chars.next();
+                if in_word {
+                    tokens.push(SearchToken::Word(std::mem::take(&mut word)));
+                    in_word = false;
+                }
+                tokens.push(SearchToken::And);
+            }
+            '|' if chars.peek() != Some(&'|') => {
+                if in_word {
+                    tokens.push(SearchToken::Word(std::mem::take(&mut word)));
+                    in_word = false;
+                }
+                tokens.push(SearchToken::Pipe);
+            }
+            '\n' | '\r' | '\t' | '\0' | ';' | '&' | '|' | '`' | '$' | '>' | '<' | '(' | ')'
+            | '{' | '}' | '#' => return None,
+            c if c.is_control() => return None,
+            c => {
+                word.push(c);
+                in_word = true;
+            }
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if in_word {
+        tokens.push(SearchToken::Word(word));
+    }
+    (!tokens.is_empty()).then_some(tokens)
+}
+
+fn strip_leading_cd(tokens: &[SearchToken]) -> Option<&[SearchToken]> {
+    let Some(SearchToken::Word(program)) = tokens.first() else {
+        return Some(tokens);
+    };
+    if program != "cd" {
+        return Some(tokens);
+    }
+    let Some(SearchToken::Word(directory)) = tokens.get(1) else {
+        return None;
+    };
+    if tokens.get(2) != Some(&SearchToken::And)
+        || directory.is_empty()
+        || directory.starts_with('-')
+    {
+        return None;
+    }
+    Some(&tokens[3..])
+}
+
+/// One search command occupies one stage. Each argument is already tokenized,
+/// so quoted patterns and include globs stay visible without shell expansion.
+fn search_words(words: &[String]) -> bool {
+    let Some((program, args)) = words.split_first() else {
+        return false;
+    };
+    matches!(program.as_str(), "grep" | "rg") && !args.is_empty()
+}
+
+fn limiter_words(words: &[String]) -> bool {
+    let Some((program, args)) = words.split_first() else {
+        return false;
+    };
+    if !matches!(program.as_str(), "head" | "tail") {
+        return false;
+    }
+    let mut index = 0;
+    while index < args.len() {
+        let word = &args[index];
+        if word == "-n" {
+            index += 1;
+            let Some(count) = args.get(index) else {
+                return false;
+            };
+            if count.is_empty() || !count.bytes().all(|byte| byte.is_ascii_digit()) {
+                return false;
+            }
+        } else {
+            let digits = word.strip_prefix('-').unwrap_or(word);
+            let digits = digits.strip_prefix('n').unwrap_or(digits);
+            if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                return false;
+            }
+        }
+        index += 1;
+    }
+    true
+}
+
+/// Only an unambiguous search invocation can turn exit 1 into a normal no-match.
+pub(crate) fn search_only(command: &str) -> bool {
+    let Some(tokens) = search_tokens(command) else {
+        return false;
+    };
+    let Some(rest) = strip_leading_cd(&tokens) else {
+        return false;
+    };
+    if rest
+        .iter()
+        .any(|token| !matches!(token, SearchToken::Word(_)))
+    {
+        return false;
+    }
+    let words: Vec<String> = rest
+        .iter()
+        .filter_map(|token| match token {
+            SearchToken::Word(word) => Some(word.clone()),
+            _ => None,
+        })
+        .collect();
+    search_words(&words)
+}
+
+/// True for `grep`/`rg` commands, optionally piped through `head`/`tail` and
+/// chained with `&&`, so exit 1 can only mean that a search found nothing.
+/// Redirections, substitutions, `;`, `||`, and every other program stay
+/// ineligible.
+pub(crate) fn search_pipeline_only(command: &str) -> bool {
+    let Some(tokens) = search_tokens(command) else {
+        return false;
+    };
+    let Some(rest) = strip_leading_cd(&tokens) else {
+        return false;
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    let mut seen = false;
+    let mut index = 0;
+    while index < rest.len() {
+        let mut stages: Vec<Vec<String>> = vec![Vec::new()];
+        while index < rest.len() {
+            match &rest[index] {
+                SearchToken::Word(word) => {
+                    stages.last_mut().expect("stage exists").push(word.clone());
+                    index += 1;
+                }
+                SearchToken::Pipe => {
+                    if stages.last().is_none_or(Vec::is_empty) {
+                        return false;
+                    }
+                    stages.push(Vec::new());
+                    index += 1;
+                }
+                SearchToken::And => {
+                    if stages.last().is_none_or(Vec::is_empty) {
+                        return false;
+                    }
+                    index += 1;
+                    break;
+                }
+            }
+        }
+        if stages.last().is_none_or(Vec::is_empty) {
+            return false;
+        }
+        if !search_words(&stages[0]) {
+            return false;
+        }
+        if !stages[1..].iter().all(|stage| limiter_words(stage)) {
+            return false;
+        }
+        seen = true;
+    }
+    seen
 }
 
 fn cargo(args: &[&str]) -> Option<Profile> {
@@ -202,12 +456,33 @@ struct ByteBound {
     omitted: usize,
 }
 
-pub(crate) fn reduce(profile: Profile, output: &mut ExecutionOutput) -> Result<(), ExecutionError> {
-    if output.exit_code != 0
-        || output.truncated
-        || output.stdout.len() + output.stderr.len() > MAX_INPUT_BYTES
-    {
-        return Ok(());
+/// A private recovery capture and whether reduction also changed the display.
+pub(crate) struct Capture {
+    pub(crate) reference: std::path::PathBuf,
+    pub(crate) reduced: bool,
+}
+
+/// Always retain the original foreground output in private storage. Reduce the
+/// visible result only for a recognized command whose caller opted in. A
+/// capture failure leaves the output untouched so the caller can report the
+/// limitation without losing status or content.
+pub(crate) fn capture_and_reduce(
+    profile: Option<Profile>,
+    output: &mut ExecutionOutput,
+    capture_directory: Option<(&std::path::Path, &std::path::Path)>,
+) -> Result<Capture, ExecutionError> {
+    let reference = capture(output, capture_directory)?;
+    let Some(profile) = profile else {
+        return Ok(Capture {
+            reference,
+            reduced: false,
+        });
+    };
+    if output.truncated || output.stdout.len() + output.stderr.len() > MAX_INPUT_BYTES {
+        return Ok(Capture {
+            reference,
+            reduced: false,
+        });
     }
     let sanitized = sanitize(&output.stdout);
     let controls = matches!(sanitized, Cow::Owned(_));
@@ -219,7 +494,8 @@ pub(crate) fn reduce(profile: Profile, output: &mut ExecutionOutput) -> Result<(
     for line in sanitized.split_inclusive('\n') {
         // Errors, warnings, failures, and panics are never treated as noise even
         // when a command exits successfully.
-        if !protected(line)
+        if output.exit_code == 0
+            && !protected(line)
             && let Some(noise) = noise(profile, line)
         {
             stats.record(noise);
@@ -227,31 +503,71 @@ pub(crate) fn reduce(profile: Profile, output: &mut ExecutionOutput) -> Result<(
             reduced.push_str(line);
         }
     }
-    let (reduced, line_bound) = limit_lines(reduced);
-    let (reduced, byte_bound) = limit_bytes(reduced);
-    if stats.removed == 0 && !controls && line_bound.is_none() && byte_bound.is_none() {
-        return Ok(());
+    let (line_limit, byte_limit) = if profile.mode == Mode::Test {
+        (MAX_TEST_VISIBLE_LINES, MAX_TEST_VISIBLE_BYTES)
+    } else {
+        (MAX_VISIBLE_LINES, MAX_VISIBLE_BYTES)
+    };
+    let (reduced, line_bound) = limit_lines(reduced, line_limit);
+    let (reduced, byte_bound) = limit_bytes_to(reduced, byte_limit - MARKER_RESERVE);
+    let (stderr, stderr_bound) = limit_bytes_to(output.stderr.clone(), 8 * 1024);
+    if stats.removed == 0
+        && !controls
+        && line_bound.is_none()
+        && byte_bound.is_none()
+        && stderr_bound.is_none()
+    {
+        return Ok(Capture {
+            reference,
+            reduced: false,
+        });
     }
     let saved = output.stdout.len().saturating_sub(reduced.len());
     if stats.removed > 0
         && !controls
         && line_bound.is_none()
         && byte_bound.is_none()
+        && stderr_bound.is_none()
         && saved < MIN_SAVINGS
     {
         // Do not discard a small amount of useful context for no benefit.
-        return Ok(());
+        return Ok(Capture {
+            reference,
+            reduced: false,
+        });
     }
-    let description = describe(profile, &stats, line_bound, byte_bound);
-    // Capture before changing visible output. A capture failure leaves the raw
-    // result untouched; the caller only adds a warning to stderr.
-    let reference = capture(output)?;
+    let mut description = describe(profile, &stats, line_bound, byte_bound);
+    if let Some(bound) = stderr_bound {
+        description.push_str(&format!(
+            "; stderr kept first and last bytes of {} bytes ({} omitted)",
+            bound.total, bound.omitted
+        ));
+    }
     let mut stdout = reduced;
     stdout.push_str(&format!(
         "\n[Reduced {description}. Private raw capture: {}. Retained until host removal.]\n",
         reference.display()
     ));
     output.stdout = stdout;
+    output.stderr = stderr;
+    Ok(Capture {
+        reference,
+        reduced: true,
+    })
+}
+
+#[cfg(test)]
+fn reduce(
+    profile: Profile,
+    output: &mut ExecutionOutput,
+    capture_directory: Option<(&std::path::Path, &std::path::Path)>,
+) -> Result<(), ExecutionError> {
+    let capture = capture_and_reduce(Some(profile), output, capture_directory)?;
+    if !capture.reduced
+        && let Some(parent) = capture.reference.parent()
+    {
+        let _ = std::fs::remove_dir_all(parent);
+    }
     Ok(())
 }
 
@@ -329,6 +645,7 @@ fn family_label(family: Family) -> &'static str {
         Family::Pnpm => "pnpm",
         Family::Yarn => "yarn",
         Family::Bun => "bun",
+        Family::Mocha => "mocha",
         Family::Pytest => "pytest",
         Family::GoTest => "go test",
         Family::Make => "make",
@@ -354,6 +671,13 @@ fn noise(profile: Profile, line: &str) -> Option<Noise> {
             }
         }
         Family::Npm | Family::Pnpm | Family::Yarn | Family::Bun => node_noise(profile.mode, line),
+        Family::Mocha => {
+            if node_test_pass(line) {
+                Some(Noise::TestPass)
+            } else {
+                mocha_dots(line).then_some(Noise::Progress)
+            }
+        }
         Family::Pytest => {
             if pytest_pass(line) {
                 Some(Noise::TestPass)
@@ -452,6 +776,7 @@ fn node_noise(mode: Mode, line: &str) -> Option<Noise> {
     }
     match mode {
         Mode::Test if node_test_pass(line) => Some(Noise::TestPass),
+        Mode::Test if mocha_dots(line) => Some(Noise::Progress),
         Mode::Install if node_install_notice(line) => Some(Noise::Install),
         _ => None,
     }
@@ -486,6 +811,14 @@ fn node_script_banner(line: &str) -> bool {
                 .is_some_and(|byte| byte.is_ascii_digit())
     });
     package_spec || (words.next().is_none() && !first.is_empty())
+}
+
+fn mocha_dots(line: &str) -> bool {
+    let text = line.trim();
+    !text.is_empty()
+        && text
+            .chars()
+            .all(|c| matches!(c, '.' | '․' | '·' | ',' | ' '))
 }
 
 fn node_test_pass(line: &str) -> bool {
@@ -625,13 +958,13 @@ fn protected(line: &str) -> bool {
     .any(|marker| lower.contains(marker))
 }
 
-fn limit_lines(text: String) -> (String, Option<LineBound>) {
+fn limit_lines(text: String, limit: usize) -> (String, Option<LineBound>) {
     let lines = text.split_inclusive('\n').collect::<Vec<_>>();
-    if lines.len() <= MAX_VISIBLE_LINES {
+    if lines.len() <= limit {
         return (text, None);
     }
-    let head = MAX_VISIBLE_LINES / 2;
-    let tail = MAX_VISIBLE_LINES - head;
+    let head = limit / 2;
+    let tail = limit - head;
     let middle_end = lines.len() - tail;
     let mut out = String::with_capacity(text.len().min(MAX_VISIBLE_BYTES));
     for line in &lines[..head] {
@@ -664,8 +997,7 @@ fn limit_lines(text: String) -> (String, Option<LineBound>) {
     )
 }
 
-fn limit_bytes(text: String) -> (String, Option<ByteBound>) {
-    let limit = MAX_VISIBLE_BYTES - MARKER_RESERVE;
+fn limit_bytes_to(text: String, limit: usize) -> (String, Option<ByteBound>) {
     if text.len() <= limit {
         return (text, None);
     }
@@ -774,7 +1106,10 @@ fn skip_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
     }
 }
 
-fn capture(output: &ExecutionOutput) -> Result<std::path::PathBuf, ExecutionError> {
+fn capture(
+    output: &ExecutionOutput,
+    capture_directory: Option<(&std::path::Path, &std::path::Path)>,
+) -> Result<std::path::PathBuf, ExecutionError> {
     #[cfg(not(unix))]
     return Err(ExecutionError::Denied(
         "output reduction requires verified private capture permissions".into(),
@@ -782,10 +1117,14 @@ fn capture(output: &ExecutionOutput) -> Result<std::path::PathBuf, ExecutionErro
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let directory = tempfile::Builder::new()
+        let mut builder = tempfile::Builder::new();
+        builder
             .prefix("spore-reduced-")
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()?;
+            .permissions(std::fs::Permissions::from_mode(0o700));
+        let directory = match capture_directory {
+            Some((host, _)) => builder.tempdir_in(host)?,
+            None => builder.tempdir()?,
+        };
         let path = directory.path().join("raw.json");
         let mut file = std::fs::OpenOptions::new()
             .write(true)
@@ -796,9 +1135,19 @@ fn capture(output: &ExecutionOutput) -> Result<std::path::PathBuf, ExecutionErro
         file.flush()?;
         file.sync_all()?;
         std::fs::File::open(directory.path())?.sync_all()?;
-        let reference = path.display().to_string();
+        let reference = match capture_directory {
+            Some((_, visible)) => visible
+                .join(
+                    directory
+                        .path()
+                        .file_name()
+                        .expect("temporary directory name"),
+                )
+                .join("raw.json"),
+            None => path,
+        };
         let _retained = directory.keep();
-        Ok(reference.into())
+        Ok(reference)
     }
 }
 
@@ -839,6 +1188,30 @@ mod tests {
     fn safe_single_family_commands_only() {
         for (command, profile) in [
             ("cargo test", Profile::new(Family::Cargo, Mode::Test)),
+            (
+                "cd /app && cargo test",
+                Profile::new(Family::Cargo, Mode::Test),
+            ),
+            (
+                "cd ../repo && npm test",
+                Profile::new(Family::Npm, Mode::Test),
+            ),
+            (
+                "cd /app && npx mocha test/*.js --reporter dot",
+                Profile::new(Family::Mocha, Mode::Test),
+            ),
+            (
+                "./node_modules/.bin/mocha",
+                Profile::new(Family::Mocha, Mode::Test),
+            ),
+            (
+                "npx mocha test/hash.js --timeout 60000",
+                Profile::new(Family::Mocha, Mode::Test),
+            ),
+            (
+                "cd /app && npx --no-install mocha test/hash.js --timeout 60000",
+                Profile::new(Family::Mocha, Mode::Test),
+            ),
             (
                 "cargo test --workspace --all-features --locked --offline",
                 Profile::new(Family::Cargo, Mode::Test),
@@ -909,6 +1282,23 @@ mod tests {
             assert_eq!(classify(command), Some(profile), "{command}");
         }
         for command in [
+            "cd /app && cd src && cargo test",
+            "cd /app && cargo test && echo ok",
+            "cd /app && cargo test | cat",
+            "cd /app && cargo test 2>&1",
+            "cd /app && cargo test; true",
+            "cd /app && unknown command",
+            "cd /app && npx other-runner",
+            "cd -- /app && cargo test",
+            "cd - && cargo test",
+            "cd /app; false && cargo test",
+            "cd /app || true && cargo test",
+            "cd $(pwd) && cargo test",
+            "cd \"/app\" && cargo test",
+            "cd  /app && cargo test",
+            "cd /app &&  cargo test",
+            "cd /app && ",
+            "cd /app && npx mocha test/*.js > output.log",
             "cargo test | cat",
             "cargo test; true",
             "cargo test && echo ok",
@@ -1114,7 +1504,7 @@ mod tests {
         for (command, original, absent, retained, description) in cases {
             let profile = classify(command).expect(command);
             let mut output = output(original.clone());
-            reduce(profile, &mut output).expect(command);
+            reduce(profile, &mut output, None).expect(command);
             assert!(
                 output.stdout.contains("Private raw capture:"),
                 "{command}: {}",
@@ -1213,7 +1603,7 @@ mod tests {
                 exit_code,
                 truncated,
             };
-            reduce(classify("cargo test").unwrap(), &mut output).unwrap();
+            reduce(classify("cargo test").unwrap(), &mut output, None).unwrap();
             assert_eq!(output.stdout, stdout);
             assert_eq!(output.stderr, "error");
             assert_eq!(output.exit_code, exit_code);
@@ -1227,7 +1617,7 @@ mod tests {
                         progress 1\rprogress 2\rDone\n\
                         \x1b[?25l\x07\x08\x00\tindented\n";
         let mut output = output(original);
-        reduce(classify("pytest -q").unwrap(), &mut output).unwrap();
+        reduce(classify("pytest -q").unwrap(), &mut output, None).unwrap();
         assert!(!output.stdout.contains('\x1b'));
         assert!(!output.stdout.contains('\r'));
         // Newlines are retained and tabs are normalized to spaces; no other
@@ -1256,25 +1646,28 @@ mod tests {
             .map(|index| format!("line {index:05} {}\n", "x".repeat(200)))
             .collect::<String>();
         assert!(original.len() < MAX_INPUT_BYTES);
-        let mut output = output(original.clone());
-        reduce(classify("rg needle .").unwrap(), &mut output).unwrap();
-        assert!(
-            output.stdout.len() <= MAX_VISIBLE_BYTES,
-            "{}",
-            output.stdout.len()
-        );
-        assert!(output.stdout.contains("lines omitted") || output.stdout.contains("bytes omitted"));
-        assert!(output.stdout.contains("Private raw capture:"));
-        let path = capture_path(&output.stdout);
-        assert_eq!(raw(&path)["stdout"], original);
-        cleanup(&path);
+        for (command, budget) in [
+            ("rg needle .", MAX_VISIBLE_BYTES),
+            ("cargo test", MAX_TEST_VISIBLE_BYTES),
+        ] {
+            let mut output = output(original.clone());
+            reduce(classify(command).unwrap(), &mut output, None).unwrap();
+            assert!(output.stdout.len() <= budget, "{}", output.stdout.len());
+            assert!(
+                output.stdout.contains("lines omitted") || output.stdout.contains("bytes omitted")
+            );
+            assert!(output.stdout.contains("Private raw capture:"));
+            let path = capture_path(&output.stdout);
+            assert_eq!(raw(&path)["stdout"], original);
+            cleanup(&path);
+        }
     }
 
     #[test]
     fn small_reductions_do_not_lose_context_for_no_benefit() {
         let original = "test suite::case ... ok\n";
         let mut output = output(original);
-        reduce(classify("cargo test").unwrap(), &mut output).unwrap();
+        reduce(classify("cargo test").unwrap(), &mut output, None).unwrap();
         assert_eq!(output.stdout, original);
     }
 
@@ -1290,7 +1683,7 @@ mod tests {
             exit_code: 0,
             truncated: false,
         };
-        reduce(classify("cargo build").unwrap(), &mut output).unwrap();
+        reduce(classify("cargo build").unwrap(), &mut output, None).unwrap();
         assert!(!output.stdout.contains("Compiling crate_0"));
         assert!(!output.stdout.contains("Compiling crate_19"));
         assert!(output.stdout.contains("warning: unused value"));
@@ -1309,7 +1702,7 @@ mod tests {
             exit_code: 1,
             truncated: false,
         };
-        reduce(classify("cargo build").unwrap(), &mut output).unwrap();
+        reduce(classify("cargo build").unwrap(), &mut output, None).unwrap();
         assert_eq!(output.stdout, failed);
         assert_eq!(output.exit_code, 1);
     }
@@ -1326,7 +1719,7 @@ mod tests {
             exit_code: 0,
             truncated: false,
         };
-        reduce(classify("cargo test").unwrap(), &mut output).unwrap();
+        reduce(classify("cargo test").unwrap(), &mut output, None).unwrap();
         assert!(output.stdout.len() < original.len());
         assert!(output.stdout.contains("unknown detail"));
         assert!(output.stdout.contains("test odd name ... ok"));
@@ -1351,6 +1744,73 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn recovery_capture_uses_host_storage_but_returns_the_tool_visible_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let host = tempfile::tempdir().unwrap();
+        let visible = std::path::Path::new("/output");
+        let original = (0..100)
+            .map(|i| format!("test suite::case_{i} ... ok\n"))
+            .collect::<String>();
+        let mut output = output(original.clone());
+        reduce(
+            classify("cargo test").unwrap(),
+            &mut output,
+            Some((host.path(), visible)),
+        )
+        .unwrap();
+        let reference = capture_path(&output.stdout);
+        assert!(reference.starts_with(visible));
+        assert!(
+            reference
+                .parent()
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("spore-reduced-")
+        );
+        assert!(!output.stdout.contains(host.path().to_str().unwrap()));
+        let path = host.path().join(reference.strip_prefix(visible).unwrap());
+        assert_eq!(raw(&path)["stdout"], original);
+        assert_eq!(raw(&path)["stderr"], "warning: keep stderr");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
+
+    #[test]
+    fn missing_capture_storage_does_not_fall_back_to_host_tmp_or_change_output() {
+        let host = tempfile::tempdir().unwrap();
+        let missing = host.path().join("missing");
+        let original = (0..100)
+            .map(|i| format!("test suite::case_{i} ... ok\n"))
+            .collect::<String>();
+        let mut output = output(original.clone());
+        assert!(
+            reduce(
+                classify("cargo test").unwrap(),
+                &mut output,
+                Some((&missing, std::path::Path::new("/output")))
+            )
+            .is_err()
+        );
+        assert_eq!(output.stdout, original);
+        assert_eq!(output.stderr, "warning: keep stderr");
+        assert!(!missing.exists());
+    }
+
+    #[test]
     fn test_progress_and_doc_passes_are_reduced_together() {
         let original = (0..20)
             .map(|index| format!("   Compiling dependency_{index} v0.1.0\n"))
@@ -1362,7 +1822,7 @@ mod tests {
             exit_code: 0,
             truncated: false,
         };
-        reduce(classify("cargo test").unwrap(), &mut output).unwrap();
+        reduce(classify("cargo test").unwrap(), &mut output, None).unwrap();
         assert!(
             output
                 .stdout

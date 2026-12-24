@@ -2,6 +2,32 @@ use spore_policy::*;
 use tokio_util::sync::CancellationToken;
 
 #[tokio::test]
+async fn explicitly_shared_environment_reaches_a_sandboxed_shell_without_visible_home() {
+    let root = tempfile::tempdir().unwrap();
+    let backend = bubblewrap::BubblewrapBackend::new(env!("CARGO_BIN_EXE_spore-worker").into());
+    let environment = backend
+        .create(ExecutionProfile {
+            workspace: root.path().into(),
+            shared_environment: [("SONAR_TOKEN".into(), "test-token".into())].into(),
+            ..Default::default()
+        })
+        .await
+        .expect("Bubblewrap and user namespaces must work for this gate");
+    let output = environment
+        .execute(
+            Operation::Shell {
+                command: "printf '%s' \"$SONAR_TOKEN\"".into(),
+                timeout_ms: 1000,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(output.stdout, "test-token");
+    environment.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn bubblewrap_confines_file_tools_and_shell_commands() {
     let root = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();

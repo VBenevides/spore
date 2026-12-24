@@ -106,13 +106,19 @@ impl ToolPolicy {
         arguments: &serde_json::Value,
         cancel: &CancellationToken,
     ) -> Result<(), ExecutionError> {
-        let inspection = name == "bash"
-            && arguments
-                .get("command")
-                .and_then(serde_json::Value::as_str)
-                .and_then(crate::inspection::classify)
-                .is_some();
-        self.authorize(name, read_only || inspection, cancel)
+        let command = (name == "bash")
+            .then(|| arguments.get("command").and_then(serde_json::Value::as_str))
+            .flatten();
+        let inspection = command.and_then(crate::inspection::classify).is_some();
+        // ASK keeps an investigation available: a shell command that the guard
+        // proves read-only runs, while every write and every unknown program
+        // stays denied.
+        let proven_read = self
+            .guard
+            .as_ref()
+            .zip(command)
+            .is_some_and(|(guard, command)| guard.command_read_only(command));
+        self.authorize(name, read_only || inspection || proven_read, cancel)
     }
     pub fn authorize(
         &self,
@@ -130,7 +136,7 @@ impl ToolPolicy {
         }
         if matches!(self.mode, Mode::Ask) && !read_only {
             return Err(ExecutionError::Denied(
-                "ASK mode does not permit mutation or shell execution; choose ACT explicitly"
+                "ASK mode does not permit file writes or mutating commands; choose ACT explicitly. Read-only tools and read-only shell commands remain available."
                     .into(),
             ));
         }
@@ -167,6 +173,48 @@ mod tests {
             policy.guard_decision("bash", &json!({"command": "python script.py"})),
             Some(GuardDecision::Ask(_))
         ));
+    }
+
+    #[test]
+    fn ask_mode_allows_proved_reads_and_denies_writes() {
+        let guard = Arc::new(Guard::new(GuardPolicy::default()).expect("guard"));
+        let policy = ToolPolicy::new(Mode::Ask, ["read", "edit", "bash"])
+            .with_guard(PermissionMode::Permissive, guard);
+        let cancel = CancellationToken::new();
+
+        assert!(
+            policy
+                .authorize_call("read", true, &json!({"path": "Cargo.toml"}), &cancel)
+                .is_ok()
+        );
+        for command in ["ls", "pwd", "git status", "git diff", "wc"] {
+            assert!(
+                policy
+                    .authorize_call("bash", false, &json!({"command": command}), &cancel)
+                    .is_ok(),
+                "{command}"
+            );
+        }
+        for command in [
+            "rm -rf src",
+            "sed -i s/a/b/ src/lib.rs",
+            "printf x > out.txt",
+            "python build.py",
+            "make install",
+            "rg TODO | tee out.txt",
+        ] {
+            assert!(
+                policy
+                    .authorize_call("bash", false, &json!({"command": command}), &cancel)
+                    .is_err(),
+                "{command}"
+            );
+        }
+        assert!(
+            policy
+                .authorize_call("edit", false, &json!({"path": "Cargo.toml"}), &cancel)
+                .is_err()
+        );
     }
 
     #[test]

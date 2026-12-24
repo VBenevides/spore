@@ -55,18 +55,7 @@ for binary in spore-tui spore-server; do
     install -m 755 "$package/bin/$binary" "$temporary"
     mv -f -- "$temporary" "$home/bin/$binary"
 done
-# Preserve custom and previously installed skills. Install missing bundled skills.
-for skill in "$package"/skills/*/; do
-    [[ -f $skill/SKILL.md ]] || continue
-    skill_name=$(basename -- "$skill")
-    destination="$home/skills/$skill_name"
-    if [[ -e $destination || -L $destination ]]; then
-        printf 'Kept existing skill: %s\n' "$skill_name"
-        continue
-    fi
-    cp -R -- "$skill" "$destination"
-    chmod -R go-rwx -- "$destination"
-done
+# Default skills and references are embedded in the binaries. Preserve local overrides.
 ln -sfn -- "$home/bin/spore-tui" "$command"
 printf 'Installed Spore %s\nCommand: %s\nRun: spore\n' "$version" "$command"
 case ":$PATH:" in

@@ -42,7 +42,10 @@ pub(super) async fn rejection(
     let route = match kind {
         Kind::Codex => "Codex subscription",
         Kind::Claude => "Claude subscription",
+        Kind::CommandCode => "Command Code API",
+        Kind::CommandCodeSub => "Command Code subscription",
         Kind::OpenAi => "OpenAI API",
+        Kind::OpenAiCompatible => "OpenAI-compatible endpoint",
         Kind::Anthropic => "Anthropic API",
         Kind::OpenCode => "OpenCode Zen",
         Kind::OpenCodeGo => "OpenCode Go",

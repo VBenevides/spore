@@ -7,8 +7,8 @@ use ratatui::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    cell::RefCell,
-    collections::{BTreeMap, VecDeque},
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, HashMap, VecDeque},
     rc::Rc,
 };
 use unicode_width::UnicodeWidthChar;
@@ -23,6 +23,7 @@ pub const MAX_BLOCK_OVERRIDES: usize = 256;
 /// Accounted retained payload, excluding allocator metadata and live frame handles.
 pub const RENDER_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const LAYOUT_CACHE_BYTES: usize = 4 * 1024 * 1024;
+const LAYOUT_CACHE_ENTRIES: usize = 4096;
 /// Maximum visual body rows shown by a collapsed tool/skill/error block.
 const COLLAPSED_BODY_ROWS: usize = 4;
 /// Maximum visual header rows shown by a collapsed tool/skill/error block.
@@ -296,23 +297,45 @@ fn inline_line(text: &str, base: Style, code: Style, theme: Theme) -> Line<'stat
     inline_line_with_links(text, base, code, theme, &mut InlineContext::default(), 0)
 }
 
-/// The earliest inline delimiter in the text. At the same position the longer
+/// Inline delimiters in precedence order. At the same position the longer
 /// delimiter wins.
-fn next_delimiter(rest: &str) -> Option<(usize, &'static str)> {
+const INLINE_DELIMITERS: [&str; 8] = ["**", "__", "~~", "<u>", "`", "*", "_", "["];
+
+/// Absence is stable across suffixes. Every suffix starts after a delimiter or
+/// closer, whose last character is non-alphanumeric, so the underscore boundary
+/// rules give the same answer at the start of a later suffix.
+fn delimiter_slot(delimiter: &str) -> usize {
+    INLINE_DELIMITERS
+        .iter()
+        .position(|candidate| *candidate == delimiter)
+        .expect("every delimiter has a slot")
+}
+
+/// The earliest inline delimiter in the text. At the same position the longer
+/// delimiter wins. A delimiter that does not occur in this suffix cannot occur
+/// in a later suffix, so it is skipped after its first miss.
+fn next_delimiter(
+    rest: &str,
+    absent: &mut [bool; INLINE_DELIMITERS.len()],
+) -> Option<(usize, &'static str)> {
     let mut found: Option<(usize, &'static str)> = None;
-    for delimiter in ["**", "__", "~~", "<u>", "`", "*", "_", "["] {
-        let index = match delimiter {
+    for (slot, delimiter) in INLINE_DELIMITERS.iter().enumerate() {
+        if absent[slot] {
+            continue;
+        }
+        let index = match *delimiter {
             "__" | "_" => find_underscore_plain(rest, delimiter, 0, true),
-            _ => rest.find(delimiter),
+            _ => rest.find(*delimiter),
         };
         let Some(index) = index else {
+            absent[slot] = true;
             continue;
         };
         let better = found.is_none_or(|(current, current_delimiter)| {
             index < current || (index == current && delimiter.len() > current_delimiter.len())
         });
         if better {
-            found = Some((index, delimiter));
+            found = Some((index, *delimiter));
         }
     }
     found
@@ -348,8 +371,10 @@ fn inline_line_with_links(
     }
     let mut spans = Vec::new();
     let mut rest = text;
+    let mut absent = [false; INLINE_DELIMITERS.len()];
+    let mut unclosed = [false; INLINE_DELIMITERS.len()];
     while !rest.is_empty() {
-        let found = next_delimiter(rest);
+        let found = next_delimiter(rest, &mut absent);
         let Some((index, delimiter)) = found else {
             spans.push(Span::styled(rest.to_owned(), base));
             break;
@@ -358,8 +383,14 @@ fn inline_line_with_links(
             spans.push(Span::styled(rest[..index].to_owned(), base));
         }
         let after = &rest[index + delimiter.len()..];
-        let close = closing_delimiter(delimiter, after);
+        let slot = delimiter_slot(delimiter);
+        let close = if unclosed[slot] {
+            None
+        } else {
+            closing_delimiter(delimiter, after)
+        };
         let Some((end, closer, url_end)) = close else {
+            unclosed[slot] = true;
             spans.push(Span::styled(delimiter.to_owned(), base));
             rest = after;
             continue;
@@ -480,14 +511,20 @@ struct TableLayout {
     separator: bool,
 }
 
+/// Widest table that the transcript formats as a grid. A model can emit an
+/// arbitrarily wide row, and a terminal cannot show it usefully beyond this
+/// bound. Wider rows stay literal text.
+const MAX_TABLE_COLUMNS: usize = 32;
+
 fn table_cells(line: &str) -> Option<Vec<String>> {
     let trimmed = line.trim();
     let inner = trimmed.strip_prefix('|')?.strip_suffix('|')?;
     let cells = inner
         .split('|')
+        .take(MAX_TABLE_COLUMNS + 1)
         .map(|cell| cell.trim().to_owned())
         .collect::<Vec<_>>();
-    (cells.len() >= 2).then_some(cells)
+    (cells.len() >= 2 && cells.len() <= MAX_TABLE_COLUMNS).then_some(cells)
 }
 
 fn table_separator(cells: &[String]) -> bool {
@@ -569,18 +606,48 @@ fn table_widths(
     widths
 }
 
-/// Take one cell from the widest column that stays above three cells.
+/// Take cells from the widest columns until the table fits the content width.
+/// One level pass replaces the old per-cell loop, so a large row cannot spend
+/// quadratic time reducing one column at a time.
 fn shrink_widths(widths: &mut [usize], available: usize) {
-    while widths.iter().sum::<usize>() > available {
-        let Some((column, _)) = widths
+    let Some(maximum) = widths.iter().copied().max() else {
+        return;
+    };
+    if maximum <= 3 || widths.iter().sum::<usize>() <= available {
+        return;
+    }
+    // The lowest level that keeps every column at three cells.
+    let target = available.max(widths.len().saturating_mul(3));
+    let original = widths.to_vec();
+    let (mut low, mut high) = (3, maximum);
+    while low < high {
+        let middle = (low + high).div_ceil(2);
+        let total = original
             .iter()
-            .enumerate()
-            .filter(|(_, width)| **width > 3)
-            .max_by_key(|(_, width)| **width)
-        else {
+            .map(|width| (*width).min(middle))
+            .sum::<usize>();
+        if total <= target {
+            low = middle;
+        } else {
+            high = middle - 1;
+        }
+    }
+    let mut total = 0;
+    for (width, original) in widths.iter_mut().zip(&original) {
+        *width = (*original).min(low);
+        total += *width;
+    }
+    // Hand out the cells that the level pass left, without exceeding a
+    // column's natural width.
+    let mut remaining = target.saturating_sub(total);
+    for (width, original) in widths.iter_mut().zip(&original) {
+        if remaining == 0 {
             break;
-        };
-        widths[column] -= 1;
+        }
+        if *original > low {
+            *width += 1;
+            remaining -= 1;
+        }
     }
 }
 
@@ -602,15 +669,32 @@ fn table_lines(
     cells: &[String],
     layout: &TableLayout,
     theme: crate::theme::Theme,
-) -> Vec<Line<'static>> {
+) -> (Vec<Line<'static>>, Vec<Vec<(u16, u16)>>) {
     if layout.separator {
-        return vec![separator_line(layout, theme)];
+        return (vec![separator_line(layout, theme)], Vec::new());
     }
     let wrapped = wrapped_cells(cells, layout, theme);
     let height = wrapped.iter().map(Vec::len).max().unwrap_or(1).max(1);
-    (0..height)
+    let cells = (0..height)
+        .map(|row| {
+            // The gutter and the opening "| " take two columns each.
+            let mut x = 4;
+            layout
+                .widths
+                .iter()
+                .zip(&wrapped)
+                .map(|(width, parts)| {
+                    let cell = (x, parts.get(row).map_or(0, inline_width));
+                    x += width + 3;
+                    (cell.0 as u16, cell.1 as u16)
+                })
+                .collect()
+        })
+        .collect();
+    let lines = (0..height)
         .map(|row| table_row(&wrapped, layout, row, theme))
-        .collect()
+        .collect();
+    (lines, cells)
 }
 
 /// Wrap every cell of one table row to its column width.
@@ -866,7 +950,9 @@ pub struct Blocks {
     overrides: VecDeque<(String, bool)>,
     hits: RefCell<Vec<BlockHit>>,
     rendered: RefCell<VecDeque<Rendered>>,
-    layouts: RefCell<VecDeque<(RenderKey, Rc<BlockLayout>)>>,
+    /// The latest geometry of each block, by block id.
+    layouts: RefCell<HashMap<String, CachedLayout>>,
+    layout_pass: Cell<u64>,
     focused: RefCell<Option<String>>,
 }
 
@@ -884,6 +970,15 @@ pub struct NativeAttachment {
     pub rgba: std::sync::Arc<[u8]>,
 }
 
+/// A table row that wrapped onto several lines.
+#[derive(Clone, Debug)]
+pub struct TableRow {
+    /// Index of its first line.
+    pub line: usize,
+    /// For each line, the first column and the width of the text in each cell.
+    pub cells: Vec<Vec<(u16, u16)>>,
+}
+
 /// A rendered block plus any native placements whose cells it reserved.
 #[derive(Clone, Debug, Default)]
 pub struct RenderOutput {
@@ -893,6 +988,14 @@ pub struct RenderOutput {
     /// Visual rows occupied by the block header. The transcript uses this to
     /// make every wrapped header row a click target, not only the first.
     pub header_rows: usize,
+    /// An image still decodes. Such output is not cached, so a later frame
+    /// shows the picture.
+    pub pending_images: bool,
+    /// Indexes of lines that continue the line above because it wrapped.
+    /// Copied text joins them.
+    pub joins: Vec<usize>,
+    /// Wrapped table rows. Copied text joins them cell by cell.
+    pub table_rows: Vec<TableRow>,
 }
 
 /// Lightweight geometry retained independently of the rendered text/images.
@@ -901,6 +1004,12 @@ pub(crate) struct BlockLayout {
     pub starts: Vec<usize>,
     pub rows: usize,
     pub background_rows: usize,
+}
+
+struct CachedLayout {
+    key: RenderKey,
+    layout: Rc<BlockLayout>,
+    pass: u64,
 }
 
 struct Rendered {
@@ -923,7 +1032,14 @@ impl RenderOutput {
         let mut bytes = std::mem::size_of::<Self>()
             + self.lines.capacity() * std::mem::size_of::<Line<'static>>()
             + self.attachments.capacity() * std::mem::size_of::<NativeAttachment>()
-            + self.links.capacity() * std::mem::size_of::<crate::links::RenderedLink>();
+            + self.links.capacity() * std::mem::size_of::<crate::links::RenderedLink>()
+            + self.joins.capacity() * std::mem::size_of::<usize>()
+            + self.table_rows.capacity() * std::mem::size_of::<TableRow>();
+        for row in &self.table_rows {
+            for cells in &row.cells {
+                bytes = bytes.saturating_add(cells.capacity() * std::mem::size_of::<(u16, u16)>());
+            }
+        }
         for line in &self.lines {
             bytes = bytes.saturating_add(
                 line.spans.capacity() * std::mem::size_of::<ratatui::text::Span<'static>>(),
@@ -1002,6 +1118,32 @@ impl Blocks {
         session_images: Option<&std::path::Path>,
         native: bool,
     ) -> Rc<RenderOutput> {
+        self.render_with_theme(
+            block,
+            width,
+            expanded,
+            colors,
+            ascii,
+            workspace,
+            session_images,
+            native,
+            Theme::current(colors),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_with_theme(
+        &self,
+        block: &Block,
+        width: usize,
+        expanded: bool,
+        colors: bool,
+        ascii: bool,
+        workspace: Option<&std::path::Path>,
+        session_images: Option<&std::path::Path>,
+        native: bool,
+        theme: Theme,
+    ) -> Rc<RenderOutput> {
         let key = RenderKey {
             id: block.id.clone(),
             content: block.content,
@@ -1016,21 +1158,42 @@ impl Blocks {
         if let Some(entry) = self.rendered.borrow().iter().find(|entry| entry.key == key) {
             return entry.output.clone();
         }
-        let mut output = render_with_images(
+        let mut output = render_with_images_and_theme(
             &block.section,
             width,
             expanded,
-            colors,
             workspace,
             session_images,
             native,
+            theme,
         );
         for attachment in &mut output.attachments {
             attachment.key = format!("{}:{}", block.id, attachment.key);
         }
         let output = Rc::new(output);
-        self.cache_output(key, Rc::clone(&output), RENDER_CACHE_BYTES);
+        if !output.pending_images {
+            self.cache_output(key, Rc::clone(&output), RENDER_CACHE_BYTES);
+        }
         output
+    }
+
+    /// Start to lay out one view. `end_layout_pass` keeps every block of it.
+    pub(crate) fn begin_layout_pass(&self) {
+        self.layout_pass.set(self.layout_pass.get().wrapping_add(1));
+    }
+
+    /// Over the limits, drop the blocks that are not in the latest view. The
+    /// blocks of that view stay, or each frame would render all of them again.
+    pub(crate) fn end_layout_pass(&self) {
+        let pass = self.layout_pass.get();
+        let mut cache = self.layouts.borrow_mut();
+        let bytes: usize = cache
+            .values()
+            .map(|cached| layout_bytes(&cached.key, &cached.layout))
+            .sum();
+        if cache.len() > LAYOUT_CACHE_ENTRIES || bytes > LAYOUT_CACHE_BYTES {
+            cache.retain(|_, cached| cached.pass == pass);
+        }
     }
 
     /// Cache geometry separately so off-screen blocks need not be rendered.
@@ -1045,6 +1208,7 @@ impl Blocks {
         workspace: Option<&std::path::Path>,
         session_images: Option<&std::path::Path>,
         native: bool,
+        theme: Theme,
     ) -> Rc<BlockLayout> {
         let key = RenderKey {
             id: block.id.clone(),
@@ -1057,15 +1221,14 @@ impl Blocks {
             workspace: workspace.map(std::path::Path::to_path_buf),
             session_images: session_images.map(std::path::Path::to_path_buf),
         };
-        if let Some((_, layout)) = self
-            .layouts
-            .borrow()
-            .iter()
-            .find(|(cached, _)| *cached == key)
+        let pass = self.layout_pass.get();
+        if let Some(cached) = self.layouts.borrow_mut().get_mut(&key.id)
+            && cached.key == key
         {
-            return Rc::clone(layout);
+            cached.pass = pass;
+            return Rc::clone(&cached.layout);
         }
-        let output = self.render(
+        let output = self.render_with_theme(
             block,
             width,
             expanded,
@@ -1074,6 +1237,7 @@ impl Blocks {
             workspace,
             session_images,
             native,
+            theme,
         );
         let (starts, rows) = crate::ui::wrapped_starts(&output.lines, width);
         let background_rows = if output.lines.last().is_some_and(|line| line.width() == 0) {
@@ -1086,23 +1250,17 @@ impl Blocks {
             rows,
             background_rows,
         });
-        let mut cache = self.layouts.borrow_mut();
-        // Keep the latest geometry for each block instead of retaining every
-        // streaming revision, width, and expansion state.
-        cache.retain(|(cached, _)| cached.id != key.id);
-        let bytes = layout_bytes(&key, &layout);
-        let mut retained: usize = cache
-            .iter()
-            .map(|(key, layout)| layout_bytes(key, layout))
-            .sum();
-        if bytes <= LAYOUT_CACHE_BYTES {
-            while !cache.is_empty()
-                && (cache.len() >= 4096 || retained.saturating_add(bytes) > LAYOUT_CACHE_BYTES)
-            {
-                let (old_key, old_layout) = cache.pop_front().unwrap();
-                retained = retained.saturating_sub(layout_bytes(&old_key, &old_layout));
-            }
-            cache.push_back((key, Rc::clone(&layout)));
+        // A new streaming revision, width or expansion state replaces the old.
+        let cached = CachedLayout {
+            key,
+            layout: Rc::clone(&layout),
+            pass,
+        };
+        // A failed decode changes the row count, so wait for the result.
+        if !output.pending_images {
+            self.layouts
+                .borrow_mut()
+                .insert(cached.key.id.clone(), cached);
         }
         layout
     }
@@ -1132,8 +1290,8 @@ impl Blocks {
             render_bytes: rendered.iter().map(|entry| entry.bytes).sum(),
             layout_entries: layouts.len(),
             layout_bytes: layouts
-                .iter()
-                .map(|(key, layout)| layout_bytes(key, layout))
+                .values()
+                .map(|cached| layout_bytes(&cached.key, &cached.layout))
                 .sum(),
         }
     }
@@ -1358,6 +1516,17 @@ pub fn lines(section: &Section, width: usize, expanded: bool, colors: bool) -> V
     lines_with_images(section, width, expanded, colors, None, None)
 }
 
+/// Render plain block lines with an explicit theme, so callers do not depend
+/// on the process `NO_COLOR` or terminal values.
+pub fn lines_with_theme(
+    section: &Section,
+    width: usize,
+    expanded: bool,
+    theme: Theme,
+) -> Vec<Line<'static>> {
+    lines_with_images_and_theme(section, width, expanded, theme, None, None)
+}
+
 #[allow(unused_assignments)]
 pub fn lines_with_images(
     section: &Section,
@@ -1367,14 +1536,34 @@ pub fn lines_with_images(
     workspace: Option<&std::path::Path>,
     session_images: Option<&std::path::Path>,
 ) -> Vec<Line<'static>> {
-    render_with_images(
+    lines_with_images_and_theme(
         section,
         width,
         expanded,
-        colors,
+        Theme::current(colors),
+        workspace,
+        session_images,
+    )
+}
+
+/// Render block lines with an explicit theme and optional image directories.
+#[allow(unused_assignments)]
+pub fn lines_with_images_and_theme(
+    section: &Section,
+    width: usize,
+    expanded: bool,
+    theme: Theme,
+    workspace: Option<&std::path::Path>,
+    session_images: Option<&std::path::Path>,
+) -> Vec<Line<'static>> {
+    render_with_images_and_theme(
+        section,
+        width,
+        expanded,
         workspace,
         session_images,
         false,
+        theme,
     )
     .lines
 }
@@ -1398,6 +1587,8 @@ struct BlockRenderer<'a> {
     shown: usize,
     truncated: bool,
     code: bool,
+    joins: &'a mut Vec<usize>,
+    table_rows: &'a mut Vec<TableRow>,
 }
 
 impl BlockRenderer<'_> {
@@ -1413,6 +1604,16 @@ impl BlockRenderer<'_> {
             self.theme,
             self.width,
         ));
+    }
+
+    /// Push the rows of one logical line.
+    fn push_wrapped(&mut self, parts: impl IntoIterator<Item = Line<'static>>) {
+        for (index, part) in parts.into_iter().enumerate() {
+            if index > 0 {
+                self.joins.push(self.lines.len());
+            }
+            self.push(part);
+        }
     }
 
     fn header(&mut self, lines: &[String], folded: bool) -> RenderHeader {
@@ -1444,9 +1645,7 @@ impl BlockRenderer<'_> {
             wrapped.truncate(COLLAPSED_HEADER_ROWS);
             header.rows = COLLAPSED_HEADER_ROWS;
         }
-        for part in wrapped {
-            self.push(part);
-        }
+        self.push_wrapped(wrapped);
         header
     }
 
@@ -1457,7 +1656,14 @@ impl BlockRenderer<'_> {
         let Some(cells) = table_cells(line) else {
             return false;
         };
-        for line in table_lines(&cells, layout, self.theme) {
+        let (lines, cells) = table_lines(&cells, layout, self.theme);
+        if lines.len() > 1 {
+            self.table_rows.push(TableRow {
+                line: self.lines.len(),
+                cells,
+            });
+        }
+        for line in lines {
             self.push(line);
         }
         self.shown = self.shown.saturating_add(1);
@@ -1476,9 +1682,7 @@ impl BlockRenderer<'_> {
         let wrapped = wrap_line(Line::from(spans), self.content_width());
         let count = wrapped.len();
         let take = count.min(self.rows);
-        for part in wrapped.into_iter().take(take) {
-            self.push(part);
-        }
+        self.push_wrapped(wrapped.into_iter().take(take));
         self.rows = self.rows.saturating_sub(take);
         self.shown = self.shown.saturating_add(1);
         self.truncated |= take < count;
@@ -1525,9 +1729,7 @@ impl BlockRenderer<'_> {
             width,
             self.lines.len(),
         ));
-        for part in wrap_line(line, width) {
-            self.push(part);
-        }
+        self.push_wrapped(wrap_line(line, width));
     }
 
     fn body(&mut self, lines: &[String], header: &RenderHeader, folded: bool) {
@@ -1563,31 +1765,37 @@ impl BlockRenderer<'_> {
         }
         let count = hidden.max(usize::from(self.truncated));
         let text = fold_hint(count, ascii);
-        for part in wrap_line(
+        let wrapped = wrap_line(
             Line::styled(text, self.theme.style(Token::Muted)),
             self.content_width(),
-        ) {
-            self.push(part);
-        }
+        );
+        self.push_wrapped(wrapped);
     }
 }
 
-fn exec_lines(section: &Section, width: usize, theme: Theme) -> Vec<Line<'static>> {
+fn exec_lines(
+    section: &Section,
+    width: usize,
+    theme: Theme,
+    out: &mut Vec<Line<'static>>,
+    joins: &mut Vec<usize>,
+) {
     let content_width = width.saturating_sub(2).max(1);
     let gutter = gutter_token(section.kind);
     let background = theme.color(block_background(section.kind));
-    let mut lines = Vec::new();
     // Shell output is literal text, not Markdown or a diff.
     for line in section.text.lines() {
         let line = Line::styled(
             crate::sanitize(line).replace('\t', "    "),
             theme.style(Token::Orange),
         );
-        for wrapped in wrap_line(line, content_width) {
-            lines.push(gutter_line(wrapped, gutter, background, theme, width));
+        for (index, wrapped) in wrap_line(line, content_width).into_iter().enumerate() {
+            if index > 0 {
+                joins.push(out.len());
+            }
+            out.push(gutter_line(wrapped, gutter, background, theme, width));
         }
     }
-    lines
 }
 
 /// Render a section and optionally request native Kitty placements for its
@@ -1603,8 +1811,29 @@ pub fn render_with_images(
     session_images: Option<&std::path::Path>,
     native: bool,
 ) -> RenderOutput {
-    use crate::theme::{Theme, Token};
-    let theme = Theme::current(colors);
+    render_with_images_and_theme(
+        section,
+        width,
+        expanded,
+        workspace,
+        session_images,
+        native,
+        Theme::current(colors),
+    )
+}
+
+/// Render with an explicit theme so tests and embedded clients do not depend on
+/// the process `NO_COLOR` or terminal values.
+#[allow(unused_assignments, clippy::too_many_arguments)]
+pub fn render_with_images_and_theme(
+    section: &Section,
+    width: usize,
+    expanded: bool,
+    workspace: Option<&std::path::Path>,
+    session_images: Option<&std::path::Path>,
+    native: bool,
+    theme: Theme,
+) -> RenderOutput {
     let ascii = theme.ascii || theme.mode == crate::theme::ColorMode::None;
     let width = width.max(1);
     let content_width = width.saturating_sub(2).max(1);
@@ -1613,8 +1842,11 @@ pub fn render_with_images(
     let mut out = Vec::new();
     let mut attachments = Vec::new();
     let mut links = Vec::new();
+    let mut joins = Vec::new();
+    let mut table_rows = Vec::new();
+    let mut pending_images = false;
     if !section.images.is_empty() && section.kind != Kind::User {
-        push_attachments(
+        pending_images = push_attachments(
             &mut out,
             &mut attachments,
             section,
@@ -1630,12 +1862,15 @@ pub fn render_with_images(
         );
     }
     if section.kind == Kind::Exec {
-        out.extend(exec_lines(section, width, theme));
+        exec_lines(section, width, theme, &mut out, &mut joins);
         return RenderOutput {
             lines: out,
             attachments,
             links,
             header_rows: 0,
+            pending_images,
+            joins,
+            table_rows,
         };
     }
     if section.kind == Kind::Timer {
@@ -1658,6 +1893,9 @@ pub fn render_with_images(
             attachments,
             links,
             header_rows: 0,
+            pending_images,
+            joins,
+            table_rows,
         };
     }
     // History chunks arrive with trailing blank separators, and streamed tool
@@ -1689,6 +1927,8 @@ pub fn render_with_images(
         workspace,
         lines: &mut out,
         links: &mut links,
+        joins: &mut joins,
+        table_rows: &mut table_rows,
         rows: if folded {
             COLLAPSED_BODY_ROWS
         } else {
@@ -1706,7 +1946,7 @@ pub fn render_with_images(
     // User attachments sit below the prompt so the newest, bottom-anchored
     // viewport shows the image instead of clipping it above the text.
     if !section.images.is_empty() && section.kind == Kind::User {
-        push_attachments(
+        pending_images = push_attachments(
             &mut out,
             &mut attachments,
             section,
@@ -1727,6 +1967,9 @@ pub fn render_with_images(
         attachments,
         links,
         header_rows: header.rows,
+        pending_images,
+        joins,
+        table_rows,
     }
 }
 
@@ -1842,39 +2085,50 @@ fn push_attachment_preview(
     theme: Theme,
     ascii: bool,
     native: bool,
-) {
+) -> bool {
+    use crate::attachment_preview::Deferred;
     // A narrow transcript gets the label only; a thumbnail costs at least
     // eight columns to stay legible.
     if content_width < 12 {
-        return;
+        return false;
     }
     let session_label = label.starts_with(crate::attachment_preview::SESSION_PREFIX);
     if workspace.is_none() && !session_label {
-        return;
+        return false;
     }
     let columns = content_width.min(96);
     let workspace = workspace.unwrap_or_else(|| std::path::Path::new(""));
+    let reserve = |out: &mut Vec<Line<'static>>, columns: usize, rows: usize| {
+        for _ in 0..rows {
+            out.push(gutter_line(
+                Line::raw(" ".repeat(columns)),
+                gutter,
+                background,
+                theme,
+                width,
+            ));
+        }
+    };
     if native {
-        let preview = crate::attachment_preview::native(
+        let preview = crate::attachment_preview::native_or_defer(
             workspace,
             session_images,
             label,
             columns,
             ATTACHMENT_PREVIEW_ROWS,
         );
+        let preview = match preview {
+            Deferred::Ready(preview) => preview,
+            Deferred::Pending { columns, rows } => {
+                reserve(out, columns, rows);
+                return true;
+            }
+        };
         if let Some(preview) = preview {
             let start_line = out.len();
             // Reserve the placement's cells. The image is drawn over the
             // content after the two-column gutter.
-            for _ in 0..preview.rows {
-                out.push(gutter_line(
-                    Line::raw(" ".repeat(preview.columns)),
-                    gutter,
-                    background,
-                    theme,
-                    width,
-                ));
-            }
+            reserve(out, preview.columns, preview.rows);
             attachments.push(NativeAttachment {
                 line: start_line,
                 key: format!("{label}:{}x{}", preview.width, preview.height),
@@ -1884,13 +2138,13 @@ fn push_attachment_preview(
                 height: preview.height,
                 rgba: preview.rgba,
             });
-            return;
+            return false;
         }
     }
     if ascii {
-        return;
+        return false;
     }
-    let preview = crate::attachment_preview::preview(
+    let preview = crate::attachment_preview::preview_or_defer(
         workspace,
         session_images,
         label,
@@ -1898,9 +2152,17 @@ fn push_attachment_preview(
         ATTACHMENT_PREVIEW_ROWS,
         background,
     );
-    if let Some(preview) = preview {
-        for line in preview.lines {
-            out.push(gutter_line(line, gutter, background, theme, width));
+    match preview {
+        Deferred::Ready(Some(preview)) => {
+            for line in preview.lines {
+                out.push(gutter_line(line, gutter, background, theme, width));
+            }
+            false
+        }
+        Deferred::Ready(None) => false,
+        Deferred::Pending { columns, rows } => {
+            reserve(out, columns, rows);
+            true
         }
     }
 }
@@ -1919,7 +2181,8 @@ fn push_attachments(
     theme: Theme,
     ascii: bool,
     native: bool,
-) {
+) -> bool {
+    let mut pending = false;
     for (index, label) in section
         .images
         .iter()
@@ -1930,7 +2193,7 @@ fn push_attachments(
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or(label);
-        push_attachment_preview(
+        pending |= push_attachment_preview(
             out,
             attachments,
             label,
@@ -1953,6 +2216,7 @@ fn push_attachments(
             width,
         ));
     }
+    pending
 }
 
 /// Tool titles drop the replay label and the status suffix; the block's role
@@ -2032,6 +2296,30 @@ mod block_tests {
     use super::*;
 
     #[test]
+    fn tables_stop_at_the_column_cap() {
+        let allowed = format!("|{}|", vec!["x"; MAX_TABLE_COLUMNS].join("|"));
+        assert_eq!(
+            table_cells(&allowed)
+                .expect("32 columns stay a table")
+                .len(),
+            MAX_TABLE_COLUMNS
+        );
+        let too_wide = format!("|{}|", vec!["x"; MAX_TABLE_COLUMNS + 1].join("|"));
+        assert!(table_cells(&too_wide).is_none(), "wider rows stay text");
+    }
+
+    #[test]
+    fn width_shrinking_keeps_the_widest_columns_fair() {
+        let mut widths = vec![10, 9];
+        shrink_widths(&mut widths, 10);
+        assert_eq!(widths, vec![5, 5]);
+        let mut widths = vec![100, 1];
+        shrink_widths(&mut widths, 50);
+        assert_eq!(widths.iter().sum::<usize>(), 50);
+        assert_eq!(widths, vec![49, 1]);
+    }
+
+    #[test]
     fn block_overrides_toggle_and_clear() {
         let mut blocks = Blocks::default();
         assert!(!blocks.expanded("tool-1", false));
@@ -2089,5 +2377,48 @@ mod block_tests {
         assert_eq!(collapse_marker(true), "...");
         assert!(collapsed_hint(false).contains("Ctrl+Shift+O"));
         assert!(collapsed_hint(true).contains("click"));
+    }
+}
+
+#[cfg(test)]
+mod inline_tests {
+    use super::*;
+
+    #[test]
+    fn unmatched_openers_render_one_literal_span_each() {
+        let theme = Theme::current(false);
+        let line = inline_line(&"[".repeat(64), Style::default(), Style::default(), theme);
+        assert_eq!(line.spans.len(), 64);
+        assert!(line.spans.iter().all(|span| span.content.as_ref() == "["));
+    }
+
+    #[test]
+    fn matched_delimiters_still_style_their_content() {
+        let theme = Theme::current(false);
+        let line = inline_line(
+            "plain **bold** *italic* `code` [label](https://example.test/a)",
+            Style::default(),
+            Style::default(),
+            theme,
+        );
+        let text: String = line
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(
+            text,
+            "plain bold italic code label (https://example.test/a)"
+        );
+        assert!(
+            line.spans
+                .iter()
+                .any(|span| span.style.add_modifier.contains(Modifier::BOLD))
+        );
+        assert!(
+            line.spans
+                .iter()
+                .any(|span| span.style.add_modifier.contains(Modifier::ITALIC))
+        );
     }
 }

@@ -40,6 +40,9 @@ impl Window {
         if entry.key == "goals.manage" {
             return Effect::Goals;
         }
+        if let Some(list) = entry.key.strip_prefix("permissions.") {
+            return Effect::Permissions(list.to_owned());
+        }
         if entry.key.starts_with("auth.") {
             if let Some(provider) = entry
                 .key
@@ -399,6 +402,7 @@ fn tool_description(name: &str) -> &'static str {
         "edit" => "Apply exact replacements to previously read file ranges.",
         "bash" => "Run shell commands inside the configured execution boundary.",
         "jobs" => "Start, inspect, await, or cancel managed commands.",
+        "service" => "Start or stop daemons that run across turns and end with the session.",
         "discover_tools" => {
             "Discover optional tool schemas. Discovery does not grant execution permission."
         }

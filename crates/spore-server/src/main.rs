@@ -67,13 +67,16 @@ fn print_prompt_text(text: &str) -> std::io::Result<()> {
 fn provider(value: &str) -> Result<Kind, String> {
     match value {
         "openai" | "open_ai" => Ok(Kind::OpenAi),
+        "openai-compatible" => Ok(Kind::OpenAiCompatible),
         "anthropic" => Ok(Kind::Anthropic),
         "codex" => Ok(Kind::Codex),
         "claude" => Ok(Kind::Claude),
         "opencode" => Ok(Kind::OpenCode),
         "opencode-go" | "opencode_go" => Ok(Kind::OpenCodeGo),
+        "commandcode" => Ok(Kind::CommandCode),
+        "commandcode-sub" | "commandcode_sub" => Ok(Kind::CommandCodeSub),
         _ => Err(
-            "provider must be openai, anthropic, codex, claude, opencode, or opencode-go".into(),
+            "provider must be openai, openai-compatible, anthropic, codex, claude, commandcode, commandcode-sub, opencode, or opencode-go".into(),
         ),
     }
 }
@@ -123,7 +126,7 @@ fn thinking_level(value: &str) -> Result<spore_models::ReasoningEffort, String> 
 }
 
 /// The settings-UI Default profile.
-const DEFAULT_TOOLS: [&str; 9] = spore_protocol::settings::DEFAULT_TOOLS;
+use spore_protocol::settings::DEFAULT_TOOLS;
 
 fn tools_profile(value: &str) -> Result<Vec<String>, String> {
     let tools: &[&str] = match value {
@@ -216,6 +219,14 @@ fn apply_shell_environment(
 }
 
 fn initial_config(args: &[String]) -> Result<Config, String> {
+    // Loading a config clamps each saved thinking level to its model's levels.
+    // Stored catalog additions must be known by then, or a saved level for one
+    // of them is dropped. The state directory that holds the config file is the
+    // one that holds the additions.
+    let state_dir = option_value(args, "--state-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(spore_harness::state::default_dir);
+    spore_harness::model_catalog::apply(&state_dir);
     if let Some(path) = option_value(args, "--config") {
         return Config::load(Path::new(path));
     }
@@ -240,8 +251,16 @@ fn initial_config(args: &[String]) -> Result<Config, String> {
     Ok(config)
 }
 
+fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--document-worker") {
+        spore_policy::document_worker_main();
+        return;
+    }
+    server_main();
+}
+
 #[tokio::main]
-async fn main() {
+async fn server_main() {
     if let Err(error) = run().await {
         eprintln!("spore-server: {error}");
         std::process::exit(1);
@@ -256,6 +275,7 @@ struct Cli {
     shell_environment: BTreeMap<String, String>,
     profile: Option<Profile>,
     command: Option<(String, Kind)>,
+    catalog_command: bool,
     prompt_command: Option<(String, Option<PathBuf>)>,
     recovery: Option<(String, String)>,
     prompt_id: Option<u64>,
@@ -318,6 +338,10 @@ fn parse_subcommand(args: &[String], cli: &mut Cli) -> Result<usize, BoxError> {
                 position += 1;
             }
             Ok(position)
+        }
+        "catalog" => {
+            cli.catalog_command = true;
+            Ok(1)
         }
         "prompt" => parse_prompt_subcommand(args, cli),
         "inspect" | "reconcile" | "branch" => {
@@ -385,6 +409,9 @@ fn parse_switch(flag: &str, config: &mut Config, cli: &mut Cli) -> bool {
             cli.overrides.delegation_enabled = Some(enabled);
         }
         "--clean-env" => config.inherit_environment = false,
+        "--sandbox-ssh-agent" | "--no-sandbox-ssh-agent" => {
+            config.sandbox_ssh_agent = flag == "--sandbox-ssh-agent";
+        }
         "--read-only-host" => {
             cli.read_only_requested = true;
             cli.read_only_reason = Some("started with --read-only-host".to_string());
@@ -476,6 +503,34 @@ fn parse_valued(
             config.backend = value.to_string();
             cli.overrides.backend = Some(value.to_string());
         }
+        "--agent-backend" => {
+            config.agent_backend.preset = spore_agent::native::Source::parse(value)?
+        }
+        "--pi-sdk" => config.agent_backend.pi_sdk = Some(PathBuf::from(value)),
+        "--system-prompt-source" => {
+            config.agent_backend.system_prompt = Some(spore_agent::native::Source::parse(value)?)
+        }
+        "--instructions-source" => {
+            config.agent_backend.instructions = Some(spore_agent::native::Source::parse(value)?)
+        }
+        "--tools-source" => {
+            config.agent_backend.tools = Some(spore_agent::native::Source::parse(value)?)
+        }
+        "--tool-schemas-source" => {
+            config.agent_backend.tool_schemas = Some(spore_agent::native::Source::parse(value)?)
+        }
+        "--tool-output-source" => {
+            config.agent_backend.tool_output = Some(spore_agent::native::Source::parse(value)?)
+        }
+        "--agent-loop-source" => {
+            config.agent_backend.agent_loop = Some(spore_agent::native::Source::parse(value)?)
+        }
+        "--context-source" => {
+            config.agent_backend.context = Some(spore_agent::native::Source::parse(value)?)
+        }
+        "--transport-source" => {
+            config.agent_backend.transport = Some(spore_agent::native::Source::parse(value)?)
+        }
         "--profile" => cli.profile = Some(Profile::parse(value)?),
         "--permission-mode" => config.permission_mode = Some(PermissionMode::parse(value)?),
         "--approval-policy" => {
@@ -488,7 +543,8 @@ fn parse_valued(
             config.tools = tools_profile(value)?;
             cli.overrides.tools = Some(config.tools.clone());
         }
-        "--max-agents" => config.max_agents = value.parse()?,
+        // --max-agents is a legacy alias for existing scripts.
+        "--max-subagents" | "--max-agents" => config.max_subagents = value.parse()?,
         "--sandbox-scan-limit" => {
             config.sandbox_scan_limit = value
                 .parse()
@@ -655,6 +711,54 @@ fn prepare_state_with_fallback(
     *read_only_reason = Some(reason.to_string());
     config.force_read_only_host(reason.to_string());
     config.prepare_state()?;
+    Ok(())
+}
+
+/// Print the stored catalog additions as JSON. With `--refresh`, ask the public
+/// catalogs for the routes that have an account or key, ignoring the interval.
+async fn run_catalog(config: &Config, cli: &Cli, stop: &CancellationToken) -> Result<(), BoxError> {
+    use spore_harness::model_catalog as store;
+    if cli.refresh && (cli.read_only_requested || cli.read_only_reason.is_some()) {
+        return Err("read-only host inspection does not allow credential or model writes".into());
+    }
+    let refreshed = if cli.refresh {
+        let sources = store::configured_sources(&config.state_dir);
+        Some(
+            store::refresh(
+                &config.state_dir,
+                &store::base_url(),
+                &sources,
+                true,
+                stop.clone(),
+            )
+            .await,
+        )
+    } else {
+        None
+    };
+    let stored = store::load(&config.state_dir);
+    let sources: Vec<_> = stored
+        .sources
+        .iter()
+        .map(|(id, source)| {
+            serde_json::json!({
+                "source": id,
+                "checked_at": source.checked_at,
+                "models": source.models.iter().map(|model| serde_json::json!({
+                    "route": model.provider,
+                    "id": model.id,
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    println!(
+        "{}",
+        serde_json::to_string(&serde_json::json!({
+            "refresh_interval_seconds": store::REFRESH_INTERVAL_SECONDS,
+            "sources": sources,
+            "refreshed": refreshed,
+        }))?
+    );
     Ok(())
 }
 
@@ -837,6 +941,19 @@ async fn run_login(
     if cli.method.is_some() {
         return Err("--method is only supported for login opencode-go".into());
     }
+    if kind.is_commandcode() {
+        eprintln!(
+            "Open {} and copy a Provider API key.",
+            spore_harness::application::interaction::COMMANDCODE_STUDIO_URL
+        );
+        eprintln!("Read a Command Code API key from stdin; do not put it in a command argument.");
+        let line = read_stdin_line(stop).await?;
+        let key = spore_models::auth::resolve_key(Some(line.trim()), None, None)?;
+        let account = credential_store(&config.state_dir)
+            .upsert_account(kind.credential_id(), Credential::api_key(key.expose()))?;
+        eprintln!("{} key saved as {}.", kind.name(), account.id);
+        return Ok(());
+    }
     let flow = OAuthFlow::begin(kind)?;
     eprintln!(
         "Open this URL in your browser:\n{}\nPaste the full redirect URL or code#state here. Do not paste it into the agent conversation.",
@@ -976,6 +1093,8 @@ async fn run() -> Result<(), BoxError> {
     let preparation = std::time::Instant::now();
     prepare_state_with_fallback(&mut config, &mut cli.read_only_reason)?;
     let preparation_ms = preparation.elapsed().as_millis() as u64;
+    // Stored catalog additions are read before any route resolves its limits.
+    spore_harness::model_catalog::apply(&config.state_dir);
     if let Some(action) = cli.goal_command.take() {
         return run_goal(&config, &cli, &action);
     }
@@ -987,6 +1106,11 @@ async fn run() -> Result<(), BoxError> {
         }
     });
     check_read_only_command(&cli)?;
+    if cli.catalog_command {
+        let outcome = run_catalog(&config, &cli, &stop).await;
+        handler.abort();
+        return outcome;
+    }
     if let Some((action, kind)) = cli.command.take() {
         run_auth(&cli, &action, kind, &stop, &config).await?;
         handler.abort();
@@ -1001,40 +1125,109 @@ async fn run() -> Result<(), BoxError> {
     let opening = std::time::Instant::now();
     let (mut application, fallback_ms) = open_application(config, &mut cli, opening).await?;
     let configuration_ms = (opening - startup).as_millis() as u64;
+    // The refresh runs on its own thread, so startup never waits for it.
+    spore_harness::model_catalog::start_refresh(&application.config);
+    spore_harness::ouro_skill::start_sync(&application.config);
     announce_startup(
         &mut application,
         &cli,
         (configuration_ms, preparation_ms, fallback_ms),
     );
-    let result =
-        spore_server::serve(application, tokio::io::stdin(), tokio::io::stdout(), stop).await;
+    let result = spore_server::serve_with_extensions(
+        application,
+        tokio::io::stdin(),
+        tokio::io::stdout(),
+        stop,
+    )
+    .await;
     handler.abort();
-    if let Some(session) = result? {
+    if let Some(restart) = result? {
         // Settings that are only read at launch need a fresh process. Keeping
         // the streams open lets the client keep its turn, queue and scrollback.
-        return Err(restart_self(&session).into());
+        return Err(restart_self(
+            &restart.session,
+            restart.ssh_agent,
+            restart.agent_backend.as_deref(),
+        )
+        .into());
     }
     Ok(())
 }
 
 /// Replace this process image with the same program and arguments, resuming
 /// `session` so the connected client never leaves the session it was reading.
-#[cfg(unix)]
-fn restart_self(session: &str) -> io::Error {
-    use std::os::unix::process::CommandExt;
-    let original: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    let mut arguments: Vec<std::ffi::OsString> = Vec::with_capacity(original.len() + 2);
+fn restart_arguments(
+    original: &[std::ffi::OsString],
+    session: &str,
+    ssh_agent: Option<bool>,
+    agent_backend: Option<&str>,
+) -> Vec<std::ffi::OsString> {
+    let mut arguments: Vec<std::ffi::OsString> = Vec::with_capacity(original.len() + 3);
     let mut index = 0;
     while index < original.len() {
         if original[index] == "--resume" {
             index += 2;
             continue;
         }
+        if agent_backend.is_some()
+            && matches!(
+                original[index].to_str(),
+                Some(
+                    "--agent-backend"
+                        | "--pi-sdk"
+                        | "--system-prompt-source"
+                        | "--instructions-source"
+                        | "--tools-source"
+                        | "--tool-schemas-source"
+                        | "--tool-output-source"
+                        | "--agent-loop-source"
+                        | "--context-source"
+                        | "--transport-source"
+                )
+            )
+        {
+            index += 2;
+            continue;
+        }
+        if ssh_agent.is_some()
+            && (original[index] == "--sandbox-ssh-agent"
+                || original[index] == "--no-sandbox-ssh-agent")
+        {
+            index += 1;
+            continue;
+        }
         arguments.push(original[index].clone());
         index += 1;
     }
+    if let Some(enabled) = ssh_agent {
+        arguments.push(
+            if enabled {
+                "--sandbox-ssh-agent"
+            } else {
+                "--no-sandbox-ssh-agent"
+            }
+            .into(),
+        );
+    }
+    if let Some(backend) = agent_backend {
+        arguments.push("--agent-backend".into());
+        arguments.push(backend.into());
+        // An explicit config file can also contain component overrides.
+        for part in spore_agent::native::PARTS {
+            arguments.push(format!("--{}-source", part.replace('_', "-")).into());
+            arguments.push(backend.into());
+        }
+    }
     arguments.push("--resume".into());
     arguments.push(session.into());
+    arguments
+}
+
+#[cfg(unix)]
+fn restart_self(session: &str, ssh_agent: Option<bool>, agent_backend: Option<&str>) -> io::Error {
+    use std::os::unix::process::CommandExt;
+    let original: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let arguments = restart_arguments(&original, session, ssh_agent, agent_backend);
     let program = match std::env::current_exe() {
         Ok(program) => program,
         Err(error) => return io::Error::other(format!("cannot restart: {error}")),
@@ -1047,7 +1240,11 @@ fn restart_self(session: &str) -> io::Error {
 }
 
 #[cfg(not(unix))]
-fn restart_self(_session: &str) -> io::Error {
+fn restart_self(
+    _session: &str,
+    _ssh_agent: Option<bool>,
+    _agent_backend: Option<&str>,
+) -> io::Error {
     io::Error::other("this platform cannot restart the server in place")
 }
 
@@ -1079,6 +1276,17 @@ mod tests {
             read_only_fallback_reason("secret-path scan exceeds 1000000 entries", true),
             None
         );
+    }
+
+    #[test]
+    fn max_agents_flag_is_a_legacy_alias_for_max_subagents() {
+        let mut config = Config::default();
+        let mut cli = Cli::default();
+        parse_valued("--max-subagents", "4", &mut config, &mut cli).unwrap();
+        assert_eq!(config.max_subagents, 4);
+        parse_valued("--max-agents", "3", &mut config, &mut cli).unwrap();
+        assert_eq!(config.max_subagents, 3);
+        assert!(parse_valued("--not-a-flag", "3", &mut config, &mut cli).is_err());
     }
 
     #[test]
@@ -1215,6 +1423,91 @@ mod tests {
         std::fs::write(&declared, "workspace: /declared/workspace\n").unwrap();
         let config = initial_config(&["--config".into(), declared.display().to_string()]).unwrap();
         assert_eq!(config.workspace, PathBuf::from("/declared/workspace"));
+    }
+
+    #[test]
+    fn saved_backend_replaces_every_component_override_only_on_backend_changes() {
+        use std::ffi::OsString;
+        let mut original: Vec<OsString> = [
+            "--backend",
+            "none",
+            "--agent-backend",
+            "pi-native",
+            "--pi-sdk",
+            "/old/sdk",
+            "--config",
+            "/explicit/config.yml",
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect();
+        for part in spore_agent::native::PARTS {
+            original.push(format!("--{}-source", part.replace('_', "-")).into());
+            original.push("pi-native".into());
+        }
+        for selected in ["spore-slim", "spore-regular"] {
+            let updated = restart_arguments(&original, "same-session", None, Some(selected));
+            assert!(!updated.contains(&OsString::from("pi-native")));
+            assert!(!updated.contains(&OsString::from("--pi-sdk")));
+            for part in spore_agent::native::PARTS {
+                let flag = OsString::from(format!("--{}-source", part.replace('_', "-")));
+                let index = updated.iter().position(|arg| arg == &flag).unwrap();
+                assert_eq!(updated[index + 1], OsString::from(selected));
+                assert_eq!(updated.iter().filter(|arg| **arg == flag).count(), 1);
+            }
+            assert_eq!(
+                &updated[..2],
+                &[OsString::from("--backend"), OsString::from("none")]
+            );
+            assert!(updated.contains(&OsString::from("/explicit/config.yml")));
+        }
+        let unrelated = restart_arguments(&original, "same-session", None, None);
+        assert_eq!(&unrelated[..original.len()], &original);
+    }
+
+    #[test]
+    fn saved_ssh_agent_changes_override_old_launch_flags_on_restart() {
+        use std::ffi::OsString;
+        let original: Vec<OsString> = [
+            "--backend",
+            "bubblewrap",
+            "--sandbox-ssh-agent",
+            "--resume",
+            "old",
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect();
+        let disabled = restart_arguments(&original, "current", Some(false), None);
+        assert!(!disabled.contains(&OsString::from("--sandbox-ssh-agent")));
+        assert!(disabled.contains(&OsString::from("--no-sandbox-ssh-agent")));
+        assert_eq!(
+            &disabled[disabled.len() - 2..],
+            &[OsString::from("--resume"), OsString::from("current")]
+        );
+        let enabled = restart_arguments(&disabled, "current", Some(true), None);
+        assert!(enabled.contains(&OsString::from("--sandbox-ssh-agent")));
+        assert!(!enabled.contains(&OsString::from("--no-sandbox-ssh-agent")));
+        assert_eq!(enabled.len(), original.len());
+        let unrelated = restart_arguments(&original, "current", None, None);
+        assert!(unrelated.contains(&OsString::from("--sandbox-ssh-agent")));
+    }
+
+    #[test]
+    fn ssh_agent_forwarding_flags_are_explicit_and_last_value_wins() {
+        let mut config = Config::default();
+        let mut cli = Cli::default();
+        assert!(config.sandbox_network);
+        assert!(!config.sandbox_ssh_agent);
+        assert!(parse_switch("--sandbox-ssh-agent", &mut config, &mut cli));
+        assert!(config.sandbox_ssh_agent);
+        assert!(parse_switch(
+            "--no-sandbox-ssh-agent",
+            &mut config,
+            &mut cli
+        ));
+        assert!(!config.sandbox_ssh_agent);
+        assert!(config.sandbox_network);
     }
 
     #[test]

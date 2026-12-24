@@ -36,7 +36,7 @@ async fn one_durable_summary_stays_stable_through_followups_and_resume() {
     manager.compact_next();
     let mut request = Request {
         system: "stable system".into(),
-        messages: original.clone(),
+        messages: original.clone().into(),
         tools: vec![],
         max_output_tokens: 64,
     };
@@ -82,7 +82,7 @@ async fn one_durable_summary_stays_stable_through_followups_and_resume() {
     let restored = ContextManager::new(provider.clone())
         .apply(
             Request {
-                messages: resumed.history().unwrap(),
+                messages: resumed.history().unwrap().into(),
                 ..request
             },
             CancellationToken::new(),

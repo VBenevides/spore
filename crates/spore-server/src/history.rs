@@ -1,5 +1,7 @@
 //! Bounded display-only journal reads. Never changes model context or effects.
 use serde_json::{Value, json};
+use spore_harness::sessions::ArchiveReader;
+use std::collections::HashMap;
 
 const PAGE_CHUNK_CHARS: usize = 24_000;
 #[cfg(test)]
@@ -13,80 +15,283 @@ pub fn read(
     read_archived(records, None, cursor, direction, offset, tail)
 }
 
+/// What a page request needs from the whole journal.
+struct Index {
+    pages: Vec<spore_protocol::Page>,
+    bounds: Vec<(usize, usize, bool)>,
+    timers: Vec<(Option<u64>, spore_protocol::timer::TimerTokens)>,
+}
+
+impl Index {
+    fn build(records: &[Value], archive: Option<&ArchiveReader>) -> Result<Self, String> {
+        spore_harness::pages::validate_metadata_with_archive(records, archive)
+            .map_err(|error| format!("invalid display metadata: {error}"))?;
+        Ok(Self {
+            pages: spore_harness::pages::index_with_archive(records, archive),
+            bounds: spore_harness::pages::page_bounds(records),
+            timers: spore_harness::pages::page_timers(records)
+                .map_err(|error| format!("invalid interaction metadata: {error}"))?,
+        })
+    }
+
+    /// The page that a cursor and a direction name.
+    fn page(&self, cursor: Option<usize>, direction: i8) -> Result<usize, String> {
+        let latest = self
+            .bounds
+            .len()
+            .checked_sub(1)
+            .ok_or("no interactions yet")?;
+        let index = match direction {
+            -1 => cursor.unwrap_or(latest).saturating_sub(1),
+            1 => cursor.unwrap_or(latest).saturating_add(1).min(latest),
+            _ => cursor.unwrap_or(latest),
+        };
+        if index > latest {
+            return Err("interaction does not exist".into());
+        }
+        Ok(index)
+    }
+
+    /// Render the records of one page.
+    fn render(&self, index: usize, page_records: &[Value]) -> Vec<Piece> {
+        let (elapsed_ms, tokens) = self.timers[index];
+        let context = PieceContext {
+            page_records,
+            links: Links::new(page_records),
+            prompt_id: self.pages[index].prompt_id,
+            elapsed_ms,
+            tokens,
+        };
+        page_records
+            .iter()
+            .enumerate()
+            .flat_map(|(position, record)| record_pieces(&context, position, record))
+            .collect()
+    }
+
+    fn reply(
+        &self,
+        index: usize,
+        pieces: &[Piece],
+        offset: usize,
+        tail: bool,
+    ) -> Result<Value, String> {
+        let latest = self.bounds.len() - 1;
+        let page = &self.pages[index];
+        let window = chunk_pieces(pieces, offset, tail)?;
+        let next_offset = window.more.then_some(window.start_offset + window.count);
+        Ok(
+            json!({"elapsed_ms":self.timers[index].0,"prompt_id":page.prompt_id,"total":self.pages.len(),"favorite":page.favorite,"archived":page.archived,"detached":self.bounds[index].2,"index":index,"previous":index.checked_sub(1),"next":(index<latest).then_some(index+1),"latest":latest,"offset":window.start_offset,"next_offset":next_offset,"text":window.text,"blocks":window.blocks}),
+        )
+    }
+}
+
+/// The records of one page, with archived originals read back from disk.
+fn page_records<'a>(
+    records: &'a [Value],
+    archive: Option<&ArchiveReader>,
+    start: usize,
+    end: usize,
+) -> Result<std::borrow::Cow<'a, [Value]>, String> {
+    match archive {
+        Some(archive) if start < archive.archived() => {
+            let cut = end.min(archive.archived());
+            let mut page = archive.read(start, cut).map_err(archived_error)?;
+            page.extend_from_slice(&records[cut..end]);
+            Ok(page.into())
+        }
+        _ => Ok(records[start..end].into()),
+    }
+}
+
+fn archived_error(error: std::io::Error) -> String {
+    format!("the archived page could not be read: {error}")
+}
+
+fn check_cursor(direction: i8, offset: usize) -> Result<(), String> {
+    if ![-1, 0, 1].contains(&direction) || offset > 32 * 1024 * 1024 {
+        return Err("invalid history cursor".into());
+    }
+    Ok(())
+}
+
 /// Read one page. Archived records may be stubs in `records`. The archive reader
 /// then supplies the original records of the page, and the server frees them
 /// when the reply is built.
 pub fn read_archived(
     records: &[Value],
-    archive: Option<&spore_harness::sessions::ArchiveReader>,
+    archive: Option<&ArchiveReader>,
     cursor: Option<usize>,
     direction: i8,
     offset: usize,
     tail: bool,
 ) -> Result<Value, String> {
-    if ![-1, 0, 1].contains(&direction) || offset > 32 * 1024 * 1024 {
-        return Err("invalid history cursor".into());
-    }
-    spore_harness::pages::validate_metadata(records)
-        .map_err(|error| format!("invalid display metadata: {error}"))?;
-    let pages = spore_harness::pages::index(records);
-    let bounds = spore_harness::pages::page_bounds(records);
-    let latest = bounds.len().checked_sub(1).ok_or("no interactions yet")?;
-    let index = match direction {
-        -1 => cursor.unwrap_or(latest).saturating_sub(1),
-        1 => cursor.unwrap_or(latest).saturating_add(1).min(latest),
-        _ => cursor.unwrap_or(latest),
-    };
-    if index > latest {
-        return Err("interaction does not exist".into());
-    }
-    let (start, end, detached) = bounds[index];
-    let (elapsed_ms, tokens) = if detached {
-        (None, spore_protocol::timer::TimerTokens::default())
-    } else {
-        (
-            spore_harness::pages::elapsed_ms(records, pages[index].prompt_id)
-                .map_err(|error| format!("invalid interaction duration metadata: {error}"))?,
-            spore_harness::pages::turn_tokens(records, pages[index].prompt_id)
-                .map_err(|error| format!("invalid interaction usage metadata: {error}"))?,
-        )
-    };
-    let original;
-    let page_records: &[Value] = match archive {
-        Some(archive) if start < archive.archived() => {
-            let cut = end.min(archive.archived());
-            let mut page = archive
-                .read(start, cut)
-                .map_err(|error| format!("the archived page could not be read: {error}"))?;
-            page.extend_from_slice(&records[cut..end]);
-            original = page;
-            &original
-        }
-        _ => &records[start..end],
-    };
-    let context = PieceContext {
-        page_records,
-        prompt_id: pages[index].prompt_id,
-        elapsed_ms,
-        tokens,
-    };
-    let pieces = page_records
-        .iter()
-        .enumerate()
-        .flat_map(|(position, record)| record_pieces(&context, position, record))
-        .collect::<Vec<_>>();
-    let window = chunk_pieces(pieces, offset, tail)?;
-    let (text, blocks, count, more, start_offset) = (
-        window.text,
-        window.blocks,
-        window.count,
-        window.more,
-        window.start_offset,
-    );
-    Ok(
-        json!({"elapsed_ms":elapsed_ms,"prompt_id":pages[index].prompt_id,"total":pages.len(),"favorite":pages[index].favorite,"archived":pages[index].archived,"detached":detached,"index":index,"previous":index.checked_sub(1),"next":(index<latest).then_some(index+1),"latest":latest,"offset":start_offset,"next_offset":more.then_some(start_offset+count),"text":text,"blocks":blocks}),
-    )
+    check_cursor(direction, offset)?;
+    let journal = Index::build(records, archive)?;
+    let index = journal.page(cursor, direction)?;
+    let (start, end, _) = journal.bounds[index];
+    let page = page_records(records, archive, start, end)?;
+    journal.reply(index, &journal.render(index, &page), offset, tail)
 }
+
+/// Identifies one state of one journal file.
+#[derive(Clone, PartialEq)]
+pub struct Key {
+    session: String,
+    file: (u64, u64, u64, i64, i64),
+    /// Records the application lends. `None` for a read from disk.
+    records: Option<usize>,
+}
+
+impl Key {
+    /// `None` means that the journal cannot be identified, so nothing is kept.
+    pub fn new(state_dir: &str, session: &str, records: Option<usize>) -> Option<Self> {
+        let path = spore_harness::state::session_path(std::path::Path::new(state_dir), session);
+        let data = std::fs::symlink_metadata(path).ok()?;
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::fs::MetadataExt;
+            (
+                data.dev(),
+                data.ino(),
+                data.len(),
+                data.mtime(),
+                data.mtime_nsec(),
+            )
+        };
+        #[cfg(not(unix))]
+        let file = {
+            let modified = data
+                .modified()
+                .ok()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?;
+            (
+                0,
+                0,
+                data.len(),
+                modified.as_secs() as i64,
+                i64::from(modified.subsec_nanos()),
+            )
+        };
+        Some(Self {
+            session: session.to_owned(),
+            file,
+            records,
+        })
+    }
+}
+
+/// Keeps the index of the last journal and the last rendered page, so that
+/// further requests for an unchanged journal parse at most one page.
+#[derive(Default)]
+pub struct Reader {
+    kept: Option<Kept>,
+}
+
+struct Kept {
+    key: Key,
+    journal: Index,
+    /// Record positions of a journal that was read from disk.
+    disk: Option<ArchiveReader>,
+    page: Option<(usize, Vec<Piece>)>,
+}
+
+/// Records that the application lends, or that were just read from disk.
+pub type Records<'a> = (std::borrow::Cow<'a, [Value]>, Option<ArchiveReader>);
+
+/// The cursor, direction, offset and tail flag of one request.
+pub type Cursor = (Option<usize>, i8, usize, bool);
+
+impl Reader {
+    /// `load` gives all records. It runs only when the journal changed.
+    /// Returns the reply and whether a copy of the journal was parsed.
+    pub fn read<'a>(
+        &mut self,
+        key: Option<Key>,
+        lent: Option<Records<'a>>,
+        load: impl FnOnce() -> Result<Records<'a>, String>,
+        state_dir: &str,
+        (cursor, direction, offset, tail): Cursor,
+    ) -> (Result<Value, String>, bool) {
+        if let Err(error) = check_cursor(direction, offset) {
+            return (Err(error), false);
+        }
+        if let Some(kept) = &mut self.kept
+            && Some(&kept.key) == key.as_ref()
+            && let Some(reply) = kept.reply(lent.as_ref(), (cursor, direction, offset, tail))
+        {
+            return (reply, false);
+        }
+        self.kept = None;
+        let owned = lent.is_none();
+        let (records, archive) = match lent.map_or_else(load, Ok) {
+            Ok(found) => found,
+            Err(error) => return (Err(error), false),
+        };
+        let journal = match Index::build(&records, archive.as_ref()) {
+            Ok(journal) => journal,
+            Err(error) => return (Err(error), owned),
+        };
+        let disk = key.as_ref().filter(|_| owned).and_then(|key| {
+            let state_dir = std::path::Path::new(state_dir);
+            spore_harness::sessions::record_index(state_dir, &key.session, records.len()).ok()
+        });
+        let reply = journal.page(cursor, direction).and_then(|index| {
+            let (start, end, _) = journal.bounds[index];
+            let page = page_records(&records, archive.as_ref(), start, end)?;
+            let pieces = journal.render(index, &page);
+            let reply = journal.reply(index, &pieces, offset, tail);
+            Ok((index, pieces, reply))
+        });
+        let (page, reply) = match reply {
+            Ok((index, pieces, reply)) => (Some((index, pieces)), reply),
+            Err(error) => (None, Err(error)),
+        };
+        if let Some(key) = key {
+            self.kept = Some(Kept {
+                key,
+                journal,
+                disk,
+                page,
+            });
+        }
+        (reply, owned)
+    }
+}
+
+impl Kept {
+    /// Answer from the kept state. `None` means that all records are needed.
+    fn reply(
+        &mut self,
+        lent: Option<&Records<'_>>,
+        (cursor, direction, offset, tail): Cursor,
+    ) -> Option<Result<Value, String>> {
+        let index = match self.journal.page(cursor, direction) {
+            Ok(index) => index,
+            Err(error) => return Some(Err(error)),
+        };
+        if self.page.as_ref().is_none_or(|(kept, _)| *kept != index) {
+            let (start, end, _) = self.journal.bounds[index];
+            let page = match lent {
+                Some((records, archive)) => page_records(records, archive.as_ref(), start, end),
+                None => self
+                    .disk
+                    .as_ref()?
+                    .read(start, end)
+                    .map(Into::into)
+                    .map_err(archived_error),
+            };
+            match page {
+                Ok(page) => self.page = Some((index, self.journal.render(index, &page))),
+                Err(error) => return Some(Err(error)),
+            }
+        }
+        let (_, pieces) = self.page.as_ref()?;
+        Some(self.journal.reply(index, pieces, offset, tail))
+    }
+}
+
 /// One window of display text and its blocks.
 struct Window {
     text: String,
@@ -136,7 +341,7 @@ fn clean_body(mut body: String, header: &str, kind: &str, at_start: bool) -> Str
 }
 
 /// Cut the pieces into one window of at most `PAGE_CHUNK_CHARS` characters.
-fn chunk_pieces(pieces: Vec<Piece>, offset: usize, tail: bool) -> Result<Window, String> {
+fn chunk_pieces(pieces: &[Piece], offset: usize, tail: bool) -> Result<Window, String> {
     let total: usize = pieces.iter().map(|(piece, _)| piece.chars().count()).sum();
     let mut remaining = if tail {
         total.saturating_sub(PAGE_CHUNK_CHARS)
@@ -164,8 +369,8 @@ fn chunk_pieces(pieces: Vec<Piece>, offset: usize, tail: bool) -> Result<Window,
             window.more = true;
             break;
         }
-        let body = take_chars(&piece, &mut remaining, &mut window);
-        push_block(&mut window, body, &images, header, kind, at_start);
+        let body = take_chars(piece, &mut remaining, &mut window);
+        push_block(&mut window, body, images, header, kind, at_start);
         if window.more {
             break;
         }
@@ -221,6 +426,7 @@ fn take_chars(piece: &str, remaining: &mut usize, window: &mut Window) -> String
 /// What `record_pieces` needs to know about the page that holds a record.
 struct PieceContext<'a> {
     page_records: &'a [Value],
+    links: Links<'a>,
     prompt_id: u64,
     elapsed_ms: Option<u64>,
     tokens: spore_protocol::timer::TimerTokens,
@@ -228,15 +434,67 @@ struct PieceContext<'a> {
 
 type Piece = (String, Vec<String>);
 
+/// The records of each tool call on a page, found once.
+#[derive(Default)]
+struct Links<'a> {
+    /// Call arguments by identity, with the record that proposed them.
+    calls: HashMap<&'a str, Vec<(usize, &'a Value)>>,
+    intents: HashMap<&'a str, usize>,
+    outcomes: HashMap<&'a str, Vec<usize>>,
+}
+
+impl<'a> Links<'a> {
+    fn new(records: &'a [Value]) -> Self {
+        let mut links = Self::default();
+        for (position, record) in records.iter().enumerate() {
+            if let Some(calls) = record["message"]["tool_calls"].as_array() {
+                for call in calls {
+                    let Some(id) = call["id"].as_str() else {
+                        continue;
+                    };
+                    let found = links.calls.entry(id).or_default();
+                    if found.last().is_none_or(|(at, _)| *at != position) {
+                        found.push((position, &call["arguments"]));
+                    }
+                }
+            }
+            let Some(id) = record["id"].as_str() else {
+                continue;
+            };
+            match record["type"].as_str() {
+                Some("tool_intent") => {
+                    links.intents.entry(id).or_insert(position);
+                }
+                Some("tool_outcome") => links.outcomes.entry(id).or_default().push(position),
+                _ => {}
+            }
+        }
+        links
+    }
+
+    /// The arguments of the nearest earlier proposal.
+    fn arguments(&self, id: &str, before: usize) -> Option<&'a Value> {
+        let found = self.calls.get(id)?;
+        let end = found.partition_point(|(at, _)| *at < before);
+        Some(found[..end].last()?.1)
+    }
+
+    fn outcome(&self, id: &str, after: usize) -> Option<usize> {
+        let found = self.outcomes.get(id)?;
+        found.get(found.partition_point(|at| *at <= after)).copied()
+    }
+}
+
 /// Display pieces of one journal record. A record that is not shown gives none.
 fn record_pieces(context: &PieceContext<'_>, position: usize, record: &Value) -> Vec<Piece> {
     let text_of = |key: &str| record[key].as_str().unwrap_or("");
     let plain = |text: String| vec![(text, Vec::new())];
     let kind = record["type"].as_str().unwrap_or("");
     if kind == "tool_outcome"
-        && context.page_records[..position]
-            .iter()
-            .any(|r| r["type"] == "tool_intent" && r["id"] == record["id"])
+        && record["id"]
+            .as_str()
+            .and_then(|id| context.links.intents.get(id))
+            .is_some_and(|intent| *intent < position)
     {
         return Vec::new();
     }
@@ -244,6 +502,19 @@ fn record_pieces(context: &PieceContext<'_>, position: usize, record: &Value) ->
         return message_pieces(message);
     }
     match kind {
+        "btw_pending" => {
+            // A completed exchange already contains its prompt. Pending or
+            // interrupted exchanges still display the question immediately.
+            let completed = context.page_records[position + 1..]
+                .iter()
+                .take_while(|record| record["type"] != "btw_pending")
+                .any(|record| record["type"] == "btw_message");
+            if completed {
+                Vec::new()
+            } else {
+                plain(format!("USER\n{}\n\n", text_of("prompt")))
+            }
+        }
         "btw_message" => vec![
             (format!("USER\n{}\n\n", text_of("prompt")), Vec::new()),
             (format!("ASSISTANT\n{}\n\n", text_of("reply")), Vec::new()),
@@ -309,17 +580,13 @@ fn message_pieces(message: &Value) -> Vec<Piece> {
 
 /// The display block of one tool call with its outcome, when the page has one.
 fn tool_pieces(context: &PieceContext<'_>, position: usize, record: &Value) -> Vec<Piece> {
-    let args = context.page_records[..position]
-        .iter()
-        .rev()
-        .filter_map(|r| r["message"]["tool_calls"].as_array())
-        .flatten()
-        .find(|c| c["id"] == record["id"])
-        .map(|c| &c["arguments"]);
+    let id = record["id"].as_str().unwrap_or("");
+    let args = context.links.arguments(id, position);
     let name = record["name"].as_str().unwrap_or("tool");
-    let outcome = context.page_records[position + 1..]
-        .iter()
-        .find(|r| r["type"] == "tool_outcome" && r["id"] == record["id"]);
+    let outcome = context
+        .links
+        .outcome(id, position)
+        .map(|at| &context.page_records[at]);
     let outcome_text = outcome
         .and_then(|r| r["message"]["text"].as_str())
         .unwrap_or("");
@@ -511,9 +778,9 @@ pub fn favorite_archived(
     if !matches!(direction, -1 | 1) {
         return Err("favorite direction must be -1 or 1".into());
     }
-    spore_harness::pages::validate_metadata(records)
+    spore_harness::pages::validate_metadata_with_archive(records, archive)
         .map_err(|error| format!("invalid display metadata: {error}"))?;
-    let pages = spore_harness::pages::index(records);
+    let pages = spore_harness::pages::index_with_archive(records, archive);
     let from = match prompt_id {
         Some(id) => Some(
             pages
@@ -548,6 +815,140 @@ pub fn favorite_archived(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tool_page(calls: usize) -> Vec<Value> {
+        let mut records = vec![json!({"type":"message","message":{"role":"user","text":"work"}})];
+        for call in 0..calls {
+            let id = format!("c{call}");
+            records.push(json!({"type":"message","message":{"role":"assistant","text":"","tool_calls":[{"id":id,"name":"read","arguments":{"path":format!("file-{call}")}}]}}));
+            records.push(json!({"type":"tool_intent","id":id,"name":"read"}));
+            records.push(json!({"type":"tool_outcome","id":id,"message":{"role":"tool","text":format!("result-{call}"),"tool_call_id":id}}));
+        }
+        records
+    }
+
+    fn fastest_tail(records: &[Value]) -> std::time::Duration {
+        (0..5)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                read(records, None, 0, 0, true).unwrap();
+                started.elapsed()
+            })
+            .min()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_page_with_many_tool_calls_grows_about_linearly() {
+        let (small, large) = (tool_page(100), tool_page(1000));
+        let mut reply = read(&large, None, 0, 0, false).unwrap();
+        while let Some(next) = reply["next_offset"].as_u64() {
+            reply = read(&large, None, 0, next as usize, false).unwrap();
+        }
+        assert!(
+            reply["text"]
+                .as_str()
+                .unwrap()
+                .contains("read file-999 · completed\nresult-999")
+        );
+        // Ten times the calls. A search per call would take about 100 times as long.
+        assert!(fastest_tail(&large) < fastest_tail(&small) * 40);
+    }
+
+    #[test]
+    fn kept_replies_match_fresh_reads_and_show_new_records() {
+        let mut records = tool_page(1000);
+        let mut reader = Reader::default();
+        let key = |records: &[Value]| {
+            Some(Key {
+                session: "s".into(),
+                file: (0, 0, records.len() as u64, 0, 0),
+                records: Some(records.len()),
+            })
+        };
+        let kept = |reader: &mut Reader, records: &[Value], cursor| {
+            let lent: Records = (records.into(), None);
+            reader
+                .read(key(records), Some(lent), || unreachable!(), "", cursor)
+                .0
+        };
+        let first = kept(&mut reader, &records, (None, 0, 0, false)).unwrap();
+        let next = first["next_offset"].as_u64().unwrap() as usize;
+        for cursor in [
+            (None, 0, 0, false),
+            (None, 0, next, false),
+            (Some(0), 0, 0, true),
+            (None, 0, 30_000_000, false),
+        ] {
+            let (index, direction, offset, tail) = cursor;
+            assert_eq!(
+                kept(&mut reader, &records, cursor),
+                read(&records, index, direction, offset, tail)
+            );
+        }
+        assert_eq!(
+            kept(&mut reader, &records, (None, 0, 30_000_000, false)).unwrap_err(),
+            "history offset is beyond the page"
+        );
+        records.push(json!({"type":"message","message":{"role":"user","text":"newest"}}));
+        let grown = kept(&mut reader, &records, (None, 0, 0, false)).unwrap();
+        assert_eq!(grown["total"], 2);
+        assert!(grown["text"].as_str().unwrap().contains("newest"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unchanged_journal_on_disk_is_parsed_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = root.path().to_str().unwrap().to_owned();
+        let path = spore_harness::state::session_path(root.path(), "s");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut records = Vec::new();
+        for n in 0..3 {
+            records.push(
+                json!({"type":"message","message":{"role":"user","text":format!("prompt {n}")}}),
+            );
+        }
+        let write = |records: &[Value]| {
+            let text: String = records
+                .iter()
+                .enumerate()
+                .map(|(i, entry)| {
+                    let parent = (i > 0).then_some(i);
+                    format!(
+                        "{}\n",
+                        json!({"version":1,"id":i+1,"parent":parent,"entry":entry})
+                    )
+                })
+                .collect();
+            std::fs::write(&path, text).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        write(&records);
+        let mut reader = Reader::default();
+        let loads = std::cell::Cell::new(0);
+        let mut page = |records: &[Value], index| {
+            let load = || {
+                loads.set(loads.get() + 1);
+                Ok((records.to_vec().into(), None))
+            };
+            let key = Key::new(&state_dir, "s", None);
+            assert!(key.is_some());
+            reader
+                .read(key, None, load, &state_dir, (Some(index), 0, 0, false))
+                .0
+                .unwrap()["text"]
+                .clone()
+        };
+        assert_eq!(page(&records, 2), "USER\nprompt 2\n\n");
+        assert_eq!(page(&records, 0), "USER\nprompt 0\n\n");
+        assert_eq!(loads.get(), 1);
+        records.push(json!({"type":"message","message":{"role":"user","text":"prompt 3"}}));
+        write(&records);
+        assert_eq!(page(&records, 3), "USER\nprompt 3\n\n");
+        assert_eq!(loads.get(), 2);
+    }
     #[test]
     fn journal_pages_are_bounded_and_keep_tool_outcomes() {
         let records = vec![

@@ -29,7 +29,25 @@ fn help_prints_the_man_page() {
         );
     }
     assert!(text.contains("/request"), "{text}");
-    assert!(text.contains("--read-only-host"), "{text}");
+    for option in [
+        "--read-only-host",
+        "--agent-backend spore-regular|spore-slim",
+        "--backend bubblewrap|none|docker|podman",
+        "--system-prompt-source spore-regular|spore-slim",
+        "--instructions-source spore-regular|spore-slim",
+        "--tools-source spore-regular|spore-slim",
+        "--tool-schemas-source spore-regular|spore-slim",
+        "--tool-output-source spore-regular|spore-slim",
+        "--agent-loop-source spore-regular|spore-slim",
+        "--context-source spore-regular|spore-slim",
+        "--transport-source spore-regular|spore-slim",
+        "--clean-env",
+        "--sandbox-ssh-agent|--no-sandbox-ssh-agent",
+        "--reasoning-trace|--no-reasoning-trace",
+    ] {
+        assert!(text.contains(option), "{option} missing from help:\n{text}");
+    }
+    assert!(text.contains("read, search, write, edit, bash, jobs, service"));
 }
 
 #[test]

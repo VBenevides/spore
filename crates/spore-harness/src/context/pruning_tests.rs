@@ -35,7 +35,7 @@ fn bash_bodies_keep_their_head_and_tail() {
         result("call-1", &body, false),
     ];
 
-    prune_stale_tools(&mut messages, &eager());
+    super::prune_policy::prune(&mut messages, &eager());
 
     let text = &messages[1].text;
     assert!(text.starts_with("h".repeat(Policy::default().bash_head_chars).as_str()));
@@ -52,7 +52,7 @@ fn the_saving_gate_keeps_small_requests_untouched() {
         result("call-1", &body, false),
     ];
 
-    prune_stale_tools(
+    super::prune_policy::prune(
         &mut messages,
         &Policy {
             keep_recent: 0,
@@ -74,7 +74,7 @@ fn old_failures_reduce_and_keep_their_status() {
         result("call-2", &body, true),
     ];
 
-    prune_stale_tools(&mut messages, &eager());
+    super::prune_policy::prune(&mut messages, &eager());
 
     for index in [1, 3] {
         let message = &messages[index];
@@ -103,7 +103,7 @@ fn a_short_failure_is_left_whole() {
         result("call-3", tiny, true),
     ];
 
-    prune_stale_tools(&mut messages, &eager());
+    super::prune_policy::prune(&mut messages, &eager());
 
     assert_eq!(messages[5].text, tiny);
 }
@@ -118,7 +118,7 @@ fn successful_results_reduce_to_the_target() {
         result("call-2", &body, false),
     ];
 
-    prune_stale_tools(&mut messages, &eager());
+    super::prune_policy::prune(&mut messages, &eager());
 
     // The newest result fits the budget and stays whole; the older one becomes a
     // marker with a short excerpt of its body.
@@ -140,7 +140,7 @@ fn recent_work_is_never_reduced() {
         result("call-1", &body, false),
     ];
 
-    prune_stale_tools(&mut messages, &Policy::default());
+    super::prune_policy::prune(&mut messages, &Policy::default());
 
     assert_eq!(messages[1].text, body);
 }
@@ -156,7 +156,7 @@ fn a_body_that_already_carries_a_notice_is_left_alone() {
         result("call-1", &body, false),
     ];
 
-    prune_stale_tools(&mut messages, &eager());
+    super::prune_policy::prune(&mut messages, &eager());
 
     assert_eq!(messages[1].text, body);
 }
@@ -178,7 +178,7 @@ fn a_superseded_read_collapses_to_a_notice() {
         result("call-2", "new body", false),
     ];
 
-    prune_stale_tools(&mut messages, &eager());
+    super::prune_policy::prune(&mut messages, &eager());
 
     assert_eq!(
         messages[1].text,
@@ -198,7 +198,7 @@ fn a_read_without_a_later_read_is_kept_until_the_budget_needs_it() {
         result("call-1", "body", false),
     ];
 
-    prune_stale_tools(&mut messages, &eager());
+    super::prune_policy::prune(&mut messages, &eager());
 
     assert_eq!(messages[1].text, "body");
 }
@@ -220,7 +220,7 @@ fn an_earlier_edit_result_is_superseded_by_a_later_read() {
         result("call-2", "fresh", false),
     ];
 
-    prune_stale_tools(&mut messages, &eager());
+    super::prune_policy::prune(&mut messages, &eager());
 
     assert_eq!(
         messages[1].text,
@@ -237,7 +237,7 @@ fn a_later_todo_result_replaces_an_earlier_one() {
         result("call-2", "3 items", false),
     ];
 
-    prune_stale_tools(&mut messages, &eager());
+    super::prune_policy::prune(&mut messages, &eager());
 
     assert_eq!(
         messages[1].text,
@@ -273,8 +273,17 @@ fn relief_targets_move_in_batches_and_keep_the_newest_results() {
 
 #[test]
 fn a_reduced_body_keeps_its_bytes_until_escalation_forces_it() {
-    let body = "r".repeat(4_000);
-    let mut messages = long_history(8, &body);
+    let mut messages: spore_models::Messages = (0..8)
+        .flat_map(|index| {
+            let id = format!("call-{index}");
+            let body = format!("{index}{}", "r".repeat(3_999));
+            [
+                call(&id, "custom", serde_json::json!({})),
+                result(&id, &body, false),
+            ]
+        })
+        .collect::<Vec<_>>()
+        .into();
     let targets = relief_targets(&messages, 4, 4);
     assert!(shrink_results(&mut messages, &targets, 1_000, false));
     let first = messages.clone();
@@ -285,5 +294,91 @@ fn a_reduced_body_keeps_its_bytes_until_escalation_forces_it() {
     assert!(shrink_results(&mut messages, &targets, 200, true));
     assert_ne!(messages, first);
     // The newest results stay verbatim in both passes.
+    assert!(messages.last().unwrap().text.starts_with("7rrrr"));
+}
+
+#[test]
+fn repeated_unchanged_results_keep_one_excerpt_and_reference_the_same_evidence() {
+    let body = "r".repeat(4_000);
+    let mut messages: spore_models::Messages = long_history(8, &body).into();
+    let targets = relief_targets(&messages, 4, 4);
+    assert!(shrink_results(&mut messages, &targets, 1_000, false));
+    let reference = evidence_reference(&body);
+    for index in [1, 3, 5, 7] {
+        let text = &messages[index].text;
+        assert!(text.starts_with("[pruned: old \"custom\" result"), "{text}");
+        assert!(text.contains(&reference), "{text}");
+        assert!(text.contains("repeated unchanged evidence"), "{text}");
+        assert!(text.contains(PRUNE_MARKER), "{text}");
+        assert!(!text.contains("rrrrrrrrrrrrrrrr"), "{text}");
+    }
     assert_eq!(messages.last().unwrap().text, body);
+}
+
+#[test]
+fn call_index_keeps_the_last_duplicate_without_changing_arguments() {
+    let mut messages = vec![
+        call("duplicate", "read", serde_json::json!({"path":"old"})),
+        call("", "read", serde_json::json!({"path":"ignored"})),
+        call(
+            "duplicate",
+            "edit",
+            serde_json::json!({
+                "path":"current", "old_text":"x".repeat(32_768), "new_text":"replacement"
+            }),
+        ),
+        result("duplicate", "applied", false),
+        call("later", "read", serde_json::json!({"path":"current"})),
+        result("later", "fresh", false),
+        result("missing", "orphan", false),
+    ];
+    let original = messages.clone();
+    super::prune_policy::prune(&mut messages, &eager());
+    assert_eq!(
+        messages[3].text,
+        "[pruned: this edit result for current is out of date; the file was read again later]"
+    );
+    for index in [0, 1, 2, 4, 5, 6] {
+        assert_eq!(messages[index], original[index]);
+    }
+}
+
+fn pruning_median(calls: usize) -> std::time::Duration {
+    let mut samples = Vec::new();
+    for _ in 0..7 {
+        let mut proposal = Message::assistant_text("");
+        for index in 0..calls {
+            proposal.tool_calls.push(ToolCall {
+                id: format!("call-{index}"),
+                name: "read".into(),
+                arguments: serde_json::json!({}),
+            });
+        }
+        let body = "x".repeat(2_000);
+        let mut messages: spore_models::Messages = vec![Message::user("task"), proposal].into();
+        for index in 0..calls {
+            messages.push(result(&format!("call-{index}"), &body, false));
+        }
+        let targets = relief_targets(&messages, 0, 1);
+        let started = std::time::Instant::now();
+        assert!(shrink_results(&mut messages, &targets, 100, false));
+        samples.push(started.elapsed());
+        assert!(
+            messages[2..]
+                .iter()
+                .all(|message| message.text.contains(PRUNE_MARKER))
+        );
+    }
+    samples.sort();
+    samples[samples.len() / 2]
+}
+
+#[test]
+fn pruning_five_hundred_tool_calls_scales_near_linearly() {
+    let small = pruning_median(50);
+    let large = pruning_median(500);
+    assert!(
+        large < small * 30 + std::time::Duration::from_millis(5),
+        "pruning 500 calls took {large:?}, pruning 50 calls took {small:?}"
+    );
 }

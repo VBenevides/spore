@@ -7,6 +7,7 @@ pub mod http;
 pub mod oauth;
 pub mod quota;
 pub mod reasoning;
+pub mod remote;
 pub mod render;
 pub mod scripted;
 
@@ -28,12 +29,115 @@ pub const SUBSCRIPTION_ROUTE: &str =
 /// Admission failure raised when a route cannot list the models it serves.
 pub const NO_MODEL_LIST: &str = "subscription route does not publish a model list";
 
+/// Longest single cause text kept in a diagnostic record.
+const DIAGNOSTIC_TEXT_CHARS: usize = 240;
+/// Deepest error source chain kept in a diagnostic record.
+const DIAGNOSTIC_CHAIN_DEPTH: usize = 6;
+
+fn bounded(text: &str) -> String {
+    text.chars().take(DIAGNOSTIC_TEXT_CHARS).collect()
+}
+
+impl ModelError {
+    /// Structured, secret-free description for the session journal. It keeps the
+    /// error class, HTTP status, retry hint, and transport cause chain. Request
+    /// URLs, credentials, and provider response bodies never appear here.
+    pub fn diagnostic(&self) -> Value {
+        use serde_json::json;
+        match self {
+            Self::ProviderRejected {
+                status,
+                message,
+                retry_after,
+            } => json!({
+                "kind":"provider_rejected",
+                "http_status":status,
+                "message":bounded(message),
+                "retry_after_ms":retry_after.map(|delay| delay.as_millis() as u64),
+            }),
+            Self::Transport { message, source } => {
+                let url = source.url().map(|url| url.as_str().to_owned());
+                let scrub = |text: String| match &url {
+                    Some(url) => bounded(&text.replace(url.as_str(), "[url]")),
+                    None => bounded(&text),
+                };
+                let mut chain = Vec::new();
+                let mut next = std::error::Error::source(source);
+                while let Some(cause) = next {
+                    if chain.len() == DIAGNOSTIC_CHAIN_DEPTH {
+                        break;
+                    }
+                    chain.push(scrub(cause.to_string()));
+                    next = cause.source();
+                }
+                json!({
+                    "kind":"transport",
+                    "message":message,
+                    "detail":scrub(source.to_string()),
+                    "causes":chain,
+                    "is_timeout":source.is_timeout(),
+                    "is_connect":source.is_connect(),
+                    "is_request":source.is_request(),
+                    "is_body":source.is_body(),
+                    "is_decode":source.is_decode(),
+                    "is_builder":source.is_builder(),
+                    "http_status":source.status().map(|status| status.as_u16()),
+                })
+            }
+            Self::RetryExhausted { attempts, source } => json!({
+                "kind":"retry_exhausted",
+                "attempts":attempts,
+                "source":source.diagnostic(),
+            }),
+            Self::Invalid(message) => json!({"kind":"invalid","message":bounded(message)}),
+            Self::Provider(message) => json!({"kind":"provider","message":bounded(message)}),
+            Self::IncompleteToolCall(details) => {
+                let mut diagnostic = json!({"kind":"incomplete_tool_call"});
+                if let Some(details) = details {
+                    diagnostic["tool_arguments"] = json!(details);
+                }
+                diagnostic
+            }
+            Self::StreamIdleTimeout => json!({"kind":"stream_idle_timeout"}),
+            Self::CredentialStoreBusy => json!({"kind":"credential_store_busy"}),
+            Self::EmptyReply => json!({"kind":"empty_reply"}),
+            Self::Cancelled => json!({"kind":"cancelled"}),
+            Self::Quota => json!({"kind":"quota"}),
+            Self::ContextLimit => json!({"kind":"context_limit"}),
+            Self::Io(error) => json!({"kind":"io","io_kind":format!("{:?}", error.kind())}),
+        }
+    }
+}
+
+/// Numeric-only tool-argument framing evidence. Never retains argument text,
+/// tool names, call IDs, or serde's provider-controlled error message.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ToolArgumentDiagnostic {
+    pub argument_bytes: usize,
+    pub json_line: usize,
+    pub json_column: usize,
+    pub json_eof: bool,
+    pub json_syntax: bool,
+    pub complete_json_values: usize,
+    pub chat_fragments: usize,
+    pub unindexed_fragments: usize,
+    pub id_fields: usize,
+    pub name_fields: usize,
+    pub argument_fragments: usize,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ModelError {
     #[error("invalid model request: {0}")]
     Invalid(String),
     #[error("provider failed: {0}")]
     Provider(String),
+    /// Malformed tool arguments require explicit correction feedback, not an
+    /// unchanged replay. Never include provider-controlled arguments here.
+    #[error(
+        "provider sent invalid or incomplete JSON tool arguments. No tools from this response were executed"
+    )]
+    IncompleteToolCall(Option<ToolArgumentDiagnostic>),
     /// Safe classification retained separately from the display diagnostic.
     #[error("provider failed: {message}")]
     ProviderRejected {
@@ -56,6 +160,10 @@ pub enum ModelError {
         #[source]
         source: Box<ModelError>,
     },
+    #[error("credential store is busy; retry the request")]
+    CredentialStoreBusy,
+    #[error("provider returned no final answer or tool calls")]
+    EmptyReply,
     #[error("operation cancelled")]
     Cancelled,
     /// A typed pre-stream condition. Only this error permits an account rotation.
@@ -72,12 +180,17 @@ pub enum ModelError {
 impl ModelError {
     /// Only failed provider work is replayed. Local validation, cancellation,
     /// authentication, quota, and context recovery are not generic retries.
+    /// Credential lock contention and empty final replies are transient failures.
     /// An exhausted transport budget must not acquire another nested budget.
     pub fn can_retry(&self) -> bool {
         match self {
-            Self::Provider(_) | Self::Transport { .. } | Self::Io(_) | Self::StreamIdleTimeout => {
-                true
-            }
+            Self::Provider(_)
+            | Self::Transport { .. }
+            | Self::Io(_)
+            | Self::StreamIdleTimeout
+            | Self::CredentialStoreBusy
+            | Self::EmptyReply
+            | Self::IncompleteToolCall(_) => true,
             Self::ProviderRejected {
                 status,
                 retry_after,
@@ -162,6 +275,35 @@ pub const IMAGE_MEDIA_TYPES: [&str; 3] = ["image/png", "image/jpeg", "image/webp
 /// Reserved `Message.provider_data` key for provider-exposed reasoning replay.
 pub const SPORE_REASONING_KEY: &str = "spore_reasoning";
 
+/// The decoded length and first bytes of standard base64. Decoding uses a fixed
+/// buffer, so checking an image for each request allocates nothing.
+fn decoded_summary(data: &str) -> Result<(usize, [u8; 16]), ModelError> {
+    const CHUNK: usize = 4096;
+    let invalid = || ModelError::Invalid("image data is not valid base64".into());
+    let mut buffer = [0u8; CHUNK / 4 * 3];
+    let mut header = [0u8; 16];
+    let mut length = 0;
+    let mut chunks = data.as_bytes().chunks(CHUNK).peekable();
+    while let Some(chunk) = chunks.next() {
+        // Padding is valid only at the end of the whole value.
+        if chunks.peek().is_some() && chunk.contains(&b'=') {
+            return Err(invalid());
+        }
+        let decoded = base64::Engine::decode_slice(
+            &base64::engine::general_purpose::STANDARD,
+            chunk,
+            &mut buffer,
+        )
+        .map_err(|_| invalid())?;
+        if length == 0 {
+            let start = decoded.min(header.len());
+            header[..start].copy_from_slice(&buffer[..start]);
+        }
+        length += decoded;
+    }
+    Ok((length, header))
+}
+
 /// One typed image attachment. The payload is base64 so a journal keeps it intact.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -213,11 +355,11 @@ impl ImagePart {
         if self.data.len() > MAX_IMAGE_BYTES / 3 * 4 + 8 {
             return Err(ModelError::Invalid("image exceeds the size limit".into()));
         }
-        let bytes = self.bytes()?;
-        if bytes.len() > MAX_IMAGE_BYTES {
+        let (length, header) = decoded_summary(&self.data)?;
+        if length > MAX_IMAGE_BYTES {
             return Err(ModelError::Invalid("image exceeds the size limit".into()));
         }
-        if !matches_magic(&self.media_type, &bytes) {
+        if !matches_magic(&self.media_type, &header[..length.min(header.len())]) {
             return Err(ModelError::Invalid(
                 "image bytes do not match the declared media type".into(),
             ));
@@ -232,7 +374,7 @@ impl ImagePart {
                 "image source label must be a relative path of at most 256 characters".into(),
             ));
         }
-        Ok(bytes.len())
+        Ok(length)
     }
     /// Non-secret identity used to detect a changed attachment.
     pub fn digest(&self) -> String {
@@ -270,6 +412,10 @@ impl Message {
     pub fn with_image(mut self, image: ImagePart) -> Self {
         self.images.push(image);
         self
+    }
+    /// The JSON length of this message without provider replay data.
+    pub fn content_len(&self) -> Option<usize> {
+        json_len(&ContentMessage::from(self))
     }
     pub fn images_bytes(&self) -> Result<usize, ModelError> {
         self.images.iter().try_fold(0usize, |total, image| {
@@ -373,75 +519,209 @@ impl Default for ModelInfo {
     }
 }
 
+/// The messages of one request. A clone shares them, so a request can be kept
+/// for a retry or a second view without a copy. The first write to a shared
+/// list copies it, so code that may change nothing must read first.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Messages(std::sync::Arc<Vec<Message>>);
+
+impl Messages {
+    pub fn into_vec(self) -> Vec<Message> {
+        std::sync::Arc::unwrap_or_clone(self.0)
+    }
+}
+
+impl std::ops::Deref for Messages {
+    type Target = Vec<Message>;
+    fn deref(&self) -> &Vec<Message> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Messages {
+    fn deref_mut(&mut self) -> &mut Vec<Message> {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+
+impl From<Vec<Message>> for Messages {
+    fn from(messages: Vec<Message>) -> Self {
+        Self(std::sync::Arc::new(messages))
+    }
+}
+
+impl FromIterator<Message> for Messages {
+    fn from_iter<I: IntoIterator<Item = Message>>(messages: I) -> Self {
+        Vec::from_iter(messages).into()
+    }
+}
+
+impl PartialEq<Vec<Message>> for Messages {
+    fn eq(&self, other: &Vec<Message>) -> bool {
+        *self.0 == *other
+    }
+}
+
+impl PartialEq<Messages> for Vec<Message> {
+    fn eq(&self, other: &Messages) -> bool {
+        *self == *other.0
+    }
+}
+
+impl<'a> IntoIterator for &'a Messages {
+    type Item = &'a Message;
+    type IntoIter = std::slice::Iter<'a, Message>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut Messages {
+    type Item = &'a mut Message;
+    type IntoIter = std::slice::IterMut<'a, Message>;
+    fn into_iter(self) -> Self::IntoIter {
+        std::sync::Arc::make_mut(&mut self.0).iter_mut()
+    }
+}
+
+impl IntoIterator for Messages {
+    type Item = Message;
+    type IntoIter = std::vec::IntoIter<Message>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.into_vec().into_iter()
+    }
+}
+
+impl Serialize for Messages {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+/// A message's serialized content, without provider replay data, borrowed so
+/// that size estimates copy no strings or images.
+#[derive(Serialize)]
+struct ContentMessage<'a> {
+    role: &'a str,
+    text: &'a str,
+    tool_calls: &'a [ToolCall],
+    tool_call_id: &'a Option<String>,
+    is_error: bool,
+    #[serde(skip_serializing_if = "<[ImagePart]>::is_empty")]
+    images: &'a [ImagePart],
+    provider_data: Option<()>,
+}
+
+impl<'a> From<&'a Message> for ContentMessage<'a> {
+    fn from(message: &'a Message) -> Self {
+        Self {
+            role: &message.role,
+            text: &message.text,
+            tool_calls: &message.tool_calls,
+            tool_call_id: &message.tool_call_id,
+            is_error: message.is_error,
+            images: &message.images,
+            provider_data: None,
+        }
+    }
+}
+
+struct ContentMessages<'a>(&'a [Message]);
+
+impl Serialize for ContentMessages<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().map(ContentMessage::from))
+    }
+}
+
+/// The length of a value's JSON form, without keeping the JSON.
+fn json_len(value: &impl Serialize) -> Option<usize> {
+    struct ByteCount(usize);
+    impl std::io::Write for ByteCount {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_add(bytes.len())
+                .ok_or_else(|| std::io::Error::other("serialized size overflow"))?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut bytes = ByteCount(0);
+    serde_json::to_writer(&mut bytes, value).ok()?;
+    Some(bytes.0)
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Request {
     pub system: String,
-    pub messages: Vec<Message>,
+    pub messages: Messages,
     pub tools: Vec<ToolDefinition>,
     pub max_output_tokens: usize,
 }
 
 impl Request {
-    /// A conservative estimate of content tokens, not billing usage. Provider
-    /// replay metadata (including encrypted reasoning) is not prompt text.
-    pub fn estimated_tokens(&self) -> usize {
-        // Match Message's serialized content without copying strings, images,
-        // tools, or opaque provider replay data.
-        #[derive(Serialize)]
-        struct ContentMessage<'a> {
-            role: &'a str,
-            text: &'a str,
-            tool_calls: &'a [ToolCall],
-            tool_call_id: &'a Option<String>,
-            is_error: bool,
-            #[serde(skip_serializing_if = "<[ImagePart]>::is_empty")]
-            images: &'a [ImagePart],
-            provider_data: Option<()>,
-        }
-        struct Messages<'a>(&'a [Message]);
-        impl Serialize for Messages<'_> {
-            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                serializer.collect_seq(self.0.iter().map(|message| ContentMessage {
-                    role: &message.role,
-                    text: &message.text,
-                    tool_calls: &message.tool_calls,
-                    tool_call_id: &message.tool_call_id,
-                    is_error: message.is_error,
-                    images: &message.images,
-                    provider_data: None,
-                }))
-            }
-        }
-        #[derive(Serialize)]
-        struct Content<'a> {
-            system: &'a str,
-            messages: Messages<'a>,
-            tools: &'a [ToolDefinition],
-            max_output_tokens: usize,
-        }
-        struct ByteCount(usize);
-        impl std::io::Write for ByteCount {
+    /// Source character counts, not provider wire sizes or tokenizer output.
+    /// JSON counting streams into a counter without retaining another raw copy.
+    pub fn composition_chars(&self) -> Option<std::collections::BTreeMap<String, u64>> {
+        struct Characters(u64);
+        impl std::io::Write for Characters {
             fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
                 self.0 = self
                     .0
-                    .checked_add(bytes.len())
-                    .ok_or_else(|| std::io::Error::other("serialized request size overflow"))?;
+                    .checked_add(bytes.iter().filter(|byte| **byte & 0xc0 != 0x80).count() as u64)
+                    .ok_or_else(|| std::io::Error::other("source size overflow"))?;
                 Ok(bytes.len())
             }
             fn flush(&mut self) -> std::io::Result<()> {
                 Ok(())
             }
         }
+        let mut definitions = Characters(0);
+        for tool in &self.tools {
+            serde_json::to_writer(&mut definitions, tool).ok()?;
+        }
+        let mut results = Characters(0);
+        let mut other = Characters(0);
+        for message in &self.messages {
+            let counter = if message.role == "tool" {
+                &mut results
+            } else {
+                &mut other
+            };
+            serde_json::to_writer(counter, message).ok()?;
+        }
+        Some(std::collections::BTreeMap::from([
+            (
+                "system_prompt_chars".into(),
+                self.system.chars().count() as u64,
+            ),
+            ("tool_definition_chars".into(), definitions.0),
+            ("tool_result_chars".into(), results.0),
+            ("other_context_chars".into(), other.0),
+        ]))
+    }
+
+    /// A conservative estimate of content tokens, not billing usage. Provider
+    /// replay metadata (including encrypted reasoning) is not prompt text.
+    pub fn estimated_tokens(&self) -> usize {
+        #[derive(Serialize)]
+        struct Content<'a> {
+            system: &'a str,
+            messages: ContentMessages<'a>,
+            tools: &'a [ToolDefinition],
+            max_output_tokens: usize,
+        }
         let content = Content {
             system: &self.system,
-            messages: Messages(&self.messages),
+            messages: ContentMessages(&self.messages),
             tools: &self.tools,
             max_output_tokens: self.max_output_tokens,
         };
-        let mut bytes = ByteCount(0);
-        serde_json::to_writer(&mut bytes, &content).map_or(usize::MAX, |_| {
+        json_len(&content).map_or(usize::MAX, |bytes| {
             bytes
-                .0
                 .div_ceil(4)
                 .saturating_add(self.messages.len().saturating_mul(16))
         })
@@ -469,6 +749,9 @@ impl Request {
     /// Remove every image attachment without touching text, tool calls, or
     /// provider replay data. Returns the number of attachments removed.
     pub fn strip_images(&mut self) -> usize {
+        if !self.has_images() {
+            return 0;
+        }
         self.messages
             .iter_mut()
             .map(|message| std::mem::take(&mut message.images).len())
@@ -614,6 +897,31 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[tokio::test]
+    async fn transport_diagnostic_keeps_the_cause_chain_without_the_request_url() {
+        let source = reqwest::Client::new()
+            .get("http://127.0.0.1:9/secret-path?token=abc123")
+            .send()
+            .await
+            .unwrap_err();
+        let diagnostic = ModelError::RetryExhausted {
+            attempts: 3,
+            source: Box::new(ModelError::Transport {
+                message: "connection failed",
+                source,
+            }),
+        }
+        .diagnostic();
+        let text = diagnostic.to_string();
+        assert!(!text.contains("abc123"), "{text}");
+        assert!(!text.contains("secret-path"), "{text}");
+        assert_eq!(diagnostic["kind"], "retry_exhausted");
+        let inner = &diagnostic["source"];
+        assert_eq!(inner["kind"], "transport");
+        assert_eq!(inner["is_connect"], true);
+        assert!(!inner["causes"].as_array().unwrap().is_empty(), "{text}");
+    }
+
     fn reply(reasoning: &str, provider_data: Option<Value>) -> Reply {
         Reply {
             text: "answer".into(),
@@ -688,5 +996,146 @@ mod tests {
         };
         assert!(wrapped.is_quota());
         assert!(!ModelError::Provider("ordinary failure".into()).is_quota());
+    }
+
+    #[test]
+    fn image_validation_matches_the_decoder_language_and_rejects_corruption() {
+        use base64::Engine;
+        let decoder = base64::engine::general_purpose::STANDARD;
+        let mut payload = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        for size in [1, 2, 3, 4, 5, 6, 64, 1000] {
+            payload.resize(8 + size, 7);
+            let encoded = decoder.encode(&payload);
+            let part = ImagePart::new("image/png", &payload, None).unwrap();
+            assert_eq!(part.data, encoded);
+            assert_eq!(part.bytes().unwrap(), payload);
+            assert_eq!(
+                Message::user("x").with_image(part).images_bytes().unwrap(),
+                payload.len()
+            );
+        }
+        for candidate in [
+            "A",
+            "AAA",
+            "AAAA=",
+            "AA=A",
+            "AB==",
+            "AAB=",
+            "****",
+            "AA==AA==",
+            "AAA===",
+            "AA\u{7f}==",
+        ] {
+            assert!(decoder.decode(candidate).is_err(), "{candidate}");
+            let part = ImagePart {
+                media_type: "image/png".into(),
+                data: candidate.into(),
+                source: None,
+            };
+            assert!(part.validate().is_err(), "{candidate}");
+        }
+        // An empty payload decodes to nothing and has no magic bytes.
+        assert!(
+            ImagePart {
+                media_type: "image/png".into(),
+                data: String::new(),
+                source: None,
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_corrupt_middle_payload_still_fails_image_validation() {
+        let mut payload = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        payload.resize(4096, 7);
+        let part = ImagePart::new("image/png", &payload, None).unwrap();
+        let mut corrupt = part.clone();
+        let middle = corrupt.data.len() / 2;
+        corrupt.data.replace_range(middle..middle + 1, "*");
+        assert!(corrupt.validate().is_err());
+        let mut mismatch = part;
+        mismatch.media_type = "image/jpeg".into();
+        assert!(mismatch.validate().is_err());
+    }
+}
+
+#[cfg(test)]
+mod shared_message_tests {
+    use super::*;
+    use base64::Engine;
+
+    #[test]
+    fn the_fixed_buffer_check_agrees_with_a_whole_decode() {
+        let standard = base64::engine::general_purpose::STANDARD;
+        let long = standard.encode((0..10_000u32).map(|n| n as u8).collect::<Vec<_>>());
+        let mut inner_padding = long.clone();
+        inner_padding.replace_range(4092..4096, "AA==");
+        let mut bad_late = long.clone();
+        bad_late.replace_range(9000..9001, "*");
+        for data in [
+            "",
+            "AAAA",
+            "AA==",
+            "AB==",
+            "A",
+            "AAAAA",
+            &long,
+            &inner_padding,
+            &bad_late,
+        ] {
+            match (standard.decode(data), decoded_summary(data)) {
+                (Ok(bytes), Ok((length, header))) => {
+                    assert_eq!(length, bytes.len(), "{data:.20}");
+                    let start = length.min(header.len());
+                    assert_eq!(header[..start], bytes[..start]);
+                }
+                (Err(_), Err(_)) => {}
+                (whole, fixed) => panic!("{data:.20}: {} {}", whole.is_ok(), fixed.is_ok()),
+            }
+        }
+    }
+
+    #[test]
+    fn shared_messages_serialize_to_the_same_bytes_as_a_list() {
+        let request = Request {
+            system: "s".into(),
+            messages: vec![Message::user("one"), Message::tool("id", "two", true)].into(),
+            tools: vec![],
+            max_output_tokens: 1,
+        };
+        assert_eq!(
+            serde_json::to_string(&request).unwrap(),
+            concat!(
+                r#"{"system":"s","messages":["#,
+                r#"{"role":"user","text":"one","tool_calls":[],"tool_call_id":null,"is_error":false,"provider_data":null},"#,
+                r#"{"role":"tool","text":"two","tool_calls":[],"tool_call_id":"id","is_error":true,"provider_data":null}"#,
+                r#"],"tools":[],"max_output_tokens":1}"#
+            )
+        );
+    }
+
+    #[test]
+    fn a_clone_shares_messages_until_one_is_changed() {
+        let mut request = Request {
+            system: String::new(),
+            messages: vec![Message::user("one")].into(),
+            tools: vec![],
+            max_output_tokens: 1,
+        };
+        let stored = request.clone();
+        assert!(std::ptr::eq(
+            stored.messages.as_ptr(),
+            request.messages.as_ptr()
+        ));
+        // Removing images from a request without images copies nothing.
+        assert_eq!(request.strip_images(), 0);
+        assert!(std::ptr::eq(
+            stored.messages.as_ptr(),
+            request.messages.as_ptr()
+        ));
+        request.messages[0].text = "two".into();
+        assert_eq!(stored.messages[0].text, "one");
     }
 }

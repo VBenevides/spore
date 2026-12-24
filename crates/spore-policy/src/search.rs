@@ -1,8 +1,9 @@
 //! Bounded, in-process search. No shell or project command is executed.
 use crate::{ExecutionError, ExecutionOutput, ExecutionProfile, SearchKind, resolve_path};
+use globset::{GlobBuilder, GlobMatcher};
 use ignore::WalkBuilder;
 use memchr::memmem;
-use regex::{Regex, RegexBuilder};
+use regex::RegexBuilder;
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -15,15 +16,14 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 const ENTRY_LIMIT: usize = 20_000;
-const BYTE_LIMIT: usize = 16 * 1024 * 1024;
-const FILE_LIMIT: usize = 1024 * 1024;
-const OUTPUT_LIMIT: usize = 40_000;
+const OUTPUT_LIMIT: usize = 50 * 1024;
 const MAX_DEPTH: usize = 64;
-const SEARCH_DEADLINE: Duration = Duration::from_secs(2);
+const MAX_PATTERNS: usize = 16;
+const MAX_GLOB_PATTERNS: usize = 64;
+const MAX_CONTEXT_LINES: usize = 20;
 const REGEX_SIZE_LIMIT: usize = 1024 * 1024;
 const REGEX_DFA_SIZE_LIMIT: usize = 1024 * 1024;
-const MATCH_PREVIEW_LIMIT: usize = 512;
-const MATCH_PREVIEW_CONTEXT: usize = 96;
+const MATCH_PREVIEW_LIMIT: usize = 500;
 const CACHE_FILE_LIMIT: usize = 512 * 1024;
 const CACHE_BYTE_LIMIT: usize = 64 * 1024 * 1024;
 const CACHE_ENTRY_LIMIT: usize = 4_096;
@@ -31,12 +31,21 @@ const CACHE_TTL: Duration = Duration::from_secs(600);
 
 pub(crate) struct Request {
     pub path: String,
-    pub query: String,
+    pub queries: Vec<String>,
     pub kind: SearchKind,
     pub limit: usize,
+    pub include: Vec<String>,
     pub exclude: Vec<String>,
     pub regex: bool,
     pub case_insensitive: bool,
+    pub context: usize,
+    pub files_only: bool,
+}
+
+#[derive(Serialize)]
+struct ContextLine {
+    line: usize,
+    text: String,
 }
 
 #[derive(Serialize)]
@@ -46,16 +55,25 @@ struct Match {
     line: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     text: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    context: Vec<ContextLine>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    range: Option<[usize; 2]>,
 }
 
 #[derive(Serialize)]
 struct Results {
     backend: &'static str,
     matching: &'static str,
+    outcome: &'static str,
     matches: Vec<Match>,
     truncated: bool,
     stop_reason: Option<&'static str>,
     skipped_files: usize,
+    skipped_denied: usize,
+    skipped_unreadable: usize,
+    skipped_binary: usize,
+    skipped_symlinks: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -209,10 +227,10 @@ fn read_cacheable_text(path: &Path, length: u64) -> Option<Arc<str>> {
         return None;
     }
     let mut bytes = Vec::with_capacity(length.min(CACHE_FILE_LIMIT as u64) as usize);
-    file.take((FILE_LIMIT + 1) as u64)
+    file.take((CACHE_FILE_LIMIT + 1) as u64)
         .read_to_end(&mut bytes)
         .ok()?;
-    if bytes.len() > FILE_LIMIT || bytes.contains(&0) {
+    if bytes.len() > CACHE_FILE_LIMIT || bytes.contains(&0) {
         return None;
     }
     String::from_utf8(bytes).ok().map(Arc::from)
@@ -232,6 +250,7 @@ fn cached_text(path: &Path) -> Option<Arc<str>> {
     {
         let mut cache = cache.lock().ok()?;
         if let Some(text) = cache.get(&key, stamp) {
+            crate::counters::cache_hit();
             return Some(text);
         }
     }
@@ -312,16 +331,115 @@ fn declaration(line: &str) -> bool {
     .any(|prefix| line.starts_with(prefix))
 }
 
-fn excluded(path: &Path, exclusions: &[PathBuf]) -> bool {
+fn excluded_hard(path: &Path) -> bool {
     path.components().any(|component| {
         matches!(component, Component::Normal(name)
             if [".git", ".agent-work", "target", "node_modules"].iter().any(|ignored| name == *ignored))
-    }) || exclusions.iter().any(|excluded| path.starts_with(excluded))
+    })
 }
 
+#[derive(Clone)]
+struct PathPattern {
+    value: String,
+    prefix: PathBuf,
+    matcher: Option<GlobMatcher>,
+    glob: bool,
+}
+
+impl PathPattern {
+    fn compile(value: &str, kind: &str) -> Result<Self, ExecutionError> {
+        let path = Path::new(value);
+        if value.is_empty()
+            || value.len() > 1024
+            || value.contains(['\n', '\r', '\0'])
+            || !path
+                .components()
+                .all(|part| matches!(part, Component::Normal(_)))
+        {
+            return Err(ExecutionError::Denied(format!(
+                "{kind} must be relative path patterns"
+            )));
+        }
+        let glob = value.contains(['*', '?', '[', ']', '{', '}']);
+        let matcher = if glob {
+            Some(
+                GlobBuilder::new(value)
+                    .literal_separator(true)
+                    .build()
+                    .map_err(|_| ExecutionError::Denied("invalid search glob".into()))?
+                    .compile_matcher(),
+            )
+        } else {
+            None
+        };
+        Ok(Self {
+            value: value.to_owned(),
+            prefix: path.to_path_buf(),
+            matcher,
+            glob,
+        })
+    }
+
+    fn matches(&self, relative: &Path) -> bool {
+        if !self.glob {
+            return relative.starts_with(&self.prefix);
+        }
+        let Some(matcher) = self.matcher.as_ref() else {
+            return false;
+        };
+        let text = relative.to_string_lossy().replace('\\', "/");
+        if matcher.is_match(&text) {
+            return true;
+        }
+        if !self.value.contains('/')
+            && let Some(name) = relative.file_name()
+        {
+            return matcher.is_match(name.to_string_lossy().as_ref());
+        }
+        false
+    }
+}
+
+#[derive(Clone, Default)]
+struct Filters {
+    include: Vec<PathPattern>,
+    exclude: Vec<PathPattern>,
+}
+
+impl Filters {
+    fn compile(request: &Request) -> Result<Self, ExecutionError> {
+        if request.include.len() > MAX_GLOB_PATTERNS || request.exclude.len() > MAX_GLOB_PATTERNS {
+            return Err(ExecutionError::Denied(
+                "search accepts at most 64 include and exclude patterns".into(),
+            ));
+        }
+        Ok(Self {
+            include: request
+                .include
+                .iter()
+                .map(|value| PathPattern::compile(value, "search includes"))
+                .collect::<Result<_, _>>()?,
+            exclude: request
+                .exclude
+                .iter()
+                .map(|value| PathPattern::compile(value, "search exclusions"))
+                .collect::<Result<_, _>>()?,
+        })
+    }
+
+    fn is_excluded(&self, path: &Path) -> bool {
+        excluded_hard(path) || self.exclude.iter().any(|pattern| pattern.matches(path))
+    }
+
+    fn is_included(&self, path: &Path) -> bool {
+        self.include.is_empty() || self.include.iter().any(|pattern| pattern.matches(path))
+    }
+}
+
+#[cfg(test)]
 fn find_match(
     haystack: &str,
-    regex: Option<&Regex>,
+    regex: Option<&regex::Regex>,
     needle: &str,
     folded_needle: Option<&str>,
     simd_literal: bool,
@@ -345,38 +463,16 @@ fn find_match(
         .map(|start| (start, start + needle.len()))
 }
 
-fn bounded_preview(line: &str, start: usize, end: usize) -> String {
-    if line.len() <= MATCH_PREVIEW_LIMIT {
-        return line.into();
+fn bounded_preview(line: &str, _start: usize, _end: usize) -> String {
+    match line.char_indices().nth(MATCH_PREVIEW_LIMIT) {
+        Some((end, _)) => format!("{}... [truncated]", &line[..end]),
+        None => line.into(),
     }
-    let mut from = start.saturating_sub(MATCH_PREVIEW_CONTEXT).min(line.len());
-    while from > 0 && !line.is_char_boundary(from) {
-        from -= 1;
-    }
-    let mut to = end
-        .saturating_add(MATCH_PREVIEW_CONTEXT)
-        .min(from.saturating_add(MATCH_PREVIEW_LIMIT))
-        .min(line.len());
-    while to < line.len() && !line.is_char_boundary(to) {
-        to += 1;
-    }
-    if to <= from {
-        return String::new();
-    }
-    let mut preview = String::with_capacity(to - from + 6);
-    if from > 0 {
-        preview.push('…');
-    }
-    preview.push_str(&line[from..to]);
-    if to < line.len() {
-        preview.push('…');
-    }
-    preview
 }
 
-fn walker(root: &Path, base: &Path, exclusions: &[PathBuf]) -> WalkBuilder {
+fn walker(root: &Path, base: &Path, filters: &Filters) -> WalkBuilder {
     let base = base.to_path_buf();
-    let exclusions = exclusions.to_vec();
+    let filters = filters.clone();
     let mut builder = WalkBuilder::new(root);
     builder
         // Preserve the historical behavior of searching hidden files. The
@@ -398,7 +494,7 @@ fn walker(root: &Path, base: &Path, exclusions: &[PathBuf]) -> WalkBuilder {
             entry
                 .path()
                 .strip_prefix(&base)
-                .is_ok_and(|relative| !excluded(relative, &exclusions))
+                .is_ok_and(|relative| !filters.is_excluded(relative))
         });
     builder
 }
@@ -409,13 +505,7 @@ pub(crate) fn run(
     cancel: &CancellationToken,
     lifetime: &CancellationToken,
 ) -> Result<ExecutionOutput, ExecutionError> {
-    run_until(
-        profile,
-        request,
-        cancel,
-        lifetime,
-        Instant::now() + SEARCH_DEADLINE,
-    )
+    run_until(profile, request, cancel, lifetime, None)
 }
 
 /// Whether the walk goes on after one step.
@@ -428,51 +518,55 @@ enum Flow {
 enum Loaded {
     Text(Arc<str>),
     Skip,
-    Stop,
 }
 
-fn validate_request(request: &Request) -> Result<Vec<PathBuf>, ExecutionError> {
-    if !(1..=200).contains(&request.limit)
-        || request.query.len() > 1024
-        || request.query.contains(['\n', '\r', '\0'])
-        || (!matches!(request.kind, SearchKind::Files) && request.query.is_empty())
-        || request.exclude.len() > 64
-    {
+fn validate_request(request: &Request) -> Result<Filters, ExecutionError> {
+    if request.limit == 0 || request.queries.is_empty() || request.queries.len() > MAX_PATTERNS {
         return Err(ExecutionError::Denied(
             "invalid search query, limit, or exclusions".into(),
         ));
     }
-    let mut exclusions = Vec::new();
-    for value in &request.exclude {
-        let path = Path::new(value);
-        if value.is_empty()
-            || value.len() > 1024
-            || !path
-                .components()
-                .all(|part| matches!(part, Component::Normal(_)))
-        {
+    if request.context > MAX_CONTEXT_LINES {
+        return Err(ExecutionError::Denied(format!(
+            "search context must be between 0 and {MAX_CONTEXT_LINES}"
+        )));
+    }
+    let legacy_listing = matches!(request.kind, SearchKind::Files)
+        && request.queries.len() == 1
+        && request.queries[0].is_empty();
+    for query in &request.queries {
+        if query.is_empty() && !legacy_listing {
             return Err(ExecutionError::Denied(
-                "exclusions must be relative path prefixes".into(),
+                "search patterns must not be empty".into(),
             ));
         }
-        exclusions.push(path.to_path_buf());
+        if query.len() > 1024 || query.contains(['\n', '\r', '\0']) {
+            return Err(ExecutionError::Denied(
+                "invalid search query, limit, or exclusions".into(),
+            ));
+        }
     }
-    Ok(exclusions)
+    Filters::compile(request)
 }
 
-fn compile_regex(request: &Request) -> Result<Option<regex::Regex>, ExecutionError> {
+fn compile_regexes(request: &Request) -> Result<Option<Vec<regex::Regex>>, ExecutionError> {
     if !request.regex {
         return Ok(None);
     }
-    let mut builder = RegexBuilder::new(&request.query);
-    builder
-        .size_limit(REGEX_SIZE_LIMIT)
-        .dfa_size_limit(REGEX_DFA_SIZE_LIMIT)
-        .case_insensitive(request.case_insensitive);
-    builder
-        .build()
-        .map(Some)
-        .map_err(|_| ExecutionError::Denied("invalid search regex".into()))
+    let mut regexes = Vec::with_capacity(request.queries.len());
+    for query in &request.queries {
+        let mut builder = RegexBuilder::new(query);
+        builder
+            .size_limit(REGEX_SIZE_LIMIT)
+            .dfa_size_limit(REGEX_DFA_SIZE_LIMIT)
+            .case_insensitive(request.case_insensitive);
+        regexes.push(
+            builder
+                .build()
+                .map_err(|_| ExecutionError::Denied("invalid search regex".into()))?,
+        );
+    }
+    Ok(Some(regexes))
 }
 
 fn matching_label(kind: &SearchKind, regex: bool) -> &'static str {
@@ -497,21 +591,112 @@ fn open_search_file(path: &Path) -> std::io::Result<fs::File> {
     options.open(path)
 }
 
+/// Check an entry reached by a no-follow walk from a canonical root without
+/// canonicalizing the path again. This keeps the same hard-deny and root
+/// boundary checks while saving one path resolution per entry.
+fn check_entry_path(profile: &ExecutionProfile, path: &Path) -> Result<(), ExecutionError> {
+    crate::direct::deny_resolved(profile, path, false)?;
+    crate::direct::check_private_capture(profile, path, false)?;
+    if profile.host_paths {
+        return Ok(());
+    }
+    let permitted = path.starts_with(&profile.workspace)
+        || profile
+            .read_only_roots
+            .iter()
+            .any(|root| path.starts_with(root));
+    if permitted {
+        Ok(())
+    } else {
+        Err(ExecutionError::Denied(
+            "path is outside the permitted tool roots".into(),
+        ))
+    }
+}
+
+fn pattern_prefix(pattern: &str) -> Vec<usize> {
+    let bytes = pattern.as_bytes();
+    let mut prefix = vec![0; bytes.len()];
+    let mut matched = 0;
+    for index in 1..bytes.len() {
+        while matched > 0 && bytes[index] != bytes[matched] {
+            matched = prefix[matched - 1];
+        }
+        if bytes[index] == bytes[matched] {
+            matched += 1;
+        }
+        prefix[index] = matched;
+    }
+    prefix
+}
+
+fn push_folded_byte(byte: u8, needle: &[u8], prefix: &[usize], matched: &mut usize) -> bool {
+    while *matched > 0 && needle[*matched] != byte {
+        *matched = prefix[*matched - 1];
+    }
+    if needle[*matched] == byte {
+        *matched += 1;
+        if *matched == needle.len() {
+            return true;
+        }
+    }
+    false
+}
+
+fn folded_contains(text: &str, folded: &str, prefix: &[usize]) -> bool {
+    let needle = folded.as_bytes();
+    let bytes = text.as_bytes();
+    let mut matched = 0usize;
+    if text.is_ascii() {
+        for &byte in bytes {
+            if push_folded_byte(byte.to_ascii_lowercase(), needle, prefix, &mut matched) {
+                return true;
+            }
+        }
+        return false;
+    }
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] < 0x80 {
+            if push_folded_byte(
+                bytes[index].to_ascii_lowercase(),
+                needle,
+                prefix,
+                &mut matched,
+            ) {
+                return true;
+            }
+            index += 1;
+            continue;
+        }
+        let character = text[index..].chars().next().unwrap();
+        for lower in character.to_lowercase() {
+            let mut buffer = [0u8; 4];
+            for &byte in lower.encode_utf8(&mut buffer).as_bytes() {
+                if push_folded_byte(byte, needle, prefix, &mut matched) {
+                    return true;
+                }
+            }
+        }
+        index += character.len_utf8();
+    }
+    false
+}
+
 /// State of one search walk.
 struct Search<'a> {
     profile: &'a ExecutionProfile,
     request: &'a Request,
     cancel: &'a CancellationToken,
     lifetime: &'a CancellationToken,
-    deadline: Instant,
+    deadline: Option<Instant>,
     base: PathBuf,
-    exclusions: Vec<PathBuf>,
-    regex: Option<regex::Regex>,
-    folded_query: Option<String>,
+    filters: Filters,
+    regexes: Option<Vec<regex::Regex>>,
+    folded: Vec<(String, Vec<usize>)>,
     simd_literal: bool,
     results: Results,
     entries: usize,
-    bytes_read: usize,
     output_size: usize,
 }
 
@@ -522,17 +707,60 @@ impl Search<'_> {
     }
 
     fn timed_out(&mut self) -> Option<Flow> {
-        (Instant::now() >= self.deadline).then(|| self.stop("time_limit"))
+        self.deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+            .then(|| self.stop("time_limit"))
     }
 
-    fn find(&self, text: &str) -> Option<(usize, usize)> {
-        find_match(
-            text,
-            self.regex.as_ref(),
-            &self.request.query,
-            self.folded_query.as_deref(),
-            self.simd_literal,
-        )
+    fn find(&mut self, text: &str) -> Option<(usize, usize)> {
+        if let Some(regexes) = self.regexes.as_ref() {
+            for regex in regexes {
+                if let Some(found) = regex.find(text) {
+                    return Some((found.start(), found.end()));
+                }
+            }
+            return None;
+        }
+        if !self.request.regex && self.request.case_insensitive {
+            for (folded, prefix) in &self.folded {
+                if folded.is_empty() {
+                    return Some((0, 0));
+                }
+                if folded_contains(text, folded, prefix) {
+                    return Some((0, 0));
+                }
+            }
+            return None;
+        }
+        if self.simd_literal {
+            for query in &self.request.queries {
+                if let Some(found) = memmem_find(text, query) {
+                    return Some(found);
+                }
+            }
+            return None;
+        }
+        for query in &self.request.queries {
+            if let Some(start) = text.find(query.as_str()) {
+                return Some((start, start + query.len()));
+            }
+        }
+        None
+    }
+
+    fn push_result(&mut self, result: Match) -> Result<Option<Flow>, ExecutionError> {
+        let size = serde_json::to_vec(&result)
+            .map_err(|error| ExecutionError::Failed(error.to_string()))?
+            .len();
+        if self.output_size + size > OUTPUT_LIMIT {
+            return Ok(Some(self.stop("output_limit")));
+        }
+        self.output_size += size;
+        self.results.matches.push(result);
+        if self.results.matches.len() == self.request.limit {
+            return Ok(Some(self.stop("result_limit")));
+        }
+        Ok(None)
     }
 
     /// Handle one walk entry.
@@ -549,7 +777,7 @@ impl Search<'_> {
         let relative = path
             .strip_prefix(&self.base)
             .map_err(|_| ExecutionError::Denied("invalid search path".into()))?;
-        if excluded(relative, &self.exclusions) {
+        if self.filters.is_excluded(relative) {
             return Ok(Flow::Next);
         }
         if !relative.as_os_str().is_empty()
@@ -561,23 +789,45 @@ impl Search<'_> {
         {
             return Ok(self.stop("depth_limit"));
         }
-        let metadata = fs::symlink_metadata(path)?;
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(_) => {
+                self.results.skipped_files += 1;
+                self.results.skipped_unreadable += 1;
+                return Ok(Flow::Next);
+            }
+        };
         if metadata.file_type().is_symlink() {
             self.results.skipped_files += 1;
+            self.results.skipped_symlinks += 1;
             return Ok(Flow::Next);
         }
         // Reapply the backend path boundary to each entry, not just the requested root.
-        resolve_path(
-            self.profile,
-            path.to_str()
-                .ok_or_else(|| ExecutionError::Denied("search path is not UTF-8".into()))?,
-            false,
-        )?;
+        // The walk never follows links and starts at a canonical root, so the
+        // entry path is already lexical. A hard-denied entry is skipped, so one
+        // secret file does not end the walk and its text never reaches the results.
+        if path.to_str().is_none() {
+            return Err(ExecutionError::Denied("search path is not UTF-8".into()));
+        }
+        match check_entry_path(self.profile, path) {
+            Ok(()) => {}
+            Err(ExecutionError::Denied(reason))
+                if reason.starts_with("path is permanently denied") =>
+            {
+                self.results.skipped_files += 1;
+                self.results.skipped_denied += 1;
+                return Ok(Flow::Next);
+            }
+            Err(error) => return Err(error),
+        }
         if metadata.is_dir() {
             return self.count_children(path);
         }
         if !metadata.is_file() {
             self.results.skipped_files += 1;
+            return Ok(Flow::Next);
+        }
+        if !self.filters.is_included(relative) {
             return Ok(Flow::Next);
         }
         if matches!(self.request.kind, SearchKind::Files) {
@@ -590,12 +840,27 @@ impl Search<'_> {
     /// historical entry budget: a directory with 20,001 entries is rejected
     /// before any of its files produce matches.
     fn count_children(&mut self, path: &Path) -> Result<Flow, ExecutionError> {
-        for child in fs::read_dir(path)? {
+        let children = match fs::read_dir(path) {
+            Ok(children) => children,
+            Err(_) => {
+                self.results.skipped_files += 1;
+                self.results.skipped_unreadable += 1;
+                return Ok(Flow::Next);
+            }
+        };
+        for child in children {
             check_cancel(self.cancel, self.lifetime)?;
             if let Some(flow) = self.timed_out() {
                 return Ok(flow);
             }
-            child?;
+            match child {
+                Ok(_) => {}
+                Err(_) => {
+                    self.results.skipped_files += 1;
+                    self.results.skipped_unreadable += 1;
+                    continue;
+                }
+            }
             self.entries += 1;
             if self.entries > ENTRY_LIMIT {
                 return Ok(self.stop("entry_limit"));
@@ -612,48 +877,70 @@ impl Search<'_> {
             path: relative.into(),
             line: None,
             text: None,
+            context: Vec::new(),
+            range: None,
         };
-        self.output_size += serde_json::to_vec(&result)
-            .map_err(|error| ExecutionError::Failed(error.to_string()))?
-            .len();
-        if self.output_size > OUTPUT_LIMIT {
-            return Ok(self.stop("output_limit"));
-        }
-        self.results.matches.push(result);
-        Ok(Flow::Next)
+        Ok(self.push_result(result)?.unwrap_or(Flow::Next))
     }
 
-    /// Read a file body, from the cache when possible. The byte budget is the
-    /// same whether content came from the cache or a direct read.
+    /// Read a regular UTF-8 file, using the bounded cache when possible.
+    /// File size does not limit search. Cancellation remains active during reads.
     fn load(&mut self, path: &Path, size: u64) -> Result<Loaded, ExecutionError> {
         if let Some(text) = cached_text(path) {
-            self.bytes_read += text.len();
-            if self.bytes_read > BYTE_LIMIT {
-                self.stop("byte_limit");
-                return Ok(Loaded::Stop);
-            }
             return Ok(Loaded::Text(text));
         }
-        let file = open_search_file(path)?;
-        if !file.metadata()?.is_file() {
+        let mut file = match open_search_file(path) {
+            Ok(file) => file,
+            Err(_) => {
+                self.results.skipped_files += 1;
+                self.results.skipped_unreadable += 1;
+                return Ok(Loaded::Skip);
+            }
+        };
+        let metadata = match file.metadata() {
+            Ok(metadata) => metadata,
+            Err(_) => {
+                self.results.skipped_files += 1;
+                self.results.skipped_unreadable += 1;
+                return Ok(Loaded::Skip);
+            }
+        };
+        if !metadata.is_file() {
             self.results.skipped_files += 1;
             return Ok(Loaded::Skip);
         }
-        let mut bytes = Vec::with_capacity(size.min((FILE_LIMIT + 1) as u64) as usize);
-        file.take((FILE_LIMIT + 1) as u64).read_to_end(&mut bytes)?;
-        self.bytes_read += bytes.len();
-        if self.bytes_read > BYTE_LIMIT {
-            self.stop("byte_limit");
-            return Ok(Loaded::Stop);
+        let mut bytes = Vec::with_capacity(size.min(64 * 1024) as usize);
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            check_cancel(self.cancel, self.lifetime)?;
+            let count = match file.read(&mut buffer) {
+                Ok(count) => count,
+                Err(_) => {
+                    self.results.skipped_files += 1;
+                    self.results.skipped_unreadable += 1;
+                    return Ok(Loaded::Skip);
+                }
+            };
+            if count == 0 {
+                break;
+            }
+            if buffer[..count].contains(&0) {
+                self.results.skipped_files += 1;
+                self.results.skipped_binary += 1;
+                return Ok(Loaded::Skip);
+            }
+            bytes.extend_from_slice(&buffer[..count]);
         }
-        if bytes.len() > FILE_LIMIT || bytes.contains(&0) {
+        if bytes.contains(&0) {
             self.results.skipped_files += 1;
+            self.results.skipped_binary += 1;
             return Ok(Loaded::Skip);
         }
         match String::from_utf8(bytes) {
             Ok(text) => Ok(Loaded::Text(Arc::from(text))),
             Err(_) => {
                 self.results.skipped_files += 1;
+                self.results.skipped_binary += 1;
                 Ok(Loaded::Skip)
             }
         }
@@ -665,18 +952,76 @@ impl Search<'_> {
         relative: &Path,
         metadata: &fs::Metadata,
     ) -> Result<Flow, ExecutionError> {
-        if metadata.len() > FILE_LIMIT as u64 {
-            self.results.skipped_files += 1;
-            return Ok(Flow::Next);
-        }
         match self.load(path, metadata.len())? {
             Loaded::Text(text) => self.search_lines(&text, relative),
             Loaded::Skip => Ok(Flow::Next),
-            Loaded::Stop => Ok(Flow::Stop),
         }
     }
 
     fn search_lines(&mut self, text: &str, relative: &Path) -> Result<Flow, ExecutionError> {
+        if self.request.files_only {
+            for line in text.lines() {
+                check_cancel(self.cancel, self.lifetime)?;
+                if let Some(flow) = self.timed_out() {
+                    return Ok(flow);
+                }
+                if self.find(line).is_none() {
+                    continue;
+                }
+                if matches!(self.request.kind, SearchKind::Declarations) && !declaration(line) {
+                    continue;
+                }
+                let result = Match {
+                    path: relative.into(),
+                    line: None,
+                    text: None,
+                    context: Vec::new(),
+                    range: None,
+                };
+                return Ok(self.push_result(result)?.unwrap_or(Flow::Next));
+            }
+            return Ok(Flow::Next);
+        }
+        if self.request.context > 0 {
+            let lines = text.lines().collect::<Vec<_>>();
+            for (index, line) in lines.iter().copied().enumerate() {
+                check_cancel(self.cancel, self.lifetime)?;
+                if let Some(flow) = self.timed_out() {
+                    return Ok(flow);
+                }
+                let Some((start, end)) = self.find(line) else {
+                    continue;
+                };
+                if matches!(self.request.kind, SearchKind::Declarations) && !declaration(line) {
+                    continue;
+                }
+                let first = index.saturating_sub(self.request.context);
+                let last = (index + self.request.context + 1).min(lines.len());
+                let mut context = Vec::new();
+                for (context_index, context_line) in
+                    lines.iter().copied().enumerate().take(last).skip(first)
+                {
+                    if context_index == index {
+                        continue;
+                    }
+                    context.push(ContextLine {
+                        line: context_index + 1,
+                        text: bounded_preview(context_line, 0, 0),
+                    });
+                }
+                let result = Match {
+                    path: relative.into(),
+                    line: Some(index + 1),
+                    text: Some(bounded_preview(line, start, end)),
+                    context,
+                    range: Some([first + 1, last]),
+                };
+                if let Some(flow) = self.push_result(result)? {
+                    return Ok(flow);
+                }
+            }
+            return Ok(Flow::Next);
+        }
         for (index, line) in text.lines().enumerate() {
             check_cancel(self.cancel, self.lifetime)?;
             if let Some(flow) = self.timed_out() {
@@ -691,22 +1036,12 @@ impl Search<'_> {
             let result = Match {
                 path: relative.into(),
                 line: Some(index + 1),
-                text: Some(if self.regex.is_some() {
-                    bounded_preview(line, start, end)
-                } else {
-                    line.into()
-                }),
+                text: Some(bounded_preview(line, start, end)),
+                context: Vec::new(),
+                range: None,
             };
-            let size = serde_json::to_vec(&result)
-                .map_err(|error| ExecutionError::Failed(error.to_string()))?
-                .len();
-            if self.output_size + size > OUTPUT_LIMIT {
-                return Ok(self.stop("output_limit"));
-            }
-            self.output_size += size;
-            self.results.matches.push(result);
-            if self.results.matches.len() == self.request.limit {
-                return Ok(self.stop("result_limit"));
+            if let Some(flow) = self.push_result(result)? {
+                return Ok(flow);
             }
         }
         Ok(Flow::Next)
@@ -718,13 +1053,24 @@ fn run_until(
     request: Request,
     cancel: &CancellationToken,
     lifetime: &CancellationToken,
-    deadline: Instant,
+    deadline: impl Into<Option<Instant>>,
 ) -> Result<ExecutionOutput, ExecutionError> {
     check_cancel(cancel, lifetime)?;
-    let exclusions = validate_request(&request)?;
-    let regex = compile_regex(&request)?;
-    let folded_query =
-        (!request.regex && request.case_insensitive).then(|| request.query.to_lowercase());
+    let filters = validate_request(&request)?;
+    let regexes = compile_regexes(&request)?;
+    let folded = if !request.regex && request.case_insensitive {
+        request
+            .queries
+            .iter()
+            .map(|query| {
+                let folded = query.to_lowercase();
+                let prefix = pattern_prefix(&folded);
+                (folded, prefix)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let simd_literal = !request.regex
         && !request.case_insensitive
         && !matches!(request.kind, SearchKind::Declarations);
@@ -738,27 +1084,31 @@ fn run_until(
     };
     let results = Results {
         backend: "builtin",
-        matching: matching_label(&request.kind, regex.is_some()),
+        matching: matching_label(&request.kind, regexes.is_some()),
+        outcome: "no_match",
         matches: Vec::new(),
         truncated: false,
         stop_reason: None,
         skipped_files: 0,
+        skipped_denied: 0,
+        skipped_unreadable: 0,
+        skipped_binary: 0,
+        skipped_symlinks: 0,
     };
-    let walk = walker(&root, &base, &exclusions).build();
+    let walk = walker(&root, &base, &filters).build();
     let mut search = Search {
         profile,
         request: &request,
         cancel,
         lifetime,
-        deadline,
+        deadline: deadline.into(),
         base,
-        exclusions,
-        regex,
-        folded_query,
+        filters,
+        regexes,
+        folded,
         simd_literal,
         results,
         entries: 0,
-        bytes_read: 0,
         output_size: 0,
     };
     for entry in walk {
@@ -773,9 +1123,28 @@ fn run_until(
     check_cancel(cancel, lifetime)?;
     let mut results = search.results;
     results.truncated = results.stop_reason.is_some();
+    let mut stdout = serde_json::to_string(&results)
+        .map_err(|error| ExecutionError::Failed(error.to_string()))?;
+    while stdout.len() > OUTPUT_LIMIT && !results.matches.is_empty() {
+        results.matches.pop();
+        results.truncated = true;
+        results.stop_reason = Some("output_limit");
+        stdout = serde_json::to_string(&results)
+            .map_err(|error| ExecutionError::Failed(error.to_string()))?;
+    }
+    results.outcome = if results.matches.is_empty() {
+        if results.stop_reason.is_some() {
+            "limited"
+        } else {
+            "no_match"
+        }
+    } else {
+        "matches"
+    };
+    stdout = serde_json::to_string(&results)
+        .map_err(|error| ExecutionError::Failed(error.to_string()))?;
     Ok(ExecutionOutput {
-        stdout: serde_json::to_string(&results)
-            .map_err(|error| ExecutionError::Failed(error.to_string()))?,
+        stdout,
         stderr: String::new(),
         exit_code: 0,
         truncated: results.truncated,
@@ -789,23 +1158,24 @@ mod tests {
     fn request(query: &str) -> Request {
         Request {
             path: ".".into(),
-            query: query.into(),
+            queries: vec![query.into()],
             kind: SearchKind::Text,
             limit: 100,
+            include: Vec::new(),
             exclude: Vec::new(),
             regex: false,
             case_insensitive: false,
+            context: 0,
+            files_only: false,
         }
     }
 
     #[test]
-    fn regex_preview_is_bounded_and_centered_on_the_match() {
-        let line = format!("{}needle{}", "x".repeat(5_000), "y".repeat(5_000));
-        let preview = bounded_preview(&line, 5_000, 5_006);
-        assert!(preview.contains("needle"));
-        assert!(preview.starts_with('…'));
-        assert!(preview.ends_with('…'));
-        assert!(preview.len() <= MATCH_PREVIEW_LIMIT + 8);
+    fn match_preview_keeps_the_first_500_characters_like_pi() {
+        let line = format!("{}needle", "β".repeat(5_000));
+        let preview = bounded_preview(&line, 10_000, 10_006);
+        assert_eq!(preview, format!("{}... [truncated]", "β".repeat(500)));
+        assert!(!preview.contains("needle"));
     }
 
     #[test]
@@ -987,8 +1357,139 @@ mod tests {
         assert!(line.is_char_boundary(start) && line.is_char_boundary(end));
         assert_eq!(&line[start..end], "café");
         let preview = bounded_preview(&line, start, end);
-        assert!(preview.contains("café"));
-        assert!(preview.starts_with('…'));
-        assert!(preview.ends_with('…'));
+        assert_eq!(preview, format!("{}... [truncated]", "é".repeat(500)));
+    }
+}
+
+#[cfg(test)]
+mod deny_tests {
+    //! PERM-02: a denied file is skipped, so its text never reaches a result.
+    use super::*;
+    use crate::deny_paths::DenyPaths;
+
+    fn profile(root: &Path, home: &Path) -> ExecutionProfile {
+        ExecutionProfile {
+            workspace: root.into(),
+            host_paths: true,
+            deny_paths: DenyPaths::default(),
+            deny_home: Some(home.into()),
+            ..Default::default()
+        }
+    }
+
+    fn search(profile: &ExecutionProfile, path: &str, query: &str) -> serde_json::Value {
+        let output = run_until(
+            profile,
+            Request {
+                path: path.into(),
+                queries: vec![query.into()],
+                kind: SearchKind::Text,
+                limit: 50,
+                include: Vec::new(),
+                exclude: Vec::new(),
+                regex: false,
+                case_insensitive: false,
+                context: 0,
+                files_only: false,
+            },
+            &CancellationToken::new(),
+            &CancellationToken::new(),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+        serde_json::from_str(&output.stdout).unwrap()
+    }
+
+    #[test]
+    fn e2_a_denied_file_inside_the_searched_directory_is_skipped() {
+        let root = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("open.txt"), "needle here\n").unwrap();
+        std::fs::write(root.path().join(".env"), "needle secret\n").unwrap();
+        let value = search(&profile(root.path(), home.path()), ".", "needle");
+        let matches = value["matches"].as_array().unwrap();
+        assert_eq!(matches.len(), 1, "{value}");
+        assert_eq!(matches[0]["path"], "open.txt");
+        assert!(value["skipped_files"].as_u64().unwrap() >= 1);
+    }
+
+    #[test]
+    fn e3_a_walk_over_the_home_never_returns_a_line_from_ssh_or_auth() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".ssh")).unwrap();
+        std::fs::create_dir_all(home.path().join(".spore/auth")).unwrap();
+        std::fs::write(home.path().join(".ssh/id_rsa"), "needle private\n").unwrap();
+        std::fs::write(home.path().join(".spore/auth/auth.json"), "needle token\n").unwrap();
+        std::fs::write(home.path().join(".spore/config.yml"), "needle config\n").unwrap();
+        let value = search(
+            &profile(home.path(), home.path()),
+            &home.path().to_string_lossy(),
+            "needle",
+        );
+        let text = serde_json::to_string(&value).unwrap();
+        assert!(text.contains(".spore/config.yml"), "{text}");
+        assert!(!text.contains("id_rsa"), "{text}");
+        assert!(!text.contains("auth.json"), "{text}");
+        assert!(!text.contains("needle private"), "{text}");
+        assert!(!text.contains("needle token"), "{text}");
+    }
+
+    #[test]
+    fn a_denied_search_root_is_refused_before_the_walk() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".ssh")).unwrap();
+        let error = run_until(
+            &profile(workspace.path(), home.path()),
+            Request {
+                path: home.path().join(".ssh").to_string_lossy().into_owned(),
+                queries: vec!["x".into()],
+                kind: SearchKind::Text,
+                limit: 5,
+                include: Vec::new(),
+                exclude: Vec::new(),
+                regex: false,
+                case_insensitive: false,
+                context: 0,
+                files_only: false,
+            },
+            &CancellationToken::new(),
+            &CancellationToken::new(),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:?}").contains("permanently denied"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_file_listing_does_not_name_a_denied_file() {
+        let root = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("open.txt"), "x").unwrap();
+        std::fs::write(root.path().join(".env"), "x").unwrap();
+        let output = run_until(
+            &profile(root.path(), home.path()),
+            Request {
+                path: ".".into(),
+                queries: vec![String::new()],
+                kind: SearchKind::Files,
+                limit: 50,
+                include: Vec::new(),
+                exclude: Vec::new(),
+                regex: false,
+                case_insensitive: false,
+                context: 0,
+                files_only: false,
+            },
+            &CancellationToken::new(),
+            &CancellationToken::new(),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(output.stdout.contains("open.txt"));
+        assert!(!output.stdout.contains(".env"));
     }
 }

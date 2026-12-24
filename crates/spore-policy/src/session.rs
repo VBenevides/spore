@@ -1,4 +1,11 @@
 //! Session-scoped code workers. One bounded runtime process per session, inside the sandbox.
+//!
+//! Each request ends with a marker statement whose nonce is private to the
+//! worker. Code that reads its own standard input can learn the nonce and print
+//! the marker early, so a session can desynchronize its own replies and the next
+//! request queues behind it. The limit stays inside the session that the user
+//! already controls, so it grants no privilege, and a timeout, a cancellation, or
+//! an exit resets the worker before the next request.
 use crate::{ExecutionError, ExecutionOutput, ExecutionProfile};
 use serde::{Deserialize, Serialize};
 use std::sync::{
@@ -254,29 +261,55 @@ impl CodeSession for Worker {
                 return Err(ExecutionError::Cancelled);
             }
             let marker = format!("__spore_done_{:016x}", nonce());
-            let mut process = self.process.lock().await;
+            // One budget covers lock admission, the stdin transfer, and the reply.
+            let deadline =
+                tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+            let mut process = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(ExecutionError::Cancelled),
+                _ = tokio::time::sleep_until(deadline) => {
+                    return Err(ExecutionError::Failed(
+                        "code worker deadline exceeded while waiting for the session".into(),
+                    ));
+                }
+                guard = self.process.lock() => guard,
+            };
             if process.stopped.load(Ordering::Acquire) {
                 return Err(ExecutionError::Failed(
                     "code worker is stopped; reset the session".into(),
                 ));
             }
             {
-                let stdin = process
-                    .stdin
-                    .as_mut()
-                    .ok_or_else(|| ExecutionError::Failed("code worker input is closed".into()))?;
                 let payload = format!("{code}\n{}\n", self.runtime.marker_statement(&marker));
-                stdin
-                    .write_all(payload.as_bytes())
-                    .await
-                    .map_err(|_| ExecutionError::Failed("code worker input closed".into()))?;
-                stdin
-                    .flush()
-                    .await
-                    .map_err(|_| ExecutionError::Failed("code worker input failed".into()))?;
+                let transfer = {
+                    let stdin = process.stdin.as_mut().ok_or_else(|| {
+                        ExecutionError::Failed("code worker input is closed".into())
+                    })?;
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => Err(ExecutionError::Cancelled),
+                        _ = tokio::time::sleep_until(deadline) => Err(ExecutionError::Failed(
+                            "code worker deadline exceeded while sending input".into(),
+                        )),
+                        result = async {
+                            stdin
+                                .write_all(payload.as_bytes())
+                                .await
+                                .map_err(|_| ExecutionError::Failed("code worker input closed".into()))?;
+                            stdin
+                                .flush()
+                                .await
+                                .map_err(|_| ExecutionError::Failed("code worker input failed".into()))
+                        } => result,
+                    }
+                };
+                if let Err(error) = transfer {
+                    // A partial request would corrupt the next one. Stop the worker so a
+                    // reset starts a fresh runtime.
+                    Self::stop(&mut process).await;
+                    return Err(error);
+                }
             }
-            let deadline =
-                tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
             let mut collected = String::new();
             let mut truncated = false;
             loop {
@@ -324,7 +357,18 @@ impl CodeSession for Worker {
                         }
                     )));
                 };
-                if line.trim_end() == marker {
+                // The marker can follow output that has no final newline, so match it as
+                // the end of the line and keep the bytes before it exactly.
+                if let Some(head) = line.trim_end_matches('\n').strip_suffix(marker.as_str()) {
+                    if collected.len() + head.len() > MAX_OUTPUT_BYTES {
+                        let room = MAX_OUTPUT_BYTES.saturating_sub(collected.len());
+                        let mut cut = head.to_owned();
+                        crate::stream::truncate_at_boundary(&mut cut, room);
+                        collected.push_str(&cut);
+                        truncated = true;
+                    } else {
+                        collected.push_str(head);
+                    }
                     break;
                 }
                 if over || collected.len() + line.len() > MAX_OUTPUT_BYTES {
@@ -377,7 +421,11 @@ pub fn spawn_direct(
         .args(runtime.launch_arguments())
         .current_dir(&profile.workspace)
         .env_clear();
-    for (key, value) in &profile.environment {
+    for (key, value) in profile
+        .environment
+        .iter()
+        .chain(&profile.shared_environment)
+    {
         command.env(key, value);
     }
     Ok(Box::new(Worker::new(runtime, command, Vec::new())?))

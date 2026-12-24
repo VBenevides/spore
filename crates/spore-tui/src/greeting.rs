@@ -77,17 +77,28 @@ pub fn placement_with_graphics(area: Rect, enabled: bool, native: bool) -> Place
         ),
     }
 }
-fn images_enabled(state: &ClientState) -> bool {
-    let theme = crate::theme::Theme::current(state.preferences.colors);
+fn images_enabled_with_theme(theme: crate::theme::Theme) -> bool {
     !theme.ascii
         && theme.mode != crate::theme::ColorMode::None
         && std::env::var_os("SPORE_NO_IMAGES").is_none()
+}
+
+fn images_enabled(state: &ClientState) -> bool {
+    images_enabled_with_theme(crate::theme::Theme::current(state.preferences.colors))
 }
 
 /// Rectangle the native greeting would occupy, if images and native placement
 /// are available in this area.
 pub fn native_logo(area: Rect, state: &ClientState) -> Option<Rect> {
     placement_with_graphics(area, images_enabled(state), true).logo
+}
+
+pub fn native_logo_with_theme(
+    area: Rect,
+    _state: &ClientState,
+    theme: crate::theme::Theme,
+) -> Option<Rect> {
+    placement_with_graphics(area, images_enabled_with_theme(theme), true).logo
 }
 fn logo_span(x: usize, row: usize, background: Color) -> Span<'static> {
     let fg = pixel(x, row * 2, background);
@@ -170,10 +181,26 @@ pub fn transcript_native(
     native: bool,
     at_top: bool,
 ) -> Option<Rect> {
+    transcript_native_with_theme(
+        area,
+        state,
+        native,
+        at_top,
+        crate::theme::Theme::current(state.preferences.colors),
+    )
+}
+
+pub fn transcript_native_with_theme(
+    area: Rect,
+    state: &ClientState,
+    native: bool,
+    at_top: bool,
+    theme: crate::theme::Theme,
+) -> Option<Rect> {
     (native
         && first_page(state)
         && at_top
-        && images_enabled(state)
+        && images_enabled_with_theme(theme)
         && area.width >= 16
         && area.height >= 8)
         .then_some(Rect::new(area.x, area.y, 16, 8))
@@ -290,7 +317,22 @@ pub fn draw_with_graphics(
     state: &ClientState,
     requested_native: bool,
 ) -> Option<Rect> {
-    let theme = crate::theme::Theme::current(state.preferences.colors);
+    draw_with_graphics_theme(
+        frame,
+        area,
+        state,
+        requested_native,
+        crate::theme::Theme::current(state.preferences.colors),
+    )
+}
+
+pub fn draw_with_graphics_theme(
+    frame: &mut Frame,
+    area: Rect,
+    state: &ClientState,
+    requested_native: bool,
+    theme: crate::theme::Theme,
+) -> Option<Rect> {
     frame.render_widget(ratatui::widgets::Clear, area);
     frame.render_widget(
         ratatui::widgets::Block::default().style(theme.canvas()),
@@ -299,7 +341,7 @@ pub fn draw_with_graphics(
     // Notes belong to the bottom notice strip in ui.rs. Nothing may render
     // above the icon here, and the greeting always starts at area.y.
     let native = requested_native && placement_with_graphics(area, true, true).logo.is_some();
-    let layout = placement_with_graphics(area, images_enabled(state), native);
+    let layout = placement_with_graphics(area, images_enabled_with_theme(theme), native);
     if let Some(logo) = layout.logo.filter(|_| !native) {
         let background = crate::theme::Theme::new(crate::theme::ColorMode::TrueColor, false)
             .color(crate::theme::Token::Bg);
@@ -319,8 +361,7 @@ pub fn draw_with_graphics(
             .unwrap_or("initializing..."),
     );
     let prefix = "";
-    let color =
-        crate::theme::Theme::current(state.preferences.colors).color(crate::theme::Token::Cyan);
+    let color = theme.color(crate::theme::Token::Cyan);
     let lines = vec![
         Line::styled(
             format!("{prefix}Spore - v{}", env!("CARGO_PKG_VERSION")),

@@ -139,7 +139,7 @@ async fn api_and_subscription_routes_preserve_cache_fields_and_usage() {
         .unwrap();
         let request = Request {
             system: "stable system".into(),
-            messages: vec![Message::user("hello")],
+            messages: vec![Message::user("hello")].into(),
             tools: vec![],
             max_output_tokens: 64,
         };

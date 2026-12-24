@@ -246,7 +246,8 @@ fn codex_accepts_historical_image_with_later_text_prompt() {
     request.messages = vec![
         Message::user("earlier screenshot").with_image(part("image/png")),
         Message::user("run /skill:format-commit"),
-    ];
+    ]
+    .into();
     let payload = provider.payload(&request).unwrap();
     let input = payload["input"].as_array().unwrap();
     assert_eq!(input[0]["content"][0]["type"], "input_text");
@@ -272,7 +273,7 @@ fn codex_maps_image_only_user_message() {
     )
     .unwrap();
     let mut request = request(vec![part("image/png")]);
-    request.messages = vec![Message::user("").with_image(part("image/png"))];
+    request.messages = vec![Message::user("").with_image(part("image/png"))].into();
     let payload = provider.payload(&request).unwrap();
     let content = payload["input"][0]["content"].as_array().unwrap();
     assert_eq!(content.len(), 1);
@@ -287,7 +288,7 @@ fn codex_maps_image_only_user_message() {
     let mut assistant = Message::user("assistant");
     assistant.role = "assistant".into();
     assistant.images.push(part("image/png"));
-    request.messages = vec![assistant];
+    request.messages = vec![assistant].into();
     let error = provider
         .payload(&request)
         .expect_err("assistant images must be refused");
@@ -311,7 +312,7 @@ fn request_strip_images_removes_all_attachments() {
     });
     let mut request = Request {
         system: "system".into(),
-        messages: vec![image_only, mixed],
+        messages: vec![image_only, mixed].into(),
         tools: vec![],
         max_output_tokens: 64,
     };

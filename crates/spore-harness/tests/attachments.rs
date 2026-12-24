@@ -89,7 +89,7 @@ fn escapes_symlinks_and_non_regular_files_are_refused() {
     let (root, config) = workspace();
     write(root.path(), "shots/screen.png", PNG);
     let outside = tempfile::tempdir().unwrap();
-    std::fs::write(outside.path().join("secret.png"), PNG).unwrap();
+    std::fs::write(outside.path().join("secret.png"), b"outside the workspace").unwrap();
     for hostile in [
         "../../etc/passwd",
         "/etc/passwd",
@@ -110,7 +110,7 @@ fn escapes_symlinks_and_non_regular_files_are_refused() {
         .unwrap();
         let result = attachments::load(&config, SESSION, "link.png");
         assert!(
-            result.is_err() || result.unwrap().bytes().unwrap() == PNG,
+            result.is_err(),
             "a symlink must not read outside the workspace"
         );
     }

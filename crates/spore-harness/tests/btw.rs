@@ -141,7 +141,15 @@ async fn btw_saves_a_detached_page_without_entering_model_history() {
     assert_eq!(btw["prompt"], "side question");
     assert_eq!(btw["reply"], "side answer");
     assert!(btw.get("message").is_none());
-    let prompt_id = (position + 1) as u64;
+    let pending_position = records
+        .iter()
+        .position(|record| record["type"] == "btw_pending")
+        .unwrap();
+    assert!(
+        pending_position < position,
+        "the page exists before completion"
+    );
+    let prompt_id = (pending_position + 1) as u64;
 
     assert!(records.iter().any(|record| {
         record["type"] == "usage"

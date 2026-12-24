@@ -2,11 +2,11 @@
 
 ## Summary
 
-<!-- One or two sentences describing the failure. -->
+<!-- Summarize the activity and observed failure. State when failure evidence is missing. -->
 
 ## Steps to reproduce
 
-<!-- Ordered steps, commands, and inputs. -->
+<!-- List evidenced steps, commands, and inputs. State which reproduction details are missing. -->
 
 ## Expected behavior
 
@@ -14,7 +14,7 @@
 
 ## Actual behavior
 
-<!-- What happens now? Include exact errors or output. -->
+<!-- Describe the observed failure. Omit secrets, private values, credentials, and file contents. Refer to files by path only. -->
 
 ## Impact
 
@@ -26,7 +26,7 @@
 
 ## Proposed fix
 
-<!-- Describe the smallest complete fix. -->
+<!-- Describe an evidenced fix, or state what evidence is missing. -->
 
 ## Regression tests
 
@@ -34,4 +34,4 @@
 
 ## Notes
 
-<!-- Include environment details, relevant paths, or open questions. -->
+<!-- Include relevant environment details, paths, open questions, and any context omission notice. -->

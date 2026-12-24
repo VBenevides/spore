@@ -65,6 +65,217 @@ fn state_dir() -> tempfile::TempDir {
     root
 }
 
+#[tokio::test]
+async fn compatible_endpoints_discover_models_without_cross_endpoint_cache() {
+    let root = state_dir();
+    let (first, server1) = endpoint(200, r#"{"data":[{"id":"first"}]}"#.into(), 1).await;
+    let (second, server2) = endpoint(200, r#"{"data":[{"id":"second"}]}"#.into(), 1).await;
+    for (url, expected) in [(&first, "first"), (&second, "second")] {
+        let report = model_discovery::list(
+            Kind::OpenAiCompatible,
+            root.path(),
+            None,
+            Some(url),
+            false,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(!report.from_cache);
+        assert_eq!(report.models[0].id, expected);
+    }
+    assert_eq!(server1.await.unwrap(), ["/v1/models"]);
+    assert_eq!(server2.await.unwrap(), ["/v1/models"]);
+    assert!(
+        model_discovery::list(
+            Kind::OpenAiCompatible,
+            root.path(),
+            None,
+            None,
+            false,
+            CancellationToken::new()
+        )
+        .await
+        .is_err()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compatible_reasoning_is_scoped_to_endpoint() {
+    let root = state_dir();
+    let (first, server1) = endpoint(
+        200,
+        r#"{"data":[{"id":"same","supported_reasoning_efforts":["low"]}]}"#.into(),
+        1,
+    )
+    .await;
+    let (second, server2) = endpoint(
+        200,
+        r#"{"data":[{"id":"same","supported_reasoning_efforts":["high"]}]}"#.into(),
+        1,
+    )
+    .await;
+    for url in [&first, &second] {
+        model_discovery::list(
+            Kind::OpenAiCompatible,
+            root.path(),
+            None,
+            Some(url),
+            false,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    }
+    let first_plan =
+        model_discovery::compatible_reasoning_plan(root.path(), Some(&first), "same").unwrap();
+    let second_plan =
+        model_discovery::compatible_reasoning_plan(root.path(), Some(&second), "same").unwrap();
+    assert_eq!(first_plan.supported, [spore_models::ReasoningEffort::Low]);
+    assert_eq!(second_plan.supported, [spore_models::ReasoningEffort::High]);
+    server1.await.unwrap();
+    server2.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compatible_reasoning_is_scoped_to_selected_credential() {
+    let root = state_dir();
+    let store = credential_store(root.path());
+    let first = store
+        .add_account(
+            Kind::OpenAiCompatible.credential_id(),
+            Credential::api_key("first-key"),
+            None,
+        )
+        .unwrap();
+    let second = store
+        .add_account(
+            Kind::OpenAiCompatible.credential_id(),
+            Credential::api_key("second-key"),
+            None,
+        )
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        for effort in ["low", "high"] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = [0; 4096];
+            let count = socket.read(&mut buffer).await.unwrap();
+            assert!(String::from_utf8_lossy(&buffer[..count]).starts_with("GET /v1/models "));
+            let body = format!(
+                r#"{{"data":[{{"id":"same","supported_reasoning_efforts":["{effort}"]}}]}}"#
+            );
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+    });
+    for (account, key) in [(&first, "first-key"), (&second, "second-key")] {
+        store
+            .select(Kind::OpenAiCompatible.credential_id(), Some(&account.id))
+            .unwrap();
+        model_discovery::list(
+            Kind::OpenAiCompatible,
+            root.path(),
+            Some(Secret::new(key)),
+            Some(&url),
+            false,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    }
+    store
+        .select(Kind::OpenAiCompatible.credential_id(), Some(&first.id))
+        .unwrap();
+    assert_eq!(
+        model_discovery::compatible_reasoning_plan(root.path(), Some(&url), "same")
+            .unwrap()
+            .supported,
+        [spore_models::ReasoningEffort::Low]
+    );
+    store
+        .select(Kind::OpenAiCompatible.credential_id(), Some(&second.id))
+        .unwrap();
+    assert_eq!(
+        model_discovery::compatible_reasoning_plan(root.path(), Some(&url), "same")
+            .unwrap()
+            .supported,
+        [spore_models::ReasoningEffort::High]
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compatible_models_appear_in_the_application_picker_without_a_key() {
+    let root = state_dir();
+    let workspace = tempfile::tempdir().unwrap();
+    let (url, server) = endpoint(200, r#"{"data":[{"id":"local-model"}]}"#.into(), 1).await;
+    let config = spore_harness::config::Config {
+        provider: Some(Kind::OpenAiCompatible),
+        endpoint: Some(url),
+        model: Some("local-model".into()),
+        state_dir: root.path().into(),
+        workspace: workspace.path().into(),
+        ..Default::default()
+    };
+    let models = tokio::task::spawn_blocking(move || {
+        spore_harness::application::Application::list_models_at(&config, "local-model")
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        models
+            .iter()
+            .any(|row| row["provider"] == "openai-compatible"
+                && row["id"] == "local-model"
+                && row["configured"] == true)
+    );
+    assert_eq!(server.await.unwrap(), ["/v1/models"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compatible_models_remain_discoverable_when_another_provider_is_active() {
+    let root = state_dir();
+    let workspace = tempfile::tempdir().unwrap();
+    let (url, server) = endpoint(200, r#"{"data":[{"id":"swift-local"}]}"#.into(), 1).await;
+    let saved = spore_harness::config::Config {
+        provider: Some(Kind::OpenAiCompatible),
+        endpoint: Some(url),
+        model: Some("swift-local".into()),
+        state_dir: root.path().into(),
+        workspace: workspace.path().into(),
+        ..Default::default()
+    };
+    saved
+        .save_yaml(&spore_harness::state::config_path(root.path()))
+        .unwrap();
+    let mut active = saved;
+    active.provider = Some(Kind::OpenAi);
+    active.endpoint = None;
+    active.model = Some("gpt-4.1".into());
+    let rows = tokio::task::spawn_blocking(move || {
+        spore_harness::application::Application::list_models_at(&active, "gpt-4.1")
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(rows.iter().any(|row| row["provider"] == "openai-compatible"
+        && row["id"] == "swift-local"
+        && row["configured"] == true));
+    assert_eq!(server.await.unwrap(), ["/v1/models"]);
+}
+
 fn body() -> String {
     serde_json::json!({"data":[
         {"id":"gpt-reviewed","created":1700000000},
@@ -567,4 +778,208 @@ fn invalidation_keeps_discovered_limits_for_provider_construction() {
         Some((1_048_576, 65_536))
     );
     assert!(model_discovery::reasoning_plan(&Kind::OpenCodeGo, root.path(), "hy4-flash").is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compatible_picker_reuses_its_short_cache_and_drops_an_old_endpoint() {
+    let root = state_dir();
+    let workspace = tempfile::tempdir().unwrap();
+    let (first, first_server) = endpoint(200, r#"{"data":[{"id":"local-model"}]}"#.into(), 1).await;
+    let config = spore_harness::config::Config {
+        provider: Some(Kind::OpenAiCompatible),
+        endpoint: Some(first),
+        model: Some("local-model".into()),
+        state_dir: root.path().into(),
+        workspace: workspace.path().into(),
+        ..Default::default()
+    };
+    for _ in 0..2 {
+        let rows = {
+            let config = config.clone();
+            tokio::task::spawn_blocking(move || {
+                spore_harness::application::Application::list_models_at(&config, "local-model")
+            })
+            .await
+            .unwrap()
+            .unwrap()
+        };
+        assert!(rows.iter().any(|row| {
+            row["provider"] == "openai-compatible"
+                && row["id"] == "local-model"
+                && row["name"] == "Local Model"
+        }));
+    }
+    assert_eq!(first_server.await.unwrap(), ["/v1/models"]);
+
+    let (second, second_server) =
+        endpoint(200, r#"{"data":[{"id":"other-model"}]}"#.into(), 1).await;
+    let changed = spore_harness::config::Config {
+        endpoint: Some(second),
+        model: Some("other-model".into()),
+        ..config
+    };
+    let rows = tokio::task::spawn_blocking(move || {
+        spore_harness::application::Application::list_models_at(&changed, "other-model")
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(rows.iter().any(|row| {
+        row["provider"] == "openai-compatible"
+            && row["id"] == "other-model"
+            && row["name"] == "Other Model"
+    }));
+    assert!(!rows.iter().any(|row| row["id"] == "local-model"));
+    assert_eq!(second_server.await.unwrap(), ["/v1/models"]);
+}
+
+#[test]
+fn one_corrupt_discovery_entry_keeps_other_routes_loadable() {
+    let root = state_dir();
+    let current = serde_json::json!({"version":2,"routes":{
+        "openai-api":{"fetched_at":now(),"models":[{"id":"kept-model","created":null}]},
+        "opencode-go":{"fetched_at":"corrupt","models":[]}
+    }});
+    std::fs::write(
+        root.path().join("model-discovery.json"),
+        current.to_string(),
+    )
+    .unwrap();
+    let cache = model_discovery::load(root.path());
+    assert_eq!(cache.routes["openai-api"].models[0].id, "kept-model");
+    assert!(!cache.routes.contains_key("opencode-go"));
+    let report = model_discovery::list_blocking(Kind::OpenAi, root.path(), None, None).unwrap();
+    assert!(report.from_cache);
+    assert_eq!(report.models[0].id, "kept-model");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn list_models_refreshes_an_expired_token_before_using_it() {
+    let _guard = CONSOLE_ENV.lock().await;
+    let root = state_dir();
+    let workspace = tempfile::tempdir().unwrap();
+    let store = credential_store(root.path());
+    let account = store
+        .add_account(
+            "opencode-go",
+            oauth("old-access", "old-refresh", now().saturating_sub(5)),
+            None,
+        )
+        .unwrap();
+    store.select("opencode-go", Some(&account.id)).unwrap();
+    let (token_url, token_server) = token_endpoint().await;
+    let _environment = ConsoleEnvironment::set(&token_url);
+    let (url, discovery_server) = discovery_endpoint(go_fixture(), 1).await;
+    let config = spore_harness::config::Config {
+        provider: Some(Kind::OpenCodeGo),
+        endpoint: Some(url),
+        model: Some("deepseek-v4.1-flash".into()),
+        state_dir: root.path().into(),
+        workspace: workspace.path().into(),
+        ..Default::default()
+    };
+    let rows = tokio::task::spawn_blocking(move || {
+        spore_harness::application::Application::list_models_at(&config, "deepseek-v4.1-flash")
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(rows.iter().any(|row| {
+        row["provider"] == "opencode-go"
+            && row["id"] == "deepseek-v4.1-flash"
+            && row["configured"] == true
+    }));
+    assert!(token_server.await.unwrap().contains("old-refresh"));
+    let requests = discovery_server.await.unwrap();
+    assert!(
+        requests[0]
+            .to_lowercase()
+            .contains("authorization: bearer new-access")
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn model_list_reads_the_credential_file_once() {
+    let root = state_dir();
+    let workspace = tempfile::tempdir().unwrap();
+    let store = credential_store(root.path());
+    store
+        .add_account(
+            "openai-api",
+            Credential::ApiKey {
+                key: Secret::new("sk-openai-fixture"),
+            },
+            None,
+        )
+        .unwrap();
+    store
+        .add_account(
+            "opencode-go",
+            oauth("go-access", "go-refresh", now() + 3_600),
+            None,
+        )
+        .unwrap();
+    let current = serde_json::json!({"version":2,"routes":{
+        "openai-api":{"fetched_at":now(),"models":[{"id":"gpt-cache","created":null}]},
+        "opencode-go":{"fetched_at":now(),"models":[{"id":"go-cache","created":null}]}
+    }});
+    std::fs::write(
+        root.path().join("model-discovery.json"),
+        current.to_string(),
+    )
+    .unwrap();
+    let auth_path = root.path().join("auth").join("auth.json");
+    let path = std::ffi::CString::new(auth_path.to_str().unwrap()).unwrap();
+    // SAFETY: the descriptor and path are valid for the watched file.
+    let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+    assert!(fd >= 0);
+    // SAFETY: fd is valid and path is a NUL-terminated path.
+    let watch = unsafe { libc::inotify_add_watch(fd, path.as_ptr(), libc::IN_OPEN) };
+    assert!(watch >= 0);
+    let drain = || {
+        let mut count = 0usize;
+        let mut buffer = [0u8; 4096];
+        loop {
+            // SAFETY: buffer is writable and fd was opened non-blocking.
+            let read = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
+            if read <= 0 {
+                break;
+            }
+            let mut offset = 0usize;
+            while offset < read as usize {
+                // SAFETY: the buffer contains complete inotify records.
+                let event = unsafe {
+                    std::ptr::read_unaligned(
+                        buffer.as_ptr().add(offset).cast::<libc::inotify_event>(),
+                    )
+                };
+                if event.mask & libc::IN_OPEN != 0 {
+                    count += 1;
+                }
+                offset += std::mem::size_of::<libc::inotify_event>() + event.len as usize;
+            }
+        }
+        count
+    };
+    let _ = drain();
+    let config = spore_harness::config::Config {
+        provider: Some(Kind::OpenAi),
+        model: Some("gpt-4.1".into()),
+        state_dir: root.path().into(),
+        workspace: workspace.path().into(),
+        ..Default::default()
+    };
+    let rows = tokio::task::spawn_blocking(move || {
+        spore_harness::application::Application::list_models_at(&config, "gpt-4.1")
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(rows.iter().any(|row| row["id"] == "gpt-cache"));
+    assert!(rows.iter().any(|row| row["id"] == "go-cache"));
+    let opens = drain();
+    // SAFETY: fd was created by inotify_init1 and is no longer needed.
+    unsafe { libc::close(fd) };
+    assert_eq!(opens, 1);
 }

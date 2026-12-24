@@ -33,6 +33,7 @@ pub use persistence::persistable_composer;
 pub mod redraw;
 pub mod sections;
 pub mod settings;
+pub mod spinner;
 pub mod task_panel;
 pub mod terminal_events;
 pub mod theme;
@@ -41,6 +42,7 @@ pub mod usage_panel;
 mod viewport;
 pub mod vim;
 
+pub use viewport::Wraps as TranscriptWraps;
 pub use viewport::content_buffer as transcript_content_buffer;
 
 pub use client::state::{ClientState, QueuedPrompt};
@@ -134,33 +136,13 @@ pub fn sanitize(text: &str) -> String {
         .collect()
 }
 
-/// Bounded guard context shown with an approval request. Arrays are joined in
-/// order and the whole prefix is capped so one request cannot crowd out the
-/// review controls.
+/// Keep raw arguments, reasons, and operations out of durable notices. They
+/// can contain credentials or file bodies. Only recognized risk labels remain.
 fn approval_context(request: &spore_protocol::ApprovalRequest) -> String {
-    const MAX_APPROVAL_CONTEXT_CHARS: usize = 512;
-    let mut context = String::new();
-    if let Some(risk) = &request.risk {
-        context.push_str(&format!(" (risk: {})", sanitize(risk)));
+    match request.risk.as_deref() {
+        Some(risk @ ("low" | "medium" | "high")) => format!(" (risk: {risk})"),
+        _ => String::new(),
     }
-    for (label, values) in [
-        (" Reasons: ", &request.reasons),
-        (" Operations: ", &request.operations),
-    ] {
-        let values = values
-            .iter()
-            .map(|value| sanitize(value))
-            .filter(|value| !value.is_empty())
-            .collect::<Vec<_>>();
-        if !values.is_empty() {
-            context.push_str(label);
-            context.push_str(&values.join("; "));
-        }
-    }
-    sanitize(&context)
-        .chars()
-        .take(MAX_APPROVAL_CONTEXT_CHARS)
-        .collect()
 }
 
 const MAX_SKILLS: usize = 128;
@@ -276,12 +258,15 @@ pub struct Editor {
     buffer: Vec<char>,
     cursor: usize,
     revision: u64,
+    buffer_revision: u64,
     composer_cache: std::cell::RefCell<crate::composer_layout::Cache>,
     /// Fixed end of a shift-extended selection. The caret is the moving end.
     anchor: Option<usize>,
     history: Vec<String>,
     selected: Option<usize>,
     draft: String,
+    /// Paste payloads that belong to the stashed draft.
+    draft_pastes: Vec<(String, String)>,
     kill: String,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
@@ -315,6 +300,12 @@ impl Editor {
     pub fn revision(&self) -> u64 {
         self.revision
     }
+    pub(crate) fn buffer_revision(&self) -> u64 {
+        self.buffer_revision
+    }
+    pub(crate) fn note_buffer_change(&mut self) {
+        self.buffer_revision = self.buffer_revision.wrapping_add(1);
+    }
     fn changed(&mut self) {
         self.revision = self.revision.wrapping_add(1);
         *self.composer_cache.get_mut() = crate::composer_layout::Cache::default();
@@ -322,6 +313,22 @@ impl Editor {
     pub fn text(&self) -> String {
         self.buffer.iter().collect()
     }
+    /// Replace a completion token without losing payloads behind paste markers.
+    pub(crate) fn replace_range(&mut self, start: usize, end: usize, text: &str) -> usize {
+        let start = start.min(self.buffer.len());
+        let end = end.max(start).min(self.buffer.len());
+        let available = EDIT_CAPACITY.saturating_sub(self.buffer.len() - (end - start));
+        let inserted: Vec<char> = text.chars().take(available).collect();
+        let count = inserted.len();
+        self.record(false);
+        self.buffer.splice(start..end, inserted);
+        self.note_buffer_change();
+        self.cursor = start + count;
+        self.anchor = None;
+        self.selected = None;
+        count
+    }
+
     /// The text with every paste marker replaced by the full pasted text.
     pub fn expanded_text(&self) -> String {
         let text = self.text();
@@ -394,6 +401,7 @@ impl Editor {
     fn restore(&mut self, snapshot: Snapshot) {
         self.changed();
         self.buffer = snapshot.buffer;
+        self.note_buffer_change();
         self.cursor = snapshot.cursor.min(self.buffer.len());
         self.selected = None;
         self.anchor = None;
@@ -445,6 +453,7 @@ impl Editor {
         }
         if self.buffer.len() < EDIT_CAPACITY {
             self.buffer.insert(self.cursor, c);
+            self.note_buffer_change();
             self.cursor += 1;
         }
     }
@@ -478,6 +487,7 @@ impl Editor {
             self.record(false);
             self.cursor -= 1;
             self.buffer.remove(self.cursor);
+            self.note_buffer_change();
         }
     }
     pub fn delete(&mut self) {
@@ -489,6 +499,7 @@ impl Editor {
         if self.cursor < self.buffer.len() {
             self.record(false);
             self.buffer.remove(self.cursor);
+            self.note_buffer_change();
         }
     }
     /// The ordered character range selected by shift movement, if any.
@@ -520,23 +531,60 @@ impl Editor {
         self.cursor = self.buffer.len();
     }
     /// Place the caret at the closest character on a rendered composer row.
+    ///
+    /// The rendered row of a prefix never decreases as the prefix grows, so the
+    /// first prefix that reaches a row is found by binary search. Only the rows
+    /// within one of the target row can hold the closest caret: another row
+    /// costs a full row of distance, more than the widest column correction.
     pub fn place_caret(&mut self, row: usize, column: usize, width: usize) {
-        let mut prefix = String::new();
+        let width = width.max(1);
+        let len = self.buffer.len();
+        let caret = |index: usize| {
+            let prefix: String = self.buffer[..index].iter().collect();
+            components::caret_position(&sanitize(&prefix), width)
+        };
+        let first_at_or_after = |target: usize| {
+            if caret(len).0 < target {
+                return len + 1;
+            }
+            let (mut low, mut high) = (0usize, len);
+            while low < high {
+                let middle = low + (high - low) / 2;
+                if caret(middle).0 >= target {
+                    high = middle;
+                } else {
+                    low = middle + 1;
+                }
+            }
+            low
+        };
+        let start = first_at_or_after(row.saturating_sub(1));
+        let end = first_at_or_after(row.saturating_add(2));
+        let (from, to) = if start < end {
+            (start, end)
+        } else if start > len {
+            // Every prefix stays above the target row: use the last row.
+            (first_at_or_after(caret(len).0), len + 1)
+        } else {
+            // The target row lies in a gap: check the row below and the row here.
+            let below = start
+                .checked_sub(1)
+                .map_or(start, |index| first_at_or_after(caret(index).0));
+            let above = first_at_or_after(caret(start).0.saturating_add(1));
+            (below, above.max(start + 1))
+        };
         let mut best = (usize::MAX, 0);
-        for index in 0..=self.buffer.len() {
-            let (y, x) = components::caret_position(&sanitize(&prefix), width.max(1));
+        for index in from..=to.min(len) {
+            let (y, x) = caret(index);
             let distance = y
                 .abs_diff(row)
-                .saturating_mul(width.max(1) + 1)
+                .saturating_mul(width + 1)
                 .saturating_add(x.abs_diff(column));
             if distance < best.0 {
                 best = (distance, index);
             }
-            if let Some(character) = self.buffer.get(index) {
-                prefix.push(*character);
-            }
         }
-        self.move_to(best.1, false);
+        self.move_to(best.1.min(len), false);
     }
 
     fn move_to(&mut self, index: usize, extend: bool) {
@@ -552,6 +600,7 @@ impl Editor {
     fn drop_selection(&mut self) {
         if let Some((start, end)) = self.selection() {
             self.buffer.drain(start..end);
+            self.note_buffer_change();
             self.cursor = start;
         }
         self.anchor = None;
@@ -644,6 +693,7 @@ impl Editor {
             self.record(false);
             self.kill = self.buffer[start..end].iter().collect();
             self.buffer.drain(start..end);
+            self.note_buffer_change();
             self.cursor = start;
             self.anchor = None;
         }
@@ -804,6 +854,7 @@ impl Editor {
     pub fn clear(&mut self) {
         self.changed();
         self.buffer.clear();
+        self.note_buffer_change();
         self.pastes.clear();
         self.cursor = 0;
         self.anchor = None;
@@ -811,19 +862,29 @@ impl Editor {
         self.reset_edit_history();
     }
     fn set(&mut self, text: String) {
+        self.set_with_pastes(text, Vec::new());
+    }
+    fn set_with_pastes(&mut self, text: String, pastes: Vec<(String, String)>) {
         self.changed();
-        self.pastes.clear();
+        self.pastes = pastes;
         self.buffer = text.chars().collect();
+        self.note_buffer_change();
         self.cursor = self.buffer.len();
         self.anchor = None;
         self.reset_edit_history();
     }
     /// Replace input history with bounded, sanitized entries. The newest entry
-    /// remains last and consecutive duplicates collapse.
+    /// remains last and consecutive duplicates collapse. A browsed entry is
+    /// replaced by the stashed draft, so a session change never leaves the text
+    /// of another chat in the composer.
     pub fn load_history(&mut self, entries: Vec<String>) {
+        let browsed = self.selected.take();
+        if browsed.is_some() {
+            let draft = std::mem::take(&mut self.draft);
+            let pastes = std::mem::take(&mut self.draft_pastes);
+            self.set_with_pastes(draft, pastes);
+        }
         self.history = crate::persistence::normalize_history(entries);
-        self.selected = None;
-        self.draft.clear();
     }
     /// Restore a persisted workspace draft without recording an undo step.
     pub fn restore_draft(&mut self, text: &str) {
@@ -842,6 +903,7 @@ impl Editor {
         }
         if self.selected.is_none() {
             self.draft = self.text();
+            self.draft_pastes = self.pastes.clone();
         }
         let index = self
             .selected
@@ -857,7 +919,9 @@ impl Editor {
                 self.set(self.history[index + 1].clone());
             } else {
                 self.selected = None;
-                self.set(self.draft.clone());
+                let draft = self.draft.clone();
+                let pastes = self.draft_pastes.clone();
+                self.set_with_pastes(draft, pastes);
             }
         }
     }
@@ -2057,5 +2121,91 @@ mod cancel_tests {
         state.activity.start(std::time::Instant::now());
         let status = state.working_status(std::time::Instant::now());
         assert!(status.contains("Esc again to interrupt"), "{status}");
+    }
+}
+
+#[cfg(test)]
+mod place_caret_tests {
+    use super::*;
+
+    fn reference(editor: &Editor, row: usize, column: usize, width: usize) -> usize {
+        let mut prefix = String::new();
+        let mut best = (usize::MAX, 0);
+        for index in 0..=editor.buffer.len() {
+            let (y, x) = components::caret_position(&sanitize(&prefix), width.max(1));
+            let distance = y
+                .abs_diff(row)
+                .saturating_mul(width.max(1) + 1)
+                .saturating_add(x.abs_diff(column));
+            if distance < best.0 {
+                best = (distance, index);
+            }
+            if let Some(character) = editor.buffer.get(index) {
+                prefix.push(*character);
+            }
+        }
+        best.1
+    }
+
+    fn editor(text: &str) -> Editor {
+        let mut editor = Editor::default();
+        for character in text.chars() {
+            editor.insert(character);
+        }
+        editor
+    }
+
+    fn sample(length: usize, seed: u64) -> String {
+        const ALPHABET: [char; 12] = [
+            'a', 'b', 'c', ' ', ' ', 'x', 'y', 'z', '\n', '\t', 'é', '中',
+        ];
+        let mut state = seed;
+        let mut text = String::new();
+        for _ in 0..length {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            text.push(ALPHABET[(state >> 33) as usize % ALPHABET.len()]);
+        }
+        text
+    }
+
+    #[test]
+    fn place_caret_matches_the_reference_scan() {
+        for (length, seed) in [(0, 1), (1, 2), (3, 3), (40, 4), (257, 5), (600, 7)] {
+            let text = sample(length, seed);
+            let source = editor(&text);
+            for width in [1usize, 2, 7, 20, 80] {
+                let (rows, widest) = {
+                    let (y, x) = components::caret_position(&sanitize(&text), width);
+                    (y, width.max(1) + x)
+                };
+                for row in [0usize, 1, rows / 2, rows, rows + 2] {
+                    for column in [0usize, widest / 2, widest, widest + 3] {
+                        let mut placed = editor(&text);
+                        placed.place_caret(row, column, width);
+                        assert_eq!(
+                            placed.cursor,
+                            reference(&source, row, column, width),
+                            "length={length} width={width} row={row} column={column}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "manual timing for the composer click placement"]
+    fn place_caret_timing() {
+        for length in [2_000usize, 8_000, 20_000] {
+            let text = sample(length, 11);
+            let start = std::time::Instant::now();
+            for row in 0..4 {
+                let mut placed = editor(&text);
+                placed.place_caret(row * 3, 40, 80);
+            }
+            println!("length={length} elapsed={:?}", start.elapsed());
+        }
     }
 }

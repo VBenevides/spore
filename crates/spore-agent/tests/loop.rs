@@ -189,6 +189,73 @@ impl Tool for FailingBashTool {
         Err(ExecutionError::Failed("pytest failed".into()))
     }
 }
+struct TruncatedBashTool;
+#[async_trait]
+impl Tool for TruncatedBashTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "bash".into(),
+            description: "fixture".into(),
+            parameters: json!({"type":"object"}),
+        }
+    }
+    fn read_only(&self) -> bool {
+        false
+    }
+    fn parallel_safe(&self) -> bool {
+        false
+    }
+    fn early_start(&self) -> bool {
+        false
+    }
+    async fn execute(
+        &self,
+        _: Value,
+        _: &dyn ExecutionEnvironment,
+        _: CancellationToken,
+    ) -> Result<String, ExecutionError> {
+        Ok("status: ok\n[tool result truncated]".into())
+    }
+}
+struct CancellingEditTool;
+#[async_trait]
+impl Tool for CancellingEditTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "edit".into(),
+            description: "fixture".into(),
+            parameters: json!({"type":"object"}),
+        }
+    }
+    fn read_only(&self) -> bool {
+        false
+    }
+    async fn execute(
+        &self,
+        _: Value,
+        _: &dyn ExecutionEnvironment,
+        cancel: CancellationToken,
+    ) -> Result<String, ExecutionError> {
+        cancel.cancel();
+        Err(ExecutionError::Cancelled)
+    }
+}
+struct DenyEditGate;
+#[async_trait]
+impl ApprovalGate for DenyEditGate {
+    async fn request(
+        &self,
+        call: &ToolCall,
+        _: &mpsc::Sender<AgentEvent>,
+        _: &CancellationToken,
+    ) -> Result<Value, ExecutionError> {
+        if call.name == "edit" {
+            Err(ExecutionError::Denied("fixture edit denied".into()))
+        } else {
+            Ok(json!({"decision":"allow_once","tool_id":call.id}))
+        }
+    }
+}
 fn guarded_policy() -> ToolPolicy {
     let guard = Guard::new(GuardPolicy::default()).expect("guard");
     ToolPolicy::new(Mode::Act, ["bash"]).with_guard(PermissionMode::Guarded, Arc::new(guard))
@@ -461,6 +528,16 @@ fn reminder_requests(provider: &ScriptedProvider) -> Vec<usize> {
         .collect()
 }
 
+fn verification_events(rx: &mut mpsc::Receiver<AgentEvent>) -> Vec<AgentEvent> {
+    let mut events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        if matches!(event, AgentEvent::VerificationEvidence { .. }) {
+            events.push(event);
+        }
+    }
+    events
+}
+
 #[tokio::test]
 async fn executes_once_and_persists_intent_before_outcome() {
     let count = Arc::new(AtomicUsize::new(0));
@@ -724,6 +801,7 @@ async fn an_attached_image_enters_the_user_message_and_the_journal_once() {
 
 #[tokio::test]
 async fn dynamic_tools_prompt_lists_act_tools_and_hides_them_in_ask() {
+    let mut systems = Vec::new();
     for (mode, expected) in [(Mode::Act, true), (Mode::Ask, false)] {
         let provider = Arc::new(ScriptedProvider::new(vec![Step {
             reply: Reply {
@@ -756,16 +834,26 @@ async fn dynamic_tools_prompt_lists_act_tools_and_hides_them_in_ask() {
             .await
             .unwrap();
         let request = provider.requests().pop().expect("request");
-        assert_eq!(
-            request
-                .system
-                .contains("<tools>\n- count: fixture\n</tools>"),
-            expected,
-            "{mode:?}: {}",
-            request.system
-        );
+        assert!(!request.system.contains("<tools>"), "{mode:?}");
+        assert_eq!(request.system, "base prompt", "{mode:?}");
         assert_eq!(!request.tools.is_empty(), expected, "{mode:?}");
+        systems.push(request.system);
     }
+    let act = &systems[0];
+    let ask = &systems[1];
+    let common = act
+        .bytes()
+        .zip(ask.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    assert_eq!(ask, "base prompt");
+    assert!(act.starts_with(ask));
+    assert_eq!(common, ask.len());
+    println!(
+        "ACT/ASK tools: act={} bytes ask={} bytes common={common} bytes",
+        act.len(),
+        ask.len()
+    );
 }
 
 #[tokio::test]
@@ -1041,6 +1129,273 @@ async fn a_later_mutation_disarms_an_earlier_check() {
         "a check before the latest edit is stale and must not arm the reminder"
     );
     assert!(provider.assert_finished().is_ok());
+}
+
+#[tokio::test]
+async fn repeated_unchanged_check_exposes_prior_evidence_and_still_runs() {
+    let steps = vec![
+        edit_step("edit-1"),
+        bash_step("check-1", "pytest -q"),
+        bash_step("check-2", "pytest -q"),
+        step(vec![]),
+    ];
+    let provider = Arc::new(ScriptedProvider::new(steps));
+    let count = Arc::new(AtomicUsize::new(0));
+    let provider_tools = vec![
+        Arc::new(EditTool) as Arc<dyn Tool>,
+        Arc::new(BashTool(count.clone())) as Arc<dyn Tool>,
+    ];
+    let agent = Agent::new(
+        provider.clone(),
+        provider_tools,
+        Arc::new(FakeEnvironment::default()),
+        ToolPolicy::new(Mode::Act, ["edit", "bash"]),
+    )
+    .unwrap();
+    let (tx, mut rx) = mpsc::channel(256);
+    let mut history = vec![];
+    let mut store = Memory::default();
+    let result = agent
+        .run(
+            Turn {
+                system: "fixture",
+                prompt: "work",
+                history: &mut history,
+                store: &mut store,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result, "answer");
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+    let events = verification_events(&mut rx);
+    let evidence: Vec<_> = events
+        .iter()
+        .filter(|event| matches!(
+            event,
+            AgentEvent::VerificationEvidence { tool, .. } if tool == "bash"
+        ))
+        .collect();
+    assert_eq!(evidence.len(), 2);
+    assert!(matches!(
+        evidence[0],
+        AgentEvent::VerificationEvidence {
+            status,
+            coverage_complete: true,
+            applicability,
+            prior_applicable: false,
+            state_sha256: Some(state),
+            ..
+        } if status == "passed" && applicability == "current" && state.len() == 64
+    ));
+    assert!(matches!(
+        evidence[1],
+        AgentEvent::VerificationEvidence {
+            status,
+            coverage_complete: true,
+            applicability,
+            prior_applicable: true,
+            prior_status: Some(prior),
+            command_sha256: command,
+            state_sha256: Some(state),
+            ..
+        } if status == "passed"
+            && applicability == "current"
+            && prior == "passed"
+            && command.len() == 64
+            && state.len() == 64
+    ));
+    let (command_a, state_a) = match evidence[0] {
+        AgentEvent::VerificationEvidence {
+            command_sha256,
+            state_sha256,
+            ..
+        } => (command_sha256, state_sha256),
+        _ => unreachable!(),
+    };
+    let (command_b, state_b) = match evidence[1] {
+        AgentEvent::VerificationEvidence {
+            command_sha256,
+            state_sha256,
+            ..
+        } => (command_sha256, state_sha256),
+        _ => unreachable!(),
+    };
+    assert_eq!(command_a, command_b);
+    assert_eq!(state_a, state_b);
+    provider.assert_finished().ok();
+}
+
+#[tokio::test]
+async fn backend_subset_and_incomplete_checks_never_arm_the_reminder() {
+    for (command, tool, expected_status, expected_coverage) in [
+        (
+            "cargo test --backend bubblewrap",
+            Arc::new(BashTool(Arc::new(AtomicUsize::new(0)))) as Arc<dyn Tool>,
+            "passed",
+            Some("backend:bubblewrap"),
+        ),
+        (
+            "cargo test",
+            Arc::new(TruncatedBashTool) as Arc<dyn Tool>,
+            "incomplete",
+            None,
+        ),
+    ] {
+        let mut steps = vec![edit_step("edit-1"), bash_step("check-1", command)];
+        steps.extend((0..9).map(|index| count_step(&format!("follow-up-{index}"))));
+        steps.push(step(vec![]));
+        let provider = Arc::new(ScriptedProvider::new(steps));
+        let count = Arc::new(AtomicUsize::new(0));
+        let agent = Agent::new(
+            provider.clone(),
+            vec![
+                Arc::new(EditTool) as Arc<dyn Tool>,
+                tool,
+                Arc::new(CountTool(count.clone())) as Arc<dyn Tool>,
+            ],
+            Arc::new(FakeEnvironment::default()),
+            ToolPolicy::new(Mode::Act, ["edit", "bash", "count"]),
+        )
+        .unwrap();
+        let (tx, mut rx) = mpsc::channel(256);
+        let mut history = vec![];
+        let mut store = Memory::default();
+        let result = agent
+            .run(
+                Turn {
+                    system: "fixture",
+                    prompt: "work",
+                    history: &mut history,
+                    store: &mut store,
+                },
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result, "answer");
+        assert_eq!(count.load(Ordering::SeqCst), 9);
+        assert!(reminder_requests(&provider).is_empty(), "{command}");
+        let events = verification_events(&mut rx);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::VerificationEvidence {
+                status,
+                coverage_complete: false,
+                coverage,
+                ..
+            } if status == expected_status
+                && expected_coverage.is_none_or(|expected| coverage.iter().any(|label| label == expected))
+        )), "{command}: {events:?}");
+        provider.assert_finished().ok();
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_mutation_invalidates_prior_evidence() {
+    let agent = Agent::new(
+        Arc::new(ScriptedProvider::new(vec![
+            bash_step("check-1", "pytest -q"),
+            edit_step("edit-1"),
+        ])),
+        vec![
+            Arc::new(BashTool(Arc::new(AtomicUsize::new(0)))) as Arc<dyn Tool>,
+            Arc::new(CancellingEditTool) as Arc<dyn Tool>,
+        ],
+        Arc::new(FakeEnvironment::default()),
+        ToolPolicy::new(Mode::Act, ["bash", "edit"]),
+    )
+    .unwrap();
+    let (tx, mut rx) = mpsc::channel(256);
+    let mut history = vec![];
+    let mut store = Memory::default();
+    let result = agent
+        .run(
+            Turn {
+                system: "fixture",
+                prompt: "work",
+                history: &mut history,
+                store: &mut store,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(result.is_err());
+    let events = verification_events(&mut rx);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::VerificationEvidence {
+            tool,
+            status,
+            applicability,
+            invalidated_by: Some(dimension),
+            ..
+        } if tool == "bash"
+            && status == "passed"
+            && applicability == "stale"
+            && dimension == "source"
+    )), "{events:?}");
+}
+
+#[tokio::test]
+async fn denied_mutation_invalidates_and_verification_events_hide_secrets() {
+    let sentinel = "SECRET-SENTINEL-DO-NOT-COPY";
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        bash_step("check-1", "pytest -q"),
+        step(vec![ToolCall {
+            id: "edit-secret".into(),
+            name: "edit".into(),
+            arguments: json!({
+                "path":"secret.txt",
+                "old_text":"file",
+                "new_text":sentinel
+            }),
+        }]),
+    ]));
+    let agent = Agent::new(
+        provider,
+        vec![
+            Arc::new(BashTool(Arc::new(AtomicUsize::new(0)))) as Arc<dyn Tool>,
+            Arc::new(EditTool) as Arc<dyn Tool>,
+        ],
+        Arc::new(FakeEnvironment::default()),
+        ToolPolicy::new(Mode::Act, ["bash", "edit"]),
+    )
+    .unwrap()
+    .with_approvals(Arc::new(DenyEditGate));
+    let (tx, mut rx) = mpsc::channel(256);
+    let mut history = vec![];
+    let mut store = Memory::default();
+    let _ = agent
+        .run(
+            Turn {
+                system: "fixture",
+                prompt: "work",
+                history: &mut history,
+                store: &mut store,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await;
+    let events = verification_events(&mut rx);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::VerificationEvidence {
+            tool,
+            applicability,
+            invalidated_by: Some(dimension),
+            ..
+        } if tool == "bash" && applicability == "stale" && dimension == "source"
+    )), "{events:?}");
+    for event in &events {
+        let serialized = serde_json::to_string(event).expect("serializable event");
+        assert!(!serialized.contains(sentinel), "{serialized}");
+    }
 }
 
 #[tokio::test]

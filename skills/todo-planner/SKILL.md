@@ -12,6 +12,21 @@ Create or update `TODO.md` from a supplied work list. Use a caller-specified
 path when provided. Otherwise use `.agent-work/todo-planner/TODO.md`.
 Plan only. Do not implement code, run tests, or create commits.
 
+## Artifact layout
+
+Keep the active TODO and `TODO.md` at its selected path.
+Put completed-item archives in the `history/` subfolder beside that selected file.
+For the default path, archives use `.agent-work/todo-planner/history/TODO-X.md`.
+If the plan saves any other auxiliary file, put it in a subfolder beside the active TODO:
+
+- `inventory/`: source inventories, item indexes, and reference lists.
+- `checkpoints/`: partial planning state that must resume later.
+- `results/`: tool output, evidence captures, and validation records.
+- `history/`: older plan versions and archive files.
+
+Do not put auxiliary files at the `TODO.md` root or the `.agent-work` root.
+Create a subfolder only when an item moves or writes there.
+
 ## Required output writing
 
 Apply `ste-writing` to all new TODO titles, descriptions, test plans, notes, and status summaries.
@@ -67,8 +82,8 @@ Do not start implementation before the user answers.
 
 ## Archive completed items
 
-Archive beside the selected TODO file (by default in
-`.agent-work/todo-planner/`). This changes planning updates, not solver
+Archive in the `history/` subfolder beside the selected TODO file (by default
+`.agent-work/todo-planner/history/`). This changes planning updates, not solver
 checkpoints: do not archive items during implementation merely because they
 became complete.
 
@@ -78,10 +93,13 @@ became complete.
    pending items, blockers, or unrelated notes.
 2. If there are no completed items, do not create an archive. Keep all pending
    items and merge the supplied new work without duplicating existing items.
-3. List existing `TODO-X.md` archives, where X is a positive integer. With none,
-   use `TODO-1.md`; otherwise use one more than the highest existing number.
+3. List existing `TODO-X.md` archives, where X is a positive integer. Search the
+   selected file's `history/` subfolder and its root directory for legacy
+   archives. With none, use `TODO-1.md`; otherwise use one more than the highest
+   existing number across both locations.
    Do not fill gaps: archives 1 and 3 mean the next archive is 4.
-4. Create the new archive without overwriting any existing file. Preserve checked
+4. Create the new archive as `history/TODO-X.md` beside the selected TODO file
+   without overwriting any existing file. Preserve checked
    states and evidence verbatim; never invent missing test results or hashes.
    For nested checklists, archive completed subtrees only when they contain no
    pending descendants. Retain pending aggregates with their pending children,
@@ -92,8 +110,8 @@ became complete.
    If the chosen filename is occupied, rescan and choose the next number rather
    than replace the file.
 6. Update `TODO.md` to retain old unchecked items plus the new items, grouped and
-   prioritized by the workflow categories and importance levels. Link the archive
-   so completed evidence remains findable.
+   prioritized by the workflow categories and importance levels. Link the
+   `history/TODO-X.md` archive so completed evidence remains findable.
    Preserve relevant introductory notes and prior archive links.
 7. If interrupted after archive creation but before the TODO update, compare the
    saved archive with the still-present completed items. Reuse that verified
@@ -152,7 +170,7 @@ Confirm that the last section of `TODO.md` lists all open points with impact and
 and that the response shows them and asks the user to answer.
 Confirm that no test result or commit hash is invented.
 Confirm that each moved completed item and all its evidence are in a verified
-archive, and no pre-existing archive changed.
+archive under `history/`, and no pre-existing archive changed.
 Confirm that the active TODO retains every old unchecked item and the supplied
 new items exactly once, with no completed items left after a successful move.
 Check the no-completed, mixed-state, existing-number/gap, repeated-update,

@@ -25,7 +25,7 @@ async fn policy_changes_attach_and_remove_the_approval_gate() {
                     tool_calls: vec![ToolCall {
                         id: "one".into(),
                         name: "write".into(),
-                        arguments: json!({"path": ".env", "content": "dummy"}),
+                        arguments: json!({"path": ".npmrc", "content": "dummy"}),
                     }],
                     ..Default::default()
                 },
@@ -71,7 +71,7 @@ async fn policy_changes_attach_and_remove_the_approval_gate() {
             while let Some(event) = rx.recv().await {
                 if let AgentEvent::ApprovalRequested { request } = event {
                     asked = true;
-                    assert!(!work.join(".env").exists());
+                    assert!(!work.join(".npmrc").exists());
                     approvals
                         .answer(
                             request["session"].as_str().unwrap(),
@@ -87,7 +87,7 @@ async fn policy_changes_attach_and_remove_the_approval_gate() {
         .unwrap();
         let result = task.await.unwrap();
         assert_eq!(result.is_ok(), allow);
-        assert_eq!(work.join(".env").exists(), allow);
+        assert_eq!(work.join(".npmrc").exists(), allow);
         assert_eq!(asked, policy != approval_policy::Mode::Off);
     }
 }

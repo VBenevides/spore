@@ -1,6 +1,6 @@
 ---
 name: update-changelog
-description: Create or update a project changelog from commits unique to the current Git branch and refresh the release date from VERSION. Use ONLY on explicit /skill:update-changelog invocation, never from task relevance.
+description: Create or update a changelog from commits unique to the current Git branch and refresh the release date from VERSION. Use ONLY on explicit /skill:update-changelog invocation.
 disable-model-invocation: true
 ---
 

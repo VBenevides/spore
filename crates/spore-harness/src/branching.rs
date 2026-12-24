@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use spore_agent::SessionStore;
 use std::{
     fs::OpenOptions,
-    io::{self, Read},
+    io::{self, BufRead, Read},
     path::Path,
     time::UNIX_EPOCH,
 };
@@ -23,6 +23,28 @@ fn create_branch_session(state: &Path) -> io::Result<(String, crate::sessions::S
     let directory = crate::state::sessions_dir(state);
     crate::state::ensure_private_dir(&directory)?;
     crate::application::names::create(&directory).map_err(io::Error::other)
+}
+
+/// Write a new branch. The copied records take one sync and `ready` takes a
+/// second one, so a marker on disk always follows complete data. A failed
+/// branch is removed.
+fn write_branch(
+    state: &Path,
+    session: &str,
+    mut branch: crate::sessions::Session,
+    records: Vec<Value>,
+    ready: Value,
+) -> io::Result<()> {
+    let written = branch
+        .append_batch(records)
+        .and_then(|()| branch.append(ready))
+        .and_then(|()| branch.require_complete_calls());
+    if written.is_err() {
+        drop(branch);
+        let name = format!("{session}.jsonl");
+        let _ = std::fs::remove_file(crate::state::sessions_dir(state).join(name));
+    }
+    written
 }
 
 fn header_entry(record: &Value) -> Option<&Value> {
@@ -186,7 +208,7 @@ fn fork_prefix(
     }
     lineage.push(json!({"session":source_id,"records":end,"sha256":digest,"page":page,"prompt_id":prompt_id}));
     let label = label_text(label)?;
-    let (session, mut branch) = create_branch_session(state)?;
+    let (session, branch) = create_branch_session(state)?;
     let mut header = records[0].as_object().cloned().unwrap_or_default();
     header.remove("branch_label");
     if let Some(label) = &label {
@@ -202,12 +224,10 @@ fn fork_prefix(
         .filter(|record| record["type"] != "branch_ready")
         .collect::<Vec<_>>();
     header.insert("branch_record_count".into(), json!(copied.len() + 1));
-    branch.append(Value::Object(header))?;
-    for record in copied {
-        branch.append(record.clone())?;
-    }
-    branch.append(json!({"type":"branch_ready","branch_id":session,"source_sha256":digest}))?;
-    branch.require_complete_calls()?;
+    let mut batch = vec![Value::Object(header)];
+    batch.extend(copied.into_iter().cloned());
+    let ready = json!({"type":"branch_ready","branch_id":session,"source_sha256":digest});
+    write_branch(state, &session, branch, batch, ready)?;
     Ok(Fork {
         session,
         source: source_id.to_owned(),
@@ -245,21 +265,17 @@ pub fn create(state: &Path, source_id: &str, expected_records: u64) -> io::Resul
                 "{:x}",
                 Sha256::digest(serde_json::to_vec(records).map_err(io::Error::other)?)
             );
-            let (session, mut branch) = create_branch_session(state)?;
+            let (session, branch) = create_branch_session(state)?;
             let mut header = records[0].clone();
             header["branch_id"] = json!(session);
             header["branch_record_count"] = json!(records.len());
             header["branch_source_sha256"] = json!(digest);
             header["branch_lineage"] =
                 json!([{"session":source_id,"records":records.len(),"sha256":digest}]);
-            branch.append(header)?;
-            for record in &records[1..] {
-                branch.append(record.clone())?;
-            }
-            branch.append(
-                json!({"type":"branch_ready","branch_id":session,"source_sha256":digest}),
-            )?;
-            branch.require_complete_calls()?;
+            let mut batch = vec![header];
+            batch.extend_from_slice(&records[1..]);
+            let ready = json!({"type":"branch_ready","branch_id":session,"source_sha256":digest});
+            write_branch(state, &session, branch, batch, ready)?;
             Fork {
                 session,
                 source: source_id.into(),
@@ -284,7 +300,7 @@ pub fn create_page(
     let source =
         crate::sessions::Session::open_complete(&crate::recovery::path(state, source_id)?)?;
     source.require_complete_calls()?;
-    if source.records().len() as u64 != expected_records {
+    if source.record_count() as u64 != expected_records {
         return Err(invalid("source boundary changed; no branch was created"));
     }
     fork_prefix(state, source_id, source.records(), page, label)
@@ -333,7 +349,7 @@ fn read_header(path: &Path) -> io::Result<(Value, u64)> {
         .unwrap_or_default()
         .as_secs();
     let mut bytes = Vec::new();
-    file.take(MAX_SCAN_BYTES).read_to_end(&mut bytes)?;
+    io::BufReader::new(file.take(MAX_SCAN_BYTES)).read_until(b'\n', &mut bytes)?;
     let line = bytes
         .split_inclusive(|byte| *byte == b'\n')
         .next()
@@ -637,4 +653,104 @@ pub fn tree(state: &Path, current_id: &str, records: &[Value], active: bool) -> 
         "max_branches": MAX_BRANCHES,
         "max_pages": MAX_PAGES,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_fork_syncs_twice_and_a_failed_fork_leaves_no_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut records = vec![serde_json::json!({"type":"session"})];
+        for turn in 0..20 {
+            records.push(serde_json::json!({"type":"message","message":{"role":"user","text":format!("question {turn}")}}));
+            records.push(serde_json::json!({"type":"interaction_timing","prompt_id":records.len(),"status":"completed","elapsed_ms":1}));
+        }
+        let sessions = || {
+            std::fs::read_dir(crate::state::sessions_dir(dir.path()))
+                .unwrap()
+                .filter(|entry| {
+                    let name = entry.as_ref().unwrap().file_name();
+                    name.to_string_lossy().ends_with(".jsonl")
+                })
+                .count()
+        };
+        let before = crate::sessions::SYNCS.get();
+        super::fork_records(dir.path(), "source", &records, 20, None).unwrap();
+        assert_eq!(crate::sessions::SYNCS.get() - before, 2);
+        assert_eq!(sessions(), 1);
+        // A record over the size limit makes the write fail halfway.
+        records[21]["message"]["text"] = "x".repeat(3 * 1024 * 1024).into();
+        let error = super::fork_records(dir.path(), "source", &records, 20, None).unwrap_err();
+        assert!(error.to_string().contains("exceeds 2 MiB"), "{error}");
+        assert_eq!(sessions(), 1);
+    }
+
+    use super::*;
+    use std::io::Write;
+
+    const HEADER: &[u8] = b"{\"version\":1,\"entry\":{\"type\":\"session\"}}";
+
+    #[test]
+    fn header_scan_accepts_a_complete_header_before_an_invalid_body() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(HEADER).unwrap();
+        file.write_all(b"\n").unwrap();
+        file.write_all(&vec![0xff; MAX_SCAN_BYTES as usize * 2])
+            .unwrap();
+        let (header, _) = read_header(file.path()).unwrap();
+        assert_eq!(header["type"], "session");
+    }
+
+    #[test]
+    fn header_scan_keeps_the_existing_byte_limit() {
+        for (newline_at_limit, expected_ok) in [(true, true), (false, false)] {
+            let mut bytes = HEADER.to_vec();
+            bytes.resize(
+                MAX_SCAN_BYTES as usize - usize::from(newline_at_limit),
+                b' ',
+            );
+            bytes.push(b'\n');
+            let mut file = tempfile::NamedTempFile::new().unwrap();
+            file.write_all(&bytes).unwrap();
+            let result = read_header(file.path());
+            assert_eq!(result.is_ok(), expected_ok);
+            if let Err(error) = result {
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            }
+        }
+    }
+
+    #[test]
+    fn header_scan_rejects_missing_newlines_and_invalid_headers() {
+        for (bytes, expected) in [
+            (HEADER, io::ErrorKind::InvalidData),
+            (b"", io::ErrorKind::InvalidData),
+            (b"{\"type\":\"session\"}\n", io::ErrorKind::InvalidData),
+            (b"not json\n", io::ErrorKind::Other),
+        ] {
+            let mut file = tempfile::NamedTempFile::new().unwrap();
+            file.write_all(bytes).unwrap();
+            assert_eq!(read_header(file.path()).unwrap_err().kind(), expected);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn header_scan_preserves_private_file_and_symlink_checks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = tempfile::tempdir().unwrap();
+        let mut file = tempfile::NamedTempFile::new_in(root.path()).unwrap();
+        file.write_all(HEADER).unwrap();
+        file.write_all(b"\n").unwrap();
+        std::fs::set_permissions(file.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            read_header(file.path()).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        std::fs::set_permissions(file.path(), std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = root.path().join("linked.jsonl");
+        symlink(file.path(), &link).unwrap();
+        assert!(read_header(&link).is_err());
+        assert!(read_header(file.path()).is_ok());
+    }
 }

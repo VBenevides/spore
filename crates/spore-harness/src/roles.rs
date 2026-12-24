@@ -135,11 +135,14 @@ impl RoleRoute {
 fn parse_provider(value: &str) -> Option<Kind> {
     match value {
         "openai" | "open_ai" | "open-ai" => Some(Kind::OpenAi),
+        "openai-compatible" => Some(Kind::OpenAiCompatible),
         "anthropic" => Some(Kind::Anthropic),
         "codex" => Some(Kind::Codex),
         "claude" => Some(Kind::Claude),
         "opencode" => Some(Kind::OpenCode),
         "opencode-go" | "opencode_go" => Some(Kind::OpenCodeGo),
+        "commandcode" => Some(Kind::CommandCode),
+        "commandcode-sub" | "commandcode_sub" => Some(Kind::CommandCodeSub),
         _ => None,
     }
 }
@@ -147,11 +150,14 @@ fn parse_provider(value: &str) -> Option<Kind> {
 pub fn provider_name(provider: Kind) -> &'static str {
     match provider {
         Kind::OpenAi => "openai",
+        Kind::OpenAiCompatible => "openai-compatible",
         Kind::Anthropic => "anthropic",
         Kind::Codex => "codex",
         Kind::Claude => "claude",
         Kind::OpenCode => "opencode",
         Kind::OpenCodeGo => "opencode-go",
+        Kind::CommandCode => "commandcode",
+        Kind::CommandCodeSub => "commandcode-sub",
     }
 }
 

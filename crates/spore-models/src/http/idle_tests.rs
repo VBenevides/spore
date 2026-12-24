@@ -40,7 +40,7 @@ async fn idle_body_closes_the_http_response() {
     .unwrap();
     let request = Request {
         system: String::new(),
-        messages: vec![crate::Message::user("work")],
+        messages: vec![crate::Message::user("work")].into(),
         tools: vec![],
         max_output_tokens: 10,
     };

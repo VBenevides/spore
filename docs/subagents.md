@@ -1,6 +1,8 @@
 # Isolated workspace subagents
 
-A subagent works in a private copy of the workspace. Its edits reach the parent only through one explicit apply that detects concurrent parent edits.
+This page describes the isolated workspace helper used by [agent delegation](delegation.md) when `spawn` has `isolated: true`. In that mode a subagent works in a private copy of the workspace. Its edits reach the parent only through one explicit apply that detects concurrent parent edits.
+
+Delegation defaults to sharing the parent's workspace instead. Shared children still have independent conversations, journals, and execution environments, with unchanged context and policy restrictions, but their edits are visible immediately. No copy is made, so the 2000-file/64-MiB copy caps do not apply. Shared mode provides no attributed changed-path list: `inspect` returns `shared_workspace: true`, `changes: null`, and an explicit note that edits are not tracked. `read` and `apply` refuse shared results and direct the orchestrator to normal tools to review files or `git diff`. Failed or cancelled shared children may already have edited files; cancellation does not undo those edits. Shared `discard` forgets the record only, without filesystem rollback or deletion. The copy, change tracking, apply, and copy deletion behavior below applies only to isolated mode.
 
 ## Prepare
 
@@ -40,7 +42,7 @@ Nothing is applied unless every change passes. A second apply is refused. An emp
 
 - The copy is a plain directory, not a filesystem snapshot. A child process can still read any host path allowed by the execution backend, so use a sandboxed backend for untrusted work.
 - The apply is not atomic across files. It checks conflicts first and then writes.
-- The copy helper has no scheduling or budget of its own. [Agent delegation](delegation.md) adds a bounded child-agent event pool with independent contexts and explicit apply.
+- The copy helper has no scheduling or budget of its own. [Agent delegation](delegation.md) adds a bounded child-agent event pool with independent contexts. Explicit apply is used only for optional isolated children, not shared-workspace children.
 - The console has no dedicated subagent panel. Delegation uses tool calls and terminal events.
 
 ## Verification

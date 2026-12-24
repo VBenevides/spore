@@ -42,6 +42,44 @@ async fn invalid_ast_arguments_and_cancelled_requests_fail_before_execution() {
     env.shutdown().await.unwrap();
 }
 
+/// Name the reason when this host cannot start a Bubblewrap sandbox at all.
+/// `None` means the failure is a real one and the test must fail.
+#[cfg(feature = "sandbox-tests")]
+fn sandbox_unavailable(error: &ExecutionError) -> Option<&'static str> {
+    match error {
+        ExecutionError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
+            Some("bwrap is not installed")
+        }
+        ExecutionError::Failed(text) if text.contains("Creating new namespace failed") => {
+            Some("this host refuses a nested user namespace")
+        }
+        _ => None,
+    }
+}
+
+#[cfg(feature = "sandbox-tests")]
+#[test]
+fn only_a_missing_or_nested_sandbox_is_skipped() {
+    let missing = ExecutionError::Io(std::io::Error::from(std::io::ErrorKind::NotFound));
+    assert_eq!(
+        sandbox_unavailable(&missing),
+        Some("bwrap is not installed")
+    );
+    let nested = ExecutionError::Failed(
+        "sandbox worker failed: bwrap: Creating new namespace failed: nesting depth or \
+         /proc/sys/user/max_*_namespaces exceeded (ENOSPC)\n"
+            .into(),
+    );
+    assert_eq!(
+        sandbox_unavailable(&nested),
+        Some("this host refuses a nested user namespace")
+    );
+    let other = ExecutionError::Failed("sandbox worker failed: bwrap: execvp: boom".into());
+    assert_eq!(sandbox_unavailable(&other), None);
+    let denied = ExecutionError::Denied("Creating new namespace failed".into());
+    assert_eq!(sandbox_unavailable(&denied), None);
+}
+
 #[cfg(feature = "sandbox-tests")]
 #[tokio::test]
 async fn parser_patterns_are_read_only_bounded_and_backend_confined() {
@@ -63,13 +101,22 @@ async fn parser_patterns_are_read_only_bounded_and_backend_confined() {
                 env!("CARGO_BIN_EXE_spore-worker").into(),
             ))
         };
-        let env = selected
+        let env = match selected
             .create(ExecutionProfile {
                 workspace: root.path().into(),
                 ..Default::default()
             })
             .await
-            .unwrap();
+        {
+            Ok(env) => env,
+            Err(error) => match sandbox_unavailable(&error) {
+                Some(reason) if backend == "bubblewrap" => {
+                    eprintln!("skipping the bubblewrap case: {reason}: {error}");
+                    continue;
+                }
+                _ => panic!("{backend} backend failed to start: {error:?}"),
+            },
+        };
         let output = env
             .execute(request(".", "foo($A)", "rust", 1), CancellationToken::new())
             .await

@@ -282,7 +282,7 @@ async fn quota_error_with_no_other_model_keeps_the_pin_and_says_so() {
             notices
                 .iter()
                 .any(|message| message.contains("Quota ended for openai/gpt-4.1")
-                    && message.contains("No other listed model has quota")),
+                    && message.contains("Select another provider/model explicitly")),
             "{notices:?}"
         );
         assert!(notices.iter().all(|message| !message.contains("Switched")));
@@ -301,7 +301,7 @@ async fn quota_error_with_no_other_model_keeps_the_pin_and_says_so() {
 }
 
 #[tokio::test]
-async fn pinned_quota_error_switches_the_session_to_a_default_route_with_quota() {
+async fn pinned_quota_error_keeps_the_selected_pair_even_when_another_provider_has_the_model() {
     let root = tempfile::tempdir().unwrap();
     let mut config = config(root.path());
     config.default_models = Some(DefaultModels {
@@ -312,7 +312,7 @@ async fn pinned_quota_error_switches_the_session_to_a_default_route_with_quota()
         }),
         secondary: Some(DefaultModel {
             provider: Kind::OpenCodeGo,
-            model: "fallback-model".into(),
+            model: "gpt-4.1".into(),
             thinking: None,
         }),
         ..Default::default()
@@ -362,17 +362,21 @@ async fn pinned_quota_error_switches_the_session_to_a_default_route_with_quota()
     assert!(
         notices.iter().any(
             |message| message.contains("Quota ended for openai/gpt-4.1.")
-                && message.contains("Switched to")
+                && message.contains("Select another provider/model explicitly")
         ),
         "{notices:?}"
     );
-    // The 429 marks the OpenAI account, so the OpenAI default slot is skipped.
-    assert_eq!(app.config.model_id(), "fallback-model");
-    assert!(
-        app.config.pinned_model.is_none(),
-        "the pin lasts only for the session"
+    assert!(notices.iter().all(|message| !message.contains("Switched")));
+    let (events, _receiver) = tokio::sync::mpsc::channel(64);
+    app.prepare_route(&events).await;
+    assert_eq!(app.config.provider, Some(Kind::OpenAi));
+    assert_eq!(app.config.model_id(), "gpt-4.1");
+    assert_eq!(
+        app.config.pinned_model.as_ref().unwrap().label(),
+        "openai/gpt-4.1"
     );
-    assert_eq!(app.snapshot()["model"], "fallback-model");
+    assert_eq!(app.snapshot()["provider"], "openai");
+    assert_eq!(app.snapshot()["model"], "gpt-4.1");
     app.shutdown().await.unwrap();
 }
 
@@ -462,9 +466,11 @@ async fn a_fallback_without_quota_leads_to_the_next_default_slot() {
             thinking: None,
         })
     };
+    config.pinned_model = None;
     config.default_models = Some(DefaultModels {
-        primary: slot(Kind::OpenCodeGo, "first-fallback"),
-        secondary: slot(Kind::Anthropic, "second-fallback"),
+        primary: slot(Kind::OpenAi, "gpt-4.1"),
+        secondary: slot(Kind::OpenCodeGo, "first-fallback"),
+        tertiary: slot(Kind::Anthropic, "second-fallback"),
         ..Default::default()
     });
     let store = state::credential_store(&config.state_dir);
@@ -477,27 +483,65 @@ async fn a_fallback_without_quota_leads_to_the_next_default_slot() {
             )
             .unwrap();
     }
-    config.endpoint = Some(
-        failing_server(
-            "429 Too Many Requests",
-            json!({"error":{"code":"insufficient_quota"}}),
-        )
-        .await,
-    );
     let mut app = Application::open(config, std::env::current_exe().unwrap(), None)
         .await
         .unwrap();
-    let (_, first) = notices_of(&mut app).await;
-    assert!(first.iter().any(|m| m.contains("Switched")), "{first:?}");
-    assert_eq!(app.config.model_id(), "first-fallback");
-    let (_, second) = notices_of(&mut app).await;
-    assert!(
-        second
-            .iter()
-            .any(|m| m.contains("anthropic/second-fallback")),
-        "{second:?}"
-    );
-    assert_eq!(app.config.model_id(), "second-fallback");
-    assert_eq!(app.snapshot()["model"], "second-fallback");
+    for (exhausted, next_provider, next_model) in [
+        (Kind::OpenAi, Kind::OpenCodeGo, "first-fallback"),
+        (Kind::OpenCodeGo, Kind::Anthropic, "second-fallback"),
+    ] {
+        let account = store
+            .active(exhausted.credential_id(), now())
+            .unwrap()
+            .unwrap();
+        store
+            .set_health(
+                exhausted.credential_id(),
+                &account.id,
+                Health::quota("quota exhausted", now(), Some(0)),
+            )
+            .unwrap();
+        let (events, mut receiver) = tokio::sync::mpsc::channel(64);
+        app.prepare_route(&events).await;
+        assert_eq!(app.config.provider, Some(next_provider));
+        assert_eq!(app.config.model_id(), next_model);
+        assert!(app.config.pinned_model.is_none());
+        assert_eq!(app.snapshot()["model"], next_model);
+        assert!(matches!(
+            receiver.try_recv().unwrap(),
+            spore_agent::AgentEvent::Notice { message }
+                if message.contains("switched to") && message.contains(next_model)
+        ));
+    }
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn launch_pin_beats_the_route_recorded_in_a_resumed_session() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    state::credential_store(&config.state_dir)
+        .add_account(
+            Kind::OpenAi.credential_id(),
+            Credential::api_key("fixture-key"),
+            None,
+        )
+        .unwrap();
+    let mut app = Application::open(config.clone(), std::env::current_exe().unwrap(), None)
+        .await
+        .unwrap();
+    let session = app.snapshot()["session"].as_str().unwrap().to_owned();
+    // Journal an unpinned fallback route, as default routing would.
+    app.set_session_pin(None).unwrap();
+    app.select_model("openai", "gpt-4.1-mini").unwrap();
+    app.shutdown().await.unwrap();
+    drop(app);
+    let mut path = config.clone();
+    path.pinned_model = Some(RoleRoute::parse("openai/gpt-4.1").unwrap());
+    let mut app = Application::open(path, std::env::current_exe().unwrap(), Some(&session))
+        .await
+        .unwrap();
+    assert_eq!(app.config.model_id(), "gpt-4.1");
+    assert!(app.config.pinned_model.is_some());
     app.shutdown().await.unwrap();
 }

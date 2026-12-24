@@ -1,0 +1,24 @@
+# AI, LLM & Agent Systems
+
+- [ ] **AI-01** — Model choice and inference parameters are justified by quality, latency, capability and cost requirements.
+- [ ] **AI-02** — Prompt, output, context window and cumulative session token budgets are bounded and configurable.
+- [ ] **AI-03** — Token counting uses model-appropriate accounting where available and leaves space for output and tool schemas.
+- [ ] **AI-04** — Conversation history, retrieved context and tool output do not grow without bound.
+- [ ] **AI-05** — Repeated context, redundant tool results and unnecessary prompt serialization are minimized without dropping required information.
+- [ ] **AI-06** — Prompt or inference caching is used only with appropriate identity isolation and correctness semantics.
+- [ ] **AI-07** — Model calls and tool calls have deadlines, bounded retries and cancellation propagation.
+- [ ] **AI-08** — Agent loops have explicit step, time, token, cost and tool-execution budgets where applicable.
+- [ ] **AI-09** — Subagent spawning, parallel tool calls and nested fan-out are bounded globally as well as locally.
+- [ ] **AI-10** — Tool contracts validate inputs and outputs; tool results and retrieved text are treated as untrusted data.
+- [ ] **AI-11** — Prompt injection and confused-deputy risks are addressed through trust boundaries and enforceable tool permissions, not prompts alone.
+- [ ] **AI-12** — Side-effecting tool calls require appropriate authorization, confirmation and idempotency or recovery semantics.
+- [ ] **AI-13** — Filesystem, network, process and secret access are scoped; sandbox and approval policies cannot be bypassed by alternate tools.
+- [ ] **AI-14** — Structured outputs are validated; malformed responses and partial streams have bounded recovery behavior.
+- [ ] **AI-15** — Provider quotas, model availability and fallback compatibility are considered without silently weakening safety or data policy.
+- [ ] **AI-16** — RAG retrieval uses bounded candidate counts, access control and measured relevance; duplicate or stale context is handled.
+- [ ] **AI-17** — Embedding jobs, vector indexes and document ingestion have incremental, idempotent and bounded workflows where applicable.
+- [ ] **AI-18** — Model evaluation covers task success, tool correctness, regression, latency, token use and safety under representative workloads.
+- [ ] **AI-19** — Inference resources (KV cache, GPU memory, batch size, concurrency, prompt processing and generation) are budgeted separately where relevant.
+- [ ] **AI-20** — Observability records model/provider, latency, token counts, tool outcomes and cost without unnecessarily storing sensitive content.
+- [ ] **AI-21** — Streaming, cancellation and disconnects release inference and tool resources promptly where supported.
+- [ ] **AI-22** — Agent state, memory and checkpoints are versioned, scoped and recoverable without replaying unsafe side effects.

@@ -20,6 +20,9 @@ fn output(bytes: usize) -> Rc<RenderOutput> {
         attachments: Vec::new(),
         links: Vec::new(),
         header_rows: 0,
+        pending_images: false,
+        joins: Vec::new(),
+        table_rows: Vec::new(),
     })
 }
 
@@ -50,6 +53,9 @@ fn streaming_revisions_replace_old_payloads_and_live_handles_remain_valid() {
         lines: Vec::new(),
         links: Vec::new(),
         header_rows: 0,
+        pending_images: false,
+        joins: Vec::new(),
+        table_rows: Vec::new(),
         attachments: vec![NativeAttachment {
             key: "image".into(),
             line: 0,

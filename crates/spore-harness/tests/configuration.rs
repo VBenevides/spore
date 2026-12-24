@@ -38,13 +38,14 @@ fn sandbox_network_defaults_on_and_round_trips_yaml_both_ways() {
         default.sandbox_network,
         "Bubblewrap shares host networking by default"
     );
-    assert!(!default.web_network, "web network stays separate and off");
+    assert!(default.web_network, "web network is on by default");
 
     let root = tempfile::tempdir().unwrap();
     for (name, sandbox_network) in [("enabled", true), ("disabled", false)] {
         let path = root.path().join(format!("{name}.yml"));
         let config = Config {
             sandbox_network,
+            web_network: false,
             ..Default::default()
         };
         config.save_yaml(&path).unwrap();
@@ -55,7 +56,10 @@ fn sandbox_network_defaults_on_and_round_trips_yaml_both_ways() {
         );
         let loaded = Config::load(&path).unwrap();
         assert_eq!(loaded.sandbox_network, sandbox_network, "{name}");
-        assert!(!loaded.web_network, "{name}");
+        assert!(
+            !loaded.web_network,
+            "{name}: web network stays separate from the sandbox"
+        );
     }
 }
 
@@ -134,7 +138,7 @@ fn compaction_reserve_and_context_prune_defaults_are_bounded() {
     let config: Config = serde_json::from_str("{}").unwrap();
     assert_eq!(config.compact_reserve_tokens, 16_384);
     assert_eq!(config.compact_threshold_percent, 80);
-    assert_eq!(config.compact_after_tokens, 128_000);
+    assert_eq!(config.compact_after_tokens, 0);
     assert!(!config.compact_background);
     assert!(config.context_prune.enabled);
     assert_eq!(config.context_prune.max_chars, 4_096);
@@ -226,7 +230,7 @@ fn optional_tool_schemas_are_deferred_by_default_unless_opted_out() {
     .unwrap();
     assert_eq!(
         config.effective_deferred_tools(),
-        ["todo", "search", "web_search", "ask_user_question"],
+        ["todo", "web_search", "ask_user_question"],
         "explicit names stay first, minimal names and discovery stay eager, and MCP call names stay eager"
     );
     assert!(
@@ -262,6 +266,69 @@ fn optional_tool_schemas_are_deferred_by_default_unless_opted_out() {
 }
 
 #[test]
+fn jobs_and_services_are_selected_explicitly_without_changing_saved_tools() {
+    for (tools, count) in [
+        (vec!["read"], 0),
+        (vec!["jobs", "bash"], 0),
+        (vec!["service", "bash"], 1),
+        (vec!["jobs", "bash", "service"], 1),
+    ] {
+        let config = Config {
+            tools: tools.iter().map(|name| (*name).into()).collect(),
+            delegation_enabled: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            config
+                .effective_tools()
+                .iter()
+                .filter(|name| *name == "service")
+                .count(),
+            count
+        );
+        assert_eq!(config.tools, tools);
+        config.validate().unwrap();
+        assert!(config.effective_deferred_tools().is_empty());
+    }
+    let without_bash = Config {
+        tools: vec!["service".into()],
+        ..Default::default()
+    };
+    assert_eq!(
+        without_bash.validate().unwrap_err(),
+        "managed services require enabled bash"
+    );
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("config.yaml");
+    for preset in [
+        spore_harness::config::MINIMAL_PROFILE_TOOLS.as_slice(),
+        spore_protocol::settings::DEFAULT_TOOLS.as_slice(),
+    ] {
+        let config = Config {
+            tools: preset
+                .iter()
+                .filter(|name| **name != "service")
+                .map(|name| (*name).into())
+                .collect(),
+            ..Default::default()
+        };
+        config.save_yaml(&path).unwrap();
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(
+            loaded.tools, config.tools,
+            "an explicit service opt-out must survive reload"
+        );
+        assert!(
+            !loaded
+                .effective_tools()
+                .iter()
+                .any(|name| name == "service")
+        );
+    }
+}
+
+#[test]
 fn every_enabled_non_minimal_tool_is_deferred_by_the_default_rule() {
     let config: Config = serde_json::from_str(
         r#"{"tools":["read","write","edit","bash","jobs","search","ast_search","ask_user_question","inspect"],"delegation_enabled":false}"#,
@@ -269,7 +336,7 @@ fn every_enabled_non_minimal_tool_is_deferred_by_the_default_rule() {
     .unwrap();
     assert_eq!(
         config.effective_deferred_tools(),
-        ["search", "ast_search", "ask_user_question", "inspect"],
+        ["ast_search", "ask_user_question", "inspect"],
         "only the minimal profile stays eager"
     );
     assert!(
@@ -295,6 +362,64 @@ fn every_enabled_non_minimal_tool_is_deferred_by_the_default_rule() {
         ],
         "the deferred set adds discovery and keeps every enabled tool"
     );
+}
+
+#[test]
+fn native_search_is_enabled_and_eager_without_overriding_custom_restrictions() {
+    let config = Config::default();
+    assert!(config.tools.iter().any(|name| name == "search"));
+    assert!(
+        !config
+            .effective_deferred_tools()
+            .iter()
+            .any(|name| name == "search")
+    );
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("config.yaml");
+    for names in [
+        spore_protocol::settings::DEFAULT_TOOLS
+            .iter()
+            .filter(|&&name| name != "search")
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<_>>(),
+        vec![
+            "read".into(),
+            "write".into(),
+            "edit".into(),
+            "bash".into(),
+            "jobs".into(),
+            "discover_tools".into(),
+            "web_search".into(),
+            "ask_user_question".into(),
+        ],
+    ] {
+        std::fs::write(
+            &path,
+            serde_json::json!({"tools":names,"backend":"none","delegation_enabled":false})
+                .to_string(),
+        )
+        .unwrap();
+        let config = Config::load(&path).unwrap();
+        assert_eq!(
+            config.tools.iter().filter(|name| *name == "search").count(),
+            1
+        );
+        assert!(
+            !config
+                .effective_deferred_tools()
+                .iter()
+                .any(|name| name == "search")
+        );
+    }
+    for names in [vec!["read"], vec!["read", "bash"], vec![]] {
+        std::fs::write(
+            &path,
+            serde_json::json!({"tools":names,"backend":"none","delegation_enabled":false})
+                .to_string(),
+        )
+        .unwrap();
+        assert_eq!(Config::load(&path).unwrap().tools, names);
+    }
 }
 
 #[test]
@@ -440,7 +565,7 @@ fn fallback_route_parses_validates_and_rotation_defaults_on() {
 }
 
 #[test]
-fn explicit_legacy_default_tools_gain_jobs_but_custom_lists_do_not() {
+fn explicit_legacy_default_tools_gain_jobs_and_search_but_custom_lists_do_not() {
     let root = tempfile::tempdir().unwrap();
     let legacy = root.path().join("legacy.yml");
     std::fs::write(
@@ -452,6 +577,7 @@ fn explicit_legacy_default_tools_gain_jobs_but_custom_lists_do_not() {
         Config::load(&legacy).unwrap().tools,
         [
             "read",
+            "search",
             "write",
             "edit",
             "bash",
@@ -476,4 +602,105 @@ fn explicit_legacy_default_tools_gain_jobs_but_custom_lists_do_not() {
             .map(str::to_string)
             .to_vec()
     );
+}
+
+#[test]
+fn legacy_max_agents_config_key_still_loads_and_is_saved_as_max_subagents() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("legacy.yml");
+    std::fs::write(
+        &path,
+        "backend: none\ndelegation_enabled: false\nmax_agents: 3\n",
+    )
+    .unwrap();
+    let config = Config::load(&path).unwrap();
+    assert_eq!(config.max_subagents, 3);
+
+    let saved = root.path().join("saved.yml");
+    config.save_yaml(&saved).unwrap();
+    let text = std::fs::read_to_string(&saved).unwrap();
+    assert!(text.contains("max_subagents: 3"), "{text}");
+    assert!(!text.contains("max_agents"), "{text}");
+
+    let legacy_json = root.path().join("legacy.json");
+    std::fs::write(
+        &legacy_json,
+        br#"{"backend":"none","delegation_enabled":false,"max_agents":3}"#,
+    )
+    .unwrap();
+    assert_eq!(Config::load(&legacy_json).unwrap().max_subagents, 3);
+}
+
+#[test]
+fn profiles_and_custom_tools_control_native_search_availability() {
+    let root = tempfile::tempdir().unwrap();
+    let cases = [
+        (
+            "default.json",
+            r#"{"profile":"default","backend":"none","delegation_enabled":false}"#,
+            true,
+            false,
+        ),
+        (
+            "minimal.json",
+            r#"{"profile":"minimal","backend":"none"}"#,
+            true,
+            true,
+        ),
+        (
+            "review.json",
+            r#"{"profile":"review","backend":"none"}"#,
+            true,
+            false,
+        ),
+        (
+            "benchmark.json",
+            r#"{"profile":"benchmark","backend":"none"}"#,
+            true,
+            false,
+        ),
+        (
+            "custom-without-search.json",
+            r#"{"backend":"none","delegation_enabled":false,"defer_optional_tools":false,"tools":["read"]}"#,
+            false,
+            false,
+        ),
+        (
+            "custom-with-search.json",
+            r#"{"backend":"none","delegation_enabled":false,"defer_optional_tools":false,"tools":["read","search"]}"#,
+            true,
+            false,
+        ),
+    ];
+    for (name, contents, advertised, ask_mode) in cases {
+        let path = root.path().join(name);
+        std::fs::write(&path, contents).unwrap();
+        let config = Config::load(&path).unwrap();
+        assert_eq!(
+            config.effective_tools().iter().any(|tool| tool == "search"),
+            advertised,
+            "{name}"
+        );
+        assert!(
+            !config
+                .effective_deferred_tools()
+                .iter()
+                .any(|tool| tool == "search"),
+            "native search must stay eager when enabled: {name}"
+        );
+        if ask_mode {
+            assert_eq!(config.mode, spore_policy::Mode::Ask, "{name}");
+            spore_policy::ToolPolicy::new(config.mode, config.effective_tools())
+                .authorize("search", true, &tokio_util::sync::CancellationToken::new())
+                .unwrap();
+        }
+        if !advertised {
+            assert!(
+                spore_policy::ToolPolicy::new(config.mode, config.effective_tools())
+                    .authorize("search", true, &tokio_util::sync::CancellationToken::new())
+                    .is_err(),
+                "{name}"
+            );
+        }
+    }
 }

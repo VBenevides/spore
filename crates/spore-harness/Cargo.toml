@@ -7,9 +7,11 @@ license.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+base64.workspace = true
 ignore.workspace = true
 libc.workspace = true
 rand.workspace = true
+regex.workspace = true
 reqwest.workspace = true
 spore-agent = { path = "../spore-agent" }
 spore-models = { path = "../spore-models" }
@@ -27,4 +29,5 @@ tokio-util.workspace = true
 tempfile.workspace = true
 
 [dev-dependencies]
+spore-tui = { path = "../spore-tui" }
 tokio = { workspace = true, features = ["test-util"] }

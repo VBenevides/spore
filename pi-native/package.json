@@ -1,0 +1,15 @@
+{
+  "name": "spore-pi-native-sdk",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Explicitly provisioned SDK for experimental Spore native-component comparisons",
+  "scripts": {
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "1.10.0"
+  }
+}

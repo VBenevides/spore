@@ -171,6 +171,233 @@ pub fn tool_preview(name: &str, arguments: &Value) -> Option<String> {
     }
 }
 
+fn clip(text: &str, limit: usize) -> String {
+    let line = text
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("");
+    let line = line.trim();
+    if line.chars().count() <= limit {
+        return line.to_owned();
+    }
+    let mut clipped: String = line.chars().take(limit).collect();
+    clipped.push('…');
+    clipped
+}
+
+/// One-line header for a `delegate` call. A `spawn` keeps the task text in the
+/// body so the block can be folded and read in full.
+pub fn delegate_call(arguments: &Value) -> String {
+    let action = arguments["action"].as_str().unwrap_or("?");
+    let id = arguments["id"].as_str().unwrap_or_default();
+    let mut header = format!("delegate {action}");
+    if !id.is_empty() {
+        header.push_str(&format!(" {id}"));
+    }
+    header.push_str(" · running");
+    match arguments["task"]
+        .as_str()
+        .filter(|task| !task.trim().is_empty())
+    {
+        Some(task) => {
+            let mut lines = vec![header];
+            lines.extend(task.lines().map(|line| format!("    {line}")));
+            lines.join("\n")
+        }
+        None => header,
+    }
+}
+
+/// Lines of one child reply shown under its agent. The block still folds, so
+/// this bounds one rendered block rather than the reply itself.
+const AGENT_OUTPUT_LINES: usize = 2_000;
+
+fn indent(text: &str, limit: usize) -> String {
+    let mut lines: Vec<String> = text
+        .lines()
+        .take(limit)
+        .map(|line| format!("    {line}"))
+        .collect();
+    if text.lines().count() > limit {
+        lines.push("    …".to_owned());
+    }
+    lines.join("\n")
+}
+
+fn agent_line(agent: &Value) -> String {
+    let id = agent["id"].as_str().unwrap_or("?");
+    let status = agent["status"].as_str().unwrap_or("?");
+    let mark = match status {
+        "running" => "◐",
+        "completed" => "●",
+        _ => "✗",
+    };
+    let started = agent["started"].as_u64().unwrap_or(0);
+    let finished = agent["finished"].as_u64().unwrap_or(0);
+    let time = if started > 0 && finished >= started {
+        format!(" · {}s", finished - started)
+    } else {
+        String::new()
+    };
+    let mut line = format!("{mark} {id} {status}{time}");
+    if let Some(error) = agent["error"].as_str().filter(|error| !error.is_empty()) {
+        line.push_str(&format!("\n    error: {}", clip(error, 120)));
+    }
+    if let Some(output) = agent["output"]
+        .as_str()
+        .filter(|output| !output.trim().is_empty())
+    {
+        line.push_str(&format!("\n{}", indent(output, AGENT_OUTPUT_LINES)));
+    }
+    line
+}
+
+/// Readable lines for a successful `delegate` result, or `None` when the
+/// output is not a known delegate JSON shape.
+pub fn delegate_result(output: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(output).ok()?;
+    let mut lines = Vec::new();
+    if let Some(events) = value["events"]
+        .as_array()
+        .or_else(|| value["agents"].as_array())
+    {
+        if events.is_empty() {
+            lines.push("no agent events".to_owned());
+        }
+        lines.extend(events.iter().map(agent_line));
+    } else if value["event"].is_object() {
+        lines.push(agent_line(&value["event"]));
+    } else if value["discarded"].as_bool() == Some(true) {
+        lines.push(format!("discarded {}", value["id"].as_str().unwrap_or("?")));
+    } else {
+        let id = value["id"].as_str()?;
+        let status = value["status"].as_str().unwrap_or("done");
+        lines.push(format!("{id} {status}"));
+    }
+    if let Some(changes) = value["changes"].as_array() {
+        let applied = value["applied"].as_bool() == Some(true);
+        lines.push(format!(
+            "{} changed path(s){}",
+            changes.len(),
+            if applied { " · applied" } else { "" }
+        ));
+        for change in changes.iter().take(8) {
+            lines.push(format!(
+                "    {} {}",
+                change["kind"].as_str().unwrap_or("?"),
+                change["path"].as_str().unwrap_or("?")
+            ));
+        }
+    }
+    Some(lines.join("\n"))
+}
+
+/// Readable lines for a tool result whose payload is JSON, or `None` when the
+/// tool has no formatter or the output is not a recognized shape.
+pub fn readable_output(name: &str, output: &str) -> Option<String> {
+    match name {
+        "delegate" => delegate_result(output),
+        "discover_tools" => discover_result(output),
+        "resources" | "jobs" | "mcp" => {
+            let value: Value = serde_json::from_str(output).ok()?;
+            if !value.is_object() && !value.is_array() {
+                return None;
+            }
+            Some(json_lines(&value, 0))
+        }
+        _ => None,
+    }
+}
+
+fn json_lines(value: &Value, depth: usize) -> String {
+    let pad = "    ".repeat(depth);
+    match value {
+        Value::Object(entries) => entries
+            .iter()
+            .map(|(key, value)| match value {
+                Value::Object(_) | Value::Array(_) => {
+                    format!("{pad}{key}\n{}", json_lines(value, depth + 1))
+                }
+                _ => format!("{pad}{key}: {}", scalar(value)),
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Value::Array(items) => items
+            .iter()
+            .take(40)
+            .map(|item| match item {
+                Value::Object(_) | Value::Array(_) => {
+                    format!("{pad}-\n{}", json_lines(item, depth + 1))
+                }
+                _ => format!("{pad}- {}", scalar(item)),
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => format!("{pad}{}", scalar(value)),
+    }
+}
+
+fn scalar(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Null => "none".to_owned(),
+        other => other.to_string(),
+    }
+}
+
+fn discover_result(output: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(output).ok()?;
+    if let Some(results) = value["results"].as_array() {
+        let scope = value["catalog_scope"].as_str().unwrap_or("session catalog");
+        let mut lines = vec![format!("{} matching tool(s) · {scope}", results.len())];
+        for result in results.iter().take(20) {
+            let name = result["name"].as_str().unwrap_or("?");
+            let loaded = if result["loaded"].as_bool() == Some(true) {
+                " · loaded"
+            } else {
+                ""
+            };
+            lines.push(format!("{name}{loaded}"));
+            lines.push(format!(
+                "    {}",
+                clip(result["description"].as_str().unwrap_or(""), 160)
+            ));
+        }
+        return Some(lines.join("\n"));
+    }
+    let name = value["name"].as_str()?;
+    let mut lines = vec![name.to_owned()];
+    if let Some(description) = value["description"].as_str() {
+        lines.push(format!("    {}", clip(description, 200)));
+    }
+    if let Some(properties) = value["parameters"]["properties"].as_object() {
+        let required: Vec<&str> = value["parameters"]["required"]
+            .as_array()
+            .map(|items| items.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        lines.push("    parameters".to_owned());
+        for (field, schema) in properties {
+            let kind = schema["type"].as_str().unwrap_or("any");
+            let choices: Vec<&str> = schema["enum"]
+                .as_array()
+                .map(|items| items.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let choices = if choices.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", choices.join("|"))
+            };
+            let required = if required.contains(&field.as_str()) {
+                " required"
+            } else {
+                ""
+            };
+            lines.push(format!("        {field}: {kind}{choices}{required}"));
+        }
+    }
+    Some(lines.join("\n"))
+}
+
 /// Parse the one-based match span(s) reported by a successful verified edit.
 pub fn match_ranges(output: &str) -> Option<Vec<(usize, usize)>> {
     let mut ranges = None;
@@ -405,6 +632,66 @@ pub fn append_error_output(text: &mut String, output: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delegate_calls_and_results_are_readable() {
+        let call = delegate_call(&serde_json::json!({"action":"spawn","task":"Read a file\nmore"}));
+        assert_eq!(call, "delegate spawn · running\n    Read a file\n    more");
+        assert_eq!(
+            delegate_call(&serde_json::json!({"action":"wait"})),
+            "delegate wait · running"
+        );
+        assert_eq!(
+            delegate_call(&serde_json::json!({"action":"discard","id":"agent-2"})),
+            "delegate discard agent-2 · running"
+        );
+        let spawn = delegate_result(r#"{"id":"agent-1","status":"running"}"#).unwrap();
+        assert_eq!(spawn, "agent-1 running");
+        let waited = delegate_result(
+            r#"{"events":[{"id":"agent-1","status":"completed","started":10,"finished":24,"output":"Result line\nrest","error":null}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            waited,
+            "● agent-1 completed · 14s\n    Result line\n    rest"
+        );
+        let applied = delegate_result(
+            r#"{"applied":true,"id":"agent-1","changes":[{"kind":"modified","path":"a.rs"}]}"#,
+        )
+        .unwrap();
+        assert!(applied.contains("1 changed path(s) · applied"));
+        assert!(applied.contains("modified a.rs"));
+        assert_eq!(
+            delegate_result(r#"{"discarded":true,"id":"agent-1"}"#).unwrap(),
+            "discarded agent-1"
+        );
+        assert!(delegate_result("not json").is_none());
+    }
+
+    #[test]
+    fn json_tool_results_render_as_text() {
+        let loaded = readable_output(
+            "discover_tools",
+            r#"{"name":"delegate","description":"Bounded isolated agents.","parameters":{"type":"object","properties":{"action":{"enum":["spawn","wait"]},"task":{"type":"string"}},"required":["action"]}}"#,
+        )
+        .unwrap();
+        assert!(loaded.starts_with("delegate\n    Bounded isolated agents."));
+        assert!(loaded.contains("        action: any (spawn|wait) required"));
+        assert!(loaded.contains("        task: string"));
+        let found = readable_output(
+            "discover_tools",
+            r#"{"results":[{"name":"delegate","description":"Bounded agents","loaded":true}],"limit":20,"catalog_scope":"current session only"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            found,
+            "1 matching tool(s) · current session only\ndelegate · loaded\n    Bounded agents"
+        );
+        let jobs = readable_output("jobs", r#"{"jobs":[{"id":"j1","status":"running"}]}"#).unwrap();
+        assert_eq!(jobs, "jobs\n    -\n        id: j1\n        status: running");
+        assert!(readable_output("bash", r#"{"a":1}"#).is_none());
+        assert!(readable_output("jobs", "not json").is_none());
+    }
 
     #[test]
     fn match_ranges_parses_single_and_batch_output() {

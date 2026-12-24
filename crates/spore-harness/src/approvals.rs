@@ -88,6 +88,12 @@ impl Approvals {
             .ok_or_else(|| denied("approval generation exhausted"))?;
         Ok(())
     }
+    /// The session that owns the pending approval. Callers use it to confirm a
+    /// session switch without exposing the pending request.
+    pub fn session(&self) -> Result<String, ExecutionError> {
+        let state = self.0.lock().map_err(|_| denied("approval lock failed"))?;
+        Ok(state.session.clone())
+    }
     pub fn answer(
         &self,
         session: &str,

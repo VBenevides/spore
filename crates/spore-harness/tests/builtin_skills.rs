@@ -36,12 +36,107 @@ fn local_skill(config: &Config, name: &str, source: &str) {
     }
 }
 
+#[test]
+fn system_skill_list_contains_only_visible_resolved_names() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    assert!(
+        !spore_harness::prompt::system(&config)
+            .unwrap()
+            .contains("<available_skills>")
+    );
+    let description = "d".repeat(200);
+    local_skill(
+        &config,
+        "visible",
+        &format!("---\nname: visible\ndescription: {description}\n---\nPRIVATE_BODY"),
+    );
+    local_skill(
+        &config,
+        "hidden",
+        "---\nname: hidden\ndescription: HIDDEN_DESCRIPTION\ndisable-model-invocation: true\n---\nHIDDEN_BODY",
+    );
+    // An identical workspace source resolves to the existing single skill name.
+    let native = config.workspace.join("skills/visible");
+    std::fs::create_dir_all(&native).unwrap();
+    std::fs::write(
+        native.join("SKILL.md"),
+        std::fs::read(config.state_dir.join("skills/visible/SKILL.md")).unwrap(),
+    )
+    .unwrap();
+    let system = spore_harness::prompt::system(&config).unwrap();
+    let section = system
+        .split("<available_skills>")
+        .nth(1)
+        .unwrap()
+        .split("</available_skills>")
+        .next()
+        .unwrap();
+    assert_eq!(section, "\n- visible\n");
+    assert!(!system.contains(&description));
+    assert!(!system.contains("PRIVATE_BODY"));
+    assert!(!section.contains("global-skills"));
+    assert!(!section.contains(config.state_dir.to_str().unwrap()));
+    assert_eq!(spore_harness::prompt::view(&config).unwrap().system, system);
+    assert!(
+        spore_harness::prompt::child_system(&config)
+            .unwrap()
+            .contains(section)
+    );
+}
+
+#[tokio::test]
+async fn skill_short_descriptions_are_bounded_without_rewriting_sources() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    let description = "x".repeat(220);
+    let source = format!("---\nname: short-meta\ndescription: {description}\n---\nUNCHANGED BODY");
+    local_skill(&config, "short-meta", &source);
+    let native = config.workspace.join("skills/native-meta");
+    std::fs::create_dir_all(&native).unwrap();
+    let native_source = source.replace("short-meta", "native-meta");
+    std::fs::write(native.join("SKILL.md"), &native_source).unwrap();
+    let resources = Resources::new(config.clone());
+    for skill in resources.skill_inventory().unwrap() {
+        assert!(!skill.description.is_empty());
+        assert!(skill.description.chars().count() <= 200);
+    }
+    let listed = resources
+        .execute(
+            json!({"action":"list"}),
+            &FakeEnvironment::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let listed: serde_json::Value = serde_json::from_str(&listed).unwrap();
+    for entry in listed["resources"].as_array().unwrap() {
+        assert!(entry["description"].as_str().unwrap().chars().count() <= 200);
+    }
+    for name in ["short-meta", "native-meta"] {
+        assert_eq!(
+            resources.invoke_manual(name).unwrap().text,
+            "UNCHANGED BODY"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(config.state_dir.join("skills/short-meta/SKILL.md")).unwrap(),
+        source
+    );
+    assert_eq!(
+        std::fs::read_to_string(native.join("SKILL.md")).unwrap(),
+        native_source
+    );
+    let system = spore_harness::prompt::system(&config).unwrap();
+    assert!(!system.contains(&description));
+}
+
 #[tokio::test]
 async fn bundle_is_available_without_installation_but_hidden_from_the_agent() {
     let root = tempfile::tempdir().unwrap();
     let resources = Resources::new(config(root.path()));
     let skills = resources.skills().unwrap();
-    assert_eq!(skills.len(), 11);
+    assert_eq!(skills.len(), 10);
     assert!(
         skills
             .iter()
@@ -73,6 +168,32 @@ async fn bundle_is_available_without_installation_but_hidden_from_the_agent() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn specification_skills_are_not_bundled_or_resolved() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    let resources = Resources::new(config.clone());
+    let skills = resources.skills().unwrap();
+    for name in ["spec-planner", "spec-solver"] {
+        assert!(!skills.iter().any(|skill| skill.name == name));
+        assert!(resources.invoke_manual(name).is_err());
+        let mention = format!("/skill:{name}");
+        let (prompt, loaded) = spore_harness::resources::expand_mentions(&config, &mention);
+        assert_eq!(prompt, mention);
+        assert!(loaded.is_empty());
+        assert!(
+            resources
+                .execute(
+                    json!({"action":"reference", "name":format!("{name}/references/STE_WRITING.md")}),
+                    &FakeEnvironment::default(),
+                    CancellationToken::new(),
+                )
+                .await
+                .is_err()
+        );
+    }
 }
 
 #[test]
@@ -156,7 +277,7 @@ async fn preferences_control_both_invocation_paths_and_preserve_frontmatter() {
         },
     );
     config.skills.insert(
-        "format-commit".into(),
+        "bug-analysis".into(),
         SkillPreference {
             enabled: true,
             user_visible: true,
@@ -194,18 +315,29 @@ async fn preferences_control_both_invocation_paths_and_preserve_frontmatter() {
         )
         .await
         .unwrap();
-    assert!(list.contains("format-commit"));
+    assert!(list.contains("bug-analysis"));
     assert!(!list.contains("restricted"));
     // Loading reference text still grants no execution authority.
     let loaded = resources
         .execute(
-            json!({"action":"load","name":"format-commit"}),
+            json!({"action":"load","name":"bug-analysis"}),
             &environment,
             CancellationToken::new(),
         )
         .await
         .unwrap();
-    assert!(loaded.contains("host policy remains authoritative"));
+    assert!(loaded.contains("Do not propose a fix from an error message alone"));
+    // Frontmatter still overrides an explicit agent-visible preference.
+    assert!(
+        resources
+            .execute(
+                json!({"action":"load","name":"format-commit"}),
+                &environment,
+                CancellationToken::new(),
+            )
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -407,29 +539,29 @@ fn local_reference(config: &Config, name: &str, relative: &str, text: &str) -> s
 }
 
 #[tokio::test]
-async fn installed_format_commit_explains_its_source_and_loads_its_own_reference() {
+async fn installed_bug_analysis_explains_its_source_and_loads_its_own_reference() {
     let root = tempfile::tempdir().unwrap();
     let mut config = config(root.path());
     local_skill(
         &config,
-        "format-commit",
-        include_str!("../../../skills/format-commit/SKILL.md"),
+        "bug-analysis",
+        include_str!("../../../skills/bug-analysis/SKILL.md"),
     );
     let path = local_reference(
         &config,
-        "format-commit",
+        "bug-analysis",
         "references/STE_WRITING.md",
         "LOCAL WRITING RULES",
     );
     let (prompt, loaded) =
-        spore_harness::resources::expand_mentions(&config, "/skill:format-commit");
+        spore_harness::resources::expand_mentions(&config, "/skill:bug-analysis");
     assert_eq!(loaded.len(), 1);
     assert!(
         prompt.contains("global-skills is a source label, not a filesystem path"),
         "{prompt}"
     );
     assert!(
-        prompt.contains("action=reference, name=format-commit/<relative path>"),
+        prompt.contains("action=reference, name=bug-analysis/<relative path>"),
         "{prompt}"
     );
     assert!(!prompt.contains(config.state_dir.to_str().unwrap()));
@@ -440,7 +572,7 @@ async fn installed_format_commit_explains_its_source_and_loads_its_own_reference
     );
     let resources = Resources::new(config.clone());
     let environment = FakeEnvironment::default();
-    let request = json!({"action":"reference", "name":"format-commit/references/STE_WRITING.md"});
+    let request = json!({"action":"reference", "name":"bug-analysis/references/STE_WRITING.md"});
     let output = resources
         .execute(request.clone(), &environment, CancellationToken::new())
         .await
@@ -458,7 +590,7 @@ async fn installed_format_commit_explains_its_source_and_loads_its_own_reference
     assert_eq!(updated["text"], "UPDATED LOCAL RULES");
     assert_ne!(updated["sha256"], value["sha256"]);
     config.skills.insert(
-        "format-commit".into(),
+        "bug-analysis".into(),
         SkillPreference {
             enabled: true,
             agent_visible: true,
@@ -467,7 +599,7 @@ async fn installed_format_commit_explains_its_source_and_loads_its_own_reference
     );
     let output = Resources::new(config)
         .execute(
-            json!({"action":"load", "name":"format-commit"}),
+            json!({"action":"load", "name":"bug-analysis"}),
             &environment,
             CancellationToken::new(),
         )
@@ -604,12 +736,10 @@ fn required_native_references_arrive_without_resource_tools() {
     let mut config = config(root.path());
     config.tools.clear();
     for name in [
-        "architecture-review",
         "bug-analysis",
-        "code-analysis",
+        "clean-agent-work",
+        "engineering-audit",
         "format-commit",
-        "spec-planner",
-        "spec-solver",
         "ste-writing",
         "todo-planner",
         "todo-solver",
@@ -619,10 +749,12 @@ fn required_native_references_arrive_without_resource_tools() {
         let (prompt, loaded) =
             spore_harness::resources::expand_mentions(&config, &format!("/skill:{name}"));
         assert_eq!(loaded.len(), 1, "{name}");
-        let expected = if matches!(name, "todo-solver" | "spec-solver") {
-            3
-        } else {
-            1
+        let expected = match name {
+            "engineering-audit" => 33,
+            "todo-solver" => 5,
+            "update-changelog" => 2,
+            "update-docs" => 4,
+            _ => 1,
         };
         assert_eq!(loaded[0].references.len(), expected, "{name}");
         let (path, text) = loaded[0]
@@ -872,4 +1004,25 @@ fn a_symlinked_local_copy_cannot_silently_restore_the_builtin() {
     let resources = Resources::new(config);
     assert!(resources.invoke_manual("todo-solver").is_err());
     assert!(resources.invoke_manual("format-commit").is_ok());
+}
+
+#[test]
+fn ste_writing_references_stay_identical_across_skills() {
+    let skills = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills");
+    let mut copies: Vec<_> = std::fs::read_dir(&skills)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|directory| directory.join("references/STE_WRITING.md").is_file())
+        .map(|directory| {
+            let text =
+                std::fs::read_to_string(directory.join("references/STE_WRITING.md")).unwrap();
+            (directory.file_name().unwrap().to_owned(), text)
+        })
+        .collect();
+    copies.sort();
+    assert_eq!(copies.len(), 8, "{copies:?}");
+    let (canonical_name, canonical) = &copies[0];
+    for (name, text) in &copies[1..] {
+        assert_eq!(text, canonical, "{name:?} diverged from {canonical_name:?}");
+    }
 }

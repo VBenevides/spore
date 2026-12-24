@@ -1,0 +1,21 @@
+[package]
+name = "spore-documents"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+lopdf = { version = "=0.48.0", default-features = false }
+calamine = { version = "=0.40.0", default-features = false }
+quick-xml = { version = "=0.42.0", default-features = false }
+zip = { version = "=9.1.0", default-features = false, features = ["deflate"] }
+sha2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+libc.workspace = true
+tempfile.workspace = true
+cfb = "=0.17.0"

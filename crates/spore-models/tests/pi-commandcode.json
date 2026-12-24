@@ -1,0 +1,15 @@
+{
+  "model": "deepseek/deepseek-v4.1-flash",
+  "messages": [
+    {"role":"system","content":"system"},
+    {"role":"user","content":[{"type":"text","text":"task"}]},
+    {"role":"assistant","content":null,"reasoning_content":"prior thought","tool_calls":[{"id":"call_1","type":"function","function":{"name":"read","arguments":"{\"path\":\"file\",\"zero\":0,\"flag\":false}"}}]},
+    {"role":"tool","content":"file content","tool_call_id":"call_1"}
+  ],
+  "stream": true,
+  "stream_options": {"include_usage":true},
+  "store": false,
+  "max_completion_tokens": 1234,
+  "tools": [{"type":"function","function":{"name":"read","description":"Read file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}],
+  "reasoning_effort": "high"
+}

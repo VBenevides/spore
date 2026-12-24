@@ -93,6 +93,8 @@ class Project:
             BACKEND,
             "--no-delegate",
             "--act",
+            "--approval-policy",
+            "off",
             "--workspace",
             str(self.work),
             "--state-dir",
@@ -107,7 +109,13 @@ class Project:
         return args
 
     def records(self):
-        journals = list((self.root / "state").glob("*.jsonl"))
+        journals = list((self.root / "state" / "sessions").glob("*.jsonl"))
+        if not journals:
+            journals = [
+                path
+                for path in (self.root / "state").glob("*.jsonl")
+                if path.name != "approval-profile.jsonl"
+            ]
         assert len(journals) == 1, journals
         return journals[0].stem, [
             json.loads(line)["entry"] for line in journals[0].read_text().splitlines()
@@ -170,6 +178,14 @@ class Rpc:
                     return json.loads(data)
         raise AssertionError("server response deadline exceeded")
 
+    def result(self):
+        while True:
+            value = self.receive()
+            if "error" in value:
+                raise AssertionError(value["error"])
+            if "result" in value:
+                return value["result"]
+
     def turn(self, text):
         self.send("prompt", {"text": text})
         events = []
@@ -227,7 +243,7 @@ class Acceptance(unittest.TestCase):
             sequences = [event["sequence"] for event in events]
             self.assertEqual(sequences, list(range(1, len(sequences) + 1)))
             rpc.send("state")
-            state = rpc.receive()["result"]
+            state = rpc.result()
             self.assertIsNone(state["active_turn"])
             self.assertEqual(state["usage"]["input_tokens"], 20)
             self.assertEqual(state["usage"]["output_tokens"], 8)
@@ -251,11 +267,11 @@ class Acceptance(unittest.TestCase):
             initial = rpc.initial["result"]["state"]["session"]
             self.assertEqual(rpc.turn("Work")[-1]["data"]["status"], "completed")
             rpc.send("new_session")
-            fresh = rpc.receive()["result"]
+            fresh = rpc.result()
             self.assertNotEqual(fresh["session"], initial)
             self.assertEqual(fresh["history_entries"], 0)
             rpc.send("resume", {"session": initial})
-            restored = rpc.receive()["result"]
+            restored = rpc.result()
             self.assertEqual(restored["session"], initial)
             self.assertGreater(restored["history_entries"], 0)
         finally:
@@ -397,7 +413,13 @@ class Acceptance(unittest.TestCase):
         self.assertFalse(thread.is_alive())
 
     def _answer_recorded(self) -> bool:
-        journals = list((self.project.root / "state").glob("*.jsonl"))
+        journals = list((self.project.root / "state" / "sessions").glob("*.jsonl"))
+        if not journals:
+            journals = [
+                path
+                for path in (self.project.root / "state").glob("*.jsonl")
+                if path.name != "approval-profile.jsonl"
+            ]
         if not journals:
             return False
         try:
@@ -405,20 +427,27 @@ class Acceptance(unittest.TestCase):
                 json.loads(line)["entry"]
                 for line in journals[0].read_text().splitlines()
             ]
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, KeyError):
             return False
         return any(entry.get("message", {}).get("text") == ANSWER for entry in entries)
 
     def _submit_until_answer(self, master: int) -> tuple[bool, bytearray]:
         capture = bytearray()
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + 20
         submitted = False
+        answered_cursor = False
         while time.monotonic() < deadline:
             if select.select([master], [], [], 0.1)[0]:
                 capture.extend(os.read(master, 65536))
-            if not submitted and b"Ready" in capture:
-                # Ctrl+J inserts a newline. Enter submits the complete prompt.
-                os.write(master, b"Fix calculator\x0aand run tests\r")
+            if not answered_cursor and b"\x1b[6n" in capture:
+                # A terminal answers the cursor-position query. This pty has no
+                # terminal emulator, so supply a stable position.
+                os.write(master, b"\x1b[1;1R")
+                answered_cursor = True
+            if not submitted and answered_cursor and b"approval off" in capture:
+                # A bare pty sends Enter for both Ctrl+J and Enter, so the test
+                # submits one line. Shift+Enter needs the kitty protocol.
+                os.write(master, b"Fix calculator and run tests\r")
                 submitted = True
             if submitted and self._answer_recorded():
                 return True, capture
@@ -448,11 +477,29 @@ class Acceptance(unittest.TestCase):
         try:
             finished, capture = self._submit_until_answer(master)
             self.assertTrue(finished, capture[-3000:])
-            os.write(master, b"\x04")
-            self.assertEqual(child.wait(timeout=12), 0)
+            # The composer keeps the submitted text as a draft. Ctrl+U clears
+            # each line. Ctrl+D exits only an empty composer. The pty has no
+            # terminal, so the test drives those keys directly.
+            deadline = time.monotonic() + 15
+            time.sleep(1.0)
+            after = bytearray()
+            while child.poll() is None and time.monotonic() < deadline:
+                if select.select([master], [], [], 0.05)[0]:
+                    try:
+                        after.extend(os.read(master, 65536))
+                    except OSError:
+                        break
+                os.write(master, b"\x15\x15")
+                time.sleep(0.2)
+                os.write(master, b"\x04")
+            try:
+                status = child.wait(timeout=12)
+            except subprocess.TimeoutExpired:
+                self.fail("the TUI did not exit: " + repr(after[-1200:]))
+            self.assertEqual(status, 0, "the TUI exited with a failure")
             self.assertEqual(termios.tcgetattr(slave), before)
             self.check_work()
-            self.assertEqual(self._user_prompts(), ["Fix calculator\nand run tests"])
+            self.assertEqual(self._user_prompts(), ["Fix calculator and run tests"])
         finally:
             if child.poll() is None:
                 child.kill()

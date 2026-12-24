@@ -98,7 +98,18 @@ pub(super) fn items(
     match (kind, words.as_slice()) {
         (Goal, [action @ ("select" | "update" | "delete")]) => {
             if goals.is_empty() && *action == "select" {
-                values.extend(["solve", "quality", "review", "document"].map(str::to_owned));
+                values.extend(
+                    [
+                        "solve",
+                        "quality",
+                        "security-analysis",
+                        "performance-analysis",
+                        "architecture-analysis",
+                        "full-analysis",
+                        "document",
+                    ]
+                    .map(str::to_owned),
+                );
             }
             for goal in goals {
                 if *action != "select" && goal["builtin"] != false {

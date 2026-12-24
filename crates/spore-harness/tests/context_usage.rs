@@ -21,7 +21,7 @@ async fn summary_usage_is_reported_once() {
     manager.compact_next();
     let request = Request {
         system: "test".into(),
-        messages: vec![Message::user("old"), Message::user("hello")],
+        messages: vec![Message::user("old"), Message::user("hello")].into(),
         tools: vec![],
         max_output_tokens: 10,
     };

@@ -26,6 +26,7 @@ const COMMANDS: &[&str] = &[
     "clippy-driver",
     "cargo-audit",
     "ouro",
+    "typst",
     "node",
     "nodejs",
     "npm",
@@ -42,7 +43,7 @@ const COMMANDS: &[&str] = &[
     "ts-node",
 ];
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Toolchains {
     pub mounts: Vec<(PathBuf, PathBuf)>,
     pub environment: BTreeMap<String, String>,
@@ -62,6 +63,120 @@ impl Trust<'_> {
         safe_path(path, self.home, self.workspace, self.references)
     }
 }
+
+#[derive(Clone, Eq, PartialEq)]
+struct ToolchainCacheKey {
+    workspace: PathBuf,
+    references: Vec<PathBuf>,
+    environment: BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+struct ChangeStamp {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    mtime: i64,
+    #[cfg(unix)]
+    mtime_nsec: i64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    #[cfg(not(unix))]
+    modified: Option<std::time::SystemTime>,
+    #[cfg(not(unix))]
+    len: u64,
+}
+
+fn change_stamp(path: &Path) -> Option<ChangeStamp> {
+    let metadata = fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(ChangeStamp {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            mtime: metadata.mtime(),
+            mtime_nsec: metadata.mtime_nsec(),
+            ctime: metadata.ctime(),
+            ctime_nsec: metadata.ctime_nsec(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(ChangeStamp {
+            modified: metadata.modified().ok(),
+            len: metadata.len(),
+        })
+    }
+}
+
+struct DiscoveryWatches {
+    paths: Vec<(PathBuf, Option<ChangeStamp>)>,
+}
+
+impl DiscoveryWatches {
+    fn new(
+        tools: &Toolchains,
+        environment: &BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+    ) -> Self {
+        let mut paths = Vec::new();
+        let mut watch = |path: PathBuf| {
+            if !paths
+                .iter()
+                .any(|(existing, _): &(PathBuf, Option<ChangeStamp>)| existing == &path)
+            {
+                let stamp = change_stamp(&path);
+                paths.push((path, stamp));
+            }
+        };
+        if let Some(path) = environment.get(std::ffi::OsStr::new("PATH")) {
+            for entry in std::env::split_paths(path).filter(|entry| entry.is_absolute()) {
+                watch(entry);
+            }
+        }
+        if let Some(ouro) = environment.get(std::ffi::OsStr::new("OURO_BIN")) {
+            watch(PathBuf::from(ouro));
+        }
+        let home = environment
+            .get(std::ffi::OsStr::new("HOME"))
+            .map(PathBuf::from)
+            .map(|path| path.canonicalize().unwrap_or(path));
+        let rustup = environment
+            .get(std::ffi::OsStr::new("RUSTUP_HOME"))
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|home| home.join(".rustup")));
+        if let Some(rustup) = rustup {
+            watch(rustup.join("toolchains"));
+            watch(rustup.join("settings.toml"));
+        }
+        for (source, _) in &tools.mounts {
+            watch(source.clone());
+        }
+        for target in tools.aliases.values() {
+            watch(target.clone());
+        }
+        Self { paths }
+    }
+
+    fn is_current(&self) -> bool {
+        self.paths
+            .iter()
+            .all(|(path, stamp)| change_stamp(path) == *stamp)
+    }
+}
+
+struct CachedToolchains {
+    tools: Toolchains,
+    watches: DiscoveryWatches,
+}
+
+const TOOLCHAIN_CACHE_LIMIT: usize = 8;
+static TOOLCHAIN_CACHE: std::sync::Mutex<Vec<(ToolchainCacheKey, CachedToolchains)>> =
+    std::sync::Mutex::new(Vec::new());
 
 impl Toolchains {
     pub fn discover(workspace: &Path, references: &[PathBuf]) -> Result<Self, ExecutionError> {
@@ -84,6 +199,39 @@ impl Toolchains {
     }
 
     fn from_environment(
+        workspace: &Path,
+        references: &[PathBuf],
+        environment: &BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+    ) -> Result<Self, ExecutionError> {
+        let key = ToolchainCacheKey {
+            workspace: workspace.to_path_buf(),
+            references: references.to_vec(),
+            environment: environment.clone(),
+        };
+        if let Ok(cache) = TOOLCHAIN_CACHE.lock()
+            && let Some(cached) = cache.iter().find(|(cached_key, _)| *cached_key == key)
+            && cached.1.watches.is_current()
+        {
+            return Ok(cached.1.tools.clone());
+        }
+        let tools = Self::discover_uncached(workspace, references, environment)?;
+        let watches = DiscoveryWatches::new(&tools, environment);
+        if let Ok(mut cache) = TOOLCHAIN_CACHE.lock() {
+            if cache.len() >= TOOLCHAIN_CACHE_LIMIT {
+                cache.remove(0);
+            }
+            cache.push((
+                key,
+                CachedToolchains {
+                    tools: tools.clone(),
+                    watches,
+                },
+            ));
+        }
+        Ok(tools)
+    }
+
+    fn discover_uncached(
         workspace: &Path,
         references: &[PathBuf],
         environment: &BTreeMap<std::ffi::OsString, std::ffi::OsString>,
@@ -469,6 +617,23 @@ mod tests {
     }
 
     #[test]
+    fn discovery_cache_rediscovers_after_a_toolchain_disappears() {
+        let fixture = tempfile::tempdir().unwrap();
+        let home = fixture.path().join("home");
+        let bin = home.join(".local/bin");
+        let typst = bin.join("typst");
+        executable(&typst);
+        let workspace = fixture.path().join("workspace");
+        let env = environment(&home, &bin);
+        let first = Toolchains::from_environment(&workspace, &[], &env).unwrap();
+        assert_eq!(first.aliases.get("typst"), Some(&typst));
+        fs::remove_file(&typst).unwrap();
+        let second = Toolchains::from_environment(&workspace, &[], &env).unwrap();
+        assert!(!second.aliases.contains_key("typst"));
+        assert!(!second.mounts.iter().any(|(source, _)| source == &typst));
+    }
+
+    #[test]
     fn path_boundaries_reject_sources_workspaces_and_credentials() {
         let home = Path::new("/home/developer");
         let workspace = home.join("project");
@@ -641,6 +806,26 @@ mod tests {
                 .iter()
                 .any(|(source, _)| Some(source.as_path()) == ouro.parent())
         );
+    }
+
+    #[test]
+    fn typst_is_exposed_as_a_single_read_only_executable() {
+        let fixture = tempfile::tempdir().unwrap();
+        let home = fixture.path().join("home");
+        let bin = home.join(".local/bin");
+        let typst = bin.join("typst");
+        executable(&typst);
+        executable(&bin.join("unrelated"));
+        let tools = Toolchains::from_environment(
+            &fixture.path().join("workspace"),
+            &[],
+            &environment(&home, &bin),
+        )
+        .unwrap();
+        assert_eq!(tools.aliases.get("typst"), Some(&typst));
+        assert!(tools.mounts.iter().any(|(source, _)| source == &typst));
+        assert!(!tools.mounts.iter().any(|(source, _)| source == &bin));
+        assert!(!tools.aliases.contains_key("unrelated"));
     }
 
     #[test]

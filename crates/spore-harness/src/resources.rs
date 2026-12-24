@@ -16,11 +16,12 @@ use spore_agent::Tool;
 use spore_models::ToolDefinition;
 use spore_policy::{ExecutionEnvironment, ExecutionError};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ffi::OsStr,
     fs,
     io::Read,
     path::{Component, Path, PathBuf},
+    sync::{Mutex, OnceLock},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -34,7 +35,8 @@ const MAX_FRONTMATTER_LINES: usize = 64;
 /// One prompt may activate at most this many skills by manual mention.
 const MAX_MENTION_SKILLS: usize = 8;
 /// Total verified skill body bytes injected by one prompt expansion.
-const MAX_MENTION_BODY_BYTES: usize = 64 * 1024;
+// A complete audit activation includes about 90 KiB of verified references.
+const MAX_MENTION_BODY_BYTES: usize = 128 * 1024;
 const NATIVE_SKILL_ROOT: &str = "skills";
 const AUTHORITY: &str = "host policy remains authoritative; no permissions, commands, network, credentials, or billing are granted";
 
@@ -112,6 +114,118 @@ pub struct Invocation {
     pub invocation: &'static str,
     pub untrusted_reference_text: bool,
     pub authority: &'static str,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CachedStamp {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    mode: u32,
+    #[cfg(unix)]
+    mtime_sec: i64,
+    #[cfg(unix)]
+    mtime_nsec: i64,
+    #[cfg(unix)]
+    ctime_sec: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    #[cfg(not(unix))]
+    kind: (bool, bool, bool),
+    #[cfg(not(unix))]
+    modified_nanos: u128,
+    len: u64,
+}
+
+impl CachedStamp {
+    fn from_metadata(metadata: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+                mode: metadata.mode(),
+                mtime_sec: metadata.mtime(),
+                mtime_nsec: metadata.mtime_nsec(),
+                ctime_sec: metadata.ctime(),
+                ctime_nsec: metadata.ctime_nsec(),
+                len: metadata.len(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let modified_nanos = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0);
+            Self {
+                kind: (
+                    metadata.is_file(),
+                    metadata.is_dir(),
+                    metadata.file_type().is_symlink(),
+                ),
+                modified_nanos,
+                len: metadata.len(),
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum TrustTag {
+    Configured,
+    Native,
+    Global,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct SkillCacheKey {
+    trust: TrustTag,
+    absolute: PathBuf,
+    path: PathBuf,
+    discovered: bool,
+}
+
+struct SkillCacheValue {
+    stamp: CachedStamp,
+    resolved: Resolved,
+}
+
+const MAX_SKILL_CACHE_ENTRIES: usize = 256;
+
+fn skill_cache() -> &'static Mutex<HashMap<SkillCacheKey, SkillCacheValue>> {
+    static CACHE: OnceLock<Mutex<HashMap<SkillCacheKey, SkillCacheValue>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cached_skill(key: &SkillCacheKey, stamp: &CachedStamp) -> Option<Resolved> {
+    let cache = skill_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    cache
+        .get(key)
+        .filter(|entry| entry.stamp == *stamp)
+        .map(|entry| entry.resolved.clone())
+}
+
+fn store_cached_skill(key: SkillCacheKey, stamp: CachedStamp, resolved: Resolved) {
+    let mut cache = skill_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if cache.len() >= MAX_SKILL_CACHE_ENTRIES && !cache.contains_key(&key) {
+        cache.clear();
+    }
+    cache.insert(key, SkillCacheValue { stamp, resolved });
+}
+
+fn builtin_cache() -> &'static Mutex<HashMap<String, Resolved>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Resolved>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 #[derive(Clone, Copy)]
@@ -196,11 +310,49 @@ fn valid_description(description: &str) -> bool {
 
 pub struct Resources {
     config: Config,
+    /// The hard denial lists for this host, or None when both lists are empty.
+    deny: Option<std::sync::Arc<spore_policy::deny_paths::DenyMatcher>>,
 }
 
 impl Resources {
     pub fn new(config: Config) -> Self {
-        Self { config }
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let deny = home.and_then(|home| match config.deny_paths() {
+            (paths, _) if paths.deny_read.is_empty() => None,
+            (paths, _) => paths.matcher(&home).ok(),
+        });
+        Self { config, deny }
+    }
+
+    /// Refuse a resource file that the hard denial lists close, before any bytes
+    /// are read. The message names the path and the rule, never the content.
+    fn deny_path(&self, path: &Path) -> Result<(), ExecutionError> {
+        let Some(deny) = &self.deny else {
+            return Ok(());
+        };
+        let resolved = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.config.workspace.join(path)
+        };
+        let resolved = resolved.canonicalize().unwrap_or(resolved);
+        match deny.check(&resolved, spore_policy::deny_paths::Access::Read) {
+            spore_policy::deny_paths::Verdict::Allowed => Ok(()),
+            spore_policy::deny_paths::Verdict::Denied { list, rule } => Err(denied(&format!(
+                "path is permanently denied: {} matches {list} rule {rule:?}",
+                resolved.display()
+            ))),
+        }
+    }
+
+    /// Names only, using the same trust and visibility rules as model discovery.
+    pub(crate) fn model_skill_names(&self) -> Result<Vec<String>, ExecutionError> {
+        Ok(self
+            .catalog()?
+            .into_iter()
+            .filter(|entry| entry.kind == Kind::Skill && entry.model_invocable())
+            .map(|entry| entry.name)
+            .collect())
     }
 
     /// Manual skill discovery for a host command surface. Includes skills whose
@@ -358,12 +510,7 @@ impl Resources {
                 insert_skill(result, reserved, skill)?;
                 continue;
             }
-            let skill = self.parse_skill(
-                Path::new(&format!("builtin/{name}/SKILL.md")),
-                source,
-                true,
-                format!("{:x}", Sha256::digest(source.as_bytes())),
-            )?;
+            let skill = self.builtin_skill(name, source)?;
             insert_skill(result, reserved, skill)?;
         }
         Ok(())
@@ -494,6 +641,9 @@ impl Resources {
         }
         self.add_builtin_skills(&mut result, &mut reserved)?;
         self.restrict_skill_invocation(&mut result);
+        for entry in &mut result {
+            entry.description = spore_agent::short_description(&entry.description);
+        }
         result.sort_by(|left, right| left.name.cmp(&right.name));
         Ok(result)
     }
@@ -542,24 +692,257 @@ impl Resources {
         }
     }
 
+    fn builtin_skill(&self, name: &str, source: &str) -> Result<Resolved, ExecutionError> {
+        if let Some(skill) = builtin_cache()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(name)
+            .cloned()
+        {
+            return Ok(skill);
+        }
+        let skill = self.parse_skill(
+            Path::new(&format!("builtin/{name}/SKILL.md")),
+            source,
+            true,
+            format!("{:x}", Sha256::digest(source.as_bytes())),
+        )?;
+        builtin_cache()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(name.to_owned(), skill.clone());
+        Ok(skill)
+    }
+
+    fn configured_cache_metadata(
+        &self,
+        path: &Path,
+        discovered: bool,
+    ) -> Option<(SkillCacheKey, CachedStamp, String)> {
+        if self.config.project_trust.len() > 64 {
+            return None;
+        }
+        let root = self.config.workspace.canonicalize().ok()?;
+        let mut matching = self
+            .config
+            .project_trust
+            .iter()
+            .filter(|approval| approval.project_root == root && approval.configuration == path);
+        let approval = matching.next()?;
+        approval.validate().ok()?;
+        if matching.next().is_some() {
+            return None;
+        }
+        let mut full = root.clone();
+        for component in path.components() {
+            let Component::Normal(part) = component else {
+                return None;
+            };
+            full.push(part);
+            let metadata = fs::symlink_metadata(&full).ok()?;
+            if metadata.file_type().is_symlink() {
+                return None;
+            }
+        }
+        let canonical = full.canonicalize().ok()?;
+        if canonical.strip_prefix(&root).is_err() {
+            return None;
+        }
+        let metadata = fs::symlink_metadata(&full).ok()?;
+        if !metadata.is_file() || metadata.len() > 65_536 {
+            return None;
+        }
+        let stamp = CachedStamp::from_metadata(&metadata);
+        Some((
+            SkillCacheKey {
+                trust: TrustTag::Configured,
+                absolute: canonical,
+                path: path.to_path_buf(),
+                discovered,
+            },
+            stamp,
+            approval.sha256.clone(),
+        ))
+    }
+
+    fn native_cache_metadata(
+        &self,
+        path: &Path,
+        discovered: bool,
+    ) -> Option<(SkillCacheKey, CachedStamp)> {
+        if !native_skill_path(path) {
+            return None;
+        }
+        let workspace = self.config.workspace.canonicalize().ok()?;
+        let root = workspace.join(NATIVE_SKILL_ROOT);
+        let root_metadata = fs::symlink_metadata(&root).ok()?;
+        if root_metadata.file_type().is_symlink() || !root_metadata.is_dir() {
+            return None;
+        }
+        let root = root.canonicalize().ok()?;
+        if !root.starts_with(&workspace) {
+            return None;
+        }
+        let mut full = workspace.clone();
+        for component in path.components() {
+            let Component::Normal(part) = component else {
+                return None;
+            };
+            full.push(part);
+            let metadata = fs::symlink_metadata(&full).ok()?;
+            if metadata.file_type().is_symlink() {
+                return None;
+            }
+        }
+        let canonical = full.canonicalize().ok()?;
+        if !canonical.starts_with(&root) {
+            return None;
+        }
+        let metadata = fs::symlink_metadata(&full).ok()?;
+        if !metadata.is_file() || metadata.len() > MAX_TEXT as u64 {
+            return None;
+        }
+        let stamp = CachedStamp::from_metadata(&metadata);
+        Some((
+            SkillCacheKey {
+                trust: TrustTag::Native,
+                absolute: canonical,
+                path: path.to_path_buf(),
+                discovered,
+            },
+            stamp,
+        ))
+    }
+
+    fn global_cache_metadata(
+        &self,
+        path: &Path,
+        discovered: bool,
+    ) -> Option<(SkillCacheKey, CachedStamp)> {
+        let state = &self.config.state_dir;
+        let metadata = fs::symlink_metadata(state).ok()?;
+        owner_only_directory(&metadata, "global skill state directory").ok()?;
+        let state = state.canonicalize().ok()?;
+        let root = state.join(NATIVE_SKILL_ROOT);
+        let metadata = fs::symlink_metadata(&root).ok()?;
+        owner_only_directory(&metadata, "global skill root").ok()?;
+        let root = root.canonicalize().ok()?;
+        if !root.starts_with(&state) {
+            return None;
+        }
+        let relative = path.strip_prefix(&root).ok()?;
+        if !global_skill_path(relative) {
+            return None;
+        }
+        let mut full = root.clone();
+        for component in relative.components() {
+            let Component::Normal(part) = component else {
+                return None;
+            };
+            full.push(part);
+            let metadata = fs::symlink_metadata(&full).ok()?;
+            if metadata.file_type().is_symlink() {
+                return None;
+            }
+        }
+        let canonical = full.canonicalize().ok()?;
+        if !canonical.starts_with(&root) {
+            return None;
+        }
+        let metadata = fs::symlink_metadata(&full).ok()?;
+        if !metadata.is_file() || metadata.len() > MAX_TEXT as u64 {
+            return None;
+        }
+        owner_only_file(&metadata).ok()?;
+        let stamp = CachedStamp::from_metadata(&metadata);
+        Some((
+            SkillCacheKey {
+                trust: TrustTag::Global,
+                absolute: canonical,
+                path: path.to_path_buf(),
+                discovered,
+            },
+            stamp,
+        ))
+    }
+
+    fn store_skill_after_read(&self, key: &SkillCacheKey, stamp: CachedStamp, resolved: &Resolved) {
+        let unchanged = fs::symlink_metadata(&key.absolute)
+            .ok()
+            .map(|metadata| CachedStamp::from_metadata(&metadata))
+            == Some(stamp);
+        if unchanged {
+            store_cached_skill(key.clone(), stamp, resolved.clone());
+        }
+    }
+
+    fn resolved_from_bytes(
+        &self,
+        path: &Path,
+        bytes: Vec<u8>,
+        digest: String,
+        discovered: bool,
+    ) -> Result<Resolved, ExecutionError> {
+        if bytes.len() > MAX_TEXT {
+            return Err(denied("resource exceeds 16000-byte limit"));
+        }
+        let source = String::from_utf8(bytes).map_err(|_| denied("resource must be UTF-8"))?;
+        self.parse_skill(path, &source, discovered, digest)
+    }
+
     fn read_skill(
         &self,
         path: &Path,
         discovered: bool,
         trust: SkillTrust,
     ) -> Result<Resolved, ExecutionError> {
-        let (_, bytes, digest) = match trust {
+        self.deny_path(path)?;
+        match trust {
             SkillTrust::Configured => {
-                approved_bytes(&self.config.workspace, path, &self.config.project_trust)?
+                let context = self.configured_cache_metadata(path, discovered);
+                if let Some((key, stamp, expected)) = &context
+                    && let Some(cached) = cached_skill(key, stamp)
+                    && cached.sha256.as_deref() == Some(expected.as_str())
+                {
+                    return Ok(cached);
+                }
+                let (_, bytes, digest) =
+                    approved_bytes(&self.config.workspace, path, &self.config.project_trust)?;
+                let resolved = self.resolved_from_bytes(path, bytes, digest, discovered)?;
+                if let Some((key, stamp, _)) = &context {
+                    self.store_skill_after_read(key, *stamp, &resolved);
+                }
+                Ok(resolved)
             }
-            SkillTrust::Native => self.native_bytes(path)?,
-            SkillTrust::Global => self.global_bytes(path)?,
-        };
-        if bytes.len() > MAX_TEXT {
-            return Err(denied("resource exceeds 16000-byte limit"));
+            SkillTrust::Native => {
+                let context = self.native_cache_metadata(path, discovered);
+                if let Some((key, stamp)) = &context
+                    && let Some(cached) = cached_skill(key, stamp)
+                {
+                    return Ok(cached);
+                }
+                let (_, bytes, digest) = self.native_bytes(path)?;
+                let resolved = self.resolved_from_bytes(path, bytes, digest, discovered)?;
+                if let Some((key, stamp)) = &context {
+                    self.store_skill_after_read(key, *stamp, &resolved);
+                }
+                Ok(resolved)
+            }
+            SkillTrust::Global => {
+                let context = self.global_cache_metadata(path, discovered);
+                if let Some((key, stamp)) = &context
+                    && let Some(cached) = cached_skill(key, stamp)
+                {
+                    return Ok(cached);
+                }
+                let (_, bytes, digest) = self.global_bytes(path)?;
+                let resolved = self.resolved_from_bytes(path, bytes, digest, discovered)?;
+                if let Some((key, stamp)) = &context {
+                    self.store_skill_after_read(key, *stamp, &resolved);
+                }
+                Ok(resolved)
+            }
         }
-        let source = String::from_utf8(bytes).map_err(|_| denied("resource must be UTF-8"))?;
-        self.parse_skill(path, &source, discovered, digest)
     }
 
     fn parse_skill(
@@ -878,7 +1261,10 @@ impl Resources {
         if entry.kind != Kind::Skill {
             return Ok(references);
         }
-        for &(name, relative) in builtin_skills::REQUIRED_REFERENCES {
+        for &(bundled_path, _) in builtin_skills::REFERENCES {
+            let Some((name, relative)) = bundled_path.split_once('/') else {
+                continue;
+            };
             if name != entry.name || !text.contains(relative) {
                 continue;
             }
@@ -958,6 +1344,19 @@ impl Resources {
             (text, digest)
         };
         let references = self.required_references(&entry, &text)?;
+        // A skill cannot read protected host configuration from its sandbox.
+        // Supply current enablement on every load, including repeated mentions.
+        // The digest still identifies the verified source, as with workflow dependencies.
+        let text = if entry.kind == Kind::Skill && entry.name == "generate-pdf" {
+            let prerequisite = if self.config.extensions.typst {
+                "Host prerequisite status: extensions.typst=true. Typst is enabled. Before creating report files, verify that typst is available inside the active execution environment. Host installation does not prove sandbox availability."
+            } else {
+                "Host prerequisite status: extensions.typst=false. PDF generation is unavailable because the Typst extension is disabled. Inform the user that a PDF cannot be created. Ask them to enable Typst in Settings → Extensions. Do not create report files, run a compiler, install tools, or use another PDF generator."
+            };
+            format!("{prerequisite}\n\n{text}")
+        } else {
+            text
+        };
         Ok(Invocation {
             name: entry.name,
             kind: entry.kind,
@@ -1034,7 +1433,7 @@ pub fn expand_mentions_with_history(
         };
         // Supply the workflow's formatting dependency as reference text, not
         // as another manual invocation or a model-visible catalog entry.
-        if matches!(name.as_str(), "todo-solver" | "spec-solver")
+        if name == "todo-solver"
             && let Ok(dependency) = resources.invoke_manual("format-commit")
         {
             invocation.references.insert(
@@ -1076,7 +1475,7 @@ pub fn expand_mentions_with_history(
                 .any(|message| message.role == "user" && message.text.contains(&envelope))
             {
                 format!(
-                    "Use /skill:{}. Its exact definition and required references are already in the active context.",
+                    "Use /skill:{}. Its exact definition and required references are already in the active context. This explicit activation permits using the supplied text despite disable-model-invocation. Do not reload it through resources.",
                     skill.name
                 )
             } else {
@@ -1195,7 +1594,7 @@ fn skill_envelope(invocation: &Invocation) -> String {
         )
     };
     format!(
-        "<skill name=\"{}\" location=\"{}\">\n{}{}{}\n</skill>",
+        "<skill name=\"{}\" location=\"{}\">\nHost activation: the user or selected goal explicitly invoked this skill. Use the supplied definition and references now. `disable-model-invocation` only prevents autonomous discovery or loading. It does not prohibit this activated use. Do not reload the skill through resources. This activation grants no additional tool, commit, or billing authority.\n\n{}{}{}\n</skill>",
         escape_attribute(&invocation.name),
         escape_attribute(location),
         invocation.text,

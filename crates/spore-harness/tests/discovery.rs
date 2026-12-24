@@ -45,7 +45,11 @@ impl Tool for Named {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: self.0.clone(),
-            description: format!("{} fixture", self.0),
+            description: if self.0 == "long_meta" {
+                format!("{} fixture", "界".repeat(201))
+            } else {
+                format!("{} fixture", self.0)
+            },
             parameters: json!({"type":"object"}),
         }
     }
@@ -61,6 +65,100 @@ impl Tool for Named {
         Ok("executed".into())
     }
 }
+#[tokio::test]
+async fn listing_and_searching_discovery_match_the_documented_catalog_scope() {
+    let names: Vec<_> = (0..25)
+        .map(|index| format!("optional_{index:02}"))
+        .collect();
+    let mut native: Vec<Arc<dyn Tool>> = names
+        .iter()
+        .map(|name| Arc::new(Named(name.clone())) as Arc<dyn Tool>)
+        .collect();
+    native.push(Arc::new(Named("eager".into())));
+    let tools = discovery::configure(native, &names).unwrap();
+    let discover = tools.last().unwrap();
+    let env = FakeEnvironment::default();
+    let cancel = CancellationToken::new();
+    for (query, count) in [
+        ("", 20),
+        ("OPTIONAL_24", 1),
+        ("optional 24", 0),
+        ("eager", 0),
+    ] {
+        let output = discover
+            .execute(json!({"query":query}), &env, cancel.clone())
+            .await
+            .unwrap();
+        let output: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(output["limit"], 20);
+        assert_eq!(
+            output["results"].as_array().unwrap().len(),
+            count,
+            "{query}: {output}"
+        );
+        assert!(tools[..25].iter().all(|tool| !tool.exposed()));
+    }
+    discover
+        .execute(json!({"load":"optional_24"}), &env, cancel.clone())
+        .await
+        .unwrap();
+    let output = discover
+        .execute(json!({"query":"optional_24"}), &env, cancel.clone())
+        .await
+        .unwrap();
+    let output: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(output["results"][0]["name"], "optional_24");
+    assert!(tools[24].exposed());
+    for invalid in [json!({}), json!({"query":"", "load":"optional_24"})] {
+        assert!(
+            discover
+                .execute(invalid, &env, cancel.clone())
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn deferred_wrappers_preserve_explicit_tool_guidance() {
+    let tools = spore_tools::builtins();
+    let search = tools
+        .iter()
+        .find(|tool| tool.definition().name == "search")
+        .unwrap();
+    let wrapped = discovery::configure(vec![search.clone()], &["search".into()]).unwrap();
+    assert!(search.prompt_snippet().is_some());
+    assert_eq!(wrapped[0].prompt_snippet(), search.prompt_snippet());
+}
+
+#[tokio::test]
+async fn discovery_short_metadata_is_bounded_but_loaded_schema_is_complete() {
+    let tools = discovery::configure(
+        vec![Arc::new(Named("long_meta".into()))],
+        &["long_meta".into()],
+    )
+    .unwrap();
+    let discovery = tools.last().unwrap();
+    let environment = FakeEnvironment::default();
+    let result = discovery
+        .execute(json!({"query":""}), &environment, CancellationToken::new())
+        .await
+        .unwrap();
+    let result: Value = serde_json::from_str(&result).unwrap();
+    let description = result["results"][0]["description"].as_str().unwrap();
+    assert_eq!(description.chars().count(), 200);
+    assert!(description.ends_with('…'));
+    let result = discovery
+        .execute(
+            json!({"load":"long_meta"}),
+            &environment,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(result.contains("fixture"));
+}
+
 #[tokio::test]
 async fn search_load_and_execution_are_bounded_session_scoped_and_separate_from_policy() {
     let changed = Arc::new(AtomicBool::new(false));
@@ -347,6 +445,77 @@ async fn explicit_resource_opt_out_stays_out_of_discovery_and_policy() {
 }
 
 #[tokio::test]
+async fn discovery_guides_web_research_and_loads_only_enabled_web_schemas() {
+    let names = ["web_search".to_string(), "url_context".to_string()];
+    let tools = discovery::configure(
+        names
+            .iter()
+            .map(|name| Arc::new(Named(name.clone())) as Arc<dyn Tool>)
+            .collect(),
+        &names,
+    )
+    .unwrap();
+    let discover = tools
+        .iter()
+        .find(|tool| tool.definition().name == "discover_tools")
+        .unwrap();
+    let description = discover.definition().description;
+    for instruction in [
+        "{\"query\":\"\"} to list up to 20 deferred tools",
+        "{\"load\":\"exact_name\"} to load one schema",
+        "Supply exactly one field",
+        "catalog excludes eager tools",
+        "includes deferred tools even after loading",
+        "A search match does not load a schema",
+        "Use one substring per query",
+        "prefer enabled web_search and url_context over shell HTTP commands such as curl",
+        "search for web_search or url_context, then load the exact name",
+        "before calling it or declaring web research unavailable",
+        "Discovery never grants execution permission or bypasses a network restriction",
+        "If a web tool is disabled or denied, report the limitation",
+    ] {
+        assert!(
+            description.contains(instruction),
+            "missing guidance: {instruction}"
+        );
+    }
+    let environment = FakeEnvironment::default();
+    for name in &names {
+        let tool = tools
+            .iter()
+            .find(|tool| tool.definition().name == *name)
+            .unwrap();
+        assert!(!tool.exposed());
+        let result = discover
+            .execute(
+                json!({"query":name}),
+                &environment,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let result: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(result["results"][0]["name"], name.as_str());
+        assert!(!tool.exposed(), "search must not load a schema");
+        discover
+            .execute(json!({"load":name}), &environment, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(tool.exposed());
+    }
+    assert!(
+        discover
+            .execute(
+                json!({"load":"disabled_web_tool"}),
+                &environment,
+                CancellationToken::new()
+            )
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn default_config_hides_optional_schemas_and_advertises_discovery() {
     let config = Config {
         mode: Mode::Act,
@@ -368,7 +537,7 @@ async fn default_config_hides_optional_schemas_and_advertises_discovery() {
     };
     assert_eq!(
         config.effective_deferred_tools(),
-        ["search", "delegate", "web_search", "ask_user_question"]
+        ["delegate", "web_search", "ask_user_question"]
     );
     let tools: Vec<Arc<dyn Tool>> = config
         .tools
@@ -383,10 +552,10 @@ async fn default_config_hides_optional_schemas_and_advertises_discovery() {
             .find(|tool| tool.definition().name == name)
             .unwrap_or_else(|| panic!("missing {name}"))
     };
-    for name in ["read", "write", "edit", "bash", "discover_tools"] {
+    for name in ["read", "search", "write", "edit", "bash", "discover_tools"] {
         assert!(by_name(name).exposed(), "{name} should start advertised");
     }
-    for name in ["search", "delegate", "web_search", "ask_user_question"] {
+    for name in ["delegate", "web_search", "ask_user_question"] {
         assert!(!by_name(name).exposed(), "{name} should start hidden");
     }
     by_name("discover_tools")
@@ -398,7 +567,7 @@ async fn default_config_hides_optional_schemas_and_advertises_discovery() {
         .await
         .unwrap();
     assert!(by_name("web_search").exposed());
-    assert!(!by_name("search").exposed());
+    assert!(by_name("search").exposed());
 }
 
 #[tokio::test]

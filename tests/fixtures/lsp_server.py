@@ -34,6 +34,12 @@ while True:
     message = json.loads(sys.stdin.buffer.read(length))
     method = message.get("method")
     if method == "initialize":
+        if mode in {"starts", "crash_once"}:
+            with Path("lsp-starts.log").open("a", encoding="utf-8") as log:
+                log.write("start\n")
+        if mode == "pid":
+            with Path("lsp-pid.log").open("a", encoding="utf-8") as log:
+                log.write(f"{__import__('os').getpid()}\n")
         if mode == "timeout":
             time.sleep(30)
         if mode == "crash":
@@ -64,11 +70,39 @@ while True:
                 {
                     "jsonrpc": "2.0",
                     "method": "textDocument/publishDiagnostics",
-                    "params": {"uri": document["uri"], "version": 1, "diagnostics": []},
+                    "params": {
+                        "uri": document["uri"],
+                        "version": document.get("version", 1),
+                        "diagnostics": [],
+                    },
                 }
             )
+    elif method == "textDocument/didChange":
+        assert document is not None
+        changes = message["params"]["contentChanges"]
+        document["text"] = changes[-1]["text"]
+        document["version"] = message["params"]["textDocument"]["version"]
+        if mode == "push":
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/publishDiagnostics",
+                    "params": {
+                        "uri": document["uri"],
+                        "version": document["version"],
+                        "diagnostics": [],
+                    },
+                }
+            )
+    elif method == "textDocument/didClose":
+        document = None
     elif method and method.startswith("textDocument/"):
         assert document is not None
+        if mode == "crash_once" and not Path("crash-once.marker").exists():
+            Path("crash-once.marker").write_text("crashed")
+            sys.stderr.write("fixture crash once\n")
+            sys.stderr.flush()
+            sys.exit(2)
         if mode == "fail_after" and "NEW" in document["text"]:
             sys.stderr.write("fixture diagnostic failure\n")
             sys.exit(2)

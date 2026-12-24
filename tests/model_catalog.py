@@ -83,5 +83,106 @@ class Catalog(unittest.TestCase):
             GENERATOR.generate(inputs)
 
 
+def go_entry(model, api="openai-completions", **change):
+    value = {
+        "id": model,
+        "name": "Fixture Go model",
+        "type": "chat",
+        "provider": "opencode-go",
+        "api": api,
+        "contextWindow": 8192,
+        "maxTokens": 4096,
+        "reasoning": True,
+        "baseUrl": "https://ignored.example/",
+        "thinkingLevelMap": {"off": None, "low": "low", "high": "high"},
+    }
+    value.update(change)
+    return value
+
+
+def reviewed(*ids):
+    return [
+        {
+            "provider": "opencode-go",
+            "id": model,
+            "name": "Reviewed name",
+            "api": "openai-chat",
+            "context_tokens": 1000000,
+            "output_tokens": 1000,
+            "reasoning": True,
+            "thinking_level_map": {"none": None},
+            "supports_reasoning_effort": True,
+        }
+        for model in ids
+    ]
+
+
+class OpenCodeGo(unittest.TestCase):
+    def test_only_missing_chat_models_are_added_and_reviewed_entries_win(self):
+        source = {
+            "kept": go_entry("kept", name="Pi name", contextWindow=8192),
+            "fresh": go_entry("fresh"),
+            "image": {"type": "classifier"},
+        }
+        added = GENERATOR.go_additions(json.dumps(source).encode(), reviewed("kept"))
+        self.assertEqual([row["id"] for row in added], ["fresh"])
+        self.assertEqual(added[0]["api"], "openai-chat")
+        self.assertEqual(added[0]["provider"], "opencode-go")
+        # Pi spells the lowest level "off". The reviewed file spells it "none".
+        self.assertEqual(
+            added[0]["thinking_level_map"], {"none": None, "low": "low", "high": "high"}
+        )
+        self.assertNotIn("ignored.example", json.dumps(added))
+
+    def test_every_pi_transport_for_go_is_stored_as_chat_completions(self):
+        source = {
+            api: go_entry(api, api)
+            for api in (
+                "anthropic-messages",
+                "google-generative-ai",
+                "openai-completions",
+                "openai-responses",
+            )
+        }
+        added = GENERATOR.go_additions(json.dumps(source).encode(), [])
+        self.assertEqual({row["api"] for row in added}, {"openai-chat"})
+        self.assertEqual(len(added), 4)
+
+    def test_unexpected_go_data_stops_the_run(self):
+        for change in [
+            {"api": "typesafe-system-one"},
+            {"provider": "other"},
+            {"contextWindow": True},
+            {"name": "bad\x1bname"},
+            {"id": "other"},
+        ]:
+            model = go_entry("fixture")
+            model.update(change)
+            with self.assertRaises(ValueError, msg=str(change)):
+                GENERATOR.go_additions(json.dumps({"fixture": model}).encode(), [])
+        with self.assertRaises(ValueError):
+            GENERATOR.go_additions(b"{}", [])
+
+    def test_merge_keeps_every_reviewed_entry_untouched_and_sorted(self):
+        current = {"version": 1, "models": reviewed("b", "d")}
+        merged = GENERATOR.merge_go(current, reviewed("c", "a"))
+        self.assertEqual([row["id"] for row in merged["models"]], ["a", "b", "c", "d"])
+        self.assertEqual(merged["models"][1], current["models"][0])
+        with self.assertRaises(ValueError):
+            GENERATOR.merge_go({"version": 2, "models": []}, [])
+
+    def test_the_checked_in_go_catalog_round_trips_byte_for_byte(self):
+        path = ROOT / "crates/spore-models/data/opencode-go.json"
+        raw = path.read_bytes()
+        self.assertEqual(GENERATOR.encode(json.loads(raw)), raw)
+
+    def test_keyed_ids_with_a_type_prefix_are_accepted(self):
+        model = go_entry("prefixed")
+        added = GENERATOR.go_additions(
+            json.dumps({"chat:prefixed": model}).encode(), []
+        )
+        self.assertEqual([row["id"] for row in added], ["prefixed"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

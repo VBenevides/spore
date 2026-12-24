@@ -5,6 +5,7 @@
 //! and `strict` would decide, so the history stays useful while approvals are
 //! off. Recording is best effort: a failure never changes a tool call.
 
+use crate::file_stamp::PathState;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, OpenOptions},
@@ -100,6 +101,13 @@ pub struct Profile {
     path: PathBuf,
     /// Serializes recording inside one process so entries never interleave.
     lock: Mutex<()>,
+    /// Parsed entries kept while the file metadata is unchanged.
+    cache: Mutex<Option<CachedProfile>>,
+}
+
+struct CachedProfile {
+    state: PathState,
+    entries: Vec<Entry>,
 }
 
 impl Profile {
@@ -107,6 +115,7 @@ impl Profile {
         Self {
             path: state_dir.join("approval-profile.jsonl"),
             lock: Mutex::new(()),
+            cache: Mutex::new(None),
         }
     }
 
@@ -120,10 +129,86 @@ impl Profile {
         let Ok(line) = serde_json::to_string(&entry) else {
             return;
         };
+        let before = PathState::read(&self.path).ok();
+        let cached = before.and_then(|state| self.cached_entries(state));
         if self.append(&line).is_err() {
+            self.invalidate_cache();
             return;
         }
-        self.prune_if_needed();
+        let after = match PathState::read(&self.path) {
+            Ok(state) => state,
+            Err(_) => {
+                self.invalidate_cache();
+                return;
+            }
+        };
+        let line_bytes = line.len() as u64 + 1;
+        let before_stamp = before.and_then(PathState::stamp);
+        let after_stamp = after.stamp();
+        let exact_append = after_stamp.is_some_and(|stamp| {
+            let expected = before_stamp.map_or(0, |prior| prior.len()) + line_bytes;
+            stamp.len() == expected && before_stamp.is_none_or(|prior| stamp.same_file(&prior))
+        });
+        let entries = match (before, cached) {
+            (Some(_), Some(mut entries)) if exact_append => {
+                entries.push(entry);
+                entries
+            }
+            _ => self.read_all(),
+        };
+        let oversized = after_stamp.is_some_and(|stamp| stamp.len() > MAX_BYTES);
+        if oversized || entries.len() > MAX_ENTRIES {
+            let kept = entries[entries.len().saturating_sub(MAX_ENTRIES)..].to_vec();
+            let text = kept
+                .iter()
+                .filter_map(|entry| serde_json::to_string(entry).ok())
+                .fold(String::new(), |mut text, line| {
+                    text.push_str(&line);
+                    text.push('\n');
+                    text
+                });
+            if write_atomic(&self.path, &text).is_ok() {
+                let final_state = PathState::read(&self.path).unwrap_or(PathState::Missing);
+                if final_state
+                    .stamp()
+                    .is_some_and(|stamp| stamp.len() == text.len() as u64)
+                {
+                    self.set_cache(final_state, kept);
+                } else {
+                    self.invalidate_cache();
+                }
+                return;
+            }
+            self.set_cache_if_current(after, entries);
+            return;
+        }
+        self.set_cache_if_current(after, entries);
+    }
+
+    fn cached_entries(&self, state: PathState) -> Option<Vec<Entry>> {
+        let cache = self.cache.lock().unwrap_or_else(|error| error.into_inner());
+        match &*cache {
+            Some(cached) if cached.state == state => Some(cached.entries.clone()),
+            _ => None,
+        }
+    }
+
+    fn set_cache(&self, state: PathState, entries: Vec<Entry>) {
+        let mut cache = self.cache.lock().unwrap_or_else(|error| error.into_inner());
+        *cache = Some(CachedProfile { state, entries });
+    }
+
+    fn set_cache_if_current(&self, state: PathState, entries: Vec<Entry>) {
+        if PathState::read(&self.path).ok() == Some(state) {
+            self.set_cache(state, entries);
+        } else {
+            self.invalidate_cache();
+        }
+    }
+
+    fn invalidate_cache(&self) {
+        let mut cache = self.cache.lock().unwrap_or_else(|error| error.into_inner());
+        *cache = None;
     }
 
     fn append(&self, line: &str) -> io::Result<()> {
@@ -139,36 +224,21 @@ impl Profile {
         file.write_all(b"\n")
     }
 
-    /// Keep exactly the newest [`MAX_ENTRIES`] lines. Reading the file is cheap
-    /// at this bound, and it is the only count that is correct across processes.
-    fn prune_if_needed(&self) {
-        let oversized = fs::metadata(&self.path)
-            .map(|metadata| metadata.len() > MAX_BYTES)
-            .unwrap_or(false);
-        let entries = self.read_all();
-        if !oversized && entries.len() <= MAX_ENTRIES {
-            return;
-        }
-        let text = entries
-            .iter()
-            .skip(entries.len().saturating_sub(MAX_ENTRIES))
-            .filter_map(|entry| serde_json::to_string(entry).ok())
-            .fold(String::new(), |mut text, line| {
-                text.push_str(&line);
-                text.push('\n');
-                text
-            });
-        let _ = write_atomic(&self.path, &text);
-    }
-
     /// Oldest to newest, trimmed to the newest [`MAX_ENTRIES`]. Malformed lines
     /// are skipped.
     pub fn entries(&self) -> Vec<Entry> {
-        let mut entries = self.read_all();
-        if entries.len() > MAX_ENTRIES {
-            entries.drain(..entries.len() - MAX_ENTRIES);
+        let state = match PathState::read(&self.path) {
+            Ok(state) => state,
+            Err(_) => return Vec::new(),
+        };
+        if let Some(entries) = self.cached_entries(state) {
+            return trimmed(entries);
         }
-        entries
+        let entries = self.read_all();
+        if PathState::read(&self.path).ok() == Some(state) {
+            self.set_cache(state, entries.clone());
+        }
+        trimmed(entries)
     }
 
     /// Every stored entry, oldest first. Pruning needs the untrimmed count.
@@ -185,6 +255,13 @@ impl Profile {
             .filter_map(|line| serde_json::from_str::<Entry>(line).ok())
             .collect()
     }
+}
+
+fn trimmed(mut entries: Vec<Entry>) -> Vec<Entry> {
+    if entries.len() > MAX_ENTRIES {
+        entries.drain(..entries.len() - MAX_ENTRIES);
+    }
+    entries
 }
 
 fn open_private(path: &Path) -> io::Result<fs::File> {
@@ -292,5 +369,89 @@ mod tests {
         profile.record(entry("ls"));
         let mode = fs::metadata(profile.path()).unwrap().permissions().mode();
         assert_eq!(mode & 0o077, 0);
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    fn entry(command: &str) -> Entry {
+        Entry::new("off", Verdict::Pass, Verdict::Ask, command, 1)
+    }
+
+    #[test]
+    fn two_profile_writers_keep_both_decisions() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = Profile::open(directory.path());
+        let second = Profile::open(directory.path());
+        assert!(first.entries().is_empty());
+
+        first.record(entry("first"));
+        second.record(entry("second"));
+        first.record(entry("third"));
+
+        let commands = |profile: &Profile| {
+            profile
+                .entries()
+                .into_iter()
+                .map(|entry| entry.command)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(commands(&first), ["first", "second", "third"]);
+        assert_eq!(commands(&second), ["first", "second", "third"]);
+    }
+
+    #[test]
+    fn a_cached_profile_reloads_after_an_external_write() {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = Profile::open(directory.path());
+        profile.record(entry("one"));
+        assert_eq!(profile.entries().len(), 1);
+
+        let line = serde_json::to_string(&entry("outside")).unwrap();
+        fs::write(profile.path(), format!("{line}\n")).unwrap();
+        let entries = profile.entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].command, "outside");
+    }
+}
+
+#[cfg(test)]
+mod process_tests {
+    use super::*;
+
+    const CHILD_DIR: &str = "SPORE_PROFILE_TEST_CHILD_DIR";
+
+    fn entry(command: &str) -> Entry {
+        Entry::new("off", Verdict::Pass, Verdict::Ask, command, 1)
+    }
+
+    /// The parent holds a warm cache while a second process records.
+    #[test]
+    fn a_second_process_and_this_one_keep_both_decisions() {
+        if let Some(directory) = std::env::var_os(CHILD_DIR) {
+            Profile::open(Path::new(&directory)).record(entry("child"));
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let profile = Profile::open(directory.path());
+        profile.record(entry("parent before"));
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "approval_profile::process_tests::a_second_process_and_this_one_keep_both_decisions",
+            ])
+            .env(CHILD_DIR, directory.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        profile.record(entry("parent after"));
+        let commands: Vec<_> = profile
+            .entries()
+            .into_iter()
+            .map(|entry| entry.command)
+            .collect();
+        assert_eq!(commands, ["parent before", "child", "parent after"]);
     }
 }

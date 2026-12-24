@@ -39,10 +39,23 @@ Credentials remain separate and must be connected through `/login`.
 
 ## Session selection and quota order
 
+An explicit `/model` selection pins the complete `provider/model` pair for that
+session. Another provider that offers the same model is a separate selection.
+Quota exhaustion, missing credentials, or provider errors do not clear the pin
+or select another route. Select another pair explicitly to switch, or clear
+Pinned Model in `/settings` to restore automatic default routing. Resume restores
+the pinned pair. A new session does not inherit it.
+
+The automatic route order below applies only when the session is not pinned.
+Account rotation within the selected provider does not change the pinned pair.
+
 1. A fresh launch and `/new` use the configured default routes in order.
    `/new` does not inherit a manual pin. If no routes are configured, no model
    is selected. Resuming restores the recorded model and thinking level,
-   including a manual `/model` pin. Clearing Pinned Model in `/settings` writes
+   including a manual `/model` pin. An unpinned session whose recorded route no
+   default slot names any more moves to the first default route that can serve,
+   and the move is written to the journal. This covers a slot edited since the
+   session last ran. Clearing Pinned Model in `/settings` writes
    a session record without the pin, so the resumed session keeps its route and
    does not restore the pin. Spore skips
    routes with no usable credentials or known account cooldowns. Startup uses
@@ -62,9 +75,10 @@ Credentials remain separate and must be connected through `/login`.
    tertiary`, and so on, and sends the question again on the new route. When the
    switch happens mid-work the same question is re-sent with the work already
    done, so a tool that already ran is never executed twice.
-5. The successful route stays active for the current turn. The next turn asks the
-   configured Primary first, so a route that gained quota again moves the session
-   back (`tertiary → primary`) instead of leaving it on a fallback forever. If
+5. The successful route stays active for the current turn. The next turn asks
+   the slots above it in order: Primary, then Secondary, and so on. The first one
+   with quota takes the session back (`tertiary → secondary` while Primary is
+   still exhausted), so it does not stay on a fallback forever. If
    every route is exhausted, the quota error remains visible. Attempts are bounded
    by the seven routes and the existing eight-account limit per provider.
 

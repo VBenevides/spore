@@ -1,22 +1,28 @@
 //! Private model-list cache. A cached identity is evidence about a route, not authority.
+use crate::state::credential_store;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use spore_models::{
     ModelError,
-    auth::{Credential, CredentialStore, Secret, now, resolve_key},
+    auth::{Credential, CredentialSnapshot, CredentialStore, Secret, now, resolve_key},
     discovery::RemoteModel,
     http::Kind,
     oauth::DeviceFlow,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::OpenOptions,
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
     time::Duration,
 };
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 pub const CACHE_VERSION: u32 = 2;
 pub const CACHE_TTL_SECONDS: u64 = 86_400;
+/// Compatible endpoints are in-memory only and rechecked after a short window.
+pub const COMPATIBLE_CACHE_TTL_SECONDS: u64 = 300;
 pub const MAX_ROUTES: usize = 16;
 const MAX_FILE_BYTES: u64 = 512 * 1024;
 const REFRESH_LOCK_TIMEOUT: Duration = Duration::from_secs(35);
@@ -57,11 +63,18 @@ fn path(state_dir: &Path) -> PathBuf {
 
 /// Whether a route has an environment or stored credential without refreshing it.
 pub fn configured(kind: Kind, state_dir: &Path, environment: Option<&str>) -> bool {
+    let snapshot = credential_store(state_dir).snapshot().ok();
+    configured_with(kind, snapshot.as_ref(), environment)
+}
+
+pub(crate) fn configured_with(
+    kind: Kind,
+    credentials: Option<&CredentialSnapshot>,
+    environment: Option<&str>,
+) -> bool {
     environment.is_some()
-        || crate::state::credential_store(state_dir)
-            .active(kind.credential_id(), now())
-            .ok()
-            .flatten()
+        || credentials
+            .and_then(|store| store.active(kind.credential_id(), now()))
             .is_some()
 }
 
@@ -81,23 +94,35 @@ pub fn invalidate(state_dir: &Path, kind: Kind) -> Result<(), ModelError> {
 }
 
 pub fn load(state_dir: &Path) -> Cache {
-    let empty = Cache {
+    let empty = || Cache {
         version: CACHE_VERSION,
         routes: BTreeMap::new(),
     };
     let Ok(metadata) = std::fs::metadata(path(state_dir)) else {
-        return empty;
+        return empty();
     };
     if metadata.len() > MAX_FILE_BYTES {
-        return empty;
+        return empty();
     }
     let Ok(bytes) = std::fs::read(path(state_dir)) else {
-        return empty;
+        return empty();
     };
-    serde_json::from_slice::<Cache>(&bytes)
-        .ok()
-        .filter(|cache| cache.version == CACHE_VERSION)
-        .unwrap_or(empty)
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return empty();
+    };
+    if value.get("version").and_then(serde_json::Value::as_u64) != Some(CACHE_VERSION as u64) {
+        return empty();
+    }
+    // Keep every valid route even when one entry is corrupt.
+    let mut cache = empty();
+    if let Some(routes) = value.get("routes").and_then(serde_json::Value::as_object) {
+        for (route, entry) in routes {
+            if let Ok(entry) = serde_json::from_value::<Entry>(entry.clone()) {
+                cache.routes.insert(route.clone(), entry);
+            }
+        }
+    }
+    cache
 }
 
 /// Reviewed reasoning metadata for OpenCode Go models. The published discovery
@@ -111,6 +136,172 @@ fn reviewed_reasoning_efforts(kind: Kind, model_id: &str) -> Option<&'static [&'
         (Kind::OpenCodeGo, "deepseek-v4-pro") => Some(&["high", "max"]),
         _ => None,
     }
+}
+
+// Compatible endpoints cannot share the route-only disk cache. Keep their model
+// lists in memory, keyed by endpoint and credential, never persisting fingerprints.
+type CompatibleKey = (String, [u8; 32]);
+fn compatible_cache() -> &'static Mutex<BTreeMap<CompatibleKey, Entry>> {
+    static CACHE: OnceLock<Mutex<BTreeMap<CompatibleKey, Entry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+fn compatible_key(endpoint: &str, token: &Secret) -> CompatibleKey {
+    (
+        endpoint.to_owned(),
+        Sha256::digest(token.expose().as_bytes()).into(),
+    )
+}
+fn compatible_fresh(entry: &Entry, at: u64) -> bool {
+    at.saturating_sub(entry.fetched_at) < COMPATIBLE_CACHE_TTL_SECONDS
+}
+
+/// A failed list request is not repeated by plan lookups for this time.
+pub const COMPATIBLE_FAILURE_SECONDS: u64 = 30;
+
+#[derive(Default)]
+struct Attempts {
+    running: BTreeSet<CompatibleKey>,
+    failed: BTreeMap<CompatibleKey, u64>,
+}
+impl Attempts {
+    fn failed_recently(&self, key: &CompatibleKey, at: u64) -> bool {
+        self.failed
+            .get(key)
+            .is_some_and(|failed| at.saturating_sub(*failed) < COMPATIBLE_FAILURE_SECONDS)
+    }
+}
+fn compatible_attempts() -> &'static Mutex<Attempts> {
+    static ATTEMPTS: OnceLock<Mutex<Attempts>> = OnceLock::new();
+    ATTEMPTS.get_or_init(Mutex::default)
+}
+fn compatible_signal() -> &'static watch::Sender<u64> {
+    static SIGNAL: OnceLock<watch::Sender<u64>> = OnceLock::new();
+    SIGNAL.get_or_init(|| watch::Sender::new(0))
+}
+/// Changes each time a compatible endpoint answers with a model list.
+pub fn compatible_changes() -> watch::Receiver<u64> {
+    compatible_signal().subscribe()
+}
+
+/// The endpoint, credential and cached list of one compatible lookup.
+struct Lookup {
+    state_dir: PathBuf,
+    endpoint: String,
+    environment: Option<String>,
+    snapshot: Option<CredentialSnapshot>,
+    key: CompatibleKey,
+    entry: Option<Entry>,
+}
+
+fn compatible_lookup(state_dir: &Path, endpoint: &str) -> Option<Lookup> {
+    let kind = Kind::OpenAiCompatible;
+    let environment = std::env::var(kind.api_key_variable()).ok();
+    let snapshot = credential_store(state_dir).snapshot().ok();
+    let token = if configured_with(kind, snapshot.as_ref(), environment.as_deref()) {
+        credential_with(kind, state_dir, snapshot.as_ref(), environment.clone()).ok()?
+    } else {
+        Secret::new(String::new())
+    };
+    let key = compatible_key(endpoint, &token);
+    let entry = compatible_cache().lock().ok()?.get(&key).cloned();
+    Some(Lookup {
+        state_dir: state_dir.into(),
+        endpoint: endpoint.into(),
+        environment,
+        snapshot,
+        key,
+        entry,
+    })
+}
+
+impl Lookup {
+    /// Request the list and remember a failure.
+    fn fetch(&self) -> Option<Vec<RemoteModel>> {
+        let mut cache = load(&self.state_dir);
+        let report = list_blocking_with_credentials(
+            Kind::OpenAiCompatible,
+            &self.state_dir,
+            self.snapshot.as_ref(),
+            self.environment.clone(),
+            Some(&self.endpoint),
+            &mut cache,
+        );
+        if report.is_err()
+            && let Ok(mut attempts) = compatible_attempts().lock()
+        {
+            if attempts.failed.len() >= MAX_ROUTES {
+                attempts.failed.clear();
+            }
+            attempts.failed.insert(self.key.clone(), now());
+        }
+        report.ok().map(|report| report.models)
+    }
+}
+
+/// Obtain the plan for the exact compatible endpoint and selected credential.
+/// A first lookup waits for the list; later lookups use the bounded in-memory cache.
+pub fn compatible_reasoning_plan(
+    state_dir: &Path,
+    endpoint: Option<&str>,
+    model_id: &str,
+) -> Option<spore_models::ReasoningPlan> {
+    let lookup = compatible_lookup(state_dir, endpoint?)?;
+    let at = now();
+    let models = match &lookup.entry {
+        Some(entry) if compatible_fresh(entry, at) => entry.models.clone(),
+        _ => {
+            if compatible_attempts()
+                .lock()
+                .ok()?
+                .failed_recently(&lookup.key, at)
+            {
+                return None;
+            }
+            lookup.fetch()?
+        }
+    };
+    plan_from(&models, model_id)
+}
+
+/// The plan from cached data only. It never waits for the network. A missing
+/// or old list is requested in the background, see [`compatible_changes`].
+pub fn cached_compatible_reasoning_plan(
+    state_dir: &Path,
+    endpoint: Option<&str>,
+    model_id: &str,
+) -> Option<spore_models::ReasoningPlan> {
+    let lookup = compatible_lookup(state_dir, endpoint?)?;
+    let at = now();
+    let entry = lookup.entry.clone();
+    if !entry
+        .as_ref()
+        .is_some_and(|entry| compatible_fresh(entry, at))
+    {
+        let mut attempts = compatible_attempts().lock().ok()?;
+        if !attempts.failed_recently(&lookup.key, at) && attempts.running.insert(lookup.key.clone())
+        {
+            std::thread::spawn(move || {
+                lookup.fetch();
+                if let Ok(mut attempts) = compatible_attempts().lock() {
+                    attempts.running.remove(&lookup.key);
+                }
+            });
+        }
+    }
+    plan_from(&entry?.models, model_id)
+}
+
+fn plan_from(models: &[RemoteModel], model_id: &str) -> Option<spore_models::ReasoningPlan> {
+    let efforts = models
+        .iter()
+        .find(|model| model.id == model_id)?
+        .reasoning_efforts
+        .as_ref()?;
+    let mut plan = spore_models::ReasoningPlan::from_discovery(model_id, efforts)?;
+    // Compatible endpoints use the OpenAI Chat Completions wire shape even
+    // when the model ID happens to contain another provider's name.
+    plan.style = spore_models::ReasoningStyle::Chat;
+    Some(plan)
 }
 
 /// Reasoning plan from cached discovery metadata. Never performs network I/O.
@@ -201,11 +392,32 @@ pub fn credential(
     state_dir: &Path,
     environment: Option<String>,
 ) -> Result<Secret, ModelError> {
-    if let Some(value) = environment {
+    if kind != Kind::OpenAiCompatible
+        && let Some(value) = environment
+    {
         return resolve_key(None, Some(value.as_str()), None);
     }
-    let store = crate::state::credential_store(state_dir);
-    let Some(account) = store.active(kind.credential_id(), now())? else {
+    let snapshot = credential_store(state_dir).snapshot()?;
+    credential_with(kind, state_dir, Some(&snapshot), environment)
+}
+
+fn credential_with(
+    kind: Kind,
+    state_dir: &Path,
+    credentials: Option<&CredentialSnapshot>,
+    environment: Option<String>,
+) -> Result<Secret, ModelError> {
+    let store = credential_store(state_dir);
+    let selected_compatible_account = kind == Kind::OpenAiCompatible
+        && credentials
+            .and_then(|snapshot| snapshot.selected_id(kind.credential_id()))
+            .is_some();
+    if let Some(value) = environment.filter(|_| !selected_compatible_account) {
+        return resolve_key(None, Some(value.as_str()), None);
+    }
+    let Some(account) =
+        credentials.and_then(|snapshot| snapshot.active(kind.credential_id(), now()))
+    else {
         return resolve_key(None, None, None);
     };
     if let Credential::ApiKey { key } = &account.credential {
@@ -365,25 +577,95 @@ pub async fn list(
     refresh: bool,
     cancel: CancellationToken,
 ) -> Result<Report, ModelError> {
+    let cache = load(state_dir);
+    let (report, _) = list_inner(kind, state_dir, token, endpoint, refresh, cancel, cache).await?;
+    Ok(report)
+}
+
+async fn list_inner(
+    kind: Kind,
+    state_dir: &Path,
+    token: Option<Secret>,
+    endpoint: Option<&str>,
+    refresh: bool,
+    cancel: CancellationToken,
+    mut cache: Cache,
+) -> Result<(Report, Cache), ModelError> {
     if !spore_models::discovery::supported(kind) {
         return Err(ModelError::Invalid(spore_models::NO_MODEL_LIST.into()));
     }
     let route = kind.credential_id();
     let at = spore_models::auth::now();
-    let mut cache = load(state_dir);
-    if !refresh
+    if kind != Kind::OpenAiCompatible
+        && !refresh
         && let Some(entry) = cache.routes.get(route)
         && entry.fresh(at)
     {
-        return Ok(Report {
-            route: route.into(),
-            from_cache: true,
-            models: entry.models.clone(),
-            fetched_at: Some(entry.fetched_at),
-        });
+        return Ok((
+            Report {
+                route: route.into(),
+                from_cache: true,
+                models: entry.models.clone(),
+                fetched_at: Some(entry.fetched_at),
+            },
+            cache,
+        ));
     }
-    let token = token.ok_or_else(|| ModelError::Invalid(spore_models::NO_API_KEY.into()))?;
-    let models = spore_models::discovery::fetch(kind, token, endpoint, cancel).await?;
+    let token = match token {
+        Some(token) => token,
+        None if kind == Kind::OpenAiCompatible => Secret::new(String::new()),
+        None => return Err(ModelError::Invalid(spore_models::NO_API_KEY.into())),
+    };
+    if kind == Kind::OpenAiCompatible
+        && !refresh
+        && let Some(endpoint) = endpoint
+        && let Some(entry) = compatible_cache()
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(&compatible_key(endpoint, &token)).cloned())
+            .filter(|entry| compatible_fresh(entry, at))
+    {
+        return Ok((
+            Report {
+                route: route.into(),
+                from_cache: true,
+                models: entry.models,
+                fetched_at: Some(entry.fetched_at),
+            },
+            cache,
+        ));
+    }
+    let models = spore_models::discovery::fetch(kind, token.clone(), endpoint, cancel).await?;
+    if kind == Kind::OpenAiCompatible {
+        if let Some(endpoint) = endpoint
+            && let Ok(mut cache) = compatible_cache().lock()
+        {
+            if cache.len() >= MAX_ROUTES {
+                cache.clear();
+            }
+            cache.insert(
+                compatible_key(endpoint, &token),
+                Entry {
+                    fetched_at: at,
+                    models: models.clone(),
+                },
+            );
+            drop(cache);
+            if let Ok(mut attempts) = compatible_attempts().lock() {
+                attempts.failed.remove(&compatible_key(endpoint, &token));
+            }
+            compatible_signal().send_modify(|version| *version += 1);
+        }
+        return Ok((
+            Report {
+                route: route.into(),
+                from_cache: false,
+                models,
+                fetched_at: Some(at),
+            },
+            cache,
+        ));
+    }
     if cache.routes.len() >= MAX_ROUTES && !cache.routes.contains_key(route) {
         return Err(ModelError::Invalid(
             "model cache has reached its route limit".into(),
@@ -397,12 +679,15 @@ pub async fn list(
         },
     );
     save(state_dir, &cache)?;
-    Ok(Report {
-        route: route.into(),
-        from_cache: false,
-        models,
-        fetched_at: Some(at),
-    })
+    Ok((
+        Report {
+            route: route.into(),
+            from_cache: false,
+            models,
+            fetched_at: Some(at),
+        },
+        cache,
+    ))
 }
 
 /// Synchronous listing for command and picker paths. A fresh cache is used
@@ -414,9 +699,42 @@ pub fn list_blocking(
     environment: Option<String>,
     endpoint: Option<&str>,
 ) -> Result<Report, ModelError> {
+    let mut cache = load(state_dir);
+    let route = kind.credential_id();
+    if kind != Kind::OpenAiCompatible
+        && let Some(entry) = cache.routes.get(route)
+        && entry.fresh(now())
+    {
+        return Ok(Report {
+            route: route.into(),
+            from_cache: true,
+            models: entry.models.clone(),
+            fetched_at: Some(entry.fetched_at),
+        });
+    }
+    let snapshot = credential_store(state_dir).snapshot()?;
+    list_blocking_with_credentials(
+        kind,
+        state_dir,
+        Some(&snapshot),
+        environment,
+        endpoint,
+        &mut cache,
+    )
+}
+
+pub(crate) fn list_blocking_with_credentials(
+    kind: Kind,
+    state_dir: &Path,
+    credentials: Option<&CredentialSnapshot>,
+    environment: Option<String>,
+    endpoint: Option<&str>,
+    cache: &mut Cache,
+) -> Result<Report, ModelError> {
     let route = kind.credential_id();
     let at = now();
-    if let Some(entry) = load(state_dir).routes.get(route)
+    if kind != Kind::OpenAiCompatible
+        && let Some(entry) = cache.routes.get(route)
         && entry.fresh(at)
     {
         return Ok(Report {
@@ -426,25 +744,35 @@ pub fn list_blocking(
             fetched_at: Some(entry.fetched_at),
         });
     }
-    let token = credential(kind, state_dir, environment)?;
+    let token = if kind == Kind::OpenAiCompatible
+        && !configured_with(kind, credentials, environment.as_deref())
+    {
+        Secret::new(String::new())
+    } else {
+        credential_with(kind, state_dir, credentials, environment)?
+    };
     let state = state_dir.to_path_buf();
     let endpoint = endpoint.map(str::to_owned);
-    std::thread::spawn(move || {
+    let snapshot = cache.clone();
+    let (report, updated) = std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|_| ModelError::Provider("model discovery runtime failed".into()))?;
-        runtime.block_on(list(
+        runtime.block_on(list_inner(
             kind,
             &state,
             Some(token),
             endpoint.as_deref(),
             false,
             CancellationToken::new(),
+            snapshot,
         ))
     })
     .join()
-    .map_err(|_| ModelError::Provider("model discovery task failed".into()))?
+    .map_err(|_| ModelError::Provider("model discovery task failed".into()))??;
+    *cache = updated;
+    Ok(report)
 }
 
 /// Accept a selection only when the exact identity is in the discovered list.

@@ -28,7 +28,7 @@ One narrow exemption runs without approval in `off` and `lax`: a `curl` or `wget
 
 `strict` never exempts a download. A remote target keeps the old rule in every mode.
 
-- `off` blocks download tools without prompting and allows other enabled tools inside the sandbox. Off mode is not a network boundary: interpreters, package managers, and `git` can still reach the network.
+- `off` denies a download that would need approval, without a prompt, and allows other enabled tools inside the sandbox. Off mode is not a network boundary: interpreters, package managers, and `git` can still reach the network.
 - `lax` asks for dangerous writes such as protected paths, writes outside the
   workspace, destructive deletes, forced git rewrites, and opaque interpreter or
   script commands (`python script.py`, `node script.js`, or shell script
@@ -37,9 +37,11 @@ One narrow exemption runs without approval in `off` and `lax`: a `curl` or `wget
   outside roots, and unknown or recursive read scopes.
 - Forced read-only host inspection always runs `strict`; it cannot be lowered.
 
-ASK/ACT is a separate tool-capability mode. ASK still refuses mutating tools and
-shell execution. ACT permits enabled tools. Neither mode changes the sandbox or
-the approval policy.
+ASK/ACT is a separate tool-capability mode. ASK refuses `write` and `edit`, any
+shell command that the guard cannot prove read-only, and every other mutating
+tool. Read-only tools and read-only shell commands still run, so a review can
+continue without a switch to ACT. ACT permits enabled tools. Neither mode
+changes the sandbox or the approval policy.
 
 ## Request and reply
 

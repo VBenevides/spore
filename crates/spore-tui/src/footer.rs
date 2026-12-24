@@ -13,6 +13,7 @@ use ratatui::{
     text::{Line, Span},
 };
 use serde_json::Value;
+use spore_protocol::{MAX_RUNNING_JOBS, MAX_RUNNING_SERVICES};
 use std::{
     collections::HashMap,
     fs::{self, File},
@@ -36,6 +37,8 @@ const MAX_BRANCH_BYTES: usize = 64;
 const MAX_SESSION_CHARS: usize = 64;
 const GIT_TIMEOUT: Duration = Duration::from_secs(2);
 const GIT_CHANGES_TTL: Duration = Duration::from_millis(750);
+/// How long the footer keeps its git result while nothing happens.
+const GIT_IDLE_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_GIT_STDOUT: usize = 16 * 1024 * 1024;
 const MAX_CHANGE_FILES: usize = 2048;
 const MAX_CHANGE_FILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -64,11 +67,15 @@ impl ClientState {
         if let Some(workspace) = self.snapshot["workspace"].as_str() {
             worker
                 .0
-                .update(PathBuf::from(workspace), GIT_CHANGES_TTL, Instant::now())
+                .update(PathBuf::from(workspace), GIT_IDLE_INTERVAL, Instant::now())
         } else {
             worker.0.clear();
             worker.0.poll(Instant::now())
         }
+    }
+    /// An input or a turn event may have changed the repository.
+    pub fn expire_footer_git(&self) {
+        self.footer_git.borrow_mut().0.expire(GIT_CHANGES_TTL);
     }
     pub fn footer_git_deadline(&self) -> Option<Instant> {
         self.footer_git.borrow().0.deadline(Instant::now())
@@ -1091,6 +1098,10 @@ fn session_field(snapshot: &Value) -> Option<String> {
 }
 
 fn mode_badge(snapshot: &Value, ascii: bool) -> Piece {
+    if snapshot["yolo"].as_bool().unwrap_or(false) {
+        let label = if ascii { "[YOLO]" } else { "🔥 YOLO" };
+        return Piece::new(label.to_owned(), Token::Error);
+    }
     if read_only_host(snapshot) {
         let label = if ascii {
             "[READ-ONLY]"
@@ -1129,7 +1140,7 @@ fn policy_badge(snapshot: &Value, ascii: bool) -> Option<Piece> {
     Some(Piece::new(label, token))
 }
 
-fn status_badges(state: &ClientState, ascii: bool) -> Vec<Piece> {
+fn status_badges(state: &ClientState, ascii: bool, now: Instant, glyph: bool) -> Vec<Piece> {
     let snapshot = &state.snapshot;
     let mut badges = Vec::new();
     if status_includes_mode(state) {
@@ -1143,13 +1154,80 @@ fn status_badges(state: &ClientState, ascii: bool) -> Vec<Piece> {
         ));
     }
     let sub_agents = snapshot["delegation"]["enabled"].as_bool().unwrap_or(false);
+    let usage = if sub_agents {
+        snapshot["delegation"]["max_subagents"].as_u64().map(|max| {
+            let running = snapshot["delegation"]["agents"]
+                .as_array()
+                .map_or(0, |agents| {
+                    agents
+                        .iter()
+                        .filter(|agent| agent["status"].as_str() == Some("running"))
+                        .count()
+                });
+            format!("{running}/{max}")
+        })
+    } else {
+        None
+    };
     let (label, token) = match (sub_agents, ascii) {
-        (true, false) => ("🤖 Sub-agents: ON", Token::Emerald),
-        (false, false) => ("🤖 Sub-agents: OFF", Token::Muted),
-        (true, true) => ("[SUB ON]", Token::Emerald),
-        (false, true) => ("[SUB OFF]", Token::Muted),
+        (true, false) => (
+            match &usage {
+                Some(usage) => format!("🤖 Sub-agents: ON ({usage})"),
+                None => "🤖 Sub-agents: ON".to_string(),
+            },
+            Token::Emerald,
+        ),
+        (false, false) => ("🤖 Sub-agents: OFF".to_string(), Token::Muted),
+        (true, true) => (
+            match &usage {
+                Some(usage) => format!("[SUB ON {usage}]"),
+                None => "[SUB ON]".to_string(),
+            },
+            Token::Emerald,
+        ),
+        (false, true) => ("[SUB OFF]".to_string(), Token::Muted),
     };
     badges.push(Piece::new(label, token));
+    badges.push(Piece::new(
+        if ascii {
+            format!(
+                "[JOBS {}/{MAX_RUNNING_JOBS}]",
+                state.running_jobs.min(MAX_RUNNING_JOBS)
+            )
+        } else {
+            format!(
+                "💼 Jobs ({}/{MAX_RUNNING_JOBS})",
+                state.running_jobs.min(MAX_RUNNING_JOBS)
+            )
+        },
+        Token::Cyan,
+    ));
+    badges.push(Piece::new(
+        if ascii {
+            format!(
+                "[SERVICES {}/{MAX_RUNNING_SERVICES}]",
+                state.running_services.min(MAX_RUNNING_SERVICES)
+            )
+        } else if !glyph {
+            format!(
+                "Services ({}/{MAX_RUNNING_SERVICES})",
+                state.running_services.min(MAX_RUNNING_SERVICES)
+            )
+        } else {
+            // The glyph column stays visible when no service runs, so the mark
+            // reads as idle instead of missing.
+            let mark = if state.running_services == 0 {
+                crate::spinner::STOPPED
+            } else {
+                crate::spinner::glyph(now, false)
+            };
+            format!(
+                "{mark} Services ({}/{MAX_RUNNING_SERVICES})",
+                state.running_services.min(MAX_RUNNING_SERVICES)
+            )
+        },
+        Token::Cyan,
+    ));
     if let Some(session) = session_field(snapshot) {
         badges.push(Piece::new(
             if ascii {
@@ -1167,13 +1245,17 @@ fn status_badges(state: &ClientState, ascii: bool) -> Vec<Piece> {
 /// sub-agents, sub-agents drop before ADHD, and ADHD drops before mode. A single
 /// badge that cannot fit is omitted rather than truncated, so the row never
 /// wraps or splits a label.
-fn status_render(state: &ClientState, width: usize, ascii: bool) -> RenderedRow {
+fn status_render(state: &ClientState, width: usize, ascii: bool, now: Instant) -> RenderedRow {
     // Emoji are double-width and can occupy the final terminal cell, which
     // makes the rendered row look one column too wide. Very narrow terminals
     // use the portable labels instead.
     let ascii = ascii || width < 40;
-    let mut badges = status_badges(state, ascii);
     let separator = separator(ascii);
+    let mut badges = status_badges(state, ascii, now, true);
+    // The glyph is the first thing dropped: a narrow footer keeps the count.
+    if !ascii && joined_text(&badges, separator).width() > width {
+        badges = status_badges(state, ascii, now, false);
+    }
     loop {
         let text = joined_text(&badges, separator);
         if text.width() <= width {
@@ -1208,7 +1290,7 @@ fn rows_with_ascii(state: &ClientState, width: usize, now: Instant, ascii: bool)
     if state.preferences.footer_details {
         out.push(metric_row(state, width, now, ascii));
     }
-    out.push(status_render(state, width, ascii).text);
+    out.push(status_render(state, width, ascii, now).text);
     out
 }
 
@@ -1316,7 +1398,7 @@ fn styled_rows_with_preferences(
         let row = metric_render_with_preferences(state, preferences, width, now, theme.ascii);
         out.push(styled_line(row.pieces, theme));
     }
-    let status = status_render(state, width, theme.ascii);
+    let status = status_render(state, width, theme.ascii, now);
     out.push(styled_line(status.pieces, theme));
     out
 }
@@ -1652,7 +1734,7 @@ fn run_git(workspace: &Path, arguments: &[&str]) -> Option<Vec<u8>> {
     let Some(status) = status else {
         let _ = child.kill();
         let _ = child.wait();
-        let _ = reader.join();
+        // A child of git can keep the pipe open. The reader ends with it.
         return None;
     };
     let bytes = reader.join().ok()??;
@@ -1741,7 +1823,17 @@ fn tracked_additions(workspace: &Path) -> Option<u64> {
 /// timeouts, oversized output, or nonzero exits return `None`, so counts are
 /// omitted while the filesystem branch reader keeps working.
 pub fn git_changes_uncached(workspace: &Path) -> Option<GitChanges> {
-    let (added, removed) = match run_git(workspace, &["diff", "--numstat", "HEAD", "--"]) {
+    let (added, removed) = match run_git(
+        workspace,
+        &[
+            "diff",
+            "--numstat",
+            "--no-ext-diff",
+            "--no-textconv",
+            "HEAD",
+            "--",
+        ],
+    ) {
         Some(bytes) => parse_numstat(&bytes)?,
         None => {
             let status = git_status(workspace)?;

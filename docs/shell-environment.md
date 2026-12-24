@@ -1,10 +1,64 @@
 # Shell environment
 
-Under the `none` backend, shell commands start from the environment of the shell that launched Spore. For example, variables exported in your zsh are visible to commands. Spore preserves `HOME` and `TMPDIR` unless `--shell-home` overrides them. If either is absent, it uses a private fallback for that variable. Spore leaves out `PWD`, `OLDPWD`, `SHLVL`, `_`, every `SPORE_*` variable, and the provider keys `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENCODE_API_KEY`, `OPENCODE_GO_API_KEY`, `PARALLEL_API_KEY` and `EXA_API_KEY`. Other variables, including tokens such as `GITHUB_TOKEN`, are passed on. Start Spore with `--clean-env` to get a cleared environment instead. This is a launch option, not a saved setting. Entries in `shell_environment` always win. Sandbox backends never inherit.
+Under the `none` backend, shell commands start from the environment of the shell that launched Spore. For example, variables exported in your zsh are visible to commands. Spore preserves `HOME` and `TMPDIR` unless `--shell-home` overrides them. If either is absent, it uses a private fallback for that variable. Spore leaves out `PWD`, `OLDPWD`, `SHLVL`, `_`, every `SPORE_*` variable, and the provider keys `OPENAI_API_KEY`, `OPENAI_COMPATIBLE_API_KEY`, `ANTHROPIC_API_KEY`, `OPENCODE_API_KEY`, `OPENCODE_GO_API_KEY`, `PARALLEL_API_KEY` and `EXA_API_KEY`. Other variables, including tokens such as `GITHUB_TOKEN`, are passed on. Start Spore with `--clean-env` to get a cleared environment instead. This is a launch option, not a saved setting. Entries in `shell_environment` always win. Sandbox backends never inherit.
 
 With inheritance off, shell tools run with a cleared environment, so provider keys, session tokens, and unrelated host variables never reach a child shell by accident. Trusted host configuration can add a small allowlisted set of build and toolchain variables and can select a stable home directory for shell commands.
 
 These settings apply only to the explicit `none` backend. Bubblewrap, Docker, and Podman keep a private home and their own non-inherited environment. A sandbox failure never downgrades to `none`.
+
+## Optional sandbox SSH agent
+
+Normal Bubblewrap sessions have network access by default (`sandbox_network: true`) but do not receive the host SSH agent. Network access alone does not grant SSH authentication.
+
+Enable **Settings → Sandbox → Sandbox SSH agent**, confirm the warning, and apply. Spore automatically restarts the server and its sandbox with the same session when the current operation finishes. Disabling the setting also restarts the environment. The saved setting is `sandbox_ssh_agent`, default `false`. Launch flags `--sandbox-ssh-agent` and `--no-sandbox-ssh-agent` override the saved value at startup. A later Settings change replaces that launch choice during the automatic restart.
+
+Start Spore from a terminal with a working SSH agent:
+
+```sh
+ssh-add -l
+spore --sandbox-ssh-agent
+```
+
+Spore validates the launching process's `SSH_AUTH_SOCK` as an absolute Unix socket owned by the current user outside shared project and reference roots. It mounts only that socket at `/run/spore-ssh-agent.sock` and sets the sandbox variable to that path. An enabled setting with a missing or invalid socket refuses sandbox creation. Spore never falls back to unsandboxed execution.
+
+The `.ssh` directory, private keys, and SSH configuration remain hidden. If the host has a valid public `~/.ssh/known_hosts` file, Spore creates a read-only snapshot of its host-key entries as the sandbox's system host-key list. Comments are omitted. This shares hostnames and public host keys, not private keys or a live host-file mount. Missing host-key trust must be configured and verified by the user. Spore does not scan and automatically trust new host keys or disable host-key verification.
+
+For a repository with an SSH remote, an authorized `git fetch` can then use the loaded agent keys. This does not configure commit identity, grant repository access, or change command approval rules. Custom SSH host aliases and `IdentityFile` settings are not copied. Use the real SSH hostname, such as `github.com`, and a key already loaded in the agent.
+
+**Security:** sandbox commands can ask the agent to authenticate or sign with any loaded key wherever it is accepted. The access is not limited to GitHub and can be abused by untrusted code. Use a dedicated agent with only the required key, preferably with confirmation or a limited lifetime. Stop or replace the agent to revoke its credentials immediately. If its socket changes, restart Spore to capture the new path.
+
+This forwarding option supports the local Bubblewrap backend. Docker and Podman forwarding are not supported. Remote Spore servers use the remote host's agent, not automatic forwarding of the local machine's agent. The `none` backend retains its existing host environment behavior. Read-only host inspection disables forwarding.
+
+## Agent-visible environment file
+
+Spore loads `<state_dir>/environment.env` at startup. The default path is `~/.spore/environment.env`.
+A missing file is created with an empty, commented template and owner-only permissions (`0600`). Existing files are not overwritten.
+
+Values in this file are deliberately visible to agents and their commands, including ordinary shells and managed jobs.
+This applies to `none` and `bubblewrap`, even with `--clean-env` or Make Home Visible disabled.
+Do not put a value here unless you accept that the agent can print, copy, or transmit it.
+The file does not grant extra filesystem or network permissions.
+
+For Sonar, edit the file yourself:
+
+```dotenv
+SONAR_TOKEN=your-token
+```
+
+Restart Spore after changes. Ouro and SonarScanner then receive `SONAR_TOKEN` when run through shell tools.
+This does not install the scanner or change the command search path.
+
+Use one `KEY=value` entry per line. Blank lines and full-line `#` comments are accepted.
+Keys use ASCII letters, digits, and underscores, and cannot start with a digit.
+Values can contain `=` and `#`. Matching single or double outer quotes are removed.
+No variable substitution, escape processing, command substitution, or shell execution occurs.
+Use absolute paths rather than `$HOME` or `~` in path values.
+Duplicate keys and malformed entries stop startup with a line number, without printing the value.
+The limits are 64 keys, 4096 bytes per value, and 320 KiB per file. NUL bytes and symlinked files are rejected.
+
+These explicit values override inherited variables, shell configuration, and toolchain defaults for child shells.
+They are not copied into `config.yml` and do not configure the model provider process.
+The existing `--shell-env` allowlist remains unchanged.
 
 ## Configuration
 

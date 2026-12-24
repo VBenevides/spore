@@ -108,6 +108,37 @@ fn model_selection_still_dispatches_the_same_command() {
 }
 
 #[test]
+fn identical_model_ids_keep_distinct_providers_through_selection_and_refresh() {
+    let (mut ui, mut state) = open(json!([
+        {"provider":"openai","id":"shared","label":"OpenAI shared","current":true},
+        {"provider":"opencode-go","id":"shared","label":"OpenCode Go shared"}
+    ]));
+    assert_eq!(picker(&ui).visible().len(), 2);
+    ui.move_selection(1);
+    let selected = Some(("opencode-go".to_owned(), "shared".to_owned()));
+    assert_eq!(picker(&ui).selected_model(), selected);
+    ui.picker_text('/');
+    assert_eq!(picker(&ui).selected_model(), selected);
+    assert!(ui.back());
+    ui.track("refresh".into(), Pending::Models);
+    ui.receive(
+        &json!({"id":"refresh","result":{"models":[
+            {"provider":"opencode-go","id":"shared","label":"OpenCode Go shared"},
+            {"provider":"openai","id":"shared","label":"OpenAI shared","current":true}
+        ]}}),
+        &mut state,
+    );
+    assert_eq!(picker(&ui).selected_model(), selected);
+    let action = ui.choose().unwrap();
+    assert!(matches!(
+        action.command,
+        Command::SelectModel { provider, model }
+            if provider == "opencode-go" && model == "shared"
+    ));
+    assert!(matches!(action.pending, Pending::Model));
+}
+
+#[test]
 fn search_spans_providers_and_clearing_restores_the_rail_filter() {
     let (mut ui, _) = open(sample());
     ui.toggle_focus();
@@ -419,4 +450,67 @@ fn a_queued_model_response_leaves_the_footer_alone() {
             .unwrap_or_default()
             .contains("queued")
     );
+}
+
+#[test]
+fn a_letter_does_not_start_a_model_search() {
+    let (mut ui, _) = open(sample());
+    ui.picker_text('a');
+    assert!(matches!(&ui.mode, Mode::Picker(p) if p.kind == PickerKind::Models));
+    let picker = picker(&ui);
+    assert!(!picker.searching, "E1: only `/` starts a model search");
+    assert_eq!(picker.filter, "");
+    assert_eq!(picker.visible().len(), 4, "E1: the list stays complete");
+    assert!(ui.can_add_model(), "a typed letter keeps the picker idle");
+}
+
+#[test]
+fn enter_after_a_slash_search_selects_the_matching_model() {
+    let (mut ui, _) = open(sample());
+    ui.picker_text('/');
+    ui.picker_text('a');
+    let action = ui.choose().expect("model selection");
+    assert!(matches!(action.command, Command::SelectModel { .. }));
+    assert!(!matches!(ui.mode, Mode::Picker(p) if p.kind == PickerKind::Accounts));
+}
+
+#[test]
+fn a_query_without_a_match_shows_an_empty_list() {
+    let (mut ui, _) = open(sample());
+    for character in "/zzz".chars() {
+        ui.picker_text(character);
+    }
+    assert!(picker(&ui).visible().is_empty());
+    assert!(matches!(&ui.mode, Mode::Picker(p) if p.kind == PickerKind::Models));
+}
+
+#[test]
+fn slash_searches_all_providers_before_a_letter_narrows_it() {
+    let (mut ui, _) = open(sample());
+    ui.picker_text('/');
+    assert_eq!(picker(&ui).visible().len(), 4);
+    ui.picker_text('z');
+    assert!(picker(&ui).visible().is_empty());
+}
+
+#[test]
+fn escape_clears_the_model_filter_and_restores_the_selection() {
+    let (mut ui, _) = open(sample());
+    ui.picker_text('/');
+    ui.picker_text('a');
+    assert_eq!(picker(&ui).filter, "a");
+    assert!(ui.back());
+    let picker = picker(&ui);
+    assert!(!picker.searching);
+    assert!(picker.filter.is_empty());
+}
+
+#[test]
+fn pasted_text_searches_like_typed_text_and_stops_at_128_characters() {
+    let (mut ui, _) = open(sample());
+    ui.picker_paste("claude");
+    assert_eq!(picker(&ui).filter, "claude");
+    let long = "a".repeat(200);
+    ui.picker_paste(&long);
+    assert_eq!(picker(&ui).filter.chars().count(), 128);
 }

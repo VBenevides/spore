@@ -41,6 +41,7 @@ pub fn validate_authorization_url(url: &str) -> io::Result<()> {
     };
     let allowed = match authority.to_ascii_lowercase().as_str() {
         "opencode.ai" => matches!(path, "/console/device" | "/console/device/"),
+        "commandcode.ai" => matches!(path, "/studio" | "/studio/") && query.is_none(),
         "auth.openai.com" | "claude.ai" => path == "/oauth/authorize" && query.is_some(),
         _ => false,
     };
@@ -124,6 +125,21 @@ pub fn text_sequence(text: &str) -> io::Result<String> {
 /// Returns an OSC 52 request when no desktop clipboard command succeeds.
 /// Unlike [`copy`], this helper accepts arbitrary non-control text such as a
 /// device code; there is deliberately no URL allowlist here.
+/// Desktop work that waits for another program. The event loop queues it, so
+/// input stays responsive while that program is slow.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DesktopRequest {
+    CopySelection(String),
+    /// Copy a value and report `done` when the desktop clipboard took it.
+    CopyValue {
+        text: String,
+        done: &'static str,
+    },
+    OpenUrl(String),
+    /// Read the clipboard for the question with this id.
+    PasteQuestion(String),
+}
+
 pub async fn copy_text(text: &str) -> io::Result<Option<String>> {
     validate_clipboard_text(text)?;
     copy_value(text).await
@@ -515,6 +531,27 @@ mod tests {
         validate_authorization_url("https://opencode.ai/console/device?user_code=ABCD-EFGH")
             .unwrap();
         validate_authorization_url("https://opencode.ai/console/device/").unwrap();
+    }
+
+    #[test]
+    fn the_commandcode_studio_url_is_allowed_and_nothing_near_it() {
+        validate_authorization_url("https://commandcode.ai/studio").unwrap();
+        validate_authorization_url("https://commandcode.ai/studio/").unwrap();
+        assert!(terminal_sequence("https://commandcode.ai/studio").is_ok());
+        for url in [
+            "http://commandcode.ai/studio",
+            "https://commandcode.ai/other",
+            "https://commandcode.ai/studio/x",
+            "https://commandcode.ai/studio?next=https://evil.example",
+            "https://commandcode.ai/",
+            "https://api.commandcode.ai/studio",
+            "https://commandcode.ai.evil.example/studio",
+            "https://commandcode.ai:8443/studio",
+            "https://user@commandcode.ai/studio",
+            "https://commandcode.ai/studio#x",
+        ] {
+            assert!(validate_authorization_url(url).is_err(), "{url}");
+        }
     }
 
     #[test]

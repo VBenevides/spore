@@ -5,9 +5,25 @@ use spore_protocol::*;
 fn invalid_frames_and_unknown_versions_are_rejected() {
     assert!(decode_request(b"not json").is_err());
     assert!(decode_request(br#"{"jsonrpc":"1.0","id":"1","method":"state"}"#).is_err());
-    assert!(decode_request(&vec![b' '; MAX_FRAME_BYTES + 1]).is_err());
+    assert!(decode_request(&vec![b' '; 1_048_577]).is_err());
     let request = decode_request(br#"{"jsonrpc":"2.0","id":"1","method":"state"}"#).unwrap();
     assert_eq!(request.id, "1");
+}
+
+#[test]
+fn requests_above_one_mib_keep_their_complete_unicode_payload() {
+    let text = "ação 🦀\n\"quoted\"\\".repeat(100_000);
+    let bytes = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0", "id": "large", "method": "prompt", "params": {"text": text}
+    }))
+    .unwrap();
+    assert!(bytes.len() > 1_048_576);
+    let request = decode_request(&bytes).unwrap();
+    assert_eq!(request.id, "large");
+    match request.command {
+        Command::Prompt { text: actual, .. } => assert_eq!(actual, text),
+        _ => panic!("expected prompt"),
+    }
 }
 
 #[test]
@@ -312,11 +328,12 @@ fn job_entries_and_agent_activity_round_trip_on_the_wire() {
     let entry = JobEntry {
         session_id: "session-one".into(),
         id: "build".into(),
+        kind: spore_protocol::JobKind::Job,
         status: JobStatus::Succeeded,
+        exit_code: Some(0),
         command: "cargo test".into(),
         started_at: 10,
         finished_at: 12,
-        follow_up: "pending".into(),
     };
     assert_eq!(
         serde_json::from_value::<JobEntry>(serde_json::to_value(&entry).unwrap()).unwrap(),

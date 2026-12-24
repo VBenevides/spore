@@ -98,6 +98,7 @@ pub(crate) fn place_image(
         // determine where they appear, including when tmux moves a pane.
         write_command(
             output,
+            placeholders,
             format_args!(
                 "\x1b_Ga=p,i={id},p=1,c={},r={},C=1,q=2,U=1\x1b\\",
                 area.width, area.height
@@ -107,6 +108,7 @@ pub(crate) fn place_image(
         queue!(output, SavePosition, MoveTo(area.x, area.y))?;
         write_command(
             output,
+            placeholders,
             format_args!(
                 "\x1b_Ga=p,i={id},p=1,c={},r={},C=1,q=2\x1b\\",
                 area.width, area.height
@@ -118,9 +120,10 @@ pub(crate) fn place_image(
 /// Send a complete Kitty command, escaping it for tmux when necessary.
 pub(crate) fn write_command(
     output: &mut impl Write,
+    tmux: bool,
     command: std::fmt::Arguments<'_>,
 ) -> io::Result<()> {
-    write_command_with_tmux(output, command, std::env::var_os("TMUX").is_some())
+    write_command_with_tmux(output, command, tmux)
 }
 
 fn write_command_with_tmux(
@@ -152,9 +155,15 @@ pub struct Graphics {
 }
 impl Graphics {
     pub fn new(enabled: bool) -> Self {
+        Self::with_placeholders(enabled, std::env::var_os("TMUX").is_some())
+    }
+
+    /// Build with an explicit tmux decision. Tests use it so the ambient
+    /// `TMUX` value cannot change their expected bytes.
+    pub fn with_placeholders(enabled: bool, placeholders: bool) -> Self {
         Self {
             enabled,
-            placeholders: std::env::var_os("TMUX").is_some(),
+            placeholders,
             id: 0x53500000 | (std::process::id() & 0xffff),
             uploaded: false,
             uploading: false,
@@ -178,6 +187,10 @@ impl Graphics {
             if let Some(area) = self.area.filter(|_| self.visible) {
                 render_placeholders(buffer, area, self.id);
             }
+        } else if self.area != area {
+            // Hide only when the layout removes or moves the logo, before the
+            // text diff paints over it. Menus can keep the same greeting.
+            self.hide(output)?;
         }
         Ok(())
     }
@@ -190,6 +203,7 @@ impl Graphics {
         if self.visible {
             write_command(
                 output,
+                self.placeholders,
                 format_args!("\x1b_Ga=d,d=i,i={},q=2\x1b\\", self.id),
             )?;
             output.flush()?;
@@ -227,13 +241,18 @@ impl Graphics {
                 if index == 0 {
                     write_command(
                         output,
+                        self.placeholders,
                         format_args!(
                             "\x1b_Ga=t,f=32,s=144,v=140,i={},q=2,m={more};{payload}\x1b\\",
                             self.id
                         ),
                     )?;
                 } else {
-                    write_command(output, format_args!("\x1b_Gq=2,m={more};{payload}\x1b\\"))?;
+                    write_command(
+                        output,
+                        self.placeholders,
+                        format_args!("\x1b_Gq=2,m={more};{payload}\x1b\\"),
+                    )?;
                 }
             }
             self.uploading = false;
@@ -247,10 +266,15 @@ impl Graphics {
         if self.uploaded {
             // An empty final chunk ends a possibly interrupted upload before deletion.
             if self.uploading {
-                write_command(output, format_args!("\x1b\\\x1b_Gm=0,q=2;\x1b\\"))?;
+                write_command(
+                    output,
+                    self.placeholders,
+                    format_args!("\x1b\\\x1b_Gm=0,q=2;\x1b\\"),
+                )?;
             }
             write_command(
                 output,
+                self.placeholders,
                 format_args!("\x1b_Ga=d,d=I,i={},q=2\x1b\\", self.id),
             )?;
             output.flush()?;
@@ -309,7 +333,7 @@ mod tests {
 
     #[test]
     fn tmux_greeting_uses_virtual_placement_and_buffer_owned_cells() {
-        let mut graphics = Graphics::new(true);
+        let mut graphics = Graphics::with_placeholders(true, false);
         graphics.placeholders = true;
         let area = Rect::new(2, 3, 16, 8);
         let mut buffer = Buffer::empty(Rect::new(0, 0, 40, 15));
@@ -366,7 +390,7 @@ mod tests {
 
     #[test]
     fn disabled_tmux_greeting_does_not_stamp_placeholders() {
-        let mut graphics = Graphics::new(false);
+        let mut graphics = Graphics::with_placeholders(false, false);
         graphics.placeholders = true;
         let mut buffer = Buffer::empty(Rect::new(0, 0, 20, 10));
         let original = buffer.clone();
@@ -380,7 +404,7 @@ mod tests {
 
     #[test]
     fn unchanged_placement_is_not_rewritten_on_every_frame() {
-        let mut graphics = Graphics::new(true);
+        let mut graphics = Graphics::with_placeholders(true, false);
         let area = Rect::new(2, 3, 16, 8);
         let mut output = Vec::new();
         graphics.show(&mut output, Some(area)).unwrap();
@@ -407,7 +431,7 @@ mod tests {
 
     #[test]
     fn disabled_graphics_write_nothing_and_stay_hidden() {
-        let mut graphics = Graphics::new(false);
+        let mut graphics = Graphics::with_placeholders(false, false);
         let mut output = Vec::new();
         graphics
             .show(&mut output, Some(Rect::new(0, 0, 16, 8)))

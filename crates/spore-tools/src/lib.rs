@@ -5,7 +5,8 @@ use serde_json::{Value, json};
 use spore_agent::Tool;
 use spore_models::ToolDefinition;
 use spore_policy::{
-    ExecutionEnvironment, ExecutionError, MAX_COMMAND_TIMEOUT_MS, Operation, inspection::Inspection,
+    DEFAULT_SHELL_TIMEOUT_MS, ExecutionEnvironment, ExecutionError, MAX_SHELL_TIMEOUT_MS,
+    Operation, inspection::Inspection,
 };
 use std::{
     collections::BTreeMap,
@@ -16,6 +17,8 @@ use tokio_util::sync::CancellationToken;
 
 /// Enough room for the longest marker (`usize` digits plus fixed text).
 const PREVIEW_MARKER_RESERVE: usize = 64;
+/// Native search serializes at most 50 KiB; the renderer must not cut it again.
+const STRUCTURED_STDOUT_LIMIT: usize = 50 * 1024;
 
 fn push_preview(out: &mut String, text: &str, limit: usize) {
     if text.len() <= limit {
@@ -34,6 +37,7 @@ fn push_preview(out: &mut String, text: &str, limit: usize) {
     out.push_str(&text[start..]);
 }
 
+mod interface;
 mod reduction;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -73,7 +77,7 @@ fn command_contains(command: &str, phrase: &str) -> bool {
 }
 
 const SLEEP_POLLING_MESSAGE: &str =
-    "Long-running work must use jobs start + jobs wait; sleep-polling is not allowed.";
+    "Use blocking jobs start for long-running work. Sleep-polling is not allowed.";
 
 fn is_env_assignment(word: &str) -> bool {
     let Some((name, _)) = word.split_once('=') else {
@@ -158,12 +162,12 @@ fn sleep_polling_denied(command: &str) -> bool {
         })
 }
 
-fn shell_status(command: &str, exit_code: i32) -> ShellStatus {
+fn shell_status(command: &str, exit_code: i32, stderr: &str) -> ShellStatus {
     match exit_code {
         0 => ShellStatus::Ok,
         141 => ShellStatus::SigPipe,
-        1 if (command_contains(command, "grep") || command_contains(command, "rg"))
-            && !test_command(command) =>
+        1 if stderr.is_empty()
+            && (reduction::search_only(command) || reduction::search_pipeline_only(command)) =>
         {
             ShellStatus::NoMatch
         }
@@ -347,30 +351,37 @@ fn simple_shell_reads(command: &str) -> Option<Vec<ShellRead>> {
     (!reads.is_empty()).then_some(reads)
 }
 
+async fn read_batch(
+    environment: &dyn ExecutionEnvironment,
+    requests: Vec<spore_policy::ReadBatchRequest>,
+    cancel: &CancellationToken,
+) -> Result<Vec<spore_policy::ReadBatchEntry>, ExecutionError> {
+    let output = environment
+        .execute(Operation::ReadBatch { requests }, cancel.clone())
+        .await?;
+    if output.exit_code != 0 {
+        return Err(ExecutionError::Failed(format!(
+            "batch read exited with code {}",
+            output.exit_code
+        )));
+    }
+    serde_json::from_str(&output.stdout)
+        .map_err(|error| ExecutionError::Failed(format!("invalid batch read result: {error}")))
+}
+
 async fn readable_shell_paths(
     environment: &dyn ExecutionEnvironment,
     reads: &[ShellRead],
     cancel: &CancellationToken,
 ) -> bool {
-    for read in reads {
-        let accessible = matches!(
-            environment
-                .execute(
-                    Operation::Read {
-                        path: read.path.clone(),
-                        offset: 1,
-                        limit: 1,
-                    },
-                    cancel.clone(),
-                )
-                .await,
-            Ok(output) if output.exit_code == 0
-        );
-        if !accessible {
-            return false;
-        }
-    }
-    true
+    let requests = reads
+        .iter()
+        .map(|read| spore_policy::ReadBatchRequest::text(read.path.clone(), 1, 1))
+        .collect();
+    let Ok(entries) = read_batch(environment, requests, cancel).await else {
+        return false;
+    };
+    entries.len() == reads.len() && entries.iter().all(|entry| entry.error.is_none())
 }
 
 fn shell_read_notice(reads: &[ShellRead]) -> String {
@@ -410,24 +421,26 @@ async fn record_shell_read_receipts(
     cancel: &CancellationToken,
 ) -> Vec<String> {
     let mut notes = Vec::new();
-    for read in reads {
-        let Ok(output) = environment
-            .execute(
-                Operation::Read {
-                    path: read.path.clone(),
-                    offset: read.offset,
-                    limit: read.limit,
-                },
-                cancel.clone(),
-            )
-            .await
+    let requests = reads
+        .iter()
+        .map(|read| {
+            spore_policy::ReadBatchRequest::text(read.path.clone(), read.offset, read.limit)
+        })
+        .collect();
+    let Ok(entries) = read_batch(environment, requests, cancel).await else {
+        return notes;
+    };
+    for (read, entry) in reads.iter().zip(entries) {
+        if entry.error.is_some() {
+            continue;
+        }
+        let (Some(version), Some(start), Some(end)) = (entry.version, entry.start, entry.end)
         else {
             continue;
         };
-        if output.exit_code != 0 {
-            continue;
-        }
-        let Some(receipt) = parse_read_receipt(&output.stdout) else {
+        let Some(receipt) =
+            parse_read_receipt(&format!("Version: {version}\nRead-Range: {start}-{end}\n"))
+        else {
             continue;
         };
         let range = (receipt.start, receipt.end);
@@ -533,6 +546,8 @@ const MAX_RECEIPTS_PER_PATH: usize = 16;
 
 #[derive(Default)]
 struct ReceiptBook {
+    /// Pi views must not turn omitted output into an implicit read grant.
+    explicit_edits_only: bool,
     receipts: BTreeMap<String, Vec<Receipt>>,
     events: BTreeMap<String, u64>,
     next_event: u64,
@@ -674,6 +689,9 @@ async fn internal_read_receipt(
             &format!("automatic read exited with code {}", output.exit_code),
         ));
     }
+    if output.stdout.starts_with("Document-Format: ") {
+        return Err(ExecutionError::Denied("extracted documents do not authorize verified edits; use an explicitly authorized whole-file write".into()));
+    }
     let receipt = parse_read_receipt(&output.stdout).ok_or_else(|| {
         missing_receipt_error(
             path,
@@ -734,10 +752,21 @@ fn edit_failure(path: &str, receipts: &[Receipt], error: ExecutionError) -> Exec
                 .join(", ")
         )
     };
+    // The policy adds a nearest-text hint after a newline. Keep it intact.
+    let (core, hint) = match core.strip_prefix("edit text was not found\n") {
+        Some(hint) => ("edit text was not found", Some(hint)),
+        None => (core, None),
+    };
     let detail = match core {
-        "edit text was not found" => format!(
-            "edit text was not found in {path:?}: the file version is unchanged, but old_text did not match the last read range ({range}). Retry with old_text inside one of those ranges or read {path:?} again."
-        ),
+        "edit text was not found" => {
+            let base = format!(
+                "edit text was not found in {path:?}: the file version is unchanged, but old_text did not match the last read range ({range}). Retry with old_text inside one of those ranges or read {path:?} again."
+            );
+            match hint {
+                Some(hint) => format!("{base}\n{hint}"),
+                None => base,
+            }
+        }
         "edit match must occur exactly once" => format!(
             "edit match must occur exactly once in {path:?} within {range}; add surrounding context or read {path:?} again."
         ),
@@ -799,7 +828,7 @@ fn validate_edit_arguments(map: &serde_json::Map<String, Value>) -> Result<bool,
         .find(|key| !["path", "old_text", "new_text", "edits"].contains(&key.as_str()))
     {
         return Err(ExecutionError::Denied(format!(
-            "unexpected edit field {key:?}; use old_text/new_text or edits[]"
+            "unexpected edit field {key:?}; use \"path\" with old_text/new_text or edits[], or a script for several files"
         )));
     }
     let has_old_text = map.contains_key("old_text");
@@ -818,12 +847,6 @@ fn validate_edit_arguments(map: &serde_json::Map<String, Value>) -> Result<bool,
     if edits.is_empty() {
         return Err(ExecutionError::Denied("edits must not be empty".into()));
     }
-    if edits.len() > 64 {
-        return Err(ExecutionError::Denied(format!(
-            "edits has {} entries; the maximum is 64",
-            edits.len()
-        )));
-    }
     for (index, edit) in edits.iter().enumerate() {
         validate_edit_entry(index, edit)?;
     }
@@ -835,7 +858,8 @@ fn apply_defaults(name: &str, map: &mut serde_json::Map<String, Value>) {
     match name {
         "read" => {
             map.entry("offset").or_insert(json!(1));
-            map.entry("limit").or_insert(json!(200));
+            map.entry("limit")
+                .or_insert(json!(interface::READ_LINE_CAP));
         }
         "ast_search" => {
             map.entry("limit").or_insert(json!(100));
@@ -843,9 +867,12 @@ fn apply_defaults(name: &str, map: &mut serde_json::Map<String, Value>) {
         "search" => {
             map.entry("kind").or_insert(json!("text"));
             map.entry("limit").or_insert(json!(100));
+            map.entry("include").or_insert(json!([]));
             map.entry("exclude").or_insert(json!([]));
             map.entry("regex").or_insert(json!(false));
             map.entry("case_insensitive").or_insert(json!(false));
+            map.entry("context").or_insert(json!(0));
+            map.entry("files_only").or_insert(json!(false));
         }
         _ => {}
     }
@@ -972,6 +999,22 @@ fn parse_inspection(arguments: &Value) -> Result<(&str, Inspection), ExecutionEr
 }
 
 struct Builtin(&'static str, Receipts);
+
+/// Remove field descriptions from a nested schema so a repeated entry costs
+/// only its structure. The top-level fields keep the full text.
+fn strip_descriptions(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.remove("description");
+            map.values_mut().for_each(strip_descriptions);
+        }
+        Value::Array(items) => items.iter_mut().for_each(strip_descriptions),
+        _ => {}
+    }
+}
+
+pub mod native;
+
 pub fn builtins() -> Vec<Arc<dyn Tool>> {
     let receipts = Arc::new(Mutex::new(ReceiptBook::default()));
     ["read", "write", "edit", "bash", "search", "ast_search"]
@@ -983,11 +1026,27 @@ pub fn builtins() -> Vec<Arc<dyn Tool>> {
 #[async_trait]
 impl Tool for Builtin {
     fn definition(&self) -> ToolDefinition {
-        let (description, properties, required) = match self.0 {
+        let (description, mut properties, required) = match self.0 {
             "read" => (
-                "Read bounded UTF-8 text or list a directory with 1-based entry numbers. Directory listings are non-recursive and sorted, scan at most 10000 entries, and do not issue edit receipts. Paths are relative to the workspace unless absolute. Use this instead of cat or sed for file contents. A file read issues the edit receipt for the returned Read-Range and file version; an empty file reads as Read-Range: 1-0.",
-                json!({"path":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1,"maximum":2000}}),
-                vec!["path"],
+                "Read UTF-8, PDF/DOCX/spreadsheets or directories; offset/limit paginate; files[] up to 16. UTF-8 reads issue versioned edit receipts.",
+                json!({
+                    "path":{"type":"string"},
+                    "offset":{"type":"integer","minimum":1},
+                    "limit":{"type":"integer","minimum":1,"default":interface::READ_LINE_CAP},
+                    "files":{
+                        "type":"array","minItems":1,"maxItems":interface::MAX_READ_FILES,
+                        "items":{
+                            "type":"object",
+                            "properties":{
+                                "path":{"type":"string"},
+                                "offset":{"type":"integer","minimum":1},
+                                "limit":{"type":"integer","minimum":1}
+                            },
+                            "required":["path"]
+                        }
+                    }
+                }),
+                vec![],
             ),
             "ast_search" => (
                 "Read-only parser-backed AST pattern search through host-installed ast-grep. Optional: enable in trusted tool configuration. Never loads project parser configuration. Ranges are zero-based.",
@@ -995,30 +1054,62 @@ impl Tool for Builtin {
                 vec!["path", "pattern", "language"],
             ),
             "search" => (
-                "Search files, literal text, regular expressions, or declaration-prefix heuristics. Not AST search. Exclusions are relative path prefixes. Results and work are bounded. Workspace-local .gitignore, .ignore, and .git/info/exclude rules are honored.",
-                json!({"path":{"type":"string"},"query":{"type":"string","maxLength":1024},"kind":{"type":"string","enum":["files","text","declarations"]},"limit":{"type":"integer","minimum":1,"maximum":200},"exclude":{"type":"array","maxItems":64,"items":{"type":"string"}},"regex":{"type":"boolean","description":"Interpret query as a bounded regular expression. Default false."},"case_insensitive":{"type":"boolean","description":"Match without case sensitivity. Default false."}}),
-                vec!["path", "query"],
+                "Search: query/queries[] (16), files/text/declarations, globs, regex, case, context, files_only; reports outcome.",
+                json!({"path":{"type":"string"},"query":{"type":"string","maxLength":1024},"queries":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"string","maxLength":1024}},"kind":{"type":"string","enum":["files","text","declarations"]},"limit":{"type":"integer","minimum":1},"include":{"type":"array","maxItems":64,"items":{"type":"string"}},"exclude":{"type":"array","maxItems":64,"items":{"type":"string"}},"regex":{"type":"boolean"},"case_insensitive":{"type":"boolean"},"context":{"type":"integer","minimum":0,"maximum":20},"files_only":{"type":"boolean"}}),
+                vec!["path"],
             ),
             "write" => (
-                "Create or fully replace a UTF-8 file. The parent directory must already exist.",
+                "Create/replace UTF-8; parent must exist.",
                 json!({"path":{"type":"string"},"content":{"type":"string"}}),
                 vec!["path", "content"],
             ),
             "edit" => (
-                "Edit one unique exact match with old_text/new_text, or make one atomic multi-hunk edit with edits[] (up to 64 non-overlapping {old_text,new_text} entries). Every match must be inside a read range recorded for that exact file version. Use one edits[] call for multiple regions of the same file; separate edit calls change the version and require new reads. Read the affected path first. Every edit attempt consumes the recorded ranges by default: a successful edit always consumes them, and a failed edit restores them only while they are still the newest activity for that path. Read the file again after any edit attempt unless the error says the same range is retryable. A verified empty file can be filled by passing old_text \"\" after a read reports Read-Range: 1-0; empty old_text is rejected for non-empty files and batch entries. Stale versions, ambiguous matches, overlaps, and wrong ranges are rejected and leave the file unchanged.",
-                json!({"path":{"type":"string"},"old_text":{"type":"string","description":"Exact text to replace. Use this single-edit form together with new_text; empty is allowed only for a verified empty file whose read reported Read-Range: 1-0."},"new_text":{"type":"string","description":"Replacement for the single old_text match."},"edits":{"type":"array","maxItems":64,"description":"Alternative multi-hunk form: non-overlapping exact replacements applied atomically in one call. Do not combine with old_text or new_text.","items":{"type":"object","properties":{"old_text":{"type":"string","description":"Exact text to replace; must occur exactly once and must not be empty."},"new_text":{"type":"string","description":"Replacement text."}},"required":["old_text","new_text"],"additionalProperties":false}}}),
-                vec!["path"],
+                "Exact edits: path + edits[{oldText,newText}], or files[] (16 files/64 hunks maximum). Read complete matches first: exact version, unique matches, no overlaps. Attempts consume read ranges. Displayed changed lines authorize follow-up edits. Batch preflight precedes ordered, not atomic, writes.",
+                json!({
+                    "path":{"type":"string"},
+                    "edits":{"type":"array","minItems":1,"items":{
+                        "type":"object",
+                        "properties":{
+                            "oldText":{"type":"string","description":"Exact unique text. Empty only with Read-Range: 1-0."},
+                            "newText":{"type":"string"}
+                        },
+                        "required":["oldText","newText"]
+                    }}
+                }),
+                vec![],
             ),
             _ => (
-                "Run a shell command in the selected execution environment. Prefer `read` for file contents and this tool for searches, builds, tests, and filesystem work. timeout_ms defaults to 120000 and may not exceed 3600000 (one hour). A background '&' process is not a managed job: its process group is killed when the call returns. Use the jobs tool for longer commands. When /bin/bash is available, commands run with pipefail so a failing pipeline stage is not hidden by head/tail; otherwise pipeline status is the last command. Results start with status: ok|no_match|sigpipe|failed; a search with no matches exits 1 but is reported as no_match. Bounded reduction is automatic for recognized test/build commands and creates a private raw capture; set reduce_output:false to keep raw output.",
-                json!({"command":{"type":"string"},"timeout_ms":{"type":"integer","minimum":1,"maximum":MAX_COMMAND_TIMEOUT_MS,"default":120000,"description":"Command deadline. Defaults to 120000 ms; use jobs for longer work."},"reduce_output":{"type":"boolean","description":"Default true for recognized single test/build/list/search commands; bounded reduction creates a private raw capture. Set false to keep raw output. Unknown, compound, and pipeline commands stay raw."}}),
+                "Run commands (300000 ms default). timeout seconds OR timeout_ms. Long work: jobs. Background children die on return. Foreground output has a private raw capture; read it, not log wrappers.",
+                json!({"command":{"type":"string"},"timeout":{"type":"integer","minimum":1,"maximum":MAX_SHELL_TIMEOUT_MS / 1000},"timeout_ms":{"type":"integer","minimum":1,"maximum":MAX_SHELL_TIMEOUT_MS,"default":DEFAULT_SHELL_TIMEOUT_MS},"reduce_output":{"type":"boolean","default":true,"description":"False keeps raw output."}}),
                 vec!["command"],
             ),
         };
+        if self.0 == "edit" {
+            let mut nested = properties.clone();
+            strip_descriptions(&mut nested);
+            let entry = json!({"type":"object","properties":nested,"required":["path"]});
+            properties["files"] = json!({"type":"array","minItems":1,"maxItems":16,"items":entry});
+        }
+        if self.0 == "read" {
+            let mut schema = json!({"type":"object","properties":properties});
+            schema["anyOf"] = json!([
+                {"required":["path"]},
+                {"required":["files"]}
+            ]);
+            return ToolDefinition {
+                name: self.0.into(),
+                description: description.into(),
+                parameters: schema,
+            };
+        }
         ToolDefinition {
             name: self.0.into(),
             description: description.into(),
-            parameters: json!({"type":"object","properties":properties,"required":required,"additionalProperties":false}),
+            parameters: if required.is_empty() {
+                json!({"type":"object","properties":properties})
+            } else {
+                json!({"type":"object","properties":properties,"required":required})
+            },
         }
     }
     fn reset_session(&self) {
@@ -1041,16 +1132,18 @@ impl Tool for Builtin {
     fn prompt_snippet(&self) -> Option<&'static str> {
         Some(match self.0 {
             "read" => {
-                "Read bounded UTF-8 text or list a directory with 1-based entries instead of cat or sed. Only file reads issue edit receipts for their Read-Range and version."
+                "Read text, documents, or directories; only UTF-8 source reads issue edit receipts."
             }
             "write" => "Create or fully replace a UTF-8 file.",
             "edit" => {
-                "Edit old_text/new_text in any recorded read range, or use edits[] (max 64) for one atomic multi-hunk edit at that version. Use one edits[] call for multiple regions; separate edits change the version. Read first. A successful or failed edit consumes the receipt, so read again after any edit attempt unless retry is allowed. Empty old_text only for Read-Range: 1-0."
+                "Edit path + edits[{oldText,newText}] or files[] for a preflighted batch. Attempts consume read ranges. Inspect changed lines; reread omitted/stale ranges. Empty oldText: Read-Range: 1-0."
             }
             "bash" => {
-                "Run shell searches, builds, tests, and filesystem work; timeout_ms defaults to 120000. Use read for file contents. Background '&' processes die with the call; use jobs for longer commands. Reduced output keeps a private raw capture."
+                "Run shell searches, builds, and tests; use jobs for long commands and read for file contents."
             }
-            "search" => "Search files, text, regexes, or declarations.",
+            "search" => {
+                "Prefer native search for files, text, regexes, or declarations. No rg dependency."
+            }
             "ast_search" => "Parser-backed AST pattern search through installed ast-grep.",
             _ => return None,
         })
@@ -1061,6 +1154,15 @@ impl Tool for Builtin {
         environment: &dyn ExecutionEnvironment,
         cancel: CancellationToken,
     ) -> Result<String, ExecutionError> {
+        let arguments = interface::arguments(self.0, arguments)?;
+        if self.0 == "edit" && arguments.get("files").is_some() {
+            return self.execute_files(arguments, environment, cancel).await;
+        }
+        if self.0 == "read" && arguments.get("files").is_some() {
+            return self
+                .execute_read_files(arguments, environment, cancel)
+                .await;
+        }
         let mut map = arguments
             .as_object()
             .cloned()
@@ -1111,28 +1213,46 @@ impl Tool for Builtin {
             Ok(output) => output,
             Err(error) => {
                 edit.restore(&self.1, &receipt_path);
+                let error = if self.0 == "read" {
+                    capture_unavailable_error(&path, error)
+                } else {
+                    error
+                };
                 return Err(self.failure_error(&path, &edit, error));
             }
         };
         if output.exit_code == 0 {
-            self.record_success(
-                environment,
-                &path,
-                &receipt_path,
-                &edit,
-                (&output.stdout, read_event),
-                &cancel,
-            )
-            .await?;
+            self.record_success(&receipt_path, &edit, (&output.stdout, read_event))?;
         }
-        if let Some(profile) = reduction {
-            note_reduction_failure(profile, &mut output);
-        }
+        let mut capture_warning = None;
+        let capture = if shell_command.is_some() {
+            match reduction::capture_and_reduce(
+                reduction,
+                &mut output,
+                environment.capture_directory(),
+            ) {
+                Ok(capture) => Some(capture),
+                Err(error) => {
+                    capture_warning = Some(format!(
+                        "Private raw capture unavailable; output was not changed: {error}"
+                    ));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let capture_presentation = match (&capture, capture_warning.as_deref()) {
+            (Some(capture), _) => Some(CapturePresentation::Captured(capture)),
+            (None, Some(warning)) => Some(CapturePresentation::Unavailable(warning)),
+            (None, None) => None,
+        };
         let rendered = self
             .render_result(
                 &output,
                 shell_command.as_deref(),
                 shell_reads.as_deref(),
+                capture_presentation,
                 environment,
                 &cancel,
             )
@@ -1148,16 +1268,627 @@ impl Tool for Builtin {
     }
 }
 
-/// Append a note when the output reduction fails. The raw output stays unchanged.
-fn note_reduction_failure(profile: reduction::Profile, output: &mut spore_policy::ExecutionOutput) {
-    if let Err(error) = reduction::reduce(profile, output) {
-        output.stderr.push_str(&format!(
-            "\nOutput reduction failed. Raw output is unchanged: {error}"
+/// A missing foreground capture has an explicit recovery limitation. Other
+/// file errors keep their original cause, and no command is replayed.
+fn capture_unavailable_error(path: &str, error: ExecutionError) -> ExecutionError {
+    let capture = path
+        .split(['/', '\\'])
+        .any(|part| part.starts_with("spore-reduced-") || part.starts_with("spore-output-"));
+    if capture
+        && matches!(&error, ExecutionError::Io(io) if io.kind() == std::io::ErrorKind::NotFound)
+    {
+        return ExecutionError::Failed(format!(
+            "Private raw capture is unavailable or expired: {path}. The command was not rerun."
         ));
     }
+    error
 }
 
 impl Builtin {
+    async fn execute_read_files(
+        &self,
+        arguments: Value,
+        environment: &dyn ExecutionEnvironment,
+        cancel: CancellationToken,
+    ) -> Result<String, ExecutionError> {
+        struct Request {
+            path: String,
+            offset: usize,
+            limit: usize,
+            key: String,
+        }
+        enum Outcome {
+            Error { message: String, denied: bool },
+            Document { text: String, truncated: bool },
+            Directory { text: String, truncated: bool },
+            Text {
+                version: String,
+                start: usize,
+                end: usize,
+                rows: Vec<String>,
+                truncated: bool,
+            },
+            Raw { text: String, truncated: bool },
+        }
+        fn parse_text(stdout: &str) -> Option<(String, usize, usize, Vec<String>)> {
+            let mut lines = stdout.split_inclusive('\n');
+            let version = lines
+                .next()?
+                .strip_prefix("Version: ")?
+                .trim_end_matches('\n');
+            if version.len() != 64 || !version.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return None;
+            }
+            let range = lines.next()?.strip_prefix("Read-Range: ")?.trim_end_matches('\n');
+            let (start, end) = range.split_once('-')?;
+            let start = start.parse::<usize>().ok()?;
+            let end = end.parse::<usize>().ok()?;
+            let rows = lines.map(str::to_owned).collect::<Vec<_>>();
+            Some((version.to_owned(), start, end, rows))
+        }
+        fn row_number(line: &str) -> Option<usize> {
+            line.split_once(": ")?.0.parse::<usize>().ok()
+        }
+        fn truncate_text(text: &str, limit: usize) -> (String, bool) {
+            if text.len() <= limit {
+                return (text.to_owned(), false);
+            }
+            let mut end = limit;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            if let Some(newline) = text[..end].rfind('\n') {
+                end = newline + 1;
+            }
+            (text[..end].to_owned(), true)
+        }
+        fn display_path(path: &str) -> String {
+            let escaped = path.escape_debug().to_string();
+            if escaped.len() <= 240 {
+                return escaped;
+            }
+            let mut end = 240;
+            while end > 0 && !escaped.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}...", &escaped[..end])
+        }
+        fn bounded_message(message: &str) -> String {
+            let trimmed = message.trim();
+            if trimmed.len() <= 2048 {
+                return trimmed.to_owned();
+            }
+            let mut end = 2048;
+            while end > 0 && !trimmed.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}...", &trimmed[..end])
+        }
+
+        let files = arguments["files"]
+            .as_array()
+            .ok_or_else(|| ExecutionError::Denied("files must be an array".into()))?;
+        let mut requests = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for entry in files {
+            let entry = entry
+                .as_object()
+                .ok_or_else(|| ExecutionError::Denied("each files entry must be an object".into()))?;
+            let path = entry["path"]
+                .as_str()
+                .ok_or_else(|| ExecutionError::Denied("read requires a string path".into()))?
+                .to_owned();
+            let offset = entry
+                .get("offset")
+                .and_then(Value::as_u64)
+                .map_or(1usize, |value| value as usize);
+            let limit = entry
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map_or(interface::READ_LINE_CAP as usize, |value| value as usize);
+            let key = receipt_key(environment, &path);
+            if seen.insert((key.clone(), offset, limit)) {
+                requests.push(Request {
+                    path,
+                    offset,
+                    limit,
+                    key,
+                });
+            }
+        }
+        let mut events = BTreeMap::new();
+        {
+            let mut book = self
+                .1
+                .lock()
+                .map_err(|_| ExecutionError::Denied("read receipt lock failed".into()))?;
+            for request in &requests {
+                if !events.contains_key(&request.key) {
+                    events.insert(request.key.clone(), book.begin_read(&request.key));
+                }
+            }
+        }
+        let mut outcomes = Vec::with_capacity(requests.len());
+        for request in &requests {
+            if cancel.is_cancelled() {
+                return Err(ExecutionError::Cancelled);
+            }
+            let result = environment
+                .execute(
+                    Operation::Read {
+                        path: request.path.clone(),
+                        offset: request.offset,
+                        limit: request.limit,
+                    },
+                    cancel.clone(),
+                )
+                .await;
+            if cancel.is_cancelled() {
+                return Err(ExecutionError::Cancelled);
+            }
+            outcomes.push(match result {
+                Ok(output) if output.exit_code != 0 => Outcome::Error {
+                    message: if !output.stderr.trim().is_empty() {
+                        output.stderr
+                    } else if !output.stdout.trim().is_empty() {
+                        output.stdout
+                    } else {
+                        format!("read exited with code {}", output.exit_code)
+                    },
+                    denied: false,
+                },
+                Ok(output) => {
+                    let stdout = output.stdout;
+                    if stdout.starts_with("Document-Format: ") {
+                        Outcome::Document {
+                            text: stdout,
+                            truncated: output.truncated,
+                        }
+                    } else if stdout.starts_with("Directory listing (") {
+                        Outcome::Directory {
+                            text: stdout,
+                            truncated: output.truncated,
+                        }
+                    } else if let Some((version, start, end, rows)) = parse_text(&stdout) {
+                        Outcome::Text {
+                            version,
+                            start,
+                            end,
+                            rows,
+                            truncated: output.truncated,
+                        }
+                    } else {
+                        Outcome::Raw {
+                            text: stdout,
+                            truncated: output.truncated,
+                        }
+                    }
+                }
+                Err(ExecutionError::Cancelled) => return Err(ExecutionError::Cancelled),
+                Err(error) => {
+                    let denied = matches!(error, ExecutionError::Denied(_));
+                    Outcome::Error {
+                        message: error.to_string(),
+                        denied,
+                    }
+                }
+            });
+        }
+        if cancel.is_cancelled() {
+            return Err(ExecutionError::Cancelled);
+        }
+        const LAYOUT_RESERVE: usize = 256;
+        let budget = STRUCTURED_STDOUT_LIMIT.saturating_sub(LAYOUT_RESERVE);
+        let labels: Vec<String> = requests
+            .iter()
+            .enumerate()
+            .map(|(index, request)| {
+                format!(
+                    "=== [{}] {} ===\n",
+                    index + 1,
+                    display_path(&request.path)
+                )
+            })
+            .collect();
+        let estimates: Vec<usize> = outcomes
+            .iter()
+            .enumerate()
+            .map(|(index, outcome)| {
+                let label = labels[index].len();
+                match outcome {
+                    Outcome::Error { message, .. } => label + 220 + message.trim().len().min(2048),
+                    Outcome::Document { text, .. } | Outcome::Directory { text, .. } => {
+                        label + 240 + text.len()
+                    }
+                    Outcome::Text { rows, .. } => {
+                        label + 240 + rows.iter().map(String::len).sum::<usize>()
+                    }
+                    Outcome::Raw { text, .. } => label + 160 + text.len(),
+                }
+            })
+            .collect();
+        let mut reserve_after = vec![0usize; estimates.len()];
+        let mut reserve = 0usize;
+        for index in (0..estimates.len()).rev() {
+            reserve_after[index] = reserve;
+            reserve = reserve.saturating_add(estimates[index].min(512));
+        }
+        let mut body = String::new();
+        let mut pending = Vec::<(String, Receipt)>::new();
+        let mut documents = Vec::new();
+        let mut truncated_any = false;
+        let mut errors = 0usize;
+        for (index, ((request, outcome), label)) in requests
+            .iter()
+            .zip(outcomes)
+            .zip(labels)
+            .enumerate()
+        {
+            let remaining = budget.saturating_sub(body.len());
+            if label.len() >= remaining {
+                break;
+            }
+            let entry_remaining = remaining.saturating_sub(reserve_after[index]).max(label.len() + 1).min(remaining);
+            match outcome {
+                Outcome::Error { message, denied } => {
+                    errors += 1;
+                    let mut entry = label;
+                    let message = bounded_message(&message);
+                    entry.push_str("error: ");
+                    entry.push_str(&message);
+                    entry.push('\n');
+                    if denied {
+                        entry.push_str("denied: true\n");
+                    }
+                    if entry.len() > entry_remaining {
+                        let (entry, _) = truncate_text(&entry, entry_remaining);
+                        body.push_str(&entry);
+                    } else {
+                        body.push_str(&entry);
+                    }
+                }
+                Outcome::Document { text, truncated } => {
+                    let available = entry_remaining.saturating_sub(label.len() + 160);
+                    let (content, cut) = truncate_text(&text, available);
+                    let mut entry = label;
+                    entry.push_str(&content);
+                    if !content.is_empty() && !content.ends_with('\n') {
+                        entry.push('\n');
+                    }
+                    if cut || truncated {
+                        truncated_any = true;
+                        entry.push_str("truncated: true\n");
+                        entry.push_str(&format!("continue: offset={}, limit={}\n", request.offset, request.limit));
+                    }
+                    if entry.len() > remaining {
+                        let (entry, _) = truncate_text(&entry, remaining);
+                        body.push_str(&entry);
+                    } else {
+                        body.push_str(&entry);
+                    }
+                    documents.push(request.key.clone());
+                }
+                Outcome::Directory { text, truncated } => {
+                    let available = entry_remaining.saturating_sub(label.len() + 160);
+                    let (content, cut) = truncate_text(&text, available);
+                    let mut entry = label;
+                    entry.push_str(&content);
+                    if !content.is_empty() && !content.ends_with('\n') {
+                        entry.push('\n');
+                    }
+                    if cut || truncated {
+                        truncated_any = true;
+                        let next = content
+                            .lines()
+                            .filter_map(row_number)
+                            .next_back()
+                            .map_or(request.offset, |last| last + 1);
+                        entry.push_str("truncated: true\n");
+                        entry.push_str(&format!(
+                            "continue: offset={next}, limit={}\n",
+                            request.limit
+                        ));
+                    }
+                    if entry.len() > remaining {
+                        let (entry, _) = truncate_text(&entry, remaining);
+                        body.push_str(&entry);
+                    } else {
+                        body.push_str(&entry);
+                    }
+                }
+                Outcome::Raw { text, truncated } => {
+                    let available = entry_remaining.saturating_sub(label.len() + 96);
+                    let (content, cut) = truncate_text(&text, available);
+                    let mut entry = label;
+                    entry.push_str(&content);
+                    if !content.is_empty() && !content.ends_with('\n') {
+                        entry.push('\n');
+                    }
+                    if cut || truncated {
+                        truncated_any = true;
+                        entry.push_str("truncated: true\n");
+                    }
+                    if entry.len() > remaining {
+                        let (entry, _) = truncate_text(&entry, remaining);
+                        body.push_str(&entry);
+                    } else {
+                        body.push_str(&entry);
+                    }
+                }
+                Outcome::Text {
+                    version,
+                    start,
+                    end,
+                    rows,
+                    truncated,
+                } => {
+                    let prefix = format!("{label}Version: {version}\n");
+                    let fixed = prefix.len() + 192;
+                    let available = entry_remaining.saturating_sub(fixed + 48);
+                    let mut kept = Vec::new();
+                    let mut used = 0usize;
+                    for row in &rows {
+                        if used + row.len() > available {
+                            break;
+                        }
+                        used += row.len();
+                        kept.push(row);
+                    }
+                    let shared_cut = kept.len() < rows.len();
+                    let visible_end = kept
+                        .last()
+                        .and_then(|row| row_number(row))
+                        .unwrap_or(if kept.is_empty() { 0 } else { end });
+                    let entry_truncated = truncated || shared_cut;
+                    let mut entry = prefix;
+                    entry.push_str(&format!("Read-Range: {start}-{visible_end}\n"));
+                    for row in &kept {
+                        entry.push_str(row);
+                    }
+                    if entry_truncated {
+                        let next = if kept.is_empty() {
+                            request.offset
+                        } else {
+                            visible_end.saturating_add(1)
+                        };
+                        entry.push_str(&format!(
+                            "truncated: true\ncontinue: offset={next}, limit={}\n",
+                            request.limit
+                        ));
+                    }
+                    if entry.len() > remaining {
+                        let (entry, _) = truncate_text(&entry, remaining);
+                        truncated_any = true;
+                        body.push_str(&entry);
+                        continue;
+                    }
+                    if entry_truncated {
+                        truncated_any = true;
+                    }
+                    let empty_receipt = rows.is_empty() && !truncated && start == 1 && end == 0;
+                    if version.len() == 64 && (visible_end >= start || empty_receipt) {
+                        pending.push((
+                            request.key.clone(),
+                            Receipt {
+                                version,
+                                start,
+                                end: visible_end,
+                            },
+                        ));
+                    }
+                    body.push_str(&entry);
+                }
+            }
+        }
+        if !cancel.is_cancelled() {
+            let mut book = self
+                .1
+                .lock()
+                .map_err(|_| ExecutionError::Denied("read receipt lock failed".into()))?;
+            for (key, receipt) in pending {
+                if let Some(event) = events.get(&key) {
+                    book.record_read(&key, receipt, *event);
+                }
+            }
+            for key in documents {
+                let _ = book.begin_mutation(&key);
+            }
+        }
+        if cancel.is_cancelled() {
+            return Err(ExecutionError::Cancelled);
+        }
+        let mut output = String::from("exit_code: 0\n");
+        if truncated_any {
+            output.push_str("truncated: true\n");
+        }
+        if errors > 0 {
+            output.push_str(&format!("errors: {errors}\n"));
+        }
+        output.push_str(&body);
+        Ok(output)
+    }
+
+    async fn execute_files(
+        &self,
+        arguments: Value,
+        environment: &dyn ExecutionEnvironment,
+        cancel: CancellationToken,
+    ) -> Result<String, ExecutionError> {
+        let map = arguments.as_object().expect("files argument is an object");
+        if map.len() != 1 {
+            return Err(ExecutionError::Denied(
+                "files cannot be combined with single-file arguments".into(),
+            ));
+        }
+        let files = map["files"]
+            .as_array()
+            .filter(|files| !files.is_empty() && files.len() <= 16)
+            .ok_or_else(|| {
+                ExecutionError::Denied("files must contain between 1 and 16 entries".into())
+            })?;
+        let mut paths = std::collections::HashSet::new();
+        let mut count = 0;
+        // Validate the full public shape before consuming any receipts.
+        for file in files {
+            let file = file.as_object().ok_or_else(|| {
+                ExecutionError::Denied("each files entry must be an object".into())
+            })?;
+            validate_edit_arguments(file)?;
+            let path = file.get("path").and_then(Value::as_str).ok_or_else(|| {
+                ExecutionError::Denied("each files entry requires string path".into())
+            })?;
+            if !paths.insert(receipt_key(environment, path)) {
+                return Err(ExecutionError::Denied(
+                    "files contains duplicate paths".into(),
+                ));
+            }
+            count += file
+                .get("edits")
+                .and_then(Value::as_array)
+                .map_or(1, Vec::len);
+        }
+        if count > 64 {
+            return Err(ExecutionError::Denied("files exceeds 64 edit hunks".into()));
+        }
+        let mut states = Vec::<(String, EditState)>::new();
+        let mut operations = Vec::new();
+        for file in files {
+            let mut file = file.as_object().expect("validated file").clone();
+            let path = file["path"].as_str().expect("validated path").to_owned();
+            let key = receipt_key(environment, &path);
+            let prepared = self
+                .begin_edit(&mut file, environment, &path, &key, &cancel)
+                .await;
+            let result = prepared.and_then(|state| {
+                let operation = self.parse_operation(file, &state);
+                states.push((key, state));
+                operation
+            });
+            match result {
+                Ok(operation) => operations.push(operation),
+                Err(error) => {
+                    for (key, state) in &states {
+                        state.restore(&self.1, key);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        let output = match environment
+            .execute(Operation::VerifiedEditFiles { files: operations }, cancel)
+            .await
+        {
+            Ok(output) => output,
+            Err(error @ (ExecutionError::Denied(_) | ExecutionError::Cancelled)) => {
+                // A denied or preflight-cancelled batch wrote nothing, so the
+                // previous receipts remain valid for a later retry.
+                for (key, state) in &states {
+                    state.restore(&self.1, key);
+                }
+                return Err(error);
+            }
+            Err(error) => {
+                return Err(ExecutionError::Failed(format!(
+                    "Batch interrupted: {error}. Application state is unknown. Reread all affected paths before retrying."
+                )));
+            }
+        };
+        // Use the index, not backend-translated paths, to identify receipt keys.
+        if output.exit_code == 0
+            && !output.truncated
+            && output.stdout.len() <= STRUCTURED_STDOUT_LIMIT
+        {
+            for section in output.stdout.split("\nFile-Index: ").skip(1) {
+                if let Some((index, body)) = section.split_once('\n')
+                    && let Ok(index) = index.parse::<usize>()
+                    && let Some((key, state)) = states.get(index)
+                {
+                    self.record_edit_preview(key, body, state.event, state.explicit);
+                }
+            }
+        }
+        let rendered = render_output(
+            None,
+            None,
+            false,
+            &[],
+            &output,
+            output.truncated || output.stdout.len() > STRUCTURED_STDOUT_LIMIT,
+            None,
+        );
+        if output.exit_code != 0 {
+            return Err(ExecutionError::Failed(rendered));
+        }
+        Ok(rendered)
+    }
+
+    /// Only complete numbered lines in the returned backend preview authorize
+    /// another edit. A new event prevents a concurrent read from being replaced.
+    pub(crate) fn record_edit_preview(&self, path: &str, stdout: &str, event: u64, carry: bool) {
+        if stdout.len() > STRUCTURED_STDOUT_LIMIT {
+            return;
+        }
+        let line_count = stdout.lines().count();
+        let mut lines = stdout.lines();
+        let mut version = None;
+        let mut receipts = Vec::new();
+        while let Some(line) = lines.next() {
+            if let Some(value) = line.strip_prefix("Version: ") {
+                if value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    version = Some(value.to_owned());
+                }
+            } else if carry && let Some(range) = line.strip_prefix("Carried-Range: ") {
+                if let Some((a, b)) = range.split_once('-')
+                    && let (Ok(a), Ok(b)) = (a.parse::<usize>(), b.parse::<usize>())
+                    && a > 0
+                    && b >= a
+                {
+                    receipts.push((a, b));
+                }
+            } else if let Some(range) = line.strip_prefix("Changed-Range: ") {
+                let Some((first, last)) = range.split_once('-') else {
+                    continue;
+                };
+                let (Ok(start), Ok(end)) = (first.parse::<usize>(), last.parse::<usize>()) else {
+                    continue;
+                };
+                if start == 0
+                    || (end < start && (start, end) != (1, 0))
+                    || end.saturating_sub(start) > line_count
+                {
+                    continue;
+                }
+                let mut complete = true;
+                for number in start..=end {
+                    if !lines
+                        .next()
+                        .is_some_and(|line| line.starts_with(&format!("{number}: ")))
+                    {
+                        complete = false;
+                        break;
+                    }
+                }
+                if complete {
+                    receipts.push((start, end));
+                }
+            }
+        }
+        let Some(version) = version else { return };
+        if let Ok(mut book) = self.1.lock() {
+            for (start, end) in receipts {
+                book.record_read(
+                    path,
+                    Receipt {
+                        version: version.clone(),
+                        start,
+                        end,
+                    },
+                    event,
+                );
+            }
+        }
+    }
+
     /// Name the failed edit path in an edit error.
     fn failure_error(&self, path: &str, edit: &EditState, error: ExecutionError) -> ExecutionError {
         if self.0 == "edit" {
@@ -1168,21 +1899,17 @@ impl Builtin {
     }
 
     /// Record receipts after a call that exited with zero.
-    async fn record_success(
+    fn record_success(
         &self,
-        environment: &dyn ExecutionEnvironment,
-        path: &str,
         receipt_path: &str,
         edit: &EditState,
         read: (&str, u64),
-        cancel: &CancellationToken,
     ) -> Result<(), ExecutionError> {
         if self.0 == "read" {
             self.record_read_output(receipt_path, read.0, read.1)?;
         }
-        if self.0 == "edit" && edit.explicit {
-            self.carry_receipts_forward(environment, path, receipt_path, edit, cancel)
-                .await;
+        if self.0 == "edit" {
+            self.record_edit_preview(receipt_path, read.0, edit.event, edit.explicit);
         }
         Ok(())
     }
@@ -1194,6 +1921,12 @@ struct Rendered {
     failed: bool,
 }
 
+#[derive(Clone, Copy)]
+enum CapturePresentation<'a> {
+    Captured(&'a reduction::Capture),
+    Unavailable(&'a str),
+}
+
 impl Builtin {
     /// Render the output. Shell reads that the `read` tool serves become edit
     /// receipts when the output is complete.
@@ -1202,13 +1935,43 @@ impl Builtin {
         output: &spore_policy::ExecutionOutput,
         shell_command: Option<&str>,
         shell_reads: Option<&[ShellRead]>,
+        capture_presentation: Option<CapturePresentation<'_>>,
         environment: &dyn ExecutionEnvironment,
         cancel: &CancellationToken,
     ) -> Result<Rendered, ExecutionError> {
+        if self.0 == "read" {
+            // The backend bounds complete lines. Do not shorten the visible
+            // range after its receipt has been recorded.
+            return Ok(Rendered {
+                text: format!(
+                    "exit_code: {}\n{}{}",
+                    output.exit_code,
+                    if output.truncated {
+                        "truncated: true\n"
+                    } else {
+                        ""
+                    },
+                    output.stdout
+                ),
+                failed: output.exit_code != 0,
+            });
+        }
         // Keep stderr and its recovery reference before the bounded stdout preview.
-        let truncated =
-            output.truncated || output.stdout.len() > 48_000 || output.stderr.len() > 12_000;
+        let truncated = output.truncated
+            || if shell_command.is_some() {
+                shell_tail_start(&shell_body(output)) > 0
+            } else {
+                output.stdout.len() > STRUCTURED_STDOUT_LIMIT || output.stderr.len() > 12_000
+            };
         let mut receipt_notes = Vec::new();
+        let capture = match capture_presentation {
+            Some(CapturePresentation::Captured(capture)) => Some(capture),
+            Some(CapturePresentation::Unavailable(warning)) => {
+                receipt_notes.push(warning.to_owned());
+                None
+            }
+            None => None,
+        };
         if output.exit_code == 0
             && let Some(reads) = shell_reads
         {
@@ -1219,7 +1982,8 @@ impl Builtin {
                     record_shell_read_receipts(environment, &self.1, reads, cancel).await;
             }
         }
-        let status = shell_command.map(|command| shell_status(command, output.exit_code));
+        let status =
+            shell_command.map(|command| shell_status(command, output.exit_code, &output.stderr));
         let text = render_output(
             shell_command,
             status,
@@ -1227,6 +1991,7 @@ impl Builtin {
             &receipt_notes,
             output,
             truncated,
+            capture,
         );
         let failed = match status {
             Some(ShellStatus::Ok | ShellStatus::NoMatch | ShellStatus::SigPipe) => false,
@@ -1246,7 +2011,25 @@ impl Builtin {
         if self.0 != "bash" {
             return Ok((None, None));
         }
-        map.entry("timeout_ms").or_insert(json!(120_000));
+        if map.get("timeout_ms").and_then(Value::as_u64) == Some(0) {
+            return Err(ExecutionError::Denied(format!(
+                "shell timeout_ms must be between 1 and {MAX_SHELL_TIMEOUT_MS}; omit it for the {DEFAULT_SHELL_TIMEOUT_MS} ms default"
+            )));
+        }
+        // An omitted timeout uses the default; zero is never an accepted explicit argument.
+        map.entry("timeout_ms")
+            .or_insert(json!(DEFAULT_SHELL_TIMEOUT_MS));
+        // Reject negative values before unsigned deserialization, with a
+        // diagnostic that names the accepted explicit range.
+        if map
+            .get("timeout_ms")
+            .and_then(Value::as_i64)
+            .is_some_and(|value| value < 0)
+        {
+            return Err(ExecutionError::Denied(format!(
+                "shell timeout_ms must be between 1 and {MAX_SHELL_TIMEOUT_MS}"
+            )));
+        }
         let reduce_output = take_reduce_output(map)?;
         let command = map.get("command").and_then(Value::as_str);
         let reduction = if reduce_output {
@@ -1301,6 +2084,16 @@ impl Builtin {
         stdout: &str,
         event: u64,
     ) -> Result<(), ExecutionError> {
+        if stdout.starts_with("Document-Format: ") {
+            let mut book = self
+                .1
+                .lock()
+                .map_err(|_| ExecutionError::Denied("read receipt lock failed".into()))?;
+            if book.events.get(receipt_path).copied().unwrap_or(0) == event {
+                let _ = book.begin_mutation(receipt_path);
+            }
+            return Ok(());
+        }
         let Some(receipt) = parse_read_receipt(stdout) else {
             return Ok(());
         };
@@ -1340,7 +2133,11 @@ fn classify_inspection(operation: Operation) -> Operation {
     match spore_policy::inspection::classify(&command) {
         Some(command) => Operation::Inspect {
             command,
-            timeout_ms,
+            timeout_ms: if timeout_ms == 0 {
+                10_000
+            } else {
+                timeout_ms.min(spore_policy::inspection::MAX_INSPECTION_TIMEOUT_MS)
+            },
         },
         None => Operation::Shell {
             command,
@@ -1375,11 +2172,20 @@ impl Builtin {
         cancel: &CancellationToken,
     ) -> Result<EditState, ExecutionError> {
         let batch = validate_edit_arguments(map)?;
-        let (receipts, event) = self
-            .1
-            .lock()
-            .map_err(|_| ExecutionError::Denied("read receipt lock failed".into()))?
-            .begin_mutation(receipt_path);
+        let (receipts, event) = {
+            let mut book = self
+                .1
+                .lock()
+                .map_err(|_| ExecutionError::Denied("read receipt lock failed".into()))?;
+            let taken = book.begin_mutation(receipt_path);
+            if book.explicit_edits_only && taken.0.is_empty() {
+                return Err(missing_receipt_error(
+                    path,
+                    "Spore edits require a displayed read range.",
+                ));
+            }
+            taken
+        };
         let explicit = !receipts.is_empty();
         let receipts = if explicit {
             receipts
@@ -1408,58 +2214,6 @@ impl Builtin {
             batch,
         })
     }
-
-    /// A successful edit changes the version but leaves the previously read,
-    /// unedited ranges meaningful. Carry those ranges forward so a separate
-    /// follow-up edit does not need a redundant reread.
-    async fn carry_receipts_forward(
-        &self,
-        environment: &dyn ExecutionEnvironment,
-        path: &str,
-        receipt_path: &str,
-        edit: &EditState,
-        cancel: &CancellationToken,
-    ) {
-        let Ok(fingerprint) = environment
-            .execute(
-                Operation::Fingerprint {
-                    path: path.to_owned(),
-                },
-                cancel.clone(),
-            )
-            .await
-        else {
-            return;
-        };
-        if fingerprint.exit_code != 0 {
-            return;
-        }
-        let version = fingerprint.stdout.trim().to_owned();
-        if version.len() != 64
-            || !version
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        {
-            return;
-        }
-        let Ok(mut book) = self.1.lock() else {
-            return;
-        };
-        for receipt in &edit.receipts {
-            if receipt.start == 1 && receipt.end == 0 {
-                continue;
-            }
-            book.record_read(
-                receipt_path,
-                Receipt {
-                    version: version.clone(),
-                    start: receipt.start,
-                    end: receipt.end,
-                },
-                edit.event,
-            );
-        }
-    }
 }
 
 fn validate_shell_request(command: &str, timeout_ms: u64) -> Result<(), ExecutionError> {
@@ -1477,12 +2231,44 @@ fn validate_shell_request(command: &str, timeout_ms: u64) -> Result<(), Executio
     if sleep_polling_denied(command) {
         return Err(ExecutionError::Denied(SLEEP_POLLING_MESSAGE.into()));
     }
-    if !(1..=MAX_COMMAND_TIMEOUT_MS).contains(&timeout_ms) {
+    if timeout_ms > MAX_SHELL_TIMEOUT_MS {
         return Err(ExecutionError::Denied(format!(
-            "shell timeout_ms must be between 1 and {MAX_COMMAND_TIMEOUT_MS}; got {timeout_ms}. Use jobs for commands that need longer than {MAX_COMMAND_TIMEOUT_MS} ms."
+            "shell timeout_ms must be between 1 and {MAX_SHELL_TIMEOUT_MS}; got {timeout_ms}. Omit it for the {DEFAULT_SHELL_TIMEOUT_MS} ms default."
         )));
     }
     Ok(())
+}
+
+fn shell_body(output: &spore_policy::ExecutionOutput) -> String {
+    let mut body = String::new();
+    if !output.stderr.trim().is_empty() {
+        body.push_str("stderr:\n");
+        body.push_str(&output.stderr);
+        if !body.ends_with('\n') {
+            body.push('\n');
+        }
+    }
+    if !output.stdout.trim().is_empty() {
+        body.push_str("stdout:\n");
+        body.push_str(&output.stdout);
+    }
+    body
+}
+
+/// Pi's shell preview keeps the last 2,000 lines or 50 KiB.
+fn shell_tail_start(text: &str) -> usize {
+    let mut start = text.len().saturating_sub(50 * 1024);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    let line_start = text
+        .strip_suffix('\n')
+        .unwrap_or(text)
+        .match_indices('\n')
+        .rev()
+        .nth(1999)
+        .map_or(0, |(index, _)| index + 1);
+    start.max(line_start)
 }
 
 /// Render the model-visible text of one tool result.
@@ -1493,9 +2279,10 @@ fn render_output(
     receipt_notes: &[String],
     output: &spore_policy::ExecutionOutput,
     truncated: bool,
+    capture: Option<&reduction::Capture>,
 ) -> String {
     let mut rendered = String::with_capacity(
-        64 + output.stderr.len().min(12_000) + output.stdout.len().min(48_000),
+        64 + output.stderr.len().min(12_000) + output.stdout.len().min(STRUCTURED_STDOUT_LIMIT),
     );
     if let (Some(command), Some(status)) = (shell_command, status) {
         push_shell_status(
@@ -1508,8 +2295,13 @@ fn render_output(
         );
         if matches!(status, ShellStatus::Ok) && test_command(command) {
             rendered.push_str(
-                "note: check passed. Stop when the requested behavior is implemented; report optional tests, changelogs, or adjacent changes as follow-ups.\n",
+                "note: command exited 0. Inspect runner summaries before claiming test success. Stop after implementation, passing affected checks, and diff review. Report adjacent work as follow-ups.\n",
             );
+        }
+        if matches!(status, ShellStatus::Ok | ShellStatus::NoMatch)
+            && (reduction::search_only(command) || reduction::search_pipeline_only(command))
+        {
+            rendered.push_str("note: use native `search` when advertised for bounded matches\n");
         }
         if plain_read && file_read_command(command) {
             rendered.push_str(
@@ -1524,6 +2316,30 @@ fn render_output(
     if truncated {
         rendered.push_str("truncated: true\n");
     }
+    if shell_command.is_some() {
+        let body = shell_body(output);
+        let start = shell_tail_start(&body);
+        if (start > 0 || output.truncated)
+            && let Some(reference) = output
+                .stderr
+                .lines()
+                .rev()
+                .find(|line| line.starts_with("Full output: "))
+        {
+            push_preview(&mut rendered, reference, 1024);
+            rendered.push('\n');
+        }
+        if let Some(capture) = capture.filter(|capture| !capture.reduced) {
+            writeln!(
+                rendered,
+                "Private raw capture: {}. Retained until host removal.",
+                capture.reference.display()
+            )
+            .expect("writing to a String cannot fail");
+        }
+        rendered.push_str(&body[start..]);
+        return rendered;
+    }
     let has_stderr = !output.stderr.trim().is_empty();
     if has_stderr {
         rendered.push_str("stderr:\n");
@@ -1534,7 +2350,7 @@ fn render_output(
             rendered.push('\n');
         }
         rendered.push_str("stdout:\n");
-        push_preview(&mut rendered, &output.stdout, 48_000);
+        push_preview(&mut rendered, &output.stdout, STRUCTURED_STDOUT_LIMIT);
     }
     rendered
 }
@@ -1660,7 +2476,11 @@ impl Tool for Inspect {
 
 #[cfg(test)]
 mod tests {
-    use super::{Receipt, ReceiptBook, parse_read_receipt, simple_shell_reads};
+    use super::parse_read_receipt;
+    use super::{Receipt, ReceiptBook, record_shell_read_receipts, simple_shell_reads};
+    use spore_policy::{ExecutionOutput, fake::FakeEnvironment};
+    use std::sync::{Arc, Mutex};
+    use tokio_util::sync::CancellationToken;
 
     const VERSION: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -1721,6 +2541,30 @@ mod tests {
             );
         }
         assert!(simple_shell_reads("sed -n '1,2p' file").is_some());
+    }
+
+    #[tokio::test]
+    async fn batch_receipt_records_the_version_read_after_a_change() {
+        let changed = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let environment = FakeEnvironment::with_outputs(vec![ExecutionOutput {
+            stdout: format!(r#"[{{"version":"{changed}","start":1,"end":2}}]"#),
+            stderr: String::new(),
+            exit_code: 0,
+            truncated: false,
+        }]);
+        let reads = simple_shell_reads("cat file").unwrap();
+        let receipts = Arc::new(Mutex::new(ReceiptBook::default()));
+        let notes =
+            record_shell_read_receipts(&environment, &receipts, &reads, &CancellationToken::new())
+                .await;
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("Read-Range: 1-2"));
+        let book = receipts.lock().unwrap();
+        assert_eq!(book.receipts["file"][0].version, changed);
+        assert_eq!(
+            (book.receipts["file"][0].start, book.receipts["file"][0].end),
+            (1, 2)
+        );
     }
 
     #[test]
@@ -1804,5 +2648,150 @@ mod tests {
                 "rejected {command:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod deny_tests {
+    //! PERM-02: the agent-level file tools refuse a denied path at the open call.
+    use crate::builtins;
+    use serde_json::json;
+    use spore_agent::Tool;
+    use spore_policy::ExecutionProfile;
+    use spore_policy::deny_paths::DenyPaths;
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+
+    async fn environment(
+        workspace: &std::path::Path,
+        home: &std::path::Path,
+    ) -> Arc<dyn spore_policy::ExecutionEnvironment> {
+        spore_policy::select_backend("none")
+            .unwrap()
+            .create(ExecutionProfile {
+                workspace: workspace.into(),
+                host_paths: true,
+                deny_paths: DenyPaths::default(),
+                deny_home: Some(home.into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+    }
+
+    fn tool(name: &str) -> Arc<dyn Tool> {
+        builtins()
+            .into_iter()
+            .find(|tool| tool.definition().name == name)
+            .unwrap()
+    }
+
+    async fn call(
+        name: &str,
+        arguments: serde_json::Value,
+        environment: &dyn spore_policy::ExecutionEnvironment,
+    ) -> Result<String, spore_policy::ExecutionError> {
+        tool(name)
+            .execute(arguments, environment, CancellationToken::new())
+            .await
+    }
+
+    #[tokio::test]
+    async fn e1_every_file_tool_refuses_a_denied_read_path() {
+        let workspace = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".ssh")).unwrap();
+        std::fs::write(home.path().join(".ssh/id_rsa"), "PRIVATE-KEY-CONTENT").unwrap();
+        let environment = environment(workspace.path(), home.path()).await;
+        let key = home
+            .path()
+            .join(".ssh/id_rsa")
+            .to_string_lossy()
+            .into_owned();
+        let denied_root = home.path().join(".ssh").to_string_lossy().into_owned();
+        for (name, arguments) in [
+            ("read", json!({"path": key, "offset": 1, "limit": 10})),
+            ("write", json!({"path": key, "content": "x"})),
+            (
+                "edit",
+                json!({"path": key, "old_text": "PRIVATE", "new_text": "x"}),
+            ),
+            ("search", json!({"path": denied_root, "query": "PRIVATE"})),
+            (
+                "ast_search",
+                json!({"path": denied_root, "pattern": "x", "language": "rust"}),
+            ),
+        ] {
+            let result = call(name, arguments, environment.as_ref()).await;
+            match result {
+                Err(spore_policy::ExecutionError::Denied(reason)) => {
+                    assert!(
+                        reason.contains("permanently denied") || reason.contains("denied"),
+                        "{name}: {reason}"
+                    );
+                    assert!(!reason.contains("PRIVATE-KEY-CONTENT"), "{name}: {reason}");
+                }
+                other => panic!("{name}: expected a denial, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn e6_a_denied_read_leaves_no_receipt_for_the_edit_tool() {
+        let workspace = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".ssh")).unwrap();
+        let key = home.path().join(".ssh/id_rsa");
+        std::fs::write(&key, "PRIVATE-KEY-CONTENT").unwrap();
+        let environment = environment(workspace.path(), home.path()).await;
+        let path = key.to_string_lossy().into_owned();
+        let read = call(
+            "read",
+            json!({"path": path, "offset": 1, "limit": 10}),
+            environment.as_ref(),
+        )
+        .await;
+        assert!(read.is_err(), "the read is denied");
+        // No receipt exists, so the edit is refused for the missing read.
+        let edit = call(
+            "edit",
+            json!({"path": path, "old_text": "PRIVATE", "new_text": "x"}),
+            environment.as_ref(),
+        )
+        .await;
+        let error = format!("{:?}", edit.unwrap_err());
+        assert!(error.contains("denied"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(&key).unwrap(),
+            "PRIVATE-KEY-CONTENT"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_normal_read_and_edit_still_work_for_an_allowed_path() {
+        let workspace = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("note.txt"), "alpha beta\n").unwrap();
+        let environment = environment(workspace.path(), home.path()).await;
+        let read = call(
+            "read",
+            json!({"path": "note.txt", "offset": 1, "limit": 10}),
+            environment.as_ref(),
+        )
+        .await
+        .unwrap();
+        assert!(read.contains("alpha beta"), "{read}");
+        let edit = call(
+            "edit",
+            json!({"path": "note.txt", "old_text": "alpha", "new_text": "gamma"}),
+            environment.as_ref(),
+        )
+        .await
+        .unwrap();
+        assert!(edit.contains("file edited"), "{edit}");
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("note.txt")).unwrap(),
+            "gamma beta\n"
+        );
     }
 }

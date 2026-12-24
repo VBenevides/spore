@@ -249,7 +249,7 @@ fn account_files_are_owner_only_and_versioned() {
 fn request() -> Request {
     Request {
         system: "test".into(),
-        messages: vec![Message::user("read")],
+        messages: vec![Message::user("read")].into(),
         tools: vec![ToolDefinition {
             name: "read".into(),
             description: "read".into(),

@@ -6,6 +6,8 @@ fn job(session: &str) -> JobSummary {
     JobSummary {
         session_id: session.into(),
         id: "build".into(),
+        owner_turn: String::new(),
+        kind: spore_protocol::JobKind::Job,
         status: JobStatus::Succeeded,
         sequence: 1,
         exit_code: Some(0),

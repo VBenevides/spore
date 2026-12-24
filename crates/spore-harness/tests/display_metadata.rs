@@ -81,7 +81,7 @@ async fn favorites_and_durations_never_reach_requests_or_summary_source() {
         .apply(
             Request {
                 system: "trusted policy".into(),
-                messages: restore(&source).unwrap(),
+                messages: restore(&source).unwrap().into(),
                 tools: vec![],
                 max_output_tokens: 100,
             },

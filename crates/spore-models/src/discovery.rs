@@ -27,6 +27,9 @@ pub struct RemoteModel {
     /// Maximum output tokens reported by the provider, when it is plausible.
     #[serde(default)]
     pub output_tokens: Option<usize>,
+    /// Image input support when the endpoint explicitly lists input modalities.
+    #[serde(default)]
+    pub supports_images: Option<bool>,
     /// `Some` only for reasoning models. An empty list means reasoning is
     /// supported without an effort ladder; `None` means no reasoning support.
     #[serde(default)]
@@ -40,7 +43,7 @@ pub struct RemoteModel {
 pub fn supported(kind: Kind) -> bool {
     matches!(
         kind,
-        Kind::OpenAi | Kind::Anthropic | Kind::OpenCode | Kind::OpenCodeGo
+        Kind::OpenAi | Kind::OpenAiCompatible | Kind::Anthropic | Kind::OpenCode | Kind::OpenCodeGo
     )
 }
 
@@ -56,6 +59,11 @@ fn default_endpoint(kind: Kind) -> &'static str {
 /// Derive the model-list endpoint from a configured request endpoint.
 fn endpoint_for(kind: Kind, endpoint: Option<&str>) -> Result<reqwest::Url, ModelError> {
     let url = match endpoint {
+        None if kind == Kind::OpenAiCompatible => {
+            return Err(ModelError::Invalid(
+                "OpenAI-compatible endpoint is required".into(),
+            ));
+        }
         None => reqwest::Url::parse(default_endpoint(kind))
             .map_err(|_| ModelError::Invalid("invalid provider endpoint".into()))?,
         Some(endpoint) => {
@@ -72,6 +80,9 @@ fn endpoint_for(kind: Kind, endpoint: Option<&str>) -> Result<reqwest::Url, Mode
                     segments.pop();
                 }
             }
+            if kind == Kind::OpenAiCompatible && segments.is_empty() {
+                segments.push("v1");
+            }
             url.set_path(&format!("/{}/models", segments.join("/")));
             url
         }
@@ -80,7 +91,7 @@ fn endpoint_for(kind: Kind, endpoint: Option<&str>) -> Result<reqwest::Url, Mode
     Ok(url)
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_ID_CHARS
         && id
@@ -95,7 +106,35 @@ fn parse_tokens(value: Option<&serde_json::Value>) -> Option<usize> {
         .filter(|value| (MIN_LIMIT_TOKENS..=MAX_LIMIT_TOKENS).contains(value))
 }
 
-fn parse_reasoning_efforts(entry: &serde_json::Value) -> Option<Vec<String>> {
+fn parse_image_support(entry: &serde_json::Value) -> Option<bool> {
+    let modalities = entry
+        .get("architecture")?
+        .get("input_modalities")?
+        .as_array()?;
+    if modalities.is_empty()
+        || modalities
+            .iter()
+            .any(|item| item.as_str().is_none_or(str::is_empty))
+    {
+        return None;
+    }
+    Some(modalities.iter().any(|item| item.as_str() == Some("image")))
+}
+
+fn parse_reasoning_efforts(entry: &serde_json::Value, kind: Kind) -> Option<Vec<String>> {
+    if kind == Kind::OpenAiCompatible
+        && let Some(values) = entry.get("supported_reasoning_efforts")
+    {
+        let values = values.as_array()?;
+        let mut efforts = Vec::new();
+        for effort in values.iter().filter_map(serde_json::Value::as_str) {
+            if REASONING_LEVELS.contains(&effort) && !efforts.iter().any(|value| value == effort) {
+                efforts.push(effort.to_owned());
+            }
+        }
+        // An empty or invalid list is not evidence of a default effort ladder.
+        return (!efforts.is_empty()).then_some(efforts);
+    }
     let reasoning = entry.get("capabilities")?.get("reasoning")?;
     if reasoning
         .get("supported")
@@ -167,7 +206,8 @@ fn parse(body: &[u8], kind: Kind) -> Result<Vec<RemoteModel>, ModelError> {
             created: entry["created_at"].as_u64().or(entry["created"].as_u64()),
             context_tokens: parse_tokens(limit.and_then(|limit| limit.get("context"))),
             output_tokens: parse_tokens(limit.and_then(|limit| limit.get("output"))),
-            reasoning_efforts: parse_reasoning_efforts(entry),
+            supports_images: parse_image_support(entry),
+            reasoning_efforts: parse_reasoning_efforts(entry, kind),
             reasoning_field: parse_reasoning_field(entry),
         });
     }
@@ -201,6 +241,7 @@ pub async fn fetch(
         Kind::Anthropic => request
             .header("x-api-key", token.expose())
             .header("anthropic-version", "2023-06-01"),
+        Kind::OpenAiCompatible if token.expose().is_empty() => request,
         _ => request.bearer_auth(token.expose()),
     };
     let response = tokio::select! {
@@ -243,6 +284,30 @@ pub async fn fetch(
 mod tests {
     use super::*;
     #[test]
+    fn image_input_requires_explicit_valid_modalities() {
+        let body = serde_json::json!({"data": [
+            {"id":"text", "architecture":{"input_modalities":["text"]}},
+            {"id":"vision", "architecture":{"input_modalities":["text","image"]}},
+            {"id":"empty", "architecture":{"input_modalities":[]}},
+            {"id":"malformed", "architecture":{"input_modalities":["text",null]}},
+            {"id":"missing"}
+        ]})
+        .to_string();
+        let models = parse(body.as_bytes(), Kind::OpenAiCompatible).unwrap();
+        assert_eq!(
+            models.iter().map(|m| m.supports_images).collect::<Vec<_>>(),
+            [Some(false), Some(true), None, None, None]
+        );
+        let old = serde_json::json!({"id":"old", "created":null});
+        assert_eq!(
+            serde_json::from_value::<RemoteModel>(old)
+                .unwrap()
+                .supports_images,
+            None
+        );
+    }
+
+    #[test]
     fn unsafe_identities_are_rejected_and_duplicates_are_removed() {
         let body = serde_json::to_vec(&serde_json::json!({"data": [
             {"id": "good-model"},
@@ -261,6 +326,30 @@ mod tests {
         assert!(parse(b"not json", Kind::OpenAi).is_err());
         assert!(parse(br#"{"data":[{"id":""}]}"#, Kind::Anthropic).is_err());
     }
+    #[test]
+    fn compatible_reasoning_efforts_are_parsed_without_inventing_levels() {
+        let body = serde_json::json!({"data": [
+            {"id":"local", "supported_reasoning_efforts":["none", "low", "medium", "high", "xhigh", "low", "unknown", null]},
+            {"id":"empty", "supported_reasoning_efforts":[]},
+            {"id":"invalid", "supported_reasoning_efforts":"high"},
+            {"id":"missing"}
+        ]}).to_string();
+        let models = parse(body.as_bytes(), Kind::OpenAiCompatible).unwrap();
+        assert_eq!(
+            models[0].reasoning_efforts,
+            Some(
+                ["none", "low", "medium", "high", "xhigh"]
+                    .map(str::to_owned)
+                    .to_vec()
+            )
+        );
+        assert!(
+            models[1..]
+                .iter()
+                .all(|model| model.reasoning_efforts.is_none())
+        );
+    }
+
     #[test]
     fn opencode_go_metadata_is_parsed_deduplicated_and_bounded() {
         let body = serde_json::json!({"data": [{

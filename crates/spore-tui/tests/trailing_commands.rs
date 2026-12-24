@@ -3,6 +3,7 @@ use spore_protocol::Command;
 use spore_tui::{
     ClientState,
     commands::{Interaction, Mode, Pending},
+    completion::SkillSpec,
 };
 
 fn prompt(action: Option<spore_tui::commands::Action>) -> String {
@@ -18,6 +19,18 @@ fn prompt(action: Option<spore_tui::commands::Action>) -> String {
 fn skill_tokens_are_prompt_text_and_multiple_are_preserved() {
     let mut ui = Interaction::default();
     let mut state = ClientState::default();
+    state.skills = vec![
+        SkillSpec {
+            name: "one".into(),
+            description: String::new(),
+            model_invocable: false,
+        },
+        SkillSpec {
+            name: "two".into(),
+            description: String::new(),
+            model_invocable: false,
+        },
+    ];
     assert_eq!(
         prompt(ui.submit("/skill:one", &mut state).unwrap()),
         "/skill:one"
@@ -218,11 +231,10 @@ fn interactive_commands_with_a_prompt_are_rejected_without_losing_input() {
 }
 
 #[test]
-fn unknown_trailing_slash_text_stays_literal() {
+fn unknown_trailing_slash_text_stays_literal_but_a_solo_unknown_command_fails() {
     let mut ui = Interaction::default();
     let mut state = ClientState::default();
     let action = ui.submit("Fix\n/nope", &mut state).unwrap();
     assert_eq!(prompt(action), "Fix\n/nope");
-    let action = ui.submit("/nope", &mut state).unwrap();
-    assert_eq!(prompt(action), "/nope");
+    assert!(ui.submit("/nope", &mut state).is_err());
 }

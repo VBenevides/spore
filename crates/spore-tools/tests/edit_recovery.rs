@@ -303,20 +303,28 @@ fn edit_schema_and_prompt_describe_the_receipt_lifecycle() {
         .unwrap();
     let description = &edit.definition().description;
     for expected in [
-        "Every edit attempt consumes the recorded ranges",
-        "newest activity for that path",
-        "Read the file again after any edit attempt",
-        "Read-Range: 1-0",
+        "Attempts consume read ranges",
+        "exact version, unique matches, no overlaps",
+        "Displayed changed lines authorize follow-up edits",
+        "Batch preflight precedes ordered, not atomic, writes",
+        "Read complete matches first",
     ] {
         assert!(
             description.contains(expected),
             "missing {expected:?} in {description}"
         );
     }
+    for dropped in ["Carried-Range rebases", "Reread affected paths"] {
+        assert!(
+            !description.contains(dropped),
+            "{dropped} is in errors, not the description"
+        );
+    }
     let snippet = edit.prompt_snippet().unwrap();
     for expected in [
-        "successful or failed edit consumes the receipt",
-        "read again after any edit attempt",
+        "files[] for a preflighted batch",
+        "Inspect changed lines",
+        "reread omitted/stale ranges",
         "Read-Range: 1-0",
     ] {
         assert!(
@@ -541,6 +549,10 @@ async fn batch_edit_forms_are_validated_before_the_receipt_is_consumed() {
             json!({"path":"file","old_text":"alpha"}),
             "missing new_text",
         ),
+        (
+            json!({"file":"file","edits":[{"old_text":"alpha","new_text":"x"}]}),
+            "use \"path\"",
+        ),
     ] {
         let error = fixture
             .call("edit", arguments)
@@ -745,7 +757,7 @@ async fn complete_sed_ranges_authorize_edits_inside_the_range() {
 
 #[tokio::test]
 async fn truncated_shell_reads_keep_output_but_require_a_valid_read_before_editing() {
-    let content: String = (1..=2200)
+    let content: String = (1..=3200)
         .map(|line| format!("row-{line:04}-{}\n", "x".repeat(80)))
         .collect();
     let fixture = Fixture::new(&content).await;
@@ -891,5 +903,191 @@ async fn relative_reads_and_absolute_edits_share_a_receipt() {
         .await
         .expect("a relative read authorizes an absolute edit of the same file");
     assert_eq!(fixture.contents(), "one\nTWO\nthree\n");
+    fixture.close().await;
+}
+
+async fn failed_edit(fixture: &Fixture, old: &str) -> String {
+    fixture
+        .call(
+            "edit",
+            json!({"path":"file","old_text":old,"new_text":"replacement"}),
+        )
+        .await
+        .unwrap_err()
+        .to_string()
+}
+
+#[tokio::test]
+async fn hint_names_the_nearest_lines_and_the_first_difference() {
+    let content = "fn alpha() {}\nfn beta() {}\nfn gamma() {}\n";
+    let fixture = Fixture::new(content).await;
+    fixture.call("read", json!({"path":"file"})).await.unwrap();
+    let error = failed_edit(&fixture, "fn betx() {}\n").await;
+    for expected in [
+        "edit text was not found",
+        "nearest text in",
+        "2 | fn beta() {}",
+        "first difference at line 2",
+        "\"fn betx() {}\"",
+    ] {
+        assert!(error.contains(expected), "missing {expected:?} in {error}");
+    }
+    assert_eq!(fixture.contents(), content);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn hint_names_an_indentation_difference_and_never_applies_the_edit() {
+    let content = "fn main() {\n\tlet value = 1;\n}\n";
+    let fixture = Fixture::new(content).await;
+    fixture.call("read", json!({"path":"file"})).await.unwrap();
+    let error = failed_edit(&fixture, "    let value = 1;").await;
+    assert!(
+        error.contains("only leading or trailing whitespace"),
+        "{error}"
+    );
+    assert!(error.contains("2 | \tlet value = 1;"), "{error}");
+    assert_eq!(fixture.contents(), content);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn no_hint_when_no_line_is_similar() {
+    let content = "alpha\nbeta\ngamma\n";
+    let fixture = Fixture::new(content).await;
+    fixture.call("read", json!({"path":"file"})).await.unwrap();
+    let error = failed_edit(&fixture, "zzzzzzzzzz qqqqqqqqqq").await;
+    assert!(error.contains("edit text was not found"), "{error}");
+    assert!(!error.contains("nearest text"), "{error}");
+    assert!(!error.contains("first difference"), "{error}");
+    assert_eq!(fixture.contents(), content);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn hint_never_shows_lines_outside_the_read_range() {
+    let content = "one\ntwo\nsecret_marker_line = 1\nfour\n";
+    let fixture = Fixture::new(content).await;
+    fixture
+        .call("read", json!({"path":"file","offset":1,"limit":2}))
+        .await
+        .unwrap();
+    let error = failed_edit(&fixture, "secret_marker_line = 2").await;
+    assert!(!error.contains("secret_marker_line"), "{error}");
+    assert!(
+        error.contains("outside the authorized read range"),
+        "{error}"
+    );
+    assert!(error.contains("line 3"), "{error}");
+    assert!(error.contains("read 1-8"), "{error}");
+    assert_eq!(fixture.contents(), content);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn hint_on_a_50000_line_file_is_fast_and_bounded() {
+    let mut content = String::new();
+    for index in 0..50_000 {
+        content.push_str(&format!("line number {index} of the generated file\n"));
+    }
+    let fixture = Fixture::new(&content).await;
+    fixture.call("read", json!({"path":"file"})).await.unwrap();
+    let old: String = (30_000..30_040)
+        .map(|index| format!("line number {index} of the generated fil\n"))
+        .collect();
+    let started = std::time::Instant::now();
+    let error = failed_edit(&fixture, &old).await;
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    let shown = error.lines().filter(|line| line.contains(" | ")).count();
+    assert!(shown <= 20, "{shown} lines in {error}");
+    assert!(error.contains("nearest text"), "{error}");
+    assert_eq!(fixture.contents(), content);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn empty_or_blank_old_text_keeps_the_current_message() {
+    let content = "alpha\n  \nbeta\n";
+    let fixture = Fixture::new(content).await;
+    fixture.call("read", json!({"path":"file"})).await.unwrap();
+    let error = failed_edit(&fixture, "     ").await;
+    assert!(error.contains("edit text was not found"), "{error}");
+    assert!(!error.contains("nearest text"), "{error}");
+    let error = failed_edit(&fixture, "").await;
+    assert!(error.contains("empty old_text"), "{error}");
+    assert!(!error.contains("nearest text"), "{error}");
+    assert_eq!(fixture.contents(), content);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn hint_keeps_line_numbers_for_crlf_and_never_splits_unicode() {
+    let content = "first\r\ncafé au lait\r\nnaïve façade\r\nlast\r\n";
+    let fixture = Fixture::new(content).await;
+    fixture.call("read", json!({"path":"file"})).await.unwrap();
+    let error = failed_edit(&fixture, "naïve facade").await;
+    assert!(error.contains("3 | naïve façade"), "{error}");
+    assert!(error.contains("first difference at line 3"), "{error}");
+    assert_eq!(fixture.contents(), content);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn batch_failure_names_the_entry_and_leaves_the_file_unchanged() {
+    let content = "alpha\nbeta\ngamma\n";
+    let fixture = Fixture::new(content).await;
+    fixture.call("read", json!({"path":"file"})).await.unwrap();
+    let error = fixture
+        .call(
+            "edit",
+            json!({"path":"file","edits":[
+                {"old_text":"alpha","new_text":"ALPHA"},
+                {"old_text":"betx","new_text":"BETA"},
+                {"old_text":"gamma","new_text":"GAMMA"}
+            ]}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("edit 2 of 3"), "{error}");
+    assert!(error.contains("2 | beta"), "{error}");
+    assert_eq!(fixture.contents(), content);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn long_lines_in_the_hint_are_cut_on_a_character_boundary() {
+    let long = format!("prefix {}", "é".repeat(500));
+    let content = format!("{long}\nshort\n");
+    let fixture = Fixture::new(&content).await;
+    fixture.call("read", json!({"path":"file"})).await.unwrap();
+    let error = failed_edit(&fixture, &format!("prefix {}x", "é".repeat(500))).await;
+    assert!(error.contains('…'), "{error}");
+    assert!(!error.contains(&"é".repeat(300)), "{error}");
+    assert_eq!(fixture.contents(), content);
+    fixture.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hint_never_reads_through_a_symlink() {
+    let fixture = Fixture::new("alpha\n").await;
+    let secret = fixture.root.path().join("secret.txt");
+    std::fs::write(&secret, "private_marker_value = 1\n").unwrap();
+    std::os::unix::fs::symlink(&secret, fixture.root.path().join("link")).unwrap();
+    let error = fixture
+        .call(
+            "edit",
+            json!({"path":"link","old_text":"private_marker_value = 2","new_text":"x"}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(!error.contains("private_marker_value"), "{error}");
+    assert!(!error.contains("nearest text"), "{error}");
+    assert_eq!(
+        std::fs::read_to_string(&secret).unwrap(),
+        "private_marker_value = 1\n"
+    );
     fixture.close().await;
 }

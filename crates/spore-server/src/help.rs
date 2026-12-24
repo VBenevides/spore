@@ -12,6 +12,7 @@ SYNOPSIS
     spore-server key PROVIDER [SERVER OPTIONS]
     spore-server accounts PROVIDER [--select ID|--remove ID] [SERVER OPTIONS]
     spore-server models PROVIDER [--refresh] [SERVER OPTIONS]
+    spore-server catalog [--refresh] [SERVER OPTIONS]
     spore-server prompt show|set FILE|reset [SERVER OPTIONS]
     spore-server inspect SESSION [SERVER OPTIONS]
     spore-server reconcile SESSION --prompt-id N --tool-call ID
@@ -58,6 +59,12 @@ COMMANDS
     models PROVIDER [--refresh]
         List the provider model catalog as JSON, optionally refreshing the
         private bounded discovery cache.
+
+    catalog [--refresh]
+        Print the models that the public catalog added after this release, as
+        JSON. --refresh asks the public catalogs now for each route that has an
+        account or key. SPORE_MODEL_CATALOG_REFRESH=off stops the automatic
+        check, and SPORE_MODEL_CATALOG_URL replaces the catalog address.
 
     prompt show|set FILE|reset
         show prints the redacted effective static system prompt. set reads one
@@ -109,18 +116,26 @@ OPTIONS
             Values may contain '=' and are at most 4096 bytes. Only
             allowlisted build and toolchain keys are accepted; credential-like
             keys such as API_KEY, TOKEN, SECRET, and PASSWORD are always
-            rejected. Shell children start with a cleared environment and
-            receive only explicit entries, never the full host environment.
-            backend none applies these values on the host; bubblewrap, docker,
-            and podman keep their own private environment.
+            rejected. Host commands inherit the launching shell's environment
+            with a fixed list of provider-key names and Spore variables filtered
+            out. Other tokens may be inherited. Explicit entries override inherited
+            values. Use --clean-env to disable inheritance.
+            Sandbox backends keep their own private environment.
 
         --shell-home PATH
             Select the stable absolute HOME and TMPDIR for shell commands
-            under backend none. The default is state_dir/shell, owned by the
-            current state and recreated with each fresh trial state. The path
-            must be absolute and at most 4096 bytes, and is created owner-only
-            if missing. Command-line values override configuration. Sandbox
-            backends ignore it and keep a private home.
+            under backend none. By default, host commands preserve the launching
+            shell's HOME and TMPDIR. With --clean-env, the default is state_dir/shell.
+            The path must be absolute and at most 4096 bytes. Missing directories
+            are created owner-only. Sandbox backends keep a private home.
+
+        --clean-env
+            Disable host shell environment inheritance. Shell commands receive
+            explicit --shell-env entries and the required baseline variables.
+
+        --sandbox-ssh-agent|--no-sandbox-ssh-agent
+            Enable or disable forwarding the SSH agent socket into supported
+            sandboxes. This does not copy private keys.
 
         --read-only DIR
             Add a read-only reference root. May be repeated, up to 32 roots.
@@ -131,6 +146,34 @@ OPTIONS
             delegation. Credential and model writes are rejected, the proxy
             listener cannot be started, and the guard protects state and
             credential paths. Settings stay editable.
+
+        --agent-backend spore-regular|spore-slim
+            Select the agent-component preset independently of --backend.
+            The default is spore-regular. spore-slim is a Spore backend derived
+            from Pi 1.10.0. It runs in Rust with guarded tools and inline
+            compaction. No Node or SDK is required. The agent identifies as Spore.
+            Legacy aliases: pi-rewrite/pi-native select spore-slim;
+            spore-native selects spore-regular. Compaction thresholds are shared.
+
+        --pi-sdk ABSOLUTE_PACKAGE_DIRECTORY
+            Deprecated compatibility option. The Rust backend ignores it.
+            No package is loaded or executed.
+
+        --system-prompt-source spore-regular|spore-slim
+        --instructions-source spore-regular|spore-slim
+        --tools-source spore-regular|spore-slim
+        --tool-schemas-source spore-regular|spore-slim
+        --tool-output-source spore-regular|spore-slim
+        --agent-loop-source spore-regular|spore-slim
+        --context-source spore-regular|spore-slim
+        --transport-source spore-regular|spore-slim
+            Override individual components. Order does not affect inheritance.
+            Schemas/output inherit --tools-source unless explicitly overridden.
+            Every selector accepts the legacy aliases listed under --agent-backend.
+            Slim tools are read, bash, edit, and write. Regular retains its extended
+            tools with slim schema or output overrides. Both presets support all
+            registered providers, including API-key and subscription routes.
+            Credentials, model, reasoning, approvals, and sandbox stay unchanged.
 
         --backend bubblewrap|none|docker|podman
             Select the execution backend. Bubblewrap is the default. none is
@@ -164,10 +207,12 @@ OPTIONS
             Print this help text to standard error and exit successfully.
 
     Models and policy
-        --provider openai|anthropic|codex|claude|opencode|opencode-go
-            Select the provider route. A fresh state has no provider. With
-            --model, this selects the default route; without an explicit
-            model, the provider's built-in default model is used.
+        --provider ROUTE
+            Select a provider route: openai, openai-compatible, anthropic,
+            codex, claude, commandcode, commandcode-sub, opencode, or
+            opencode-go. A fresh state has no provider. With --model, this
+            selects the default route; without an explicit model, the
+            provider's built-in default model is used.
 
         --model ID
             Select a model identity of 1 through 256 characters. Explicit
@@ -175,13 +220,14 @@ OPTIONS
             does not select a provider.
 
         --thinking-level none|minimal|low|medium|high|xhigh|max
-    --reasoning-trace / --no-reasoning-trace
-        Stream and journal provider-exposed reasoning (default: on).
             Set an explicit reasoning effort on a model that advertises it.
             Supported levels come from provider metadata; unsupported levels
             are rejected with the supported list; no silent clamping. Omit
             it to leave the preference unset; none is explicit off, not an
             absent preference.
+
+        --reasoning-trace / --no-reasoning-trace
+            Stream and journal provider-exposed reasoning (default: on).
 
         --role ROLE=PROVIDER/MODEL
             Assign a provider/model route to a model role. May be repeated;
@@ -222,10 +268,10 @@ OPTIONS
             persisted policy. A profile never changes this value.
 
         --tools-profile default|minimal
-            Force the settings-UI Default tool set (read, write, edit, bash, jobs,
-            discover_tools, web_search, ask_user_question, resources) or the Minimal set
-            (read, write, edit, bash, jobs). The explicit selection beats
-            --profile.
+            Force the settings-UI Default tool set (read, search, write, edit, bash,
+            jobs, service, discover_tools, web_search, ask_user_question, resources)
+            or the Minimal set (read, search, write, edit, bash, jobs, service).
+            The explicit selection beats --profile.
 
         --act|--ask
             Select ACT or ASK tool mode. ACT is the default. ASK advertises
@@ -236,11 +282,11 @@ OPTIONS
             prompt. The default is off.
 
         --delegate|--no-delegate
-            Enable or disable delegated child agents. Delegation is on by
-            default and requires an isolated backend. An explicit
-            --backend none must be paired with --no-delegate.
+            Enable or disable delegated child agents. Delegation is off by
+            default. Children use the selected backend. With --backend none,
+            children run with host-user privileges and no OS isolation.
 
-        --max-agents N
+        --max-subagents N
             Limit concurrent child agents, from 1 through 8. The default is 2
             and excludes the main agent.
 
@@ -270,8 +316,8 @@ PROFILES
 
 ROLES
     Repeat --role for default, smol, slow, plan, commit, vision, task, or
-    advisor. Values are PROVIDER/MODEL, with providers openai, anthropic,
-    codex, claude, opencode, and opencode-go.
+    advisor. Values are PROVIDER/MODEL, with the provider routes that
+    --provider accepts.
 
     Credentials and billing routes stay separate. A role uses its own
     provider's environment key or stored account pool and never borrows
@@ -291,16 +337,19 @@ AUTO-RESUME
     no cross-workspace auto-resume.
 
 PROVIDERS
-    Routes are openai, anthropic, codex, claude, opencode, and opencode-go.
-    login uses manual browser completion, except login opencode-go which uses
-    device-code OAuth by default (--method oauth). Use key opencode-go for an
-    API key. Key input is read from standard input.
+    Routes are openai, openai-compatible, anthropic, codex, claude,
+    commandcode, commandcode-sub, opencode, and opencode-go. login uses
+    manual browser completion, except login opencode-go which uses
+    device-code OAuth by default (--method oauth). Use key commandcode for
+    a Command Code API key, or key opencode-go for an API key. Key input
+    is read from standard input.
 
     API-key environment variables are OPENAI_API_KEY, ANTHROPIC_API_KEY,
-    OPENCODE_API_KEY, and OPENCODE_GO_API_KEY. Launch environment keys take
-    precedence over stored keys. Subscription requests never switch
-    automatically to API-key billing, and API and subscription credits remain
-    separate.
+    OPENAI_COMPATIBLE_API_KEY, OPENCODE_API_KEY, OPENCODE_GO_API_KEY,
+    COMMAND_CODE_API_KEY, and COMMAND_CODE_SUB_API_KEY. Launch environment
+    keys take precedence over stored keys. Subscription requests never
+    switch automatically to API-key billing, and API and subscription
+    credits remain separate.
 
 ",
     include_str!("../../../docs/state-layout.txt"),
@@ -315,7 +364,7 @@ ENVIRONMENT
         defaults to ~/.spore.
 
     OPENAI_API_KEY, ANTHROPIC_API_KEY, OPENCODE_API_KEY,
-    OPENCODE_GO_API_KEY
+    OPENCODE_GO_API_KEY, COMMAND_CODE_API_KEY
         Provider API keys. Explicit host input wins over the environment, and
         the environment wins over a stored key.
 

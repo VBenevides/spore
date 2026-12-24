@@ -5,12 +5,12 @@ use std::collections::BTreeMap;
 
 /// Tools that are always advertised with an eager schema. The tool list shows
 /// them under the `Minimal` heading.
-pub const MINIMAL_TOOL_CHOICES: [&str; 5] = ["read", "write", "edit", "bash", "jobs"];
+pub const MINIMAL_TOOL_CHOICES: [&str; 7] =
+    ["read", "search", "write", "edit", "bash", "jobs", "service"];
 /// Tools that need `discover_tools` before their schema is advertised. The tool
 /// list shows them under the `Optional` heading, with `discover_tools` first.
-pub const OPTIONAL_TOOL_CHOICES: [&str; 16] = [
+pub const OPTIONAL_TOOL_CHOICES: [&str; 15] = [
     "discover_tools",
-    "search",
     "ast_search",
     "lsp",
     "debugger",
@@ -28,14 +28,15 @@ pub const OPTIONAL_TOOL_CHOICES: [&str; 16] = [
 ];
 /// Every offered tool: the minimal names first, then `discover_tools`, then the
 /// other optional names. Validation and `choices("tools")` use this order.
-pub const TOOL_CHOICES: [&str; 21] = [
+pub const TOOL_CHOICES: [&str; 22] = [
     "read",
+    "search",
     "write",
     "edit",
     "bash",
     "jobs",
+    "service",
     "discover_tools",
-    "search",
     "ast_search",
     "lsp",
     "debugger",
@@ -54,12 +55,14 @@ pub const TOOL_CHOICES: [&str; 21] = [
 
 /// Tools a fresh installation enables. The settings UI shows the same set as
 /// the Default profile, and the harness uses it for `Config::default()`.
-pub const DEFAULT_TOOLS: [&str; 9] = [
+pub const DEFAULT_TOOLS: [&str; 11] = [
     "read",
+    "search",
     "write",
     "edit",
     "bash",
     "jobs",
+    "service",
     "discover_tools",
     "web_search",
     "ask_user_question",
@@ -85,15 +88,31 @@ fn mcp_tool(name: &str) -> bool {
     })
 }
 
-pub const GROUPS: [&str; 6] = [
+/// Settings tabs, in display order. The new `Sandbox` tab owns the execution
+/// backend and its mounts, so a reader does not look for them under the model
+/// capabilities.
+pub const GROUPS: [&str; 8] = [
     "General",
     "Auth & Models",
     "AI Capabilities",
+    "Sandbox",
     "Interface",
     "Compaction",
     "API Proxy",
+    "Extensions",
 ];
-pub const RESETTABLE: [&str; 50] = [
+pub const GROUP_GENERAL: &str = GROUPS[0];
+pub const GROUP_AUTH: &str = GROUPS[1];
+pub const GROUP_AI: &str = GROUPS[2];
+pub const GROUP_SANDBOX: &str = GROUPS[3];
+pub const GROUP_INTERFACE: &str = GROUPS[4];
+pub const GROUP_COMPACTION: &str = GROUPS[5];
+pub const GROUP_API_PROXY: &str = GROUPS[6];
+pub const GROUP_EXTENSIONS: &str = GROUPS[7];
+pub const RESETTABLE: [&str; 60] = [
+    "agent_backend",
+    "extensions.typst",
+    "extensions.ouro",
     "interface.composer_mode",
     "interface.composer_line_numbers",
     "pinned_model",
@@ -119,7 +138,7 @@ pub const RESETTABLE: [&str; 50] = [
     "tools",
     "defer_optional_tools",
     "delegation_enabled",
-    "max_agents",
+    "max_subagents",
     "reasoning_effort",
     "interface.colors",
     "interface.theme",
@@ -130,16 +149,23 @@ pub const RESETTABLE: [&str; 50] = [
     "provider_retries",
     "provider_rotation",
     "auto_continue_on_quota",
-    "automatic_job_response",
+    "job_budget_ms",
     "compact_threshold_percent",
     "compact_after_tokens",
     "compact_keep_recent_tokens",
     "compact_summary_tokens",
-    "compact_parallel_prepare",
-    "compact_background",
     "sandbox_network",
+    "sandbox_ssh_agent",
+    "web_network",
     "sandbox_read_only_home",
+    "sandbox_cpu_cores",
+    "sandbox_memory_mb",
+    "sandbox_scratch_mb",
+    "credentials_aws",
+    "credentials_gcloud",
+    "credentials_kubernetes",
     "read_only_roots",
+    "writable_roots",
     "session_retention_days",
     "archived_tool_limit_kb",
     "git.name",
@@ -149,6 +175,8 @@ pub const RESETTABLE: [&str; 50] = [
 /// Default age at which an idle session journal becomes eligible for deletion.
 /// Seven days keeps a week of sessions without unbounded growth.
 pub const DEFAULT_SESSION_RETENTION_DAYS: u64 = 7;
+/// Default limit for the scratch of one session: 10 GiB. Zero means no limit.
+pub const DEFAULT_SANDBOX_SCRATCH_MB: u64 = 10_240;
 /// Default cap for one archived tool output. Model context never reads archived
 /// records, so the stored text is display-only.
 pub const DEFAULT_ARCHIVED_TOOL_LIMIT_KB: u64 = 32;
@@ -169,7 +197,7 @@ pub const DEFAULT_MODEL_KEYS: [&str; 7] = [
     "default_models.septenary",
 ];
 
-pub const CONFIG_KEYS: [&str; 58] = [
+pub const CONFIG_KEYS: [&str; 65] = [
     "pinned_model",
     "workspace",
     "backend",
@@ -177,7 +205,14 @@ pub const CONFIG_KEYS: [&str; 58] = [
     "quota",
     "sandbox_scan_limit",
     "sandbox_network",
+    "sandbox_ssh_agent",
     "sandbox_read_only_home",
+    "sandbox_cpu_cores",
+    "sandbox_memory_mb",
+    "sandbox_scratch_mb",
+    "credentials_aws",
+    "credentials_gcloud",
+    "credentials_kubernetes",
     "mode",
     "permission_mode",
     "auto_resume",
@@ -189,15 +224,13 @@ pub const CONFIG_KEYS: [&str; 58] = [
     "provider_retries",
     "provider_rotation",
     "auto_continue_on_quota",
-    "automatic_job_response",
+    "job_budget_ms",
     "reasoning_effort",
     "compact_reserve_tokens",
     "compact_threshold_percent",
     "compact_after_tokens",
     "compact_keep_recent_tokens",
     "compact_summary_tokens",
-    "compact_parallel_prepare",
-    "compact_background",
     "context_prune",
     "stale_tool_chars",
     "instruction_files",
@@ -210,6 +243,7 @@ pub const CONFIG_KEYS: [&str; 58] = [
     "roles",
     "endpoint",
     "read_only_roots",
+    "writable_roots",
     "shell_environment",
     "shell_home",
     "state_dir",
@@ -219,7 +253,7 @@ pub const CONFIG_KEYS: [&str; 58] = [
     "git.email",
     "tools",
     "delegation_enabled",
-    "max_agents",
+    "max_subagents",
     "prewalk",
     "prewalk_into",
     "advisor",
@@ -228,12 +262,14 @@ pub const CONFIG_KEYS: [&str; 58] = [
     "post_edit_diagnostics",
     "background_checks",
     "script",
+    "agent_backend",
 ];
 /// Settings the server reads once while it starts. A change to one of these only
 /// takes effect in a fresh process, so the server restarts itself to apply it.
 /// `state_dir` is deliberately absent: the resumed session name does not exist in
 /// the new directory, so a restart would fail instead of applying the change.
-pub const RESTART_KEYS: [&str; 46] = [
+pub const RESTART_KEYS: [&str; 55] = [
+    "agent_backend",
     "git.name",
     "git.email",
     "pinned_model",
@@ -244,7 +280,14 @@ pub const RESTART_KEYS: [&str; 46] = [
     "quota",
     "sandbox_scan_limit",
     "sandbox_network",
+    "sandbox_ssh_agent",
     "sandbox_read_only_home",
+    "sandbox_cpu_cores",
+    "sandbox_memory_mb",
+    "sandbox_scratch_mb",
+    "credentials_aws",
+    "credentials_gcloud",
+    "credentials_kubernetes",
     "permission_mode",
     "auto_resume",
     "profile",
@@ -268,11 +311,12 @@ pub const RESTART_KEYS: [&str; 46] = [
     "roles",
     "endpoint",
     "read_only_roots",
+    "writable_roots",
     "shell_environment",
     "shell_home",
     "tools",
     "delegation_enabled",
-    "max_agents",
+    "max_subagents",
     "prewalk",
     "prewalk_into",
     "advisor",
@@ -384,6 +428,16 @@ impl Update {
                 k if k.starts_with("skills.") => valid_skill_flag(k, value),
                 k if crate::api_proxy::KEYS.contains(&k) => crate::api_proxy::valid_value(k, value),
                 k if DEFAULT_MODEL_KEYS.contains(&k) => valid_default_model(value),
+                "agent_backend" => value.as_str().is_some_and(|v| {
+                    [
+                        "spore-slim",
+                        "spore-regular",
+                        "pi-rewrite",
+                        "pi-native",
+                        "spore-native",
+                    ]
+                    .contains(&v)
+                }),
                 "provider" => value.as_str().is_some_and(crate::providers::is_known),
                 "model" => value.as_str().is_some_and(|v| {
                     !v.is_empty()
@@ -397,7 +451,7 @@ impl Update {
                 "reasoning_effort" => value.as_str().is_some_and(|level| {
                     ["none", "minimal", "low", "medium", "high", "xhigh", "max"].contains(&level)
                 }),
-                "adhd" => value.is_boolean(),
+                "extensions.typst" | "extensions.ouro" | "adhd" => value.is_boolean(),
                 "backend" => value
                     .as_str()
                     .is_some_and(|v| ["none", "bubblewrap", "docker", "podman"].contains(&v)),
@@ -406,14 +460,26 @@ impl Update {
                     .as_str()
                     .is_some_and(|v| ["strict", "guarded", "permissive", "yolo"].contains(&v)),
                 "delegation_enabled" => value.is_boolean(),
-                "automatic_job_response" => value.is_boolean(),
+                "job_budget_ms" => value.is_u64() || value.is_null(),
                 "defer_optional_tools" => value.is_boolean(),
-                "sandbox_network" => value.is_boolean(),
+                "sandbox_network" | "sandbox_ssh_agent" => value.is_boolean(),
+                "web_network" => value.is_boolean(),
                 "sandbox_read_only_home" => value.is_boolean(),
+                "sandbox_cpu_cores" => value.as_u64().is_some_and(|v| v <= 256),
+                "sandbox_memory_mb" => value
+                    .as_u64()
+                    .is_some_and(|v| v == 0 || (64..=1_048_576).contains(&v)),
+                "sandbox_scratch_mb" => value
+                    .as_u64()
+                    .is_some_and(|v| v == 0 || (64..=16_777_216).contains(&v)),
+                "credentials_aws" | "credentials_gcloud" | "credentials_kubernetes" => {
+                    value.is_boolean()
+                }
                 "read_only_roots" => valid_read_only_roots(value),
+                "writable_roots" => valid_read_only_roots(value),
                 // Trusted config-file and launch-flag configuration only.
                 "shell_environment" | "shell_home" => false,
-                "max_agents" => value.as_u64().is_some_and(|v| (1..=8).contains(&v)),
+                "max_subagents" => value.as_u64().is_some_and(|v| (1..=8).contains(&v)),
                 "quota" => value.as_object().is_some_and(|quota| {
                     quota.iter().all(|(field, number)| {
                         QUOTA_FIELDS.contains(&field.as_str())
@@ -429,7 +495,7 @@ impl Update {
                 "compact_after_tokens" => value.as_u64().is_some_and(|v| v <= 1_000_000),
                 "compact_keep_recent_tokens" => value.as_u64().is_some_and(|v| v <= 1_000_000),
                 "compact_summary_tokens" => value.as_u64().is_some_and(|v| v <= 32_768),
-                "compact_background" => value.is_boolean(),
+                "provider_rotation" | "auto_continue_on_quota" => value.is_boolean(),
                 "tools" => valid_tools(value),
                 "modules" => valid_modules(value),
                 "interface.composer_mode" => value
@@ -526,7 +592,7 @@ fn valid_tools(value: &Value) -> bool {
         let has = |name: &str| v.iter().any(|tool| tool == name);
         v.len() <= 64
             && (!has("checks") || (has("jobs") && has("bash")))
-            && (!has("jobs") || has("bash"))
+            && (!(has("jobs") || has("service")) || has("bash"))
             && v.iter().enumerate().all(|(i, t)| {
                 t.as_str()
                     .is_some_and(|s| TOOL_CHOICES.contains(&s) || mcp_tool(s))
@@ -651,36 +717,43 @@ pub fn display_value(value: &Value) -> String {
 
 pub fn kind(key: &str) -> &'static str {
     match key {
+        "extensions.typst" | "extensions.ouro" => "boolean",
         "api_proxy.port" => "number",
         "api_proxy.provider_model" | "pinned_model" => "model-route",
         "api_proxy.compatibility" | "api_proxy.reasoning_level" => "enum",
         "api_proxy.max_body_bytes" => "number",
         k if DEFAULT_MODEL_KEYS.contains(&k) => "model-route",
-        "provider" | "backend" | "mode" | "permission_mode" | "reasoning_effort" => "enum",
+        "agent_backend" | "provider" | "backend" | "mode" | "permission_mode"
+        | "reasoning_effort" => "enum",
         "model" | "fallback" => "text",
         "git.name" | "git.email" => "text",
         "tools" => "list",
         "modules" => "list",
         "quota" => "quota",
         "read_only_roots" => "list",
-        "max_agents"
+        "writable_roots" => "list",
+        "max_subagents"
         | "compact_reserve_tokens"
         | "compact_threshold_percent"
         | "compact_after_tokens"
         | "compact_keep_recent_tokens"
         | "compact_summary_tokens" => "number",
+        "job_budget_ms" => "number",
         "delegation_enabled"
         | "auto_resume"
         | "adhd"
         | "provider_rotation"
         | "auto_continue_on_quota"
-        | "automatic_job_response"
-        | "compact_background"
-        | "compact_parallel_prepare"
         | "sandbox_network"
+        | "sandbox_ssh_agent"
+        | "web_network"
         | "sandbox_read_only_home"
+        | "credentials_aws"
+        | "credentials_gcloud"
+        | "credentials_kubernetes"
         | "defer_optional_tools" => "boolean",
         "session_retention_days" | "archived_tool_limit_kb" => "number",
+        "sandbox_cpu_cores" | "sandbox_memory_mb" | "sandbox_scratch_mb" => "number",
         "interface.theme" | "interface.status_preset" | "interface.composer_mode" => "enum",
         "interface.status_segments" => "list",
         "shell_environment" | "shell_home" => "read-only",
@@ -692,6 +765,9 @@ pub fn kind(key: &str) -> &'static str {
 
 pub fn description(key: &str) -> &'static str {
     match key {
+        "agent_backend" => {
+            "Select the agent backend independently of the sandbox. Saving replaces all component overrides and restarts Spore when turns and jobs finish. spore-slim runs in Rust without Pi or Node installed."
+        }
         "pinned_model" => {
             "Force all model calls to this provider/model, without automatic route switching even on quota exhaustion. Auto uses the ordered defaults. Press x to reset to auto."
         }
@@ -709,16 +785,43 @@ pub fn description(key: &str) -> &'static str {
             "Append compact ADHD-friendly presentation rules to the system prompt. Presentation only; safety and project instructions still apply."
         }
         "backend" => {
-            "Execution sandbox for tools. none has no isolation; Bubblewrap isolates files and network."
+            "Default backend for sessions without a stored choice. Use /sandbox to set only the current session. none has no isolation; Bubblewrap isolates files and network."
         }
         "sandbox_network" => {
             "Bubblewrap shares host networking by default. Disable this to run sandboxed tools without network access. Separate from web_network, which controls web tool access."
         }
+        "sandbox_ssh_agent" => {
+            "Expose the host SSH agent to sandbox commands. Commands can authenticate and sign with loaded keys; private keys are not exposed. This access is not GitHub-scoped. Disabled by default; applies on the restart that Apply performs."
+        }
+        "web_network" => {
+            "Server egress for the web_search and url_context tools. Separate from sandbox_network, which controls shell network access. Queries and URLs go to public servers, so do not submit secrets. Applies on the restart that Apply performs."
+        }
         "sandbox_read_only_home" => {
-            "Mount the host HOME read-only at /home/agent so other repositories are readable. The current workspace stays writable at /workspace. Spore state stays readable; the account store and known credential paths are masked. Not available with the none backend."
+            "Mount the host HOME read-only at its real path so other repositories are readable, and set HOME to that path. A tool config that holds an absolute path under the home then resolves. The current workspace stays writable at its host path and at /workspace. Spore state stays readable; the account store and known credential paths are masked. Not available with the none backend."
+        }
+        "sandbox_cpu_cores" => {
+            "Maximum CPU cores one shell command may use. Zero keeps every core this process may use. The limit is a CPU affinity mask, so a build cannot spread over all cores."
+        }
+        "sandbox_scratch_mb" => {
+            "Maximum disk space for the private scratch of one session, in mebibytes. Zero means no limit. The host measures the allocated size every two seconds while a command runs and ends the command with a named error when the total passes the limit. This is a guard against a runaway command and not a hard ceiling. A fast writer can pass the limit by a large margin before the next check: a test that wrote 1500 MiB against a 64 MiB limit ended with the whole file on disk. A file that a process deleted and still holds open is not counted. The scratch is the private /tmp and the output directory of the sandbox. Project files and build directories inside the project are not counted."
+        }
+        "sandbox_memory_mb" => {
+            "Maximum memory one shell command may use, in mebibytes. Zero means no limit. The limit uses a cgroup v2 memory bound, so the kernel stops the work instead of the host running out of memory. A host without a delegated cgroup refuses the command instead of ignoring the limit."
+        }
+        "credentials_aws" => {
+            "Let the agent read the AWS shared credentials and config files under the home directory. The access key and secret become model context, and any shell command can read them. Turn this off when the work is done."
+        }
+        "credentials_gcloud" => {
+            "Let the agent read the Google Cloud application default credentials under the home directory. The refresh token becomes model context, and any shell command can read it. Turn this off when the work is done."
+        }
+        "credentials_kubernetes" => {
+            "Let the agent read the Kubernetes client configuration under the home directory. The cluster credentials become model context, and any shell command can read them. Turn this off when the work is done."
         }
         "read_only_roots" => {
             "Additional absolute host paths exposed read-only inside the sandbox. They become readable to sandboxed tools; mount only directories that are safe to read."
+        }
+        "writable_roots" => {
+            "Additional absolute host paths that stay writable inside the sandbox, mounted at the same path as on the host. The project files are writable, and .git/hooks, .git/config, and .spore stay read-only. The none backend ignores the mount and keeps the guard rules."
         }
         "shell_environment" => {
             "Explicit allowlisted environment map for child shell commands, including build caches and toolchain paths such as PATH, GOPATH, GOMODCACHE, GOCACHE, GOTMPDIR, and GOROOT. The provider process environment is never inherited, and secret-bearing names are refused. Set only through a trusted configuration file or launch flags."
@@ -766,16 +869,15 @@ pub fn description(key: &str) -> &'static str {
         "compact_summary_tokens" => {
             "Maximum output tokens for one historical summary. Split interactions use at most 8000."
         }
-        "compact_background" => {
-            "Run manual compaction in a spawned background task while prompts wait. Automatic compaction still runs inline."
-        }
         "context_prune" => {
             "Reduce old successful tool-result text in the model view. Durable history is unchanged."
         }
         "delegation_enabled" => {
             "Allow bounded child agents in private workspace copies. Child results need review."
         }
-        "max_agents" => "Maximum concurrent delegated children, from 1 to 8.",
+        "max_subagents" => {
+            "Maximum concurrent subagents besides the orchestrator, from 1 to 8. Default 2."
+        }
         "defer_optional_tools" => {
             "Keep optional built-in tool schemas hidden until discover_tools loads them for the session."
         }
@@ -823,8 +925,12 @@ pub fn description(key: &str) -> &'static str {
 
 pub fn title(key: &str) -> String {
     let known = match key {
+        "extensions.typst" => Some("Typst"),
+        "extensions.ouro" => Some("Ouro"),
         "auth.codex" => Some("Codex"),
         "auth.claude" => Some("Claude"),
+        "auth.commandcode" => Some("Command Code"),
+        "auth.commandcode-sub" => Some("Command Code (subscription)"),
         "auth.openai" => Some("OpenAI"),
         "auth.anthropic" => Some("Anthropic"),
         "auth.opencode" => Some("opencode"),
@@ -842,6 +948,11 @@ pub fn title(key: &str) -> String {
         "api_proxy.reasoning_level" => Some("Reasoning level"),
         "api_proxy.compatibility" => Some("Provider compatibility"),
         "api_proxy.max_body_bytes" => Some("Body limit"),
+        "permissions.deny_read" => Some("Blocked paths"),
+        "permissions.deny_write" => Some("Read-only paths"),
+        "permissions.allow_exceptions" => Some("Allowed exceptions"),
+        "permissions.writable_roots" => Some("Extra writable roots"),
+        "goals.manage" => Some("Goal templates"),
         "provider" => Some("Provider"),
         "model" => Some("Model"),
         "fallback" => Some("Fallback model"),
@@ -851,19 +962,21 @@ pub fn title(key: &str) -> String {
         "prewalk_into" => Some("Prewalk role"),
         "advisor" => Some("Advisor"),
         "endpoint" => Some("API endpoint"),
-        "backend" => Some("Sandbox backend"),
+        "agent_backend" => Some("Backend"),
+        "backend" => Some("Default sandbox backend"),
         "sandbox_network" => Some("Sandbox network"),
-        "sandbox_read_only_home" => Some("Read-only home"),
+        "sandbox_ssh_agent" => Some("Sandbox SSH agent"),
+        "web_network" => Some("Web network"),
+        "sandbox_read_only_home" => Some("Make home visible"),
         "mode" => Some("Tool mode"),
         "permission_mode" => Some("Permission mode"),
         "auto_resume" => Some("Auto-resume session"),
-        "automatic_job_response" => Some("Automatic job response"),
+        "job_budget_ms" => Some("Job budget ms"),
         "compact_reserve_tokens" => Some("Compaction reserve tokens"),
         "compact_threshold_percent" => Some("Compaction threshold percent"),
         "compact_after_tokens" => Some("Compaction after tokens"),
         "compact_keep_recent_tokens" => Some("Recent context tokens"),
         "compact_summary_tokens" => Some("Summary output tokens"),
-        "compact_background" => Some("Background compaction"),
         "context_prune" => Some("Context pruning"),
         "profile" => Some("Launch profile"),
         "tools" => Some("Enabled tools"),
@@ -875,7 +988,14 @@ pub fn title(key: &str) -> String {
         "archived_tool_limit_kb" => Some("Prune archived tools (KB)"),
         "git.name" => Some("Name"),
         "git.email" => Some("Email"),
-        "read_only_roots" => Some("Read-only paths"),
+        "sandbox_cpu_cores" => Some("Maximum CPU cores"),
+        "sandbox_memory_mb" => Some("Maximum memory (MiB)"),
+        "sandbox_scratch_mb" => Some("Maximum scratch disk (MiB)"),
+        "credentials_aws" => Some("Allow AWS credentials"),
+        "credentials_gcloud" => Some("Allow Google Cloud credentials"),
+        "credentials_kubernetes" => Some("Allow Kubernetes credentials"),
+        "read_only_roots" => Some("Read-only mounts"),
+        "writable_roots" => Some("Writable project roots"),
         "shell_environment" => Some("Shell environment"),
         "shell_home" => Some("Shell home"),
         "sandbox_scan_limit" => Some("Secret scan limit"),
@@ -912,11 +1032,15 @@ pub fn max_length(key: &str) -> usize {
         "interface.theme" | "interface.status_preset" | "interface.composer_mode" => 16,
         "interface.status_segments" => 192,
         "read_only_roots" => 4096,
+        "writable_roots" => 4096,
         "shell_environment" | "shell_home" => 4096,
         // Numeric bounds: 100 is three digits; one million is seven.
         "compact_threshold_percent" => 3,
         "compact_reserve_tokens" | "compact_after_tokens" => 7,
         "session_retention_days" => 3,
+        "sandbox_cpu_cores" => 3,
+        "sandbox_memory_mb" => 7,
+        "sandbox_scratch_mb" => 8,
         "archived_tool_limit_kb" => 4,
         "git.name" => 256,
         "git.email" => 254,
@@ -934,24 +1058,31 @@ pub fn order(key: &str) -> u32 {
         .unwrap_or(900)
 }
 
+/// The absolute compaction threshold that a fresh configuration uses.
+/// `spore-harness` re-exports this constant from `config`.
+pub const DEFAULT_COMPACT_AFTER_TOKENS: usize = 0;
+
 pub fn default_value(key: &str) -> Value {
     if crate::api_proxy::KEYS.contains(&key) {
         return crate::api_proxy::default_value(key);
     }
     match key {
+        "agent_backend" => Value::String("spore-regular".into()),
         "pinned_model" => Value::String("auto".into()),
         "interface.colors" | "interface.footer_details" => Value::Bool(true),
-        "interface.composer_line_numbers"
-        | "interface.tool_details"
-        | "auto_resume"
-        | "adhd"
-        | "compact_background" => Value::Bool(false),
-        "sandbox_network" => Value::Bool(true),
+        "interface.composer_line_numbers" | "interface.tool_details" | "auto_resume" | "adhd" => {
+            Value::Bool(false)
+        }
+        "extensions.typst" | "extensions.ouro" | "sandbox_network" => Value::Bool(true),
+        "web_network" => Value::Bool(true),
         "delegation_enabled" => Value::Bool(false),
-        "sandbox_read_only_home" => Value::Bool(false),
+        "sandbox_read_only_home" | "sandbox_ssh_agent" => Value::Bool(false),
+        "sandbox_cpu_cores" | "sandbox_memory_mb" => Value::from(0),
+        "sandbox_scratch_mb" => Value::from(DEFAULT_SANDBOX_SCRATCH_MB),
+        "credentials_aws" | "credentials_gcloud" | "credentials_kubernetes" => Value::Bool(false),
         "provider_rotation" => Value::Bool(true),
         "auto_continue_on_quota" => Value::Bool(true),
-        "automatic_job_response" => Value::Bool(true),
+        "job_budget_ms" => Value::from(0),
         "defer_optional_tools" => Value::Bool(true),
         "interface.composer_mode" => Value::String("default".into()),
         "interface.theme" => Value::String("dark".into()),
@@ -964,25 +1095,27 @@ pub fn default_value(key: &str) -> Value {
         ),
         "provider_retries" => Value::from(2),
         "quota" => Value::Object(serde_json::Map::new()),
-        "max_agents" => Value::from(2),
+        "max_subagents" => Value::from(2),
         "session_retention_days" => Value::from(DEFAULT_SESSION_RETENTION_DAYS),
         "archived_tool_limit_kb" => Value::from(DEFAULT_ARCHIVED_TOOL_LIMIT_KB),
         "compact_reserve_tokens" => Value::from(16_384),
         "compact_threshold_percent" => Value::from(80),
-        "compact_after_tokens" => Value::from(0),
+        "compact_after_tokens" => Value::from(DEFAULT_COMPACT_AFTER_TOKENS as u64),
         "compact_keep_recent_tokens" => Value::from(20_000),
         "compact_summary_tokens" => Value::from(16_384),
-        "compact_parallel_prepare" => Value::Bool(true),
         "context_prune" => serde_json::json!({"enabled": true, "max_chars": 4_096}),
         "mode" => Value::String("act".into()),
         "backend" => Value::String("bubblewrap".into()),
         "provider" | "model" | "permission_mode" | "git.name" | "git.email" => Value::Null,
-        "tools" => Value::Array(vec![
-            Value::String("read".into()),
-            Value::String("write".into()),
-        ]),
+        "tools" => Value::Array(
+            DEFAULT_TOOLS
+                .iter()
+                .map(|name| Value::String((*name).into()))
+                .collect(),
+        ),
         "modules" => Value::Array(Vec::new()),
         "read_only_roots" => Value::Array(Vec::new()),
+        "writable_roots" => Value::Array(Vec::new()),
         _ => Value::Null,
     }
 }
@@ -1020,13 +1153,14 @@ pub struct Snapshot {
 
 pub fn group(key: &str) -> &'static str {
     match key {
+        k if k.starts_with("extensions.") => GROUP_EXTENSIONS,
         k if k.starts_with("skills.") => GROUPS[2],
-        k if k.starts_with("api_proxy.") => GROUPS[5],
-        k if STORAGE_KEYS.contains(&k) => GROUPS[0],
-        k if k.starts_with("git.") => GROUPS[0],
-        "workspace" | "state_dir" | "auto_resume" | "profile" => GROUPS[0],
-        "pinned_model" => GROUPS[1],
-        k if DEFAULT_MODEL_KEYS.contains(&k) => GROUPS[1],
+        k if k.starts_with("api_proxy.") => GROUP_API_PROXY,
+        k if STORAGE_KEYS.contains(&k) => GROUP_GENERAL,
+        k if k.starts_with("git.") => GROUP_GENERAL,
+        "workspace" | "state_dir" | "auto_resume" | "profile" => GROUP_GENERAL,
+        "pinned_model" => GROUP_AUTH,
+        k if DEFAULT_MODEL_KEYS.contains(&k) => GROUP_AUTH,
         "provider"
         | "fallback"
         | "provider_retries"
@@ -1035,46 +1169,67 @@ pub fn group(key: &str) -> &'static str {
         | "reasoning_effort"
         | "model"
         | "roles"
-        | "endpoint" => GROUPS[1],
+        | "endpoint" => GROUP_AUTH,
+        "backend"
+        | "container_image"
+        | "sandbox_network"
+        | "sandbox_ssh_agent"
+        | "sandbox_read_only_home"
+        | "credentials_aws"
+        | "credentials_gcloud"
+        | "credentials_kubernetes"
+        | "sandbox_cpu_cores"
+        | "sandbox_memory_mb"
+        | "sandbox_scan_limit"
+        | "read_only_roots"
+        | "writable_roots"
+        | "shell_environment"
+        | "shell_home" => GROUP_SANDBOX,
+        // The permission lists bound the sandbox view, so they belong to it.
+        k if k.starts_with("permissions.") => GROUP_SANDBOX,
         "mode"
         | "permission_mode"
         | "tools"
         | "delegation_enabled"
-        | "max_agents"
+        | "max_subagents"
         | "prewalk"
         | "prewalk_into"
         | "advisor"
         | "modules"
         | "project_trust"
         | "post_edit_diagnostics"
-        | "background_checks" => GROUPS[2],
+        | "background_checks" => GROUP_AI,
         "compact_reserve_tokens"
         | "compact_threshold_percent"
         | "compact_after_tokens"
         | "compact_keep_recent_tokens"
-        | "compact_summary_tokens"
-        | "compact_parallel_prepare"
-        | "compact_background" => GROUPS[4],
+        | "compact_summary_tokens" => GROUP_COMPACTION,
         "adhd"
         | "interface.colors"
         | "interface.theme"
         | "interface.tool_details"
         | "interface.footer_details"
         | "interface.status_preset"
-        | "interface.status_segments" => GROUPS[3],
-        k if k.starts_with("interface.") => GROUPS[3],
-        _ => GROUPS[2],
+        | "interface.status_segments" => GROUP_INTERFACE,
+        k if k.starts_with("interface.") => GROUP_INTERFACE,
+        _ => GROUP_AI,
     }
 }
 
 pub fn choices(key: &str) -> Vec<Value> {
+    if key == "agent_backend" {
+        return vec![
+            Value::String("spore-slim".into()),
+            Value::String("spore-regular".into()),
+        ];
+    }
     if key == "delegation_enabled" {
         return vec![Value::Bool(false), Value::Bool(true)];
     }
-    if key == "sandbox_network" {
+    if matches!(key, "sandbox_network" | "sandbox_ssh_agent" | "web_network") {
         return vec![Value::Bool(false), Value::Bool(true)];
     }
-    if key == "max_agents" {
+    if key == "max_subagents" {
         return (1..=8).map(Value::from).collect();
     }
     if key == "api_proxy.reasoning_level" {
@@ -1143,7 +1298,10 @@ pub fn choices(key: &str) -> Vec<Value> {
         "provider" => &[
             "codex",
             "claude",
+            "commandcode",
+            "commandcode-sub",
             "openai",
+            "openai-compatible",
             "anthropic",
             "opencode",
             "opencode-go",

@@ -150,10 +150,14 @@ async fn prompt(write: &mut Writer, lines: &mut Lines, text: &str) {
 /// Read events until `turns` turns have finished and the stream goes quiet, so
 /// notices the server sends after a turn are collected too. Returns the
 /// finished turn payloads, the notices, and how many turns started.
-async fn until_settled(lines: &mut Lines, turns: usize) -> (Vec<Value>, Vec<String>, usize) {
+async fn until_settled(
+    lines: &mut Lines,
+    turns: usize,
+) -> (Vec<Value>, Vec<String>, usize, Vec<Value>) {
     let mut finished = vec![];
     let mut notices = vec![];
     let mut started = 0;
+    let mut pages = vec![];
     let mut seen = 0;
     while finished.len() < turns {
         let event = match tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
@@ -163,7 +167,7 @@ async fn until_settled(lines: &mut Lines, turns: usize) -> (Vec<Value>, Vec<Stri
             other => panic!("stalled after {started} turns and {seen} events; {other:?}"),
         };
         seen += 1;
-        collect(event, &mut finished, &mut notices, &mut started);
+        collect(event, &mut finished, &mut notices, &mut started, &mut pages);
     }
     // A goal that keeps going starts its next turn immediately, so an idle
     // window is enough to tell "nothing more is coming" from "it moved on".
@@ -176,12 +180,13 @@ async fn until_settled(lines: &mut Lines, turns: usize) -> (Vec<Value>, Vec<Stri
                     &mut finished,
                     &mut notices,
                     &mut started,
+                    &mut pages,
                 );
             }
             Ok(_) => break,
         }
     }
-    (finished, notices, started)
+    (finished, notices, started, pages)
 }
 
 fn collect(
@@ -189,9 +194,11 @@ fn collect(
     finished: &mut Vec<Value>,
     notices: &mut Vec<String>,
     started: &mut usize,
+    pages: &mut Vec<Value>,
 ) {
     match event["params"]["event"].as_str() {
         Some("turn_started") => *started += 1,
+        Some("page_state") => pages.push(event["params"]["data"].clone()),
         Some("turn_finished") => finished.push(event["params"]["data"].clone()),
         Some("notice") => notices.push(
             event["params"]["data"]["message"]
@@ -217,7 +224,7 @@ async fn an_idle_server_starts_an_active_goal_by_itself() {
 
     // No prompt is sent. The goal is active and no turn is running, so the
     // server must start the continuation turn on its own.
-    let (finished, notices, started) = until_settled(&mut lines, 1).await;
+    let (finished, notices, started, _pages) = until_settled(&mut lines, 1).await;
     assert_eq!(started, 1, "the idle server starts the goal turn");
     assert_eq!(finished[0]["status"], "completed", "{}", finished[0]);
     assert!(
@@ -252,7 +259,7 @@ async fn an_unfinished_goal_starts_its_next_turn_by_itself() {
 
     // The first turn ends without a marker; the goal turn after it starts on
     // its own and ends with the completion marker.
-    let (finished, notices, started) = until_settled(&mut lines, 2).await;
+    let (finished, notices, started, _pages) = until_settled(&mut lines, 2).await;
     assert_eq!(started, 2, "the finished turn is followed by another one");
     for data in &finished {
         assert_eq!(data["status"], "completed", "{data}");
@@ -277,6 +284,61 @@ async fn an_unfinished_goal_starts_its_next_turn_by_itself() {
 }
 
 #[tokio::test]
+async fn a_context_checkpoint_continues_without_stopping_the_goal() {
+    let root = tempfile::tempdir().unwrap();
+    let (_write, mut lines, goals, _server) = open(
+        root.path(),
+        vec![
+            reply("Context pressure: saved coverage and the next batch in a durable checkpoint."),
+            reply("Resumed the checkpoint and finished.\nGOAL_COMPLETE: review report"),
+            reply("This turn must never start."),
+        ],
+        Budget::default(),
+    )
+    .await;
+
+    let (finished, notices, started, _pages) = until_settled(&mut lines, 2).await;
+    assert_eq!(started, 2);
+    assert_eq!(finished.len(), 2);
+    assert!(finished.iter().all(|turn| turn["status"] == "completed"));
+    assert!(
+        notices
+            .iter()
+            .all(|notice| !notice.contains("Goal blocked"))
+    );
+    let goal = goals.load().unwrap().unwrap();
+    assert_eq!(goal.status, Status::Completed);
+    assert_eq!(
+        goal.turns, 1,
+        "the checkpoint turn counts toward the goal budget"
+    );
+    assert_eq!(goal.outputs, vec!["review report".to_owned()]);
+}
+
+#[tokio::test]
+async fn a_user_requested_pause_returns_the_answer_without_another_goal_turn() {
+    let root = tempfile::tempdir().unwrap();
+    let (_write, mut lines, goals, _server) = open(
+        root.path(),
+        vec![reply("Here is the requested summary.\nGOAL_PAUSED: user requested a stop after this iteration"),
+             reply("This turn must never start.")],
+        Budget::default(),
+    ).await;
+    let (finished, notices, started, _pages) = until_settled(&mut lines, 1).await;
+    assert_eq!(started, 1);
+    assert_eq!(finished[0]["status"], "completed");
+    assert!(
+        finished[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("requested summary")
+    );
+    assert!(notices.iter().any(|notice| notice.contains("Goal paused")));
+    assert_eq!(goals.load().unwrap().unwrap().status, Status::Paused);
+    assert_eq!(goals.resume().unwrap().status, Status::Active);
+}
+
+#[tokio::test]
 async fn a_failed_goal_turn_pauses_instead_of_retrying() {
     let root = tempfile::tempdir().unwrap();
     // The agent retries a provider error once, so one failing step is what a
@@ -288,7 +350,7 @@ async fn a_failed_goal_turn_pauses_instead_of_retrying() {
     )
     .await;
 
-    let (finished, notices, started) = until_settled(&mut lines, 1).await;
+    let (finished, notices, started, _pages) = until_settled(&mut lines, 1).await;
     assert_eq!(started, 1, "a failed turn is not retried by the goal");
     assert_eq!(finished[0]["status"], "failed", "{}", finished[0]);
     assert!(
@@ -312,7 +374,7 @@ async fn a_blocking_turn_stops_the_goal() {
     )
     .await;
 
-    let (finished, notices, started) = until_settled(&mut lines, 1).await;
+    let (finished, notices, started, _pages) = until_settled(&mut lines, 1).await;
     assert_eq!(started, 1, "a blocked goal starts nothing else");
     assert_eq!(finished[0]["status"], "completed", "{}", finished[0]);
     assert!(
@@ -350,7 +412,7 @@ async fn a_resumed_goal_starts_its_next_turn() {
 
     // Resuming re-arms the goal, so the host takes the next turn itself
     // instead of waiting for the user to retype the objective.
-    let (finished, notices, started) = until_settled(&mut lines, 1).await;
+    let (finished, notices, started, _pages) = until_settled(&mut lines, 1).await;
     assert_eq!(started, 1, "resume starts exactly one turn");
     assert_eq!(finished[0]["status"], "completed", "{}", finished[0]);
     assert!(
@@ -371,7 +433,7 @@ async fn a_resumed_goal_starts_its_next_turn() {
     )
     .await;
     assert!(completed.get("error").is_some(), "{completed}");
-    let (finished, _, started) = until_settled(&mut lines, 0).await;
+    let (finished, _, started, _pages) = until_settled(&mut lines, 0).await;
     assert_eq!(started, 0);
     assert!(finished.is_empty());
 }
@@ -402,7 +464,7 @@ async fn resume_sends_continue_for_a_stopped_goal() {
     assert_eq!(resumed["result"]["status"], "active", "{resumed}");
     assert_eq!(resumed["result"]["turns"], 1);
     assert!(resumed["result"]["stop_reason"].is_null());
-    let (finished, _, started) = until_settled(&mut lines, 1).await;
+    let (finished, _, started, _pages) = until_settled(&mut lines, 1).await;
     assert_eq!(started, 1);
     assert_eq!(finished[0]["status"], "completed");
     assert_eq!(goals.load().unwrap().unwrap().status, Status::Completed);
@@ -421,7 +483,7 @@ async fn resume_sends_continue_for_an_already_active_goal() {
     .await;
     let resumed = response(&mut write, &mut lines, "resume", "goal_resume", Value::Null).await;
     assert_eq!(resumed["result"]["status"], "active", "{resumed}");
-    let (finished, _, started) = until_settled(&mut lines, 1).await;
+    let (finished, _, started, _pages) = until_settled(&mut lines, 1).await;
     assert_eq!(started, 1);
     assert_eq!(finished[0]["status"], "completed");
     assert_eq!(goals.load().unwrap().unwrap().status, Status::Completed);
@@ -449,7 +511,7 @@ async fn resuming_during_a_turn_uses_that_turn_without_starting_a_duplicate() {
     }
     let resumed = response(&mut write, &mut lines, "resume", "goal_resume", Value::Null).await;
     assert_eq!(resumed["result"]["status"], "active", "{resumed}");
-    let (finished, notices, started) = until_settled(&mut lines, 1).await;
+    let (finished, notices, started, _pages) = until_settled(&mut lines, 1).await;
     assert_eq!(started, 0, "resume must not start another turn");
     assert_eq!(finished.len(), 1);
     assert_eq!(finished[0]["status"], "completed");
@@ -480,7 +542,7 @@ async fn a_goal_stops_when_its_token_budget_runs_out() {
     )
     .await;
 
-    let (finished, notices, started) = until_settled(&mut lines, 1).await;
+    let (finished, notices, started, _pages) = until_settled(&mut lines, 1).await;
     assert_eq!(started, 1, "an exhausted budget starts nothing else");
     assert_eq!(finished[0]["status"], "completed", "{}", finished[0]);
     assert!(
@@ -492,4 +554,37 @@ async fn a_goal_stops_when_its_token_budget_runs_out() {
     let goal = goals.load().unwrap().unwrap();
     assert_eq!(goal.status, Status::Stopped);
     assert_eq!(goal.turns, 1);
+}
+
+#[tokio::test]
+async fn every_goal_continuation_writes_one_page_the_client_can_reload() {
+    let root = tempfile::tempdir().unwrap();
+    let (_write, mut lines, _goals, _server) = open(
+        root.path(),
+        vec![
+            reply("Worked on the first part."),
+            reply("All of it is done.\nGOAL_COMPLETE: the item is finished"),
+            reply("This turn must never start."),
+        ],
+        Budget::default(),
+    )
+    .await;
+
+    let (_finished, _notices, started, pages) = until_settled(&mut lines, 2).await;
+    assert_eq!(started, 2);
+    assert_eq!(pages.len(), 2, "one saved page for each turn: {pages:?}");
+    let totals: Vec<_> = pages
+        .iter()
+        .map(|page| page["total"].as_u64().unwrap())
+        .collect();
+    assert_eq!(totals, [1, 2], "{pages:?}");
+    let last = pages.last().unwrap();
+    let total = last["total"].as_u64().unwrap();
+    assert_eq!(
+        last["page"]["index"].as_u64().unwrap(),
+        total - 1,
+        "the saved page is the newest one: {last}"
+    );
+    assert_eq!(last["page"]["detached"], false, "{last}");
+    assert!(last["page"]["prompt_id"].as_u64().is_some(), "{last}");
 }

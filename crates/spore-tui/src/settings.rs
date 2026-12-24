@@ -17,17 +17,34 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 mod catalog;
 mod editors;
+mod extensions;
 mod store;
 
 use editors::draw_editor;
 
 /// Display tabs are independent of the stable protocol groups.
-pub const TAB_LABELS: [&str; 4] = ["General", "Auth & Models", "AI Capabilities", "API Proxy"];
+pub const TAB_LABELS: [&str; 7] = [
+    "General",
+    "Auth & Models",
+    "AI Capabilities",
+    "Sandbox",
+    "API Proxy",
+    "Extensions",
+    "Experimental",
+];
 /// General contains the Interface section and its live preview.
 pub const TAB_INTERFACE: usize = 0;
 /// The merged tab owns provider and usage sections and model shortcuts.
 pub const TAB_AUTH: usize = 1;
 pub const TAB_MODEL: usize = 1;
+/// The capabilities tab owns the tool sections and the Compaction section.
+pub const TAB_CAPABILITIES: usize = 2;
+/// Sandbox owns the execution backend and its mounts.
+pub const TAB_SANDBOX: usize = 3;
+pub const TAB_API_PROXY: usize = 4;
+pub const TAB_EXTENSIONS: usize = 5;
+/// Experimental owns session-only risk switches. They are never saved.
+pub const TAB_EXPERIMENTAL: usize = 6;
 
 #[derive(Clone)]
 pub struct Preferences {
@@ -255,37 +272,82 @@ fn key_tab(key: &str) -> usize {
     ui_group(spore_protocol::settings::group(key)).unwrap_or(0)
 }
 
-/// Keep protocol groups stable while combining their UI presentation.
+/// Map a settings group onto a tab. Protocol groups stay stable, and only the
+/// presentation merges: Interface joins General, Compaction joins AI
+/// Capabilities, and every other group owns its own tab.
 fn ui_group(group: &str) -> Option<usize> {
-    let index = GROUPS.iter().position(|candidate| *candidate == group)?;
-    Some(match index {
-        3 => 0,
-        4 => 2,
-        5 => 3,
-        other => other,
+    if group == "Extensions" {
+        return Some(TAB_EXTENSIONS);
+    }
+    if group == "Experimental" {
+        return Some(TAB_EXPERIMENTAL);
+    }
+    GROUPS.iter().position(|candidate| *candidate == group)?;
+    Some(match group {
+        "General" | "Interface" => TAB_INTERFACE,
+        "Auth & Models" => TAB_AUTH,
+        "AI Capabilities" | "Compaction" => TAB_CAPABILITIES,
+        "Sandbox" => TAB_SANDBOX,
+        "API Proxy" => TAB_API_PROXY,
+        _ => return None,
     })
 }
 
 fn section(key: &str) -> &'static str {
     match key {
+        "agent_backend" => "General",
         "pinned_model" => "Default Models",
         k if spore_protocol::settings::DEFAULT_MODEL_KEYS.contains(&k) => "Default Models",
         k if spore_protocol::settings::STORAGE_KEYS.contains(&k) => STORAGE_SECTION,
         k if k.starts_with("interface.") => "Interface",
+        "adhd" => "Interface",
         k if k.starts_with("git.") => "Git",
         k if k.starts_with("api_proxy.") => "API Proxy",
+        k if k.starts_with("extensions.") => "Extensions",
         k if k.starts_with("auth.") => "Providers",
         k if k.starts_with("skills.") => "Skills",
         k if k.starts_with("compact_") => "Compaction",
         "workspace" | "state_dir" => "Workspace",
         "auto_resume" | "profile" => "Startup",
-        "tools" | "modules" | "defer_optional_tools" => "Tools",
+        "provider" | "model" => "Model",
+        "fallback"
+        | "roles"
+        | "endpoint"
+        | "provider_retries"
+        | "provider_rotation"
+        | "auto_continue_on_quota"
+        | "reasoning_effort" => "Routing",
+        "tools"
+        | "modules"
+        | "defer_optional_tools"
+        | "web_network"
+        | "mode"
+        | "permission_mode" => "Tools",
+        "context_prune" | "stale_tool_chars" | "instruction_files" | "deferred_tools"
+        | "resources" => "Context",
+        "delegation_enabled"
+        | "max_subagents"
+        | "prewalk"
+        | "prewalk_into"
+        | "advisor"
+        | "project_trust"
+        | "post_edit_diagnostics"
+        | "background_checks"
+        | "script" => "Automation",
+        "job_budget_ms" => "Automation",
+        "sandbox_cpu_cores" | "sandbox_memory_mb" | "sandbox_scratch_mb" => "Isolation",
+        "credentials_aws" | "credentials_gcloud" | "credentials_kubernetes" => "Credentials",
+        k if k.starts_with("permissions.") => "File Permissions",
+        "goals.manage" => "Goal templates",
         "backend"
         | "container_image"
         | "sandbox_network"
+        | "sandbox_ssh_agent"
         | "sandbox_read_only_home"
-        | "read_only_roots" => "Sandbox",
-        "sandbox_scan_limit" | "shell_environment" | "shell_home" => "Sandbox Settings",
+        | "read_only_roots"
+        | "writable_roots" => "Isolation",
+        "sandbox_scan_limit" => "Tool limits",
+        "shell_environment" | "shell_home" => "Shell",
         "quota" => "Tool execution limits",
         k if k.starts_with("quota.") => "Tool execution limits",
         _ => "Other",
@@ -317,7 +379,7 @@ pub use spore_protocol::settings::DEFAULT_TOOLS;
 /// Headings of the two tool-list sections.
 const MINIMAL_TOOL_HEADING: &str = "Minimal";
 const OPTIONAL_TOOL_HEADING: &str = "Optional";
-pub const MINIMAL_TOOLS: [&str; 5] = ["read", "write", "edit", "bash", "jobs"];
+pub use spore_protocol::settings::MINIMAL_TOOL_CHOICES as MINIMAL_TOOLS;
 
 fn same_tool_set(given: &[&str], expected: &[&str]) -> bool {
     if given.len() != expected.len() {
@@ -643,13 +705,13 @@ impl CheckMenu {
             if !next {
                 self.clear_bash_dependents();
             }
-        } else if next && (name == "checks" || name == "jobs") {
+        } else if next && matches!(name, "checks" | "jobs" | "service") {
             self.add_tool_dependency(name);
         }
     }
     fn clear_bash_dependents(&mut self) {
         let mut cleared = Vec::new();
-        for dependent in ["jobs", "checks"] {
+        for dependent in ["jobs", "service", "checks"] {
             if self.set_name(dependent, false) {
                 cleared.push(dependent);
             }
@@ -678,7 +740,7 @@ impl CheckMenu {
         let mut added = Vec::new();
         let mut cleared = Vec::new();
         if !self.checked_name("bash") {
-            for dependent in ["jobs", "checks"] {
+            for dependent in ["jobs", "service", "checks"] {
                 if self.set_name(dependent, false) {
                     cleared.push(dependent);
                 }
@@ -687,7 +749,10 @@ impl CheckMenu {
         if self.checked_name("checks") && self.set_name("jobs", true) {
             added.push("jobs");
         }
-        if (self.checked_name("checks") || self.checked_name("jobs")) && self.set_name("bash", true)
+        if (self.checked_name("checks")
+            || self.checked_name("jobs")
+            || self.checked_name("service"))
+            && self.set_name("bash", true)
         {
             added.push("bash");
         }
@@ -842,11 +907,17 @@ pub enum Effect {
     None,
     Close,
     Apply(Update),
+    /// Ask the server to install a known extension, then refresh the snapshot.
+    InstallExtension(String),
     Models,
     Goals,
+    /// Open the permission menu on one list, named by the row.
+    Permissions(String),
     Login,
     Accounts(String),
     Usage,
+    /// Ask before the session switches into or out of YOLO.
+    Yolo,
 }
 
 /// Editor key dispatch shared by the inline editor and the search input.
@@ -965,6 +1036,9 @@ impl Window {
             .unwrap_or(256)
     }
     fn field_visible(&self, entry: &Setting) -> bool {
+        if entry.key.starts_with("extensions.") && !extensions::KEYS.contains(&entry.key.as_str()) {
+            return false;
+        }
         if entry.key == "quota" {
             return false;
         }
@@ -995,12 +1069,29 @@ impl Window {
             .filter(|entry| self.field_visible(entry) && tab_of(entry) == group)
             .collect::<Vec<_>>();
         entries.sort_by(|a, b| {
-            (section(&a.key), auth_rank(&a.key), a.order, &a.key).cmp(&(
-                section(&b.key),
-                auth_rank(&b.key),
-                b.order,
-                &b.key,
-            ))
+            if group == TAB_EXTENSIONS {
+                return extensions::KEYS
+                    .iter()
+                    .position(|key| *key == a.key)
+                    .cmp(&extensions::KEYS.iter().position(|key| *key == b.key));
+            }
+            let priority = |entry: &Setting| {
+                u8::from(group == TAB_CAPABILITIES && section(&entry.key) != "General")
+            };
+            (
+                priority(a),
+                section(&a.key),
+                auth_rank(&a.key),
+                a.order,
+                &a.key,
+            )
+                .cmp(&(
+                    priority(b),
+                    section(&b.key),
+                    auth_rank(&b.key),
+                    b.order,
+                    &b.key,
+                ))
         });
         entries
     }
@@ -1008,6 +1099,9 @@ impl Window {
     pub fn sections(&self) -> Vec<&'static str> {
         if self.search.is_some() {
             return Vec::new();
+        }
+        if self.group == TAB_EXTENSIONS {
+            return vec!["Extensions"];
         }
         if self.group == TAB_AUTH {
             let mut sections: Vec<&'static str> = Vec::new();
@@ -1283,6 +1377,10 @@ impl Window {
                             value != entry.saved.as_ref().unwrap_or(&entry.value)
                         })
                     })
+                    .filter(|entry| {
+                        entry.key != "sandbox_ssh_agent"
+                            || self.drafts.get(&entry.key) == Some(&Value::Bool(true))
+                    })
                     .filter_map(|entry| entry.confirmation.clone())
                     .collect()
             })
@@ -1423,6 +1521,9 @@ impl Window {
         if let Some(index) = hit_at(&self.field_hits, column, row) {
             self.selected = index;
             self.focus = Focus::Fields;
+            if self.extensions_visible() {
+                return Effect::None;
+            }
             return self.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         }
         Effect::None
@@ -1495,6 +1596,23 @@ impl Window {
         self.usage_requested = false;
         self.usage = Some(crate::usage_panel::UsagePanel::from_accounts(&accounts));
         self.selected = self.selected.min(self.field_count().saturating_sub(1));
+    }
+    /// Apply a background refresh to a loaded Usage tab.
+    pub fn update_usage(&mut self, accounts: &[spore_protocol::UsageAccount]) {
+        if let Some(usage) = self.usage.as_mut() {
+            let open = usage
+                .expanded
+                .and_then(|index| usage.rows.get(index))
+                .map(|row| (row.provider.clone(), row.account.clone()));
+            *usage = crate::usage_panel::UsagePanel::from_accounts(accounts);
+            usage.expanded = open.and_then(|(provider, account)| {
+                usage
+                    .rows
+                    .iter()
+                    .position(|row| row.provider == provider && row.account == account)
+            });
+            self.selected = self.selected.min(self.field_count().saturating_sub(1));
+        }
     }
     pub fn usage_effect(&mut self) -> Effect {
         if self.auth_usage_visible() && self.usage.is_none() && !self.usage_requested {
@@ -1761,15 +1879,15 @@ impl Window {
         if let Some(checks) = self.checks.take() {
             return self.checks_key(checks, key);
         }
-        if key.code == KeyCode::Char('/') && key.modifiers.is_empty() && self.editing.is_none() {
-            self.begin_search(None);
-            return Effect::None;
-        }
         if let Some(menu) = self.menu.take() {
             return self.menu_key(menu, key);
         }
         if self.editing.is_some() {
             return self.editing_key(key);
+        }
+        if matches!(key.code, KeyCode::Char('f' | '\\')) && key.modifiers.is_empty() {
+            self.begin_search(None);
+            return Effect::None;
         }
         self.browse_key(key)
     }
@@ -1926,7 +2044,19 @@ impl Window {
         Effect::None
     }
 
-    fn browse_key(&mut self, key: KeyEvent) -> Effect {
+    fn browse_key(&mut self, mut key: KeyEvent) -> Effect {
+        if key.modifiers.is_empty() {
+            key.code = match key.code {
+                KeyCode::Char('h') => KeyCode::Left,
+                KeyCode::Char('j') => KeyCode::Down,
+                KeyCode::Char('k') => KeyCode::Up,
+                KeyCode::Char('l') => KeyCode::Right,
+                code => code,
+            };
+        }
+        if let Some(effect) = self.extensions_key(key) {
+            return effect;
+        }
         if let Some(effect) = self.catalog_key(key) {
             return effect;
         }
@@ -1939,8 +2069,8 @@ impl Window {
             KeyCode::Char('m') if self.group == TAB_MODEL && key.modifiers.is_empty() => {
                 return Effect::Models;
             }
-            KeyCode::Char('l') if self.group == TAB_MODEL && key.modifiers.is_empty() => {
-                return Effect::Login;
+            KeyCode::Char('y') if self.group == TAB_EXPERIMENTAL && key.modifiers.is_empty() => {
+                return Effect::Yolo;
             }
             KeyCode::Char('d') if key.modifiers.is_empty() => {
                 self.details = !self.details;
@@ -1966,11 +2096,6 @@ impl Window {
                 if let Some(entry) = self.selected_setting().cloned() {
                     return self.activate_entry(entry);
                 }
-            }
-            KeyCode::Char(c)
-                if key.modifiers.is_empty() && !c.is_control() && !c.is_ascii_control() =>
-            {
-                self.begin_search(Some(c));
             }
             _ => {}
         }
@@ -2194,7 +2319,7 @@ pub fn draw_with_state(frame: &mut Frame, window: &Window, state: &crate::Client
         rows[5],
     );
     frame.render_widget(
-        Paragraph::new("Enter change · Tab sections · ←/→ tabs · Type to search · Esc close")
+        Paragraph::new("Enter change · Tab sections · hjkl arrows · f or \\ Search · Esc close")
             .style(theme.style(Token::Muted)),
         rows[6],
     );
@@ -2300,7 +2425,9 @@ fn draw_action_hint(frame: &mut Frame, window: &Window, theme: Theme, area: Rect
                 },
             ),
             Span::styled(
-                if window.auth_usage_visible() {
+                if window.extensions_visible() {
+                    " · i Install · t Toggle"
+                } else if window.auth_usage_visible() {
                     " · r Refresh · Space account details"
                 } else if window.catalog_visible() && window.active_section() == Some("Skills") {
                     " · Space Details · ←/→ Checkbox · Enter Toggle"
@@ -2359,9 +2486,21 @@ fn tab_line(window: &Window, theme: Theme, area: Rect) -> (Line<'static>, Vec<(u
     let mut spans = Vec::new();
     let mut hits = Vec::new();
     let mut x = area.x;
+    // Seven tabs do not fit at every width. Narrow the marker and the gap
+    // before dropping a label, so the last tab stays reachable.
+    let needed: usize = TAB_LABELS
+        .iter()
+        .map(|label| label.width() + 2)
+        .sum::<usize>()
+        + (TAB_LABELS.len().saturating_sub(1)) * 2;
+    let tight = needed > usize::from(area.width);
     for (index, label) in TAB_LABELS.iter().enumerate() {
         let active = index == window.group;
-        let marker = if active { theme.marker() } else { "  " };
+        let marker = match (active, tight) {
+            (true, false) => theme.marker(),
+            (false, false) => "  ",
+            _ => " ",
+        };
         let mut text = format!("{marker}{label}");
         if searching {
             text.push_str(&format!(" ({})", counts[index]));
@@ -2381,8 +2520,9 @@ fn tab_line(window: &Window, theme: Theme, area: Rect) -> (Line<'static>, Vec<(u
             },
         ));
         if index + 1 < TAB_LABELS.len() {
-            spans.push(Span::styled("  ", theme.style(Token::Muted)));
-            x = x.saturating_add(2);
+            let gap = if tight { " " } else { "  " };
+            spans.push(Span::styled(gap, theme.style(Token::Muted)));
+            x = x.saturating_add(gap.len() as u16);
         }
     }
     (Line::from(spans), hits)
@@ -2438,6 +2578,10 @@ fn draw_fields(
     entries: &[&Setting],
 ) {
     window.field_hits.borrow_mut().clear();
+    if window.extensions_visible() {
+        extensions::draw(frame, window, theme, area);
+        return;
+    }
     if window.catalog_visible() {
         catalog::draw(frame, window, theme, area);
         return;
@@ -2854,5 +2998,53 @@ fn label(key: &str) -> String {
         "quota.cpu_millis" => "CPU limit (millicores)".into(),
         "quota.tmp_bytes" => "Temporary storage limit (bytes)".into(),
         _ => spore_protocol::settings::title(key),
+    }
+}
+
+#[cfg(test)]
+mod ssh_agent_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn ssh_agent_enabling_requires_confirmation_but_disabling_and_reset_do_not() {
+        let entry: Setting = serde_json::from_value(json!({
+            "key": "sandbox_ssh_agent",
+            "group": "Sandbox",
+            "value": false,
+            "saved": null,
+            "source": "active configuration",
+            "scope": "user default",
+            "application": "applied by an automatic restart",
+            "restriction": null,
+            "choices": [false, true],
+            "confirmation": "SSH agent risk",
+            "kind": "boolean",
+            "default": false
+        }))
+        .unwrap();
+        assert_eq!(section(&entry.key), section("sandbox_network"));
+        assert_eq!(tab_of(&entry), TAB_SANDBOX);
+        let mut window = Window {
+            snapshot: Some(Snapshot {
+                revision: 0,
+                entries: vec![entry],
+            }),
+            ..Default::default()
+        };
+        assert!(window.confirmation_messages().is_empty());
+        window
+            .drafts
+            .insert("sandbox_ssh_agent".into(), json!(true));
+        assert_eq!(window.confirmation_messages(), vec!["SSH agent risk"]);
+        window.snapshot.as_mut().unwrap().entries[0].saved = Some(json!(true));
+        assert!(
+            window.confirmation_messages().is_empty(),
+            "unchanged true is not a new grant"
+        );
+        for value in [json!(false), Value::Null] {
+            window.drafts.insert("sandbox_ssh_agent".into(), value);
+            assert!(window.confirmation_messages().is_empty());
+        }
     }
 }

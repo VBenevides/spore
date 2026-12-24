@@ -251,38 +251,33 @@ impl crate::ClientState {
             .filter(|id| !id.is_empty())
     }
 
-    /// Keep the active account's last known windows, including when a provider
-    /// returns account metadata but cannot fetch quota. Never borrow another
-    /// account's cached values.
+    /// Cache a usage reply for the footer and `/usage`. A window the reply
+    /// lacks keeps that account's last known value.
     pub fn remember_quota(&mut self, accounts: &[UsageAccount]) {
-        let provider = self.snapshot["provider"].as_str().unwrap_or_default();
-        let active = self.active_account().map(str::to_owned);
-        let mut next = ActiveQuota::from_accounts(accounts, provider, active.as_deref());
-        let resolved = next
-            .as_ref()
-            .map(|quota| quota.account_id.clone())
-            .or_else(|| {
-                accounts
-                    .iter()
-                    .find(|account| match active.as_deref() {
-                        Some(id) => account.provider == provider && account.account_id == id,
-                        None => account.provider == provider && account.active,
-                    })
-                    .map(|account| account.account_id.clone())
-            });
-        if let Some(previous) = self.quota.as_ref()
-            && previous.provider == provider
-            && resolved.as_deref() == Some(previous.account_id.as_str())
-        {
-            if let Some(next) = next.as_mut() {
-                next.quota.five_hour = next.quota.five_hour.or(previous.quota.five_hour);
-                next.quota.weekly = next.quota.weekly.or(previous.quota.weekly);
-                next.quota.monthly = next.quota.monthly.or(previous.quota.monthly);
-            } else {
-                next = Some(previous.clone());
+        let mut next = accounts.to_vec();
+        for account in &mut next {
+            if let Some(known) = self.usage_accounts.iter().find(|known| {
+                known.provider == account.provider && known.account_id == account.account_id
+            }) {
+                let quota = &mut account.quota;
+                quota.five_hour = quota.five_hour.or(known.quota.five_hour);
+                quota.weekly = quota.weekly.or(known.quota.weekly);
+                quota.monthly = quota.monthly.or(known.quota.monthly);
             }
         }
-        self.quota = next;
+        self.usage_accounts = next;
+        self.select_quota();
+    }
+
+    /// Point the footer at the cached windows of the current route, so a route
+    /// change shows them without waiting for another fetch.
+    pub(crate) fn select_quota(&mut self) {
+        if self.usage_accounts.is_empty() {
+            return;
+        }
+        let provider = self.snapshot["provider"].as_str().unwrap_or_default();
+        self.quota =
+            ActiveQuota::from_accounts(&self.usage_accounts, provider, self.active_account());
     }
 }
 
