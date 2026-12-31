@@ -1,0 +1,5 @@
+version: "2"
+# Report every finding. The defaults hide all but 50 per linter and 3 alike.
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

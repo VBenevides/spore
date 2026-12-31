@@ -6,7 +6,7 @@ set -euo pipefail
 fail() { printf 'error: %s\n' "$*" >&2; exit 1; }
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$root"
-source_file=crates/spore-harness/src/extensions.rs
+source_file=internal/harness/extensions.go
 [[ -f $source_file ]] || fail "Missing $source_file."
 
 api_url=${OURO_API_URL:-'https://api.github.com/repos/VBenevides/Ouro/releases?per_page=20'}
@@ -61,15 +61,15 @@ from pathlib import Path
 
 path = Path(sys.argv[1])
 values = {
-    "OURO_VERSION": sys.argv[2],
-    "OURO_COMMIT": sys.argv[3],
-    "OURO_INSTALLER": sys.argv[4],
-    "OURO_INSTALLER_SHA256": sys.argv[5],
+    "ouroVersion": sys.argv[2],
+    "ouroCommit": sys.argv[3],
+    "ouroInstaller": sys.argv[4],
+    "ouroInstallerSHA256": sys.argv[5],
 }
 text = path.read_text(encoding="utf-8")
 for name, value in values.items():
-    pattern = re.compile(rf'(^const {re.escape(name)}: &str =\s*)"[^"]*";', re.MULTILINE)
-    text, count = pattern.subn(rf'\g<1>"{value}";', text)
+    pattern = re.compile(rf'(^\s*{re.escape(name)}\s*=\s*)"[^"]*"', re.MULTILINE)
+    text, count = pattern.subn(rf'\g<1>"{value}"', text)
     if count != 1:
         raise SystemExit(f"expected one {name} constant, found {count}")
 temporary = path.with_suffix(path.suffix + ".tmp")

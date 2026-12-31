@@ -1,10 +1,13 @@
 # Session settings audit
 
+This historical audit references original sources under `crates/`, which are not part of the current tree.
+It has not been rechecked against the current harness server.
+
 Keep credentials, provider definitions, and saved defaults global. The server owns session overrides. A session switch must not write an override into global settings.
 
 | Setting or command | Owner and current storage | Session scope and switch cost | Protocol change |
 |---|---|---|---|
-| ASK/ACT (`SetMode`) | Server command and harness `Config.mode` | Store an override in the session journal. Apply a reduction to the active guard at once. Defer an increase until the next turn. | No new command if the existing command targets the active session. |
+| PLAN/EXEC (`SetMode`) | Server command and harness `Config.mode` | Store an override in the session journal. Apply a reduction to the active guard at once. Defer an increase until the next turn. | No new command if the existing command targets the active session. |
 | Approval policy (`SetApprovalPolicy`) | Server command and harness `Config.permission_mode` | Store an override in the session journal. Restore the effective policy on switch. Preserve host restrictions. | No new command if the existing command targets the active session. |
 | Sandbox (`ApplySettings`) | Harness `Config.backend` and execution environment | Store the requested backend in the journal. Rebuild the execution environment before it accepts work. Do not reuse workers from a previous environment. | Add a scope distinction if the same settings action edits both global defaults and session overrides. |
 | Route and pin (`SelectModel`, `ApplySettings`) | Harness `session_config` and `model` journal records | The journal already restores route and pin state. `switch_session` prepares the provider and context before replacing the session. | None for existing records. |

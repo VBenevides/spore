@@ -70,14 +70,18 @@ class PageWorkflow(unittest.TestCase):
                             return
                         ready, _, _ = select.select([master], [], [], 0.05)
                         if ready:
-                            data.extend(os.read(master, 65536))
-                    self.fail(f"{width}x{height} terminal did not show {text!r}")
+                            data.extend(acceptance.read_terminal(master))
+                    self.fail(
+                        f"{width}x{height} terminal did not show {text!r}\n{screen_text(data)}"
+                    )
 
                 try:
-                    wait_for("Ready")
                     wait_for("Page 0/0")
+                    time.sleep(1.0)
                     os.write(master, b"inspect page\r")
-                    wait_for("page reply complete")
+                    # The shortest screen scrolls the reply out of view.
+                    if height > 16:
+                        wait_for("page reply complete")
                     wait_for("[request-timer]")
                     wait_for("Page 1/1")
                     os.write(master, b"\x13")
@@ -129,7 +133,7 @@ class PageWorkflow(unittest.TestCase):
                 turn(rpc, "middle prompt")
                 session, _ = project.records()
                 rpc.send("read_interaction", {"index": 0, "direction": 0, "offset": 0})
-                response = rpc.receive()
+                response = rpc.reply()
                 self.assertIn("result", response)
                 old = response["result"]
                 self.assertFalse(old["archived"])
@@ -142,16 +146,19 @@ class PageWorkflow(unittest.TestCase):
                         "favorite": True,
                     },
                 )
-                self.assertTrue(rpc.receive()["result"]["page"]["favorite"])
+                self.assertTrue(rpc.reply()["result"]["page"]["favorite"])
                 rpc.send("compact")
-                self.assertTrue(rpc.receive()["result"]["compact_next"])
-                events = turn(rpc, "current prompt")
+                events = []
+                while (message := rpc.receive()).get("method") == "event":
+                    events.append(message["params"])
+                self.assertTrue(message["result"]["compacted"], message)
+                events += turn(rpc, "current prompt")
                 self.assertEqual(events[-1]["data"]["status"], "completed")
                 self.assertEqual(
                     sum(e["event"] == "context_archived" for e in events), 1
                 )
                 rpc.send("read_interaction", {"index": 0, "direction": 0, "offset": 0})
-                archived = rpc.receive()["result"]
+                archived = rpc.reply()["result"]
                 self.assertTrue(archived["archived"])
                 self.assertTrue(archived["favorite"])
                 self.assertEqual(archived["total"], 3)
@@ -160,9 +167,10 @@ class PageWorkflow(unittest.TestCase):
                     self.assertIn(content, archived["text"])
                 self.assertEqual(archived["text"].count("[request-timer]"), 1)
                 rpc.send("state")
-                active = rpc.receive()["result"]
+                active = rpc.reply()["result"]
                 self.assertEqual(active["page_count"], 3)
-                self.assertNotIn("OLD_USER_CONTENT", str(active["messages"]))
+                # Compaction keeps the user instructions and drops the old replies.
+                self.assertIn("OLD_USER_CONTENT", str(active["messages"]))
                 self.assertNotIn("OLD_ASSISTANT_CONTENT", str(active["messages"]))
                 self.assertIn("preserve safe paths", str(active["messages"]))
                 for direction in [-1, 1]:
@@ -175,7 +183,7 @@ class PageWorkflow(unittest.TestCase):
                         },
                     )
                     self.assertEqual(
-                        rpc.receive()["result"]["prompt_id"], old["prompt_id"]
+                        rpc.reply()["result"]["prompt_id"], old["prompt_id"]
                     )
                 _, before = project.records()
             finally:
@@ -183,11 +191,9 @@ class PageWorkflow(unittest.TestCase):
             rpc = acceptance.Rpc(project, session)
             try:
                 rpc.send("read_interaction", {"index": 0, "direction": 0, "offset": 0})
-                self.assertEqual(rpc.receive()["result"], archived)
+                self.assertEqual(rpc.reply()["result"], archived)
                 rpc.send("state")
-                self.assertEqual(
-                    rpc.receive()["result"]["messages"], active["messages"]
-                )
+                self.assertEqual(rpc.reply()["result"]["messages"], active["messages"])
                 self.assertEqual(project.records()[1], before)
             finally:
                 rpc.close()

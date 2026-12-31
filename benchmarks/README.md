@@ -1,6 +1,6 @@
 # Benchmarks
 
-Measure Spore on the current machine with two complementary tools:
+Measure the Spore AI coding harness on the current machine with two complementary tools:
 
 - `benchmarks/run.py` compares Spore with other installed coding-agent
   harnesses. It measures CLI startup, idle process-tree RSS, and hidden-verifier
@@ -15,24 +15,92 @@ The TUI scripts require release binaries built from this checkout.
 
 ## Critical-path baseline
 
-`benchmarks/baseline.py` runs the release-mode session listing, journal append, and TUI render microbenchmarks three times. It records p50, p95, peak RSS, and `spore-tui --help` startup latency in one JSON report.
+`benchmarks/baseline.py` runs the journal, composer, and viewport benchmarks three times. It records p50, p95, and `spore-tui --help` startup latency in one JSON report. Run `make build` first for the startup value.
 
 ```bash
 python3 benchmarks/baseline.py --runs 3 --output /tmp/spore-baseline.json
 ```
 
-The report includes the commit, host, profile, per-run values, and the spread across runs. `--profile debug` selects the debug profile. The output path must be outside the repository. A command timeout is reported and not retried. The harness does not control the operating-system page cache, so cold and warm cache runs are not separated.
+The report includes the commit, host, per-run values, and the spread across runs. The output path must be outside the repository. A command timeout is reported and not retried. The harness does not control the operating-system page cache.
 
-Reference result at `125d19c` on 2026-12-18, release profile:
+Results from the reference implementation used other workloads. Do not compare them with these values.
 
-| Workload | p50 spread | p95 range |
-| --- | --- | --- |
-| Session listing, 300 journals | 0.34 ms | 9.54 to 10.65 ms |
-| Journal append, 200 records | 3.23 ms | 144.0 to 184.6 ms |
-| TUI frame, 10,000 lines, streaming | 0.01 ms | 1.83 to 1.94 ms |
-| `spore-tui --help` startup | not applicable | 1.46 ms |
+## Pi-Bolt comparison
 
-Peak RSS for the harness process was 11,828 KiB. These are local measurements, not a portable performance guarantee.
+`benchmarks/pi_bolt.py` compares Spore with an installed Pi-Bolt. It runs offline against `benchmarks/fake_model.py`, and each run uses a throwaway home, workspace, and state directory. It runs on Linux only and requires OpenSSL to generate a temporary loopback TLS certificate. The clients trust only that certificate for the benchmark; certificate verification remains enabled. TLS setup is outside the measured workloads, but request timings include TLS transport.
+
+```bash
+make build
+python3 benchmarks/pi_bolt.py --spore build/go --output /tmp/pi-bolt-report
+```
+
+Add `--baseline DIR` to include an older Spore build. The report then judges memory against that build. The workloads are `oneshot`, `interactive`, `resume`, `long_answer`, `paced`, and `sandboxed`. `sandboxed` runs a one-shot with the default sandbox backend, for Spore builds only, because Pi-Bolt has no sandbox.
+
+Both tools get a 2,000,000-token context window and an API key. Without the same window, one tool trims history and sends less. Without a key, Spore skips the work of redacting it from output. The fake model also answers a compaction request with a summary.
+
+The command prints the median and p95 of each metric and names each missed target. `report.json` holds all samples, request sizes, binary hashes, and the load. A failed or interrupted run sets `status` to `failed`, and the command exits with status 1. The report also flags a workload when the request bytes of the two tools differ by more than `--size-limit`.
+
+### Measured results
+
+This historical comparison used Pi-Bolt 1.7.3 (Pi 1.11.0, JIT off), `--runs 15`, and an earlier harness build as the baseline.
+It used one Linux x86-64 machine with 16 threads, state on Btrfs, and load 1.8 to 3.7.
+Times are median / p95 in milliseconds. These results do not measure this release.
+
+| Workload | Measure | Pi-Bolt | Spore | Baseline |
+|---|---|---|---|---|
+| oneshot | wall | 23.3 / 25.8 | 35.3 / 38.4 | 87.1 / 106.4 |
+| interactive | startup | 13.3 / 14.9 | 17.0 / 17.5 | 26.9 / 30.5 |
+| interactive | key echo | 0.15 / 0.68 | 0.46 / 0.85 | 1.76 / 2.18 |
+| interactive | five prompts | 56.8 / 58.1 | 119.1 / 120.3 | 815.5 / 831.1 |
+| resume | startup | 20.7 / 22.6 | 33.7 / 34.5 | 150.5 / 156.7 |
+| resume | key echo | 0.16 / 0.47 | 0.79 / 1.05 | 2.75 / 3.25 |
+| resume | prompt | 35.6 / 36.5 | 65.3 / 66.3 | 805.2 / 811.5 |
+| long_answer | prompt | 25.6 / 27.6 | 52.5 / 55.7 | 185.0 / 187.1 |
+| paced | prompt | 1308.0 / 1310.1 | 1304.2 / 1315.8 | 1374.2 / 1375.8 |
+| sandboxed | wall | none | 92.6 / 96.3 | 160.2 / 163.5 |
+
+| Workload | Median peak RSS, MiB (Pi-Bolt / Spore / baseline) | Median idle PSS, MiB |
+|---|---|---|
+| oneshot | 44.5 / 54.4 / 57.2 | not measured |
+| interactive | 50.6 / 66.3 / 67.1 | 36.0 / 49.8 / 50.8 |
+| resume | 58.4 / 91.7 / 106.4 | 46.9 / 60.2 / 62.7 |
+| long_answer | 47.0 / 55.4 / 56.1 | not measured |
+| paced | 48.6 / 58.7 / 59.1 | not measured |
+| sandboxed | none / 78.5 / 82.5 | not measured |
+
+Spore does not meet the time target. Its median is higher than Pi-Bolt in every workload that both run, except `paced`, which waits on the model. No Spore median of peak RSS or idle PSS is above the baseline shown here, and Spore uses more memory than Pi-Bolt.
+
+The `resume` workload replays a short session. On longer sessions, alternating runs of earlier and later harness builds gave these medians of 9 runs. Times are in milliseconds, and each cell reads old to new.
+
+| Turns in the session | Startup | First prompt | Peak memory, MiB |
+|---|---|---|---|
+| 1 | 22 to 19 | 63 to 24 | 64 to 57 |
+| 20 | 79 to 34 | 434 to 64 | 97 to 90 |
+| 100 | 314 to 92 | 315 to 78 | 165 to 151 |
+
+The earlier build in this comparison is newer than the baseline in the tables above.
+
+Limits of these numbers:
+
+- All workloads except `sandboxed` run Spore with `--backend none`.
+- In `long_answer`, Pi-Bolt sends 7.5 kB of requests and Spore sends 8.5 kB.
+- CPU time has a resolution of 10 ms in the interactive workloads.
+- One machine and one Pi-Bolt version. Run the command again after either changes.
+
+Known costs that remain: a one-shot run starts two processes, a sandboxed tool call starts a new sandbox, a resume reads and checks the whole journal before the first frame, and each key draws the full frame.
+
+A one-process one-shot mode was measured and not adopted. It saved 4.5% of wall time only when the benchmark started `spore-server` directly. Through `spore-tui`, which must not import server code, it saved none.
+
+## Stage attribution
+
+`benchmarks/trace_report.py` shows where Spore spends wall time. It sets `SPORE_TRACE` to a file, runs one-shot and interactive turns against the fake model, and ranks the stages of the `startup` and `turn` windows.
+
+```bash
+python3 benchmarks/trace_report.py --spore build/go --output /tmp/spore-trace
+python3 benchmarks/trace_report.py --spore build/go --output /tmp/spore-trace-tmpfs --state-root /dev/shm
+```
+
+Stages of the two processes can overlap. The report gives each moment to one stage, so the stage times add up to the wall time. It reports CPU time per process apart from wall time. `SPORE_TRACE` is off by default. A trace holds process IDs, fixed stage names, and times only.
 
 ## Harness comparison
 
@@ -60,7 +128,7 @@ second harness. The working copy stays clean.
 
 ```bash
 python3 benchmarks/run.py --tasks \
-  --harness spore=$PWD/target/debug/spore-tui \
+  --harness spore=$PWD/build/go/spore-tui \
   --baseline-commit df2fa592 \
   --json-out /tmp/tokens.json
 ```
@@ -195,7 +263,7 @@ footer, and then measure or exit.
 Build the release binaries first:
 
 ```sh
-cargo build --release --locked -p spore-tui -p spore-server
+make build
 ```
 
 Both binaries are needed: the TUI spawns `spore-server` from its own directory.
@@ -235,7 +303,7 @@ indicate a leak.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `SPORE_BIN` | `target/release/spore-tui` | TUI binary to launch |
+| `SPORE_BIN` | `build/go/spore-tui` | TUI binary to launch |
 | `RUNS` | `5` | Startup launches |
 | `SECONDS` | `30` | Idle sampling window |
 | `TIMEOUT` | `20` | Startup limit per launch |
@@ -271,74 +339,43 @@ stable, with a fresh state directory and a pinned binary hash per trial.
 - Compare the fixed-environment run against the historical default-reasoning run
   without mixing the two changes.
 
-## Offline transcript frame benchmark
+## Offline component benchmarks
 
-Run the synthetic TUI benchmark in release mode:
+Run the transcript frame, composer layout, and journal record benchmarks:
 
 ```sh
-env -u NO_COLOR TMPDIR=/tmp cargo test -p spore-tui --release --locked --offline \
-  --test performance -- --ignored --nocapture
+go test -tags grammar_subset,grammar_subset_bash -run '^$' -bench . -count 10 \
+  ./internal/tui ./internal/agent
 ```
 
-The benchmark uses a 120x40 Ratatui `TestBackend`, 100/1,000/10,000 input
-lines, and 50 lines per assistant block. Each case has five warmup frames and
-30 measured frames. It reports median, p95, minimum, and maximum frame time
-for unchanged and growing output, both at the latest output and scrolled back.
-Fixture construction and stream-event application are outside frame timing;
-cache invalidation and layout work inside drawing are included. Geometry is
-cached separately and only visible blocks are painted. These are warm-frame
-measurements; a cold layout still measures the transcript. The live transcript
-window holds 128 entries by default, so the 10,000-input-line fixture can retain
-fewer than 10,000 lines. Keep that window identical for before/after comparisons.
+These are warm in-process measurements. They do not measure terminal-emulator
+latency, allocations of the whole process, or provider performance.
 
-The run also reports accounted cache payload sizes and includes a 160-block
-cache-pressure case. Rendered output has a 16 MiB budget and a 128-entry cap;
-geometry has a 4 MiB budget and a 4,096-entry cap. Oversized entries are not
-retained. Accounting includes owned text/span/image buffers and keys, not
-allocator overhead, live frame handles, or total process RSS.
+### Profile-guided optimization
 
-This is a Spore internal benchmark, not terminal-emulator latency or an
-allocation profiler. It cannot run against micropi or pig-plugins without
-harness-specific instrumentation. Compare those CLIs with the same startup
-and idle RSS probes instead, using absolute paths and explicit offline flags:
+The product build does not use PGO. The rule is to add a profile only when a
+median gains at least 5% and no other median loses more than 5%.
+
+Profiles from one-shot, short interactive, and 8-turn resume runs were tested
+with `pi_bolt.py`, 9 runs, against the same source without PGO. Most medians
+moved less than 3%, including the `long_answer` and `paced` workloads that
+training did not use. Resumed key echo gained 8.5% once. Two repeats gave 1.5%
+and -1.7%. The two binaries grew by 0.6%. A profile from an older revision
+still builds.
+
+To compare command-line agents, use the startup and idle RSS probes with
+absolute paths and explicit offline flags:
 
 ```sh
 PI_OFFLINE=1 PI_TELEMETRY=0 python3 benchmarks/run.py --startup --idle --runs 7 --idle-seconds 5 \
-  --harness "spore=$PWD/target/release/spore-tui --backend none --no-delegate --no-auto-resume" \
+  --harness "spore=$PWD/build/go/spore-tui --backend none --no-delegate --no-auto-resume" \
   --harness "micropi=$HOME/.local/bin/upi --offline --no-session" \
   --harness "pig-plugins=$HOME/.local/bin/pig-plugins --offline --no-session" \
   --json-out .agent-work/local-harness-comparison.json
 ```
 
-Build both Spore release binaries first. This comparison measures `--version`
-wall time and one process-tree RSS sample after the selected wait, not frame
-latency or full TUI readiness. Pi-family agents retain their installed extension
-configuration; record that configuration when interpreting differences. No
-prompt is submitted. No cross-harness internal-rendering claim is supported.
-
-## Offline context, YAML, and model-switch benchmarks
-
-```sh
-env -u NO_COLOR TMPDIR=/tmp cargo test -p spore-harness --release --locked --offline \
-  --test performance -- --ignored --nocapture --test-threads=1
-env -u NO_COLOR TMPDIR=/tmp cargo test -p spore-harness --release --locked --offline \
-  --test model_switch_requests -- --ignored --nocapture
-```
-
-Context preparation measures in-memory reconstruction and token estimation for
-32 KiB, 1 MiB, and 48 MiB of message text, with and without a checkpoint. It does
-not include journal disk reads or image hydration. YAML cases load legal files
-with 1, 16, and 32 reference roots; file reads are included. Both use three warmup
-iterations and 15 samples and report median and p95 time. They do not measure
-allocations or prove that a revision-keyed history cache would be beneficial.
-
-The model-switch benchmark uses a loopback HTTP fixture, not a live model. It
-asserts that the outgoing replacement-model request contains prior messages,
-the previous reply, and the checkpoint summary when present. Timing covers model
-replacement and the next prompt through the local HTTP response and journal
-writes, excluding fixture creation and the first prompt. There are two warmup
-runs and ten samples for raw-history and checkpoint cases. This is a correctness
-regression with local round-trip timing, not a provider performance comparison.
+This comparison measures `--version` wall time and one process-tree RSS sample.
+It submits no prompt.
 
 ## Caveats
 

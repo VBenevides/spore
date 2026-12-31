@@ -8,7 +8,7 @@ The 25 checklist sections contain 378 stable check IDs. Backend/frontend guidanc
 
 ```text
 /skill:engineering-audit focus=architecture depth=standard
-/skill:engineering-audit focus=security,performance path=crates/spore-harness
+/skill:engineering-audit focus=security,performance path=internal/harness
 /skill:engineering-audit focus=db,cache depth=quick
 /skill:engineering-audit focus=all depth=deep
 ```

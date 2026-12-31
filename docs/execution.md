@@ -28,7 +28,7 @@ Successful edits return per-file versions and bounded changed-line previews. `Ca
 
 ## Shell output
 
-The `bash` tool keeps a tail preview of at most 2,000 lines or 50 KiB. Managed jobs retain their separate head-and-tail preview and capture rules. Foreground shell output has no fixed total-byte ceiling. The complete stdout and stderr streams stay in private files, so large output does not cancel a command. A truncated foreground result reports its recovery directory separately from the preview. ANSI escape sequences and carriage-return redraws are removed from visible output, not from the raw files. Disk exhaustion and configured resource quotas can still stop capture or execution.
+The `bash` tool keeps a head-and-tail preview of at most 2,000 lines or 50 KiB. Initial capture reserves one-third for the head and two-thirds for the tail. The truncation marker shares this budget. Managed jobs retain their separate head-and-tail preview and capture rules. Foreground shell output has no fixed total-byte ceiling. The complete stdout and stderr streams stay in private files, so large output does not cancel a command. A truncated foreground result reports its recovery directory separately from the preview. ANSI escape sequences and carriage-return redraws are removed from visible output, not from the raw files. Disk exhaustion and configured resource quotas can still stop capture or execution.
 
 Foreground shell results begin with `status: ok|no_match|sigpipe|failed`. An unambiguous simple `grep` or `rg` invocation with exit 1 and empty stderr is a normal `no_match`. A safe `cd PATH && ` prefix is allowed. Other compounds remain failures because another stage may have failed. Exit 141 is `sigpipe` and warns that output may be truncated. Other non-zero exits remain tool failures. A failed result includes `failure: exit <code> · <line>` with an error-looking line or the last non-empty line. Pipeline failures identify the pipefail rule. Infrastructure failures remain errors.
 
@@ -61,7 +61,7 @@ Each operation starts a fresh isolated worker. This version does not yet retain 
 | `/output/home` | Private writable worker HOME |
 | `/opt/spore-toolchains/bin` | Entry points for automatically detected tools |
 | Detected installation paths | Narrow read-only toolchain mounts; not the entire host home |
-| `/output/toolchains` | Private writable tool caches; installed Rust toolchains mounted read-only below `rustup/toolchains` |
+| `/output/toolchains` | Private writable tool caches, with installed compiler toolchains mounted read-only below `rustup/toolchains` |
 | `/tmp` | Private temporary filesystem |
 | `/output` | Private output storage for this execution environment |
 | `/proc`, `/dev` | Namespace-local process view and minimal devices |
@@ -74,19 +74,40 @@ Shell network access is on by default for Bubblewrap. The default profile shares
 
 Reference paths can be supplied as their host paths to file tools; the adapter translates them. Shell commands use sandbox paths. System tools under `/usr` are available.
 
-Bubblewrap also discovers supported executables on the launching process's absolute PATH entries: Python/pip/uv, Go/gofmt, Rust/cargo/rustup and common Rust tools, Ouro, Typst, Node/npm/npx/Corepack/pnpm/Yarn, Bun, Deno, and TypeScript tools (`tsc`, `tsserver`, `tsx`, `ts-node`). `OURO_BIN` takes precedence for Ouro. Shell aliases, functions, and startup files are not evaluated. Recognized Python installations and virtual environments, Go distributions, Rust toolchains, Node prefixes, and Node package trees are mounted read-only at the paths their executables expect. Individual standalone binaries are exposed without mounting their entire bin directory. Shared user-state roots such as `~/.local`, `~/.config`, and `~/.cargo` are never mounted wholesale; custom runtime distributions need an isolated installation prefix. Installations inside the workspace or reference roots are not automatically promoted to host toolchains.
+Bubblewrap discovers supported host tools from absolute PATH entries:
 
-Rustup uses the host's installed toolchains with a private settings file containing only the selected default channel (`RUSTUP_TOOLCHAIN` or the host rustup default). Host Cargo credentials and rustup directory overrides are not copied. Cargo, Go, Python, and npm cache variables point into `/output/toolchains`; HOME is `/output/home`. These writable directories persist across operations within one execution environment, not across new environments. Use a project virtual environment or another sandbox-writable location for new dependencies; host installations remain read-only.
+- Python, pip, and uv.
+- `go`, `gofmt`, `cargo`, `rustup`, and related compiler tools.
+- Ouro and Typst.
+- Node, npm, npx, Corepack, pnpm, Yarn, Bun, and Deno.
+- TypeScript tools: `tsc`, `tsserver`, `tsx`, and `ts-node`.
+
+`OURO_BIN` takes precedence for Ouro. Shell aliases, functions, and startup files are not evaluated.
+Recognized runtimes, virtual environments, compiler toolchains, Node prefixes, and package trees receive read-only mounts at the paths their executables expect.
+Individual standalone binaries are exposed without mounting their entire bin directory.
+
+Shared user-state roots such as `~/.local`, `~/.config`, and `~/.cargo` are never mounted wholesale.
+Custom runtime distributions need an isolated installation prefix.
+Installations inside the workspace or reference roots are not automatically promoted to host toolchains.
+
+The `rustup` executable uses installed host toolchains with a private settings file containing only the selected default channel.
+The channel comes from `RUSTUP_TOOLCHAIN` or the host default. Host package-manager credentials and directory overrides are not copied.
+
+Tool cache variables point into `/output/toolchains`. HOME is `/output/home`.
+These writable directories persist across operations within one execution environment, not across new environments.
+Use a project virtual environment or another sandbox-writable location for new dependencies. Host installations remain read-only.
 
 Detection never installs tools, runs host discovery commands, or enables network access. Unavailable tools remain unavailable; unusual wrapper layouts may need a standard executable on PATH. Ouro's CLI being available does not provision all analyzers or authorize their services. Docker and Podman do not use this discovery mechanism.
 
-At environment creation, a bounded scan hides existing `.env`, `.env.*`, `.ssh`, `.aws`, `.azure`, `.kube`, `.gnupg`, `.netrc`, `.npmrc`, and `credentials.toml` paths. Directories become empty read-only mounts; files become empty read-only mounts.
+Before the sandbox starts, and again before each command and file operation, a bounded scan of the workspace, reference roots, and toolchain trees hides existing `.env`, `.env.*`, `.ssh`, `.aws`, `.azure`, `.kube`, `.gnupg`, `.netrc`, `.npmrc`, and `credentials.toml` paths, and the other names of the read deny rules. Directories become empty read-only mounts; files become empty read-only mounts. A file is hidden at each sandbox path that shows it, including the host path of the workspace and of a reference root. A symbolic link with a secret name hides its target, except a target under `/usr` or `/etc/ssl/certs`. Unchanged directories are not listed again, but each scan checks each directory: it takes about 14 ms for 127,000 entries on 16 threads.
+
+A file that a command creates there under a secret name is hidden from the next command, also from the file tools. A regular file that `allow_exceptions` names stays visible, such as `.env.example` and `.env.sample`, unless a `deny_write` rule also names it. So does `certifi/cacert.pem`, the public certificate list that Python uses. A hidden file is a mount point, so a command cannot delete it or the directory that holds it. A code worker keeps the mounts it started with, so it stops when a secret appears or is replaced; reset it. More than 256 matching names stop each later command until the files are removed outside the sandbox.
 
 The default scan budget is 1,000,000 entries across all mounted roots. Build output, reference checkouts, and additional detected toolchain trees count toward this budget. Exceeding it stops startup without disabling isolation or skipping directories. To select a smaller budget, use `spore-tui --act --sandbox-scan-limit 250000`, or set `"sandbox_scan_limit": 250000` in an explicitly selected trusted configuration file. The allowed range is 1 to 1,000,000 entries. A larger budget scans additional entries and retains every secret mask; it can increase startup time. This setting is launch-only and cannot be changed by a model or a settings update. Alternatively, choose a narrower workspace and reference roots.
 
 The client retains up to 8 KiB of pre-protocol server stderr and reports it after terminal restoration when startup fails. Runtime diagnostics are not repeated in the final exit error.
 
-**This is startup masking, not a continuous filename filter.** Newly created secret files and copies under other names are not automatically hidden. Read-only roots are not snapshots. Keep real secrets outside mounted roots. A continuously filtered filesystem remains separate future work.
+**This is masking at command start, not a continuous filename filter.** A secret that appears or is replaced while a command runs can be read by that command. Copies under other names are not hidden. Writable roots and the visible home are not scanned by name. [Redaction](secrets.md) still replaces the values of the secret files there that it collects. The `.git/hooks`, `.git/config`, and `.spore` paths of writable roots are masked only if they exist when the environment starts. Read-only roots are not snapshots, and `--backend none` hides nothing. Keep real secrets outside mounted roots.
 
 Output is bounded. Truncated shell output has a private recovery directory. Worker logs under `/output` are accessible to file reads during that environment's lifetime. Do not assume that a new environment can resolve a previous environment's logical `/output` paths.
 
@@ -126,7 +147,7 @@ Before matching, the tool rejects source trees with parser `ERROR` nodes. Invali
 
 ## Project command trust
 
-The harness provides a trust gate for project-configured LSP, MCP, check, and extension commands, including MCP HTTP endpoints. Current consumers include LSP, post-edit diagnostics, background checks, and the reviewed stdio and Streamable HTTP MCP host; extension commands remain unimplemented. The gate itself does not start a process or make a network request. Consumers start a process or begin egress only after approval and their own enablement, ACT, sandbox, cancellation, and network checks pass. Existing shell execution still uses its normal ASK/ACT and sandbox rules.
+The harness provides a trust gate for project-configured LSP, MCP, check, and extension commands, including MCP HTTP endpoints. Current consumers include LSP, post-edit diagnostics, background checks, and the reviewed stdio and Streamable HTTP MCP host; extension commands remain unimplemented. The gate itself does not start a process or make a network request. Consumers start a process or begin egress only after approval and their own enablement, EXEC, sandbox, cancellation, and network checks pass. Existing shell execution still uses its normal PLAN/EXEC and sandbox rules.
 
 Put approvals only in the explicitly selected host configuration. Each `project_trust` entry contains an absolute canonical `project_root`, a relative `configuration` path, and the lowercase SHA-256 of the reviewed file bytes. Keep this host configuration outside project-controlled paths. Do not copy approval records from project content without review.
 
@@ -144,9 +165,9 @@ The Streamable HTTP MCP transport uses a separate approved file with an `mcp_htt
 {"mcp_http":{"example":{"url":"https://mcp.example.com/mcp"}}}
 ```
 
-The `mcp` and `mcp_http` maps cannot share one file; each trust reader rejects the other transport's fields. HTTP also requires host `web_network: true`, the `mcp` tool, ACT mode, and a separate exact `mcp__SERVER__TOOL` policy entry. The trust hash approves the endpoint bytes, not network execution. Endpoints must be public HTTPS on port 443 without credentials, with pinned public DNS and same-origin 307/308 redirects. See [MCP transports](mcp.md).
+The `mcp` and `mcp_http` maps cannot share one file; each trust reader rejects the other transport's fields. HTTP also requires host `web_network: true`, the `mcp` tool, EXEC mode, and a separate exact `mcp__SERVER__TOOL` policy entry. The trust hash approves the endpoint bytes, not network execution. Endpoints must be public HTTPS on port 443 without credentials, with pinned public DNS and same-origin 307/308 redirects. See [MCP transports](mcp.md).
 
-`Config::project_command` verifies the current file on every lookup. It returns an immutable approved command snapshot with canonical project identity and configuration hash. Changed bytes or a relocated project require a new review. Headless callers receive a denial instead of an interactive trust prompt. Missing approval never starts a process.
+`Config.ProjectCommand` verifies the current file on every lookup. It returns an immutable approved command snapshot with canonical project identity and configuration hash. Changed bytes or a relocated project require a new review. Headless callers receive a denial instead of an interactive trust prompt. Missing approval never starts a process.
 
 Future command consumers must use this gate before automatic project-command startup. They must also enforce execution policy, sandbox limits, cancellation, and network restrictions. An approved hash is not a tool grant. It does not authenticate an executable's contents or authorize a billing change. Project instruction text cannot supply an approval.
 
@@ -168,7 +189,7 @@ The client supports LSP 3.17 framing, initialization, document requests, pull di
 
 Unsupported actions remain explicit: call hierarchy, code actions, code lens, inlay hints, semantic tokens, range formatting, change annotations, and applying or resource operations of workspace edits. A language server can still run builds or mutate files inside its own sandbox; the preview guarantee applies to edits returned by this client, which are never applied by Spore.
 
-A language server can run builds or mutate files. Therefore `lsp` is not classified as a read-only tool for authorization. ASK denies startup under the current policy. ACT and explicit tool enablement are required. Trust approval alone does not grant execution. Bubblewrap still restricts filesystem access and network use. The approved executable and its dependencies must be available inside that backend.
+A language server can run builds or mutate files. Therefore `lsp` is not classified as a read-only tool for authorization. PLAN denies startup under the current policy. EXEC and explicit tool enablement are required. Trust approval alone does not grant execution. Bubblewrap still restricts filesystem access and network use. The approved executable and its dependencies must be available inside that backend.
 
 Protocol reference: [LSP 3.17 specification](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/). Offline fixtures verify the client contract. Real language-server behavior and performance are not yet verified.
 
@@ -188,7 +209,7 @@ Diagnostic reports are bounded to 200 items and 12,000 bytes. Source changes dur
 
 ## Managed build and test jobs
 
-`jobs` and `service` are enabled in the default and minimal profiles. Both require ACT and enabled shell execution. The harness binds the active session.
+`jobs` and `service` are enabled in the default and minimal profiles. Both require EXEC and enabled shell execution. The harness binds the active session.
 
 Use `bash` inline for bounded work. Its default deadline is 300,000 ms. An explicit deadline must be 1 through 2,147,483,647 ms. Use `jobs start` for cold builds and work expected to exceed the selected shell deadline.
 
@@ -214,7 +235,7 @@ Do not use shell backgrounding as a service substitute. Foreground shell cleanup
 
 ## Optional background checks
 
-Enable `checks`, `jobs`, and `bash` explicitly. Add a `background_checks` map to trusted host configuration. Each named check specifies `configuration`, reviewed `command` name in the `checks` family, explicit relative file `inputs`, and `timeout_ms`. Check names have at most 12 ASCII letters, digits, or hyphens. Limits allow eight checks with 32 input files each. Each input must be a regular file of at most 1 MiB.
+Enable `checks`, `jobs`, and `bash` explicitly in the trusted host `tools` configuration. The Tools menu does not offer `checks`, but its implementation remains available. Add a `background_checks` map to trusted host configuration. Each named check specifies `configuration`, reviewed `command` name in the `checks` family, explicit relative file `inputs`, and `timeout_ms`. Check names have at most 12 ASCII letters, digits, or hyphens. Limits allow eight checks with 32 input files each. Each input must be a regular file of at most 1 MiB.
 
 For example:
 
@@ -234,17 +255,17 @@ Input scope is explicit, not automatic dependency discovery. These jobs share th
 
 When `background_checks` is empty, the `checks` tool reads root-level project markers and selects at most four on-demand checkers. The `detect` action, or `status` without a name, returns the detected languages, selected checker names, and bounded skip reasons. Detection never schedules work after an edit. Explicit `background_checks` remain authoritative and disable automatic candidate selection; detection still reports the project languages for transparency.
 
-| Language | Root markers | Candidate |
+| Project type | Root markers | Candidate |
 | --- | --- | --- |
-| Rust | `Cargo.toml` | `cargo test`; `cargo clippy` only when both `cargo` and `cargo-clippy` are in the sandbox path |
+| Cargo workspace | `Cargo.toml` | `cargo test`; `cargo clippy` only when both `cargo` and `cargo-clippy` are in the sandbox path |
 | Node/TypeScript | `package.json`, optional `tsconfig.json` | Only existing `test`, `build`, and `typecheck` scripts through one unambiguous lockfile (`npm`, `pnpm`, `yarn`, or `bun`) |
 | Python | `pyproject.toml`, `setup.cfg`, `requirements.txt`, `pytest.ini`, or `tox.ini` | `pytest` only when root tests or pytest configuration exist; no `compileall` fallback |
-| Go | `go.mod` | `go test ./...` |
+| Module workspace | `go.mod` | `go test ./...` |
 | Java/Kotlin, Ruby, .NET | `pom.xml`/`build.gradle`, `Gemfile`, root `*.sln`/`*.csproj` | Language detection only; no low-risk automatic checker |
 
-Candidates are ordered Rust, Node, Python, Go, capped at four, deduplicated by name, and skipped when the required executable is absent from the managed-shell path (`/usr/local/bin:/usr/bin:/bin`). Detection checks regular root files without following symlinks and does not traverse project directories. Auto-check status fingerprints a bounded, sorted set of language-relevant workspace files (at most 64) through the execution environment, so edits change the job identity and old results become stale. Paths outside the workspace, symlinks, non-regular files, and inputs over 1 MiB are rejected by the fingerprint operation.
+Candidate order follows the table above. Selection caps the list at four and deduplicates names. A missing executable in the managed-shell path (`/usr/local/bin:/usr/bin:/bin`) causes that candidate to be skipped. Detection checks regular root files without following symlinks and does not traverse project directories. Auto-check status fingerprints a bounded, sorted set of language-relevant workspace files (at most 64) through the execution environment, so edits change the job identity and old results become stale. Paths outside the workspace, symlinks, non-regular files, and inputs over 1 MiB are rejected by the fingerprint operation.
 
-Node script bodies are never interpolated into a shell command. The command is built only from a fixed manager name, `run`, and an allowlisted script name. Before any Node candidate is selectable, `package.json` must match an exact reviewed hash in the host `project_trust` list, using the same configuration file identity as other trusted project commands. A changed, missing, symlinked, or oversized `package.json` is skipped. Trusting the file does not grant execution authority: ACT, `checks`, `jobs`, `bash`, managed-job limits, and sandbox policy still apply.
+Node script bodies are never interpolated into a shell command. The command is built only from a fixed manager name, `run`, and an allowlisted script name. Before any Node candidate is selectable, `package.json` must match an exact reviewed hash in the host `project_trust` list, using the same configuration file identity as other trusted project commands. A changed, missing, symlinked, or oversized `package.json` is skipped. Trusting the file does not grant execution authority: EXEC, `checks`, `jobs`, `bash`, managed-job limits, and sandbox policy still apply.
 
 Detected checkers are intentionally not post-edit hooks. Running project tests on every edit is surprising, expensive, and outside the explicit background-check contract. Configure `background_checks` to opt into post-edit scheduling; detected checkers are run explicitly with the `checks` tool and keep the existing baseline/classification behavior. Command length is bounded to 128 bytes, timeouts to 60–90 seconds per candidate, and job output retains the existing managed-job truncation limits.
 
@@ -253,13 +274,13 @@ Detected checkers are intentionally not post-edit hooks. Running project tests o
 Run the portable tests without a sandbox installation:
 
 ```text
-cargo test --workspace
+make test-go
 ```
 
 Run the separate Linux isolation gate:
 
 ```text
-cargo test -p spore-policy --features sandbox-tests --test bubblewrap
+go test -tags grammar_subset,grammar_subset_bash ./internal/sandbox
 ```
 
 The isolation gate must fail if Bubblewrap is absent or namespaces are unavailable. Do not count portable tests as evidence of OS isolation.
@@ -267,7 +288,7 @@ The isolation gate must fail if Bubblewrap is absent or namespaces are unavailab
 The AST integration gate also requires host-installed ast-grep 0.44.1:
 
 ```text
-cargo test -p spore-policy --features sandbox-tests --test ast_search
+go test -tags grammar_subset,grammar_subset_bash -run AST ./internal/sandbox
 ```
 
 This gate verifies parser matching, invalid patterns, malformed source, project-config isolation, result bounds, and confinement with none and Bubblewrap. It must fail when the parser backend is unavailable.

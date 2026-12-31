@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 import pty
+import re
 import select
 import socket
 import ssl
@@ -18,13 +19,50 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SERVER = ROOT / "target/debug/spore-server"
-TUI = ROOT / "target/debug/spore-tui"
+
+
+def binary(variable, name):
+    """Return the binary under test. Set the variable to test another build."""
+    path = Path(os.environ.get(variable) or ROOT / "build/go" / name).resolve()
+    if os.environ.get(variable) and not os.access(path, os.X_OK):
+        raise SystemExit(f"{variable}: no executable at {path}")
+    return path
+
+
+def isolate_home():
+    """Keep the binaries under test away from the real state and configuration."""
+    home = tempfile.TemporaryDirectory(prefix="spore-test-home-")
+    for key in list(os.environ):
+        if key.startswith("XDG_") or key in ("SPORE_HOME", "SPORE_STATE_DIR"):
+            del os.environ[key]
+    os.environ["HOME"] = home.name
+    return home
+
+
+TEST_HOME = isolate_home()
+SERVER = binary("SPORE_TEST_SERVER", "spore-server")
+TUI = binary("SPORE_TEST_TUI", "spore-tui")
 BACKEND = "none"
 CONTAINER_IMAGE = None
 ANSWER = "Updated answer; tests passed."
 TASK_SCRIPT = "calculator.py"
 RESUMED_MESSAGE = "Resumed without changes."
+
+JOURNALS = "*.jsonl"
+
+
+def read_terminal(master):
+    """Read the terminal output and answer a cursor position query."""
+    data = os.read(master, 65536)
+    if b"\x1b[6n" in data:
+        os.write(master, b"\x1b[1;1R")
+    return data
+
+
+def screen_words(capture):
+    """Terminal output as words. Clients differ in how they move the cursor."""
+    text = re.sub(rb"\x1b\[[0-9;?<>]*[ -/]*[@-~]|\x1b[()].|\x08", b" ", bytes(capture))
+    return b" ".join(text.split())
 
 
 def reply(text="", calls=()):
@@ -109,11 +147,11 @@ class Project:
         return args
 
     def records(self):
-        journals = list((self.root / "state" / "sessions").glob("*.jsonl"))
+        journals = list((self.root / "state" / "sessions").glob(JOURNALS))
         if not journals:
             journals = [
                 path
-                for path in (self.root / "state").glob("*.jsonl")
+                for path in (self.root / "state").glob(JOURNALS)
                 if path.name != "approval-profile.jsonl"
             ]
         assert len(journals) == 1, journals
@@ -177,6 +215,13 @@ class Rpc:
                 if byte == b"\n":
                     return json.loads(data)
         raise AssertionError("server response deadline exceeded")
+
+    def reply(self):
+        """Return the next reply and skip the event notifications."""
+        while True:
+            value = self.receive()
+            if value.get("method") != "event":
+                return value
 
     def result(self):
         while True:
@@ -413,11 +458,11 @@ class Acceptance(unittest.TestCase):
         self.assertFalse(thread.is_alive())
 
     def _answer_recorded(self) -> bool:
-        journals = list((self.project.root / "state" / "sessions").glob("*.jsonl"))
+        journals = list((self.project.root / "state" / "sessions").glob(JOURNALS))
         if not journals:
             journals = [
                 path
-                for path in (self.project.root / "state").glob("*.jsonl")
+                for path in (self.project.root / "state").glob(JOURNALS)
                 if path.name != "approval-profile.jsonl"
             ]
         if not journals:
@@ -434,6 +479,7 @@ class Acceptance(unittest.TestCase):
     def _submit_until_answer(self, master: int) -> tuple[bool, bytearray]:
         capture = bytearray()
         deadline = time.monotonic() + 20
+        started = time.monotonic()
         submitted = False
         answered_cursor = False
         while time.monotonic() < deadline:
@@ -444,7 +490,9 @@ class Acceptance(unittest.TestCase):
                 # terminal emulator, so supply a stable position.
                 os.write(master, b"\x1b[1;1R")
                 answered_cursor = True
-            if not submitted and answered_cursor and b"approval off" in capture:
+            # A client that never asks for the cursor is ready without it.
+            ready = answered_cursor or time.monotonic() - started > 1
+            if not submitted and ready and b"approval off" in screen_words(capture):
                 # A bare pty sends Enter for both Ctrl+J and Enter, so the test
                 # submits one line. Shift+Enter needs the kitty protocol.
                 os.write(master, b"Fix calculator and run tests\r")
@@ -492,10 +540,8 @@ class Acceptance(unittest.TestCase):
                 os.write(master, b"\x15\x15")
                 time.sleep(0.2)
                 os.write(master, b"\x04")
-            try:
-                status = child.wait(timeout=12)
-            except subprocess.TimeoutExpired:
-                self.fail("the TUI did not exit: " + repr(after[-1200:]))
+            # A timeout here means the TUI did not exit.
+            status = child.wait(timeout=12)
             self.assertEqual(status, 0, "the TUI exited with a failure")
             self.assertEqual(termios.tcgetattr(slave), before)
             self.check_work()

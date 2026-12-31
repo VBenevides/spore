@@ -15,68 +15,55 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-METRIC = re.compile(
-    r"^(?P<label>.+?) samples=\d+ median_ms=(?P<median>[0-9.]+) "
-    r"p95_ms=(?P<p95>[0-9.]+)(?:\s|$)"
-)
-PEAK = re.compile(r"^peak_rss_kb=(?P<peak>\d+|unavailable)$")
+# One result line of a Go benchmark.
+METRIC = re.compile(r"^(?P<label>Benchmark\S+?)(?:-\d+)?\s+\d+\s+(?P<ns>[0-9.]+) ns/op")
+# Each sample of one benchmark, so the report has a median and a p95.
+SAMPLES = 10
 SUITES = {
-    "critical_paths": [
-        "cargo",
-        "test",
-        "-p",
-        "spore-harness",
-        "--test",
-        "performance",
-        "--profile",
-        "{profile}",
-        "--locked",
-        "--offline",
-        "--",
-        "--ignored",
-        "--nocapture",
-        "critical_paths_baseline",
-    ],
-    "tui_render": [
-        "cargo",
-        "test",
-        "-p",
-        "spore-tui",
-        "--test",
-        "performance",
-        "--profile",
-        "{profile}",
-        "--locked",
-        "--offline",
-        "--",
-        "--ignored",
-        "--nocapture",
-    ],
+    "critical_paths": "./internal/agent",
+    "tui_render": "./internal/tui",
 }
 
 
-def parse_metrics(output: str) -> tuple[list[dict[str, object]], int | None]:
-    metrics: list[dict[str, object]] = []
-    peak: int | None = None
+def suite_command(name: str) -> list[str]:
+    return [
+        "go",
+        "test",
+        "-tags",
+        "grammar_subset,grammar_subset_bash",
+        "-run",
+        "^$",
+        "-bench",
+        ".",
+        "-count",
+        str(SAMPLES),
+        SUITES[name],
+    ]
+
+
+def parse_metrics(output: str) -> list[dict[str, object]]:
+    samples: dict[str, list[float]] = {}
     for line in output.splitlines():
         match = METRIC.match(line.strip())
         if match:
-            metrics.append(
-                {
-                    "label": match.group("label").strip(),
-                    "p50_ms": float(match.group("median")),
-                    "p95_ms": float(match.group("p95")),
-                }
+            samples.setdefault(match.group("label"), []).append(
+                float(match.group("ns")) / 1e6
             )
-            continue
-        match = PEAK.match(line.strip())
-        if match and match.group("peak").isdigit():
-            peak = int(match.group("peak"))
-    return metrics, peak
+    metrics: list[dict[str, object]] = []
+    for label, values in samples.items():
+        values.sort()
+        metrics.append(
+            {
+                "label": label,
+                "p50_ms": values[len(values) // 2],
+                "p95_ms": values[min(len(values) - 1, len(values) * 95 // 100)],
+            }
+        )
+    return metrics
 
 
-def run_suite(name: str, profile: str) -> dict[str, Any]:
-    command = [part.format(profile=profile) for part in SUITES[name]]
+def run_suite(name: str) -> dict[str, Any]:
+    command = suite_command(name)
     started = time.perf_counter()
     try:
         result = subprocess.run(
@@ -96,23 +83,21 @@ def run_suite(name: str, profile: str) -> dict[str, Any]:
             "error": f"timeout after {error.timeout} seconds",
             "wall_ms": round((time.perf_counter() - started) * 1000.0, 3),
             "metrics": [],
-            "peak_rss_kb": None,
         }
     elapsed = time.perf_counter() - started
-    metrics, peak = parse_metrics(result.stdout + result.stderr)
+    metrics = parse_metrics(result.stdout)
     return {
         "suite": name,
         "command": command,
         "exit_code": result.returncode,
         "wall_ms": round(elapsed * 1000.0, 3),
         "metrics": metrics,
-        "peak_rss_kb": peak,
         "stderr_tail": result.stderr.splitlines()[-3:],
     }
 
 
-def startup_latency(profile: str) -> dict[str, Any] | None:
-    binary = ROOT / "target" / profile / "spore-tui"
+def startup_latency() -> dict[str, Any] | None:
+    binary = ROOT / "build/go/spore-tui"
     if not binary.is_file():
         return None
     samples = []
@@ -160,7 +145,6 @@ def summarize(runs: list[dict[str, Any]]) -> dict[str, Any]:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--runs", type=int, default=3)
-    parser.add_argument("--profile", choices=("release", "debug"), default="release")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     if args.runs < 1:
@@ -172,7 +156,7 @@ def main() -> int:
     runs = []
     for _ in range(args.runs):
         for name in SUITES:
-            run = run_suite(name, args.profile)
+            run = run_suite(name)
             if run["exit_code"] != 0:
                 print(json.dumps(run, indent=2), file=sys.stderr)
                 return 1
@@ -185,7 +169,6 @@ def main() -> int:
             capture_output=True,
             text=True,
         ).stdout.strip(),
-        "profile": args.profile,
         "host": {
             "platform": platform.platform(),
             "machine": platform.machine(),
@@ -195,7 +178,7 @@ def main() -> int:
         "cache_state": "not controlled; the harness keeps no cache between runs",
         "runs": runs,
         "summary": summarize(runs),
-        "startup": startup_latency(args.profile),
+        "startup": startup_latency(),
     }
     text = json.dumps(report, indent=2) + "\n"
     if args.output is None:

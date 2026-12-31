@@ -1,20 +1,26 @@
-# Component boundaries
+# AI coding harness architecture
+
+Spore is an AI coding harness. It connects model requests to policy-controlled tools and durable sessions.
 
 The engine runs without a terminal. The TUI imports only the wire protocol and client transport dependencies.
 
-```text
-models      policy      protocol
-   \         /             |
-      agent                tui
-        |
-      tools
-        |
-     harness
-        |
-      server ----- protocol
+This view shows the main package imports under `internal/`. An arrow points from a package to a package that it imports. It omits helper packages and some direct imports.
+
+```mermaid
+flowchart TD
+    server --> harness
+    harness --> tools
+    harness --> agent
+    tools --> agent
+    agent --> models
+    agent --> sandbox
+    sandbox --> policy
+    sandbox --> documents
+    models --> protocol
+    tui --> protocol
 ```
 
-`spore-agent` owns provider, tool, context, and session contracts. `spore-policy` owns backend-neutral execution contracts. Tool implementations depend on these contracts, not the reverse.
+`internal/agent` owns tool, context, and journal contracts. `internal/models` owns provider contracts and adapters. `internal/policy` owns authorization and path rules. `internal/sandbox` owns the execution backends. Tool implementations depend on these contracts, not the reverse.
 
 Provider adapters own endpoint and authentication details. Execution adapters own runtime-specific settings and capability checks. Neither belongs in protocol types.
 
@@ -26,7 +32,7 @@ Optional modules must not start work merely because their code is linked. Activa
 
 ## Runtime context
 
-This view shows process and trust boundaries, not crate dependencies. The user starts the TUI, which exchanges JSON-RPC with the server. The server owns provider calls, state, and execution.
+This view shows process and trust boundaries, not package dependencies. The user starts the TUI, which exchanges JSON-RPC with the server. The server owns provider calls, state, and execution.
 
 ```mermaid
 flowchart LR
@@ -37,7 +43,10 @@ flowchart LR
     Server -->|"Read and write"| State["Private state directory"]
     Server -->|"Authorized tool operations"| Backend["Execution backend"]
     Backend -->|"Configured filesystem access"| Workspace["Workspace"]
+    Server -->|"computer_use, outside the sandbox"| Desktop["Sway or GNOME desktop"]
 ```
+
+The `computer_use` edge exists only when you enable that tool.
 
 ## Server components and resources
 
@@ -60,18 +69,56 @@ flowchart LR
 
 | Component or resource | Responsibility and source | Consumers and interface | Lifecycle and boundary |
 | --- | --- | --- | --- |
-| TUI | [Entry point](../crates/spore-tui/src/main.rs) | User, terminal, JSON-RPC client | Starts the sibling server executable |
-| Server | [Request loop](../crates/spore-server/src/lib.rs) | TUI over stdio JSON-RPC | Owns application state and optional proxy lifecycle |
-| API proxy | [Listener and adapters](../crates/spore-server/src/api_proxy.rs) | Local HTTP clients | Loopback-only, separate proxy key, no agent tool execution |
-| Harness | [Application](../crates/spore-harness/src/application.rs) | Server commands and model events | Owns the session route and execution environment |
-| Journals | [Session store](../crates/spore-harness/src/sessions.rs) | Harness and maintenance lock | Private durable files, retained while open |
-| Cleanup | [Storage policy](../crates/spore-harness/src/storage.rs) | Startup and `clean_storage` | Deletes expired idle sessions and owned data, including favorites |
-| Model catalog | [Refresh](../crates/spore-harness/src/model_catalog.rs) | Server startup and `spore-server catalog` | Additive entries in `model-catalog.json`, see [model discovery](model-discovery.md) |
-| Ouro skill check | [Check](../crates/spore-harness/src/ouro_skill.rs) | Server startup | Changes only an existing regular `SKILL.md` and keeps `SKILL.md.bak` |
-| Goals | [Goal records and templates](../crates/spore-harness/src/goals.rs) | `/goal` commands and the server | One private record for each session |
+| TUI | [Entry point](../internal/tui/launch.go) | User, terminal, JSON-RPC client | Starts the sibling server executable |
+| Server | [Request loop](../internal/server/server.go) | TUI over stdio JSON-RPC | Owns application state and optional proxy lifecycle |
+| API proxy | [Listener and adapters](../internal/server/apiproxy.go) | Local HTTP clients | Loopback-only, separate proxy key, no agent tool execution |
+| Harness | [Application](../internal/harness/application.go) | Server commands and model events | Owns the session route and execution environment |
+| Journals | [Session store](../internal/harness/sessions.go) | Harness and maintenance lock | Private durable files, retained while open |
+| Cleanup | [Storage policy](../internal/harness/storage.go) | Startup and `clean_storage` | Deletes expired idle sessions and owned data, including favorites |
+| Model catalog | [Refresh](../internal/harness/model_catalog.go) | Server startup and `spore-server catalog` | Additive entries in `model-catalog.json`, see [model discovery](model-discovery.md) |
+| Ouro skill check | [Check](../internal/harness/extensions.go) | Server startup | Changes only an existing regular `SKILL.md` and keeps `SKILL.md.bak` |
+| Goals | [Goal records and templates](../internal/harness/goals.go) | `/goal` commands and the server | One private record for each session |
 | Installation | [Installer](../scripts/install_release.sh) | Prebuilt archive files | Copies binaries with embedded skills without compilation |
+| Browser | [`browser_use`](../internal/harness/browser_use.go) | Model tool call, optional extension | One headless Chromium for the session, see [browser and desktop control](browser.md) |
+| Desktop control | [`computer_use`](../internal/harness/desktop_use.go) | Model tool call, Sway or GNOME | Off by default, acts on the real desktop outside the sandbox |
 
 See [release packaging](releases.md) for the installation sequence, [state storage](state.md) for persistence, and [API proxy](api-proxy.md) for HTTP boundaries.
+
+## Coding-turn flow
+
+This sequence shows a successful turn with a finalized, non-speculative tool call.
+The agent loop, tool policy, and session store run inside the server process.
+
+```mermaid
+sequenceDiagram
+    participant Client as Terminal or headless client
+    participant Harness as Harness server
+    participant Model as External model provider
+    participant Journal as Private session journal
+    participant Backend as Selected execution backend
+    Client->>Harness: Submit prompt through JSON-RPC
+    Harness->>Journal: Record user message
+    Harness->>Model: Send context and enabled tool schemas
+    Model-->>Harness: Return tool call
+    Harness->>Harness: Authorize call and obtain required approval
+    Harness->>Journal: Record tool intent
+    Harness->>Backend: Execute authorized operation
+    Backend-->>Harness: Return tool result
+    Harness->>Journal: Record tool outcome
+    Harness->>Model: Send updated context with tool result
+    Model-->>Harness: Return answer without tool calls
+    Harness->>Journal: Record assistant message
+    Harness-->>Client: Publish completed turn
+```
+
+The harness checks policy before execution and records the intent before a normal tool call.
+It records the outcome before adding the result to later model context.
+The loop continues while the model requests tools. A cancellation, policy refusal, or error can stop the turn.
+An uncertain effect requires [inspection and reconciliation](recovery.md), not automatic replay.
+
+Sources: [agent loop](../internal/agent/loop.go), [tool-call lifecycle](../internal/agent/toolcalls.go),
+[session store](../internal/harness/sessions.go), and [server request loop](../internal/server/server.go).
+The next section describes read-only concurrency and speculative early starts.
 
 ## Tool batches, early starts, and hooks
 

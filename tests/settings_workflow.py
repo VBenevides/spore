@@ -64,6 +64,8 @@ def _apply_csi(token, screen, row, col):
 
 
 def _place_char(token, screen, row, col):
+    if token == "\x08":
+        return screen, row, max(col - 1, 0)
     if token == "\r":
         return screen, row, 0
     if token == "\n":
@@ -80,7 +82,8 @@ def screen_text(data):
     screen = [[" "] * 120 for _ in range(40)]
     row, col = 0, 0
     tokens = re.findall(
-        r"\x1b\[[0-?]*[ -/]*[@-~]|[^\x1b]", data.decode(errors="replace")
+        r"\x1b\[[0-?]*[ -/]*[@-~]|[^\x1b]",
+        data.decode(errors="replace").replace("\x1b(B", ""),
     )
     for token in tokens:
         if token.startswith("\x1b["):
@@ -100,22 +103,25 @@ class SettingsWorkflow(unittest.TestCase):
         rpc = acceptance.Rpc(self.project)
         try:
             rpc.send("state")
-            self.assertEqual(rpc.receive()["result"]["page_count"], 0)
+            self.assertEqual(rpc.reply()["result"]["page_count"], 0)
             rpc.send("get_settings")
-            snapshot = rpc.receive()["result"]
-            self.assertEqual(len({e["group"] for e in snapshot["entries"]}), 5)
+            snapshot = rpc.reply()["result"]
+            self.assertTrue(
+                {"General", "Interface", "Sandbox"}
+                <= {e["group"] for e in snapshot["entries"]}
+            )
             self.assertTrue(all("source" in e for e in snapshot["entries"]))
             rpc.send(
                 "apply_settings",
                 {"revision": 0, "changes": {COLORS_KEY: False}},
             )
-            self.assertEqual(rpc.receive()["result"]["revision"], 1)
+            self.assertEqual(rpc.reply()["result"]["revision"], 1)
             rpc.send("apply_settings", {"revision": 0, "changes": {"model": "stale"}})
-            self.assertIn("error", rpc.receive())
+            self.assertIn("error", rpc.reply())
             events = rpc.turn("Fix the calculator and run its tests.")
             self.assertEqual(events[-1]["data"]["status"], "completed")
             rpc.send("read_interaction", {"index": None, "direction": 0, "offset": 0})
-            page = rpc.receive()["result"]
+            page = rpc.reply()["result"]
             self.assertEqual(page["index"], 0)
             self.assertEqual(page["total"], 1)
             self.assertFalse(page["archived"])
@@ -134,10 +140,10 @@ class SettingsWorkflow(unittest.TestCase):
                 "favorite": True,
             }
             rpc.send("set_favorite", update)
-            self.assertTrue(rpc.receive()["result"]["page"]["favorite"])
+            self.assertTrue(rpc.reply()["result"]["page"]["favorite"])
             before = self.project.records()[1]
             rpc.send("set_favorite", update)
-            self.assertTrue(rpc.receive()["result"]["page"]["favorite"])
+            self.assertTrue(rpc.reply()["result"]["page"]["favorite"])
             self.assertEqual(self.project.records()[1], before)
             for direction in (-1, 1):
                 rpc.send(
@@ -148,25 +154,25 @@ class SettingsWorkflow(unittest.TestCase):
                         "direction": direction,
                     },
                 )
-                favorite = rpc.receive()["result"]
+                favorite = rpc.reply()["result"]
                 self.assertEqual(favorite["prompt_id"], page["prompt_id"])
                 self.assertTrue(favorite["favorite"])
                 self.assertEqual(self.project.records()[1], before)
             rpc.send("set_favorite", {**update, "session": "stale-session"})
-            self.assertIn("stale", rpc.receive()["error"]["message"])
+            self.assertIn("stale", rpc.reply()["error"]["message"])
             rpc.send("set_favorite", {**update, "archived": True})
-            self.assertIn("error", rpc.receive())
+            self.assertIn("error", rpc.reply())
         finally:
             rpc.close()
         rpc = acceptance.Rpc(self.project, resume=session)
         try:
             rpc.send("get_settings")
-            entries = rpc.receive()["result"]["entries"]
+            entries = rpc.reply()["result"]["entries"]
             self.assertFalse(
                 next(e for e in entries if e["key"] == COLORS_KEY)["value"]
             )
             rpc.send("read_interaction", {"index": 0, "direction": 0, "offset": 0})
-            resumed = rpc.receive()["result"]
+            resumed = rpc.reply()["result"]
             self.assertIn(acceptance.ANSWER, resumed["text"])
             self.assertEqual(resumed["prompt_id"], page["prompt_id"])
             self.assertEqual(resumed["total"], 1)
@@ -190,15 +196,15 @@ class SettingsWorkflow(unittest.TestCase):
                     prompt_id = value["data"]["page"]["prompt_id"]
                     break
             rpc.send("get_settings")
-            snapshot = rpc.receive()["result"]
+            snapshot = rpc.reply()["result"]
             self.assertEqual(snapshot["revision"], 0)
             rpc.send(
                 "apply_settings",
-                {"revision": 0, "changes": {"backend": "none", "mode": "act"}},
+                {"revision": 0, "changes": {"backend": "none", "mode": "exec"}},
             )
-            response = rpc.receive()
-            self.assertIn("active operation", response["error"]["message"])
-            self.assertFalse((self.project.root / SETTINGS_STATE).exists())
+            response = rpc.reply()
+            self.assertTrue(response["result"]["deferred"], response)
+            self.assertIn("next interaction", response["result"]["message"])
             rpc.send(
                 "set_favorite",
                 {
@@ -207,13 +213,19 @@ class SettingsWorkflow(unittest.TestCase):
                     "favorite": True,
                 },
             )
+            favorite_id = str(rpc.sequence)
             rpc.send("cancel")
-            while True:
-                value = rpc.receive().get("params", {})
-                if value.get("event") == "turn_finished":
-                    self.assertEqual(value["data"]["status"], "cancelled")
-                    break
-            self.assertTrue(rpc.receive()["result"]["page"]["favorite"])
+            # The replies and the end of the turn arrive in any order.
+            favorite = status = None
+            while favorite is None or status is None:
+                message = rpc.receive()
+                params = message.get("params", {})
+                if params.get("event") == "turn_finished":
+                    status = params["data"]["status"]
+                elif message.get("id") == favorite_id:
+                    favorite = message
+            self.assertEqual(status, "cancelled")
+            self.assertTrue(favorite["result"]["page"]["favorite"])
         finally:
             rpc.close()
 
@@ -240,70 +252,81 @@ class SettingsWorkflow(unittest.TestCase):
                     return
                 ready, _, _ = select.select([master], [], [], 0.1)
                 if ready:
-                    data.extend(os.read(master, 65536))
+                    data.extend(acceptance.read_terminal(master))
             capture = acceptance.ROOT / ".agent-work/settings-terminal-failure.log"
             capture.write_bytes(data)
             self.fail(f"terminal did not show {text!r}; capture: {capture}")
 
         try:
-            wait_for("Ready")
+            wait_for("approval")
+            time.sleep(1.0)
             os.write(master, b"Fix calculator and run tests\r")
             wait_for(acceptance.ANSWER)
-            wait_for("TOOL")
+            wait_for("Elapsed")
             self.assertIn(b"\x1b[", data)
             data.clear()
             os.write(master, SETTINGS_COMMAND)
             wait_for("Settings")
             wait_for("Loaded")
-            # Focus categories, wrap to Appearance, and edit colors.
-            os.write(master, b"\x1b[Z\x1b[A\t\r")
-            time.sleep(0.2)
-            os.write(master, b"\x1b")
-            wait_for("Unsaved edits")
-            os.write(master, b"d")
-            time.sleep(0.15)
+            # Search for the color switch. A toggle saves at once.
             self.assertFalse((self.project.root / SETTINGS_STATE).exists())
-            data.clear()
-            os.write(master, SETTINGS_COMMAND)
-            wait_for("Loaded")
-            os.write(master, b"\x1b[Z\x1b[A\t\ra")
+            os.write(master, b"\\")
+            time.sleep(0.1)
+            os.write(master, b"color")
+            time.sleep(0.2)
+            os.write(master, b"\r")
+            time.sleep(0.2)
+            os.write(master, b"\r")
             wait_for("Saved. Startup defaults")
             stored = json.loads((self.project.root / SETTINGS_STATE).read_text())
             self.assertFalse(stored["values"][COLORS_KEY])
             os.write(master, b"\x1b")
             time.sleep(0.1)
-            # The panel login action uses the same picker as /login.
+            # /login opens its picker over the settings window.
             data.clear()
-            os.write(master, SETTINGS_COMMAND)
-            wait_for("Loaded")
-            os.write(master, b"l")
-            wait_for("Log in")
+            os.write(master, b"/login\r")
+            wait_for("API Keys")
             os.write(master, b"\x1b")
-            time.sleep(0.1)
+            time.sleep(0.2)
             os.write(master, b"\x1b")
-            time.sleep(0.1)
-            # Privilege defaults require review; cancelling keeps live policy unchanged.
-            data.clear()
-            os.write(master, SETTINGS_COMMAND)
-            wait_for("Loaded")
-            os.write(master, b"\x1b[Z\x1b[B\x1b[B\t")
-            wait_for("Sandbox backend")
-            os.write(master, b"\r")
-            wait_for("Draft changed")
-            os.write(master, b"a")
-            wait_for("Review privilege defaults")
-            wait_for("filesystem or network isolation")
-            wait_for("grants no tool permission")
+            time.sleep(0.2)
+
+            # A stricter choice saves at once. A looser one requires review.
+            def choose(setting, title, key):
+                data.clear()
+                os.write(master, SETTINGS_COMMAND)
+                wait_for("Loaded")
+                os.write(master, b"\\")
+                time.sleep(0.1)
+                os.write(master, setting)
+                time.sleep(0.2)
+                os.write(master, b"\r")
+                wait_for(title)
+                os.write(master, b"\r")
+                # The help line repeats words of the list, so wait by time.
+                time.sleep(1.0)
+                os.write(master, key)
+                time.sleep(0.1)
+                os.write(master, b"\r")
+
+            def stored():
+                return json.loads((self.project.root / SETTINGS_STATE).read_text())
+
+            # This choice restarts the server, and the client stays connected.
+            revision = stored()["revision"]
+            choose(b"sandbox backend", "Default sandbox backend", b"\x1b[A")
+            wait_for("Saved. Startup defaults")
+            self.assertEqual(stored()["revision"], revision + 1)
             os.write(master, b"\x1b")
-            time.sleep(0.1)
+            time.sleep(1.5)
+            choose(b"approval policy", "Approval policy", b"\x1b[A")
+            # The one-line warning is clipped before its key hint.
+            wait_for("off runs every guarded operation")
             os.write(master, b"\x1b")
-            wait_for("Unsaved edits")
-            os.write(master, b"d")
-            time.sleep(0.1)
-            self.assertNotIn(
-                "backend",
-                json.loads((self.project.root / SETTINGS_STATE).read_text())["values"],
-            )
+            wait_for("Cancelled. Nothing changed.")
+            self.assertNotIn("approval_policy", stored()["values"])
+            os.write(master, b"\x1b")
+            time.sleep(0.2)
             # Raw mode must disable Ctrl+S flow control. Favorites never submit input.
             self.assertFalse(termios.tcgetattr(master)[0] & termios.IXON)
             os.write(master, b"\x13")

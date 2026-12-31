@@ -29,36 +29,12 @@ def run(command, timeout=1800):
         )
 
 
-def cargo_check(name, args):
-    # Formatting has no dependency resolution, so it rejects lock flags.
-    if args[0] == "fmt":
-        command = list(args)
-    # Lock and offline flags must come before any tool argument separator.
-    elif "--" in args:
-        split = args.index("--")
-        command = [*args[:split], "--locked", "--offline", *args[split:]]
-    else:
-        command = [*args, "--locked", "--offline"]
-    result = run(["cargo", *command])
-    return (name, result.returncode == 0, "cargo " + " ".join(command))
-
-
+TAGS = "grammar_subset,grammar_subset_bash"
 CHECKS = [
-    ("Rust unit and integration tests", ["test", "--workspace", "--all-features"]),
-    (
-        "Strict Clippy",
-        [
-            "clippy",
-            "--workspace",
-            "--all-targets",
-            "--all-features",
-            "--",
-            "-D",
-            "warnings",
-        ],
-    ),
-    ("Formatting", ["fmt", "--all", "--", "--check"]),
-    ("Workspace build", ["build", "--workspace"]),
+    ("Vet", ["go", "vet", "-tags", TAGS, "./..."]),
+    ("Unit, integration, and race tests", ["make", "test-go"]),
+    ("Formatting", ["gofmt", "-l", "cmd", "internal", "extensions", "version.go"]),
+    ("Product build", ["make", "build"]),
 ]
 
 UNAVAILABLE = [
@@ -89,12 +65,14 @@ UNAVAILABLE = [
 ]
 
 
-def _cargo_checks(failures: list[str]) -> None:
-    for name, args in CHECKS:
-        label, ok, command = cargo_check(name, args)
-        print(f"{'PASS' if ok else 'FAIL'} {label}: {command}")
+def _go_checks(failures: list[str]) -> None:
+    for name, command in CHECKS:
+        result = run(command)
+        # gofmt reports files on standard output and still succeeds.
+        ok = result.returncode == 0 and not (command[0] == "gofmt" and result.stdout)
+        print(f"{'PASS' if ok else 'FAIL'} {name}: {' '.join(command)}")
         if not ok:
-            failures.append(label)
+            failures.append(name)
 
 
 def _skip_reason(backend: str) -> str | None:
@@ -126,7 +104,7 @@ def _acceptance_checks(failures: list[str]) -> None:
 
 def main():
     failures: list[str] = []
-    _cargo_checks(failures)
+    _go_checks(failures)
     _acceptance_checks(failures)
     print("\nUnavailable checks:")
     for name, requirement, note in UNAVAILABLE:

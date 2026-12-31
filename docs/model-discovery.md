@@ -59,7 +59,7 @@ The cache is bounded to 16 routes. No route can read another route's list. A con
 
 ## Bundled and refreshed catalog
 
-The bundle in `crates/spore-models/data/` names the models that each route offers, with their limits, reasoning levels, and transport. It is the reviewed source of truth. Three files feed it.
+The bundle in `internal/models/data/` names the models that each route offers, with their limits, reasoning levels, and transport. It is the reviewed source of truth. Three files feed it.
 
 | File | Source | Update |
 | --- | --- | --- |
@@ -67,7 +67,7 @@ The bundle in `crates/spore-models/data/` names the models that each route offer
 | `opencode-go.json` | Reviewed by hand, with the Pi `opencode-go` catalog as a source for new models | The script adds missing models and never edits an existing one |
 | `commandcode.json` | Written by hand | No public source exists |
 
-Run `python3 scripts/update_model_catalog.py --check` to learn whether the bundle is behind. It exits nonzero and names the missing Go models. Run it without `--check` to write both generated files, then rebuild.
+Run `python3 scripts/update_model_catalog.py --check` to learn whether the bundle is behind. It exits nonzero and names the missing `opencode-go` models. Run it without `--check` to write both generated files, then rebuild.
 
 A running server also checks the Pi public catalog, so a model that appears after the build still shows up. The check only adds models.
 

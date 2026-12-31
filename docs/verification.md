@@ -8,9 +8,46 @@ Run the offline matrix with:
 python -B tests/verification.py
 ```
 
-The script runs the Rust checks and the acceptance suite for each installed backend. It prints every unavailable check with the environment that the check needs.
+The script runs the harness checks and the acceptance suite for each installed backend. It prints every unavailable check with the environment that the check needs.
 
-## Current tree status
+The dated reference results below are historical. They do not establish the status of the current harness.
+
+## Release preparation checks
+
+The release preparation checks used local tools and fixtures. They did not install dependencies or call live providers.
+
+| Check | Result |
+| --- | --- |
+| Tagged `go vet ./...` through `make test-go` | Passed |
+| Tagged race suite through `make test-go` | All packages passed, with the sandbox package verified by a focused rerun after a fixture-path fix |
+| `make build` | Passed, both Linux x86-64 product binaries are statically linked and report version `0.1.5` |
+| `pytest -q tests scripts/test_generate_greeting.py benchmarks/pig_spore/tests benchmarks/tests` | 206 tests and 62 subtests passed |
+| Browser-helper `npm test` | 7 tests passed |
+| `golangci-lint run --build-tags=grammar_subset,grammar_subset_bash --timeout=10m` | Passed with 0 issues |
+| `python3 -B tests/acceptance.py --backend none` | 7 tests passed |
+| `python3 -B tests/acceptance.py --backend bubblewrap` | 7 tests passed |
+
+The initial race run failed three advanced language-server tests because one shared helper still used the removed fixture path.
+After the correction, `CGO_ENABLED=1 go test -tags grammar_subset,grammar_subset_bash -race ./internal/sandbox` passed.
+Only the affected package reran. The other packages passed in the initial run.
+
+The system interpreter lacked the `pytest` module. The installed `pytest` executable ran the suite without a dependency download.
+The complete Ouro profile, Sonar, and CodeQL did not rerun during release preparation.
+External oracle helpers, live services, graphical checks, and other platform checks remain outside this verification.
+
+## Prior recorded harness quality run
+
+Ouro complete-stage run `346-quality` checked the harness before release preparation.
+All 34 executed checks passed. The full profile remained `BLOCKED`, with 44 required blocks and 28 advisory warnings.
+Reference-tree and mutation checks were not run. The user accepted completion for the executed scope, not a full-profile pass.
+
+The Sonar report recorded 0 bugs, 0 vulnerabilities, and 0 security hotspots. It reported 748 nonblocking code smells.
+The scanner confirmed report upload, `ANALYSIS SUCCESSFUL`, and `EXECUTION SUCCESS`.
+
+Local evidence remains in `.ouro/runs/346-quality/`: `result.json`, `quality-report.json`, and `sonarqube-report.md`.
+These reports describe the source state of that run. They do not verify later changes or this documentation update.
+
+## Historical implementation validation
 
 Final whole-workspace validation passed on 2026-11-21 on the settled tree:
 
@@ -19,7 +56,7 @@ Final whole-workspace validation passed on 2026-11-21 on the settled tree:
 - `cargo test --workspace --all-features --locked --offline --no-fail-fast`: pass with 580 passed, 0 failed, 1 ignored across 181 suites (exit 0). Log: `/tmp/opencode/spore-user-tests-final.log`.
 - `cargo build --workspace --all-features --locked --offline`: pass.
 
-The one ignored test is the manual `spore-tools` performance benchmark. The earlier 444-test baseline, the intermediate provisional 470-test run, the earlier 481-test settled run, and the 580-test record are historical counts; none is the current-tree result. The current settled-tree result is **1210 passed, 0 failed, 1 ignored across 215 suites**, with fmt, clippy, and build clean.
+The one ignored test is the manual `spore-tools` performance benchmark. The earlier 444-test baseline, the intermediate provisional 470-test run, the earlier 481-test settled run, and the 580-test record are historical counts; none is the current-tree result. A later recorded result was **1210 passed, 0 failed, 1 ignored across 215 suites**, with fmt, clippy, and build clean.
 
 Focused checks on the settled tree: MCP HTTP 10/10 `mcp::http` unit tests and 3/3 `tests/mcp.rs` integration tests; skill resources 10/10; web fallback 24/24; tool-output 12/12; context recovery 7/7; discovery 3/3; questions 5/5; server branching 3/3; provider quota 14/14; skill sections 7/7; harness accounts 2/2. User-test-focused suites: `completion` 42, `usage` 13, `skills` 10, `trailing_commands` 8, `settings_checks` 6, `model_add` 5, `fallback` 4, `interaction_render` 4, `commands` 28, `footer` 27, `prompt` 11, `state` 9, `model_catalog` 7, `resources` 27. These are narrow slices of the whole-workspace total, not additional tests. NET-01, NET-02, EXT-01, and TOOL-10 remain partial for the reasons below.
 
@@ -31,7 +68,7 @@ Provider quota windows are implemented for Codex, Claude, and OpenCode Go with f
 
 Ouro 0.2.0 prepared the managed advisory database with `cargo audit ... fetch`. Cargo-audit 0.23 removed that subcommand. Ouro also ran each crate audit in its component directory without `--file`, so the audit could not find the workspace `Cargo.lock`.
 
-The local Ouro build now uses `cargo audit ... update-db` and adds the nearest `Cargo.lock` with `--file`. A fresh archive of commit `decf6e88d61c982d671fed89bd980b71e193d60f` passed the complete rust dependency audit with the patched binary:
+The local Ouro build now uses `cargo audit ... update-db` and adds the nearest `Cargo.lock` with `--file`. A fresh archive of commit `decf6e88d61c982d671fed89bd980b71e193d60f` passed the complete reference-tree dependency audit with the patched binary:
 
 ```text
 OURO_BIN=/home/wdtg/Projects/ouro/dist/ouro
@@ -97,16 +134,16 @@ and item 12 retain the explicit gaps above.
 
 | Check | Method | Evidence |
 | --- | --- | --- |
-| Rust current-tree tests | `cargo test --workspace --all-features --locked --offline --no-fail-fast` | 580 passed, 0 failed, 1 ignored across 181 suites (exit 0). Final settled-tree run: 2026-11-21, `/tmp/opencode/spore-user-tests-final.log`. The ignored test is the manual `spore-tools` performance benchmark. This is a test count, not Rust coverage. |
-| Rust historical baseline tests | `cargo test --workspace --all-features --locked --offline` | 444 tests pass with no ignored tests. Dated baseline: 2026-11-21, `/tmp/opencode/spore-baseline-tests.log`. Distinct historical count, not a current-tree guarantee. |
-| Rust intermediate provisional tests | `cargo test --workspace --all-features --locked --offline --no-fail-fast` | 470 passed. Provisional count from the same date, superseded first by the 481-test settled run and now by the 580-test run. Not a current-tree claim. |
-| Rust earlier settled run | `cargo test --workspace --all-features --locked --offline --no-fail-fast` | 481 passed, 0 failed, 0 ignored across 169 suites. Historical settled-tree count, superseded by the current 580-test run. |
+| Reference settled-tree tests | `cargo test --workspace --all-features --locked --offline --no-fail-fast` | 580 passed, 0 failed, 1 ignored across 181 suites (exit 0). Final settled-tree run: 2026-11-21, `/tmp/opencode/spore-user-tests-final.log`. The ignored test is the manual `spore-tools` performance benchmark. This is a test count, not line coverage. |
+| Reference historical baseline tests | `cargo test --workspace --all-features --locked --offline` | 444 tests pass with no ignored tests. Dated baseline: 2026-11-21, `/tmp/opencode/spore-baseline-tests.log`. Distinct historical count, not a current-tree guarantee. |
+| Reference intermediate provisional tests | `cargo test --workspace --all-features --locked --offline --no-fail-fast` | 470 passed. Provisional count from the same date, superseded first by the 481-test settled run and now by the 580-test run. Not a current-tree claim. |
+| Reference earlier settled run | `cargo test --workspace --all-features --locked --offline --no-fail-fast` | 481 passed, 0 failed, 0 ignored across 169 suites. Historical settled-tree count, superseded by the current 580-test run. |
 | Focused MCP HTTP checks | `cargo test -p spore-harness mcp::http` and `cargo test -p spore-harness --test mcp` | 10/10 unit tests and 3/3 integration tests pass. Offline loopback fixtures only; no live endpoint. |
 | Focused skill-resource checks | `cargo test -p spore-harness --test resources` | 10/10 tests pass, including symlink, non-UTF-8, and limit cases. |
 | Focused web-fallback checks | `cargo test -p spore-harness --lib web:: --offline` | 24/24 tests pass. No live egress; loopback fixtures only. |
 | Focused tool-output checks | `cargo test -p spore-tools --all-features --locked --offline` | 12/12 focused `spore-tools` tests pass, including 4 output integration tests and 4 reduction unit tests. Cargo stdout reduction only. |
 | Strict lints | `cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings` | 0 warnings in the 2026-11-21 final run |
-| Python coverage baseline | `make coverage-python` | 73.0% (3753/5142 lines) against the 70% threshold on 2026-12-18. The report is `coverage.xml`; Rust coverage is not included. |
+| Python coverage baseline | `make coverage-python` | 73.0% (3753/5142 lines) against the 70% threshold on 2026-12-18. The report is `coverage.xml`. Reference-tree coverage is not included. |
 | Formatting | `cargo fmt --all -- --check` | clean in the 2026-11-21 final run |
 | Build | `cargo build --workspace --all-features --locked --offline` | clean in the 2026-11-21 final run |
 | Direct backend acceptance | `python -B tests/acceptance.py --backend none` | 7 tests pass |
@@ -145,11 +182,14 @@ A real-account login needs separate authorization. The controlled sequence is:
 
 ## Forced failure coverage
 
-`crates/spore-harness/tests/durability_failures.rs` replaces a temporary state directory with a regular file. The next settings write cannot create a temporary file. The test confirms four properties:
+[`internal/harness/settings_durability_test.go`](../internal/harness/settings_durability_test.go) retains the directory-failure checks from the legacy workspace.
+`TestSettingsDirectoryFailurePreservesDurableRevision` replaces a temporary state directory with a regular file.
+The next settings update fails. The test confirms four properties:
 
 1. The write reports an error.
 2. The earlier durable revision stays on disk.
 3. No temporary file remains.
 4. A later write continues from the next revision.
 
-This test never touches a user session or a user state directory.
+These tests use only temporary state directories. They never touch a user session or a user state directory.
+The suite also checks private directory creation, temporary-file cleanup, and revision stability after a rejected update.

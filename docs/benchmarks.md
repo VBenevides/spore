@@ -6,7 +6,7 @@ Run the reproducible offline fixture suite:
 python -B scripts/coding_benchmark.py --output .agent-work/benchmarks/run.json
 ```
 
-Five fixed tasks cover Unicode search, exact edits, baseline-aware diagnostics, uncertain-effect recovery, and context pressure. Each task selects one named Rust fixture with `--exact`, `--locked`, and `--offline`. A successful Cargo invocation with zero selected tests is a failed benchmark task.
+Five fixed tasks cover Unicode search, exact edits, baseline-aware diagnostics, uncertain-effect recovery, and context pressure. Each task runs one named harness test with `-count=1`. A successful run that selects no test is a failed benchmark task.
 
 Reports record completion, failures, interruptions, wall latency, child CPU use, cumulative child maximum RSS in platform-native units, output size and digest, source fingerprint, revision, model fixture label, backend, network mode, and deadline. Fixture token counts and paid cost are `null`, not fabricated zeros. These contract fixtures do not measure coding-model quality or live-account performance.
 
@@ -14,7 +14,7 @@ The backend label is `none` for this fixed fixture suite. The diagnostics task u
 
 Reports use atomic private saves and an exclusive per-report lock. A durable started record precedes each subprocess. Interrupted or failed tasks remain visible, with earlier attempts retained when retried. Reusing an unchanged report resumes only incomplete tasks. Changed source, revision, or settings require a new report path. A task deadline kills its process group. `--task` selects a subset and `--deadline` sets a bounded wall limit.
 
-Use the same revision, fingerprint, task set, machine, toolchain, and settings when comparing results. Cargo compilation and cache state affect latency and resource measurements. Warm and cold runs must be labeled separately by the report path or external run record.
+Use the same revision, fingerprint, task set, machine, toolchain, and settings when comparing results. Compilation and cache state affect latency and resource measurements. Warm and cold runs must be labeled separately by the report path or external run record.
 
 This runner does not accept provider endpoints, credentials, model commands, or live mode. Live-account benchmarks and paid API use require separate explicit run authorization and a separately reviewed adapter. Offline results are not evidence of real-account authentication or paid-provider behavior.
 
@@ -25,7 +25,7 @@ verified edit, text search, AST search, bash rendering, and output reduction
 against temporary files:
 
 ```text
-cargo test -p spore-tools --release --locked --offline --test performance -- --ignored --nocapture
+go test -tags grammar_subset,grammar_subset_bash -run '^$' -bench . ./internal/tui ./internal/agent
 ```
 
 It reports per-path median, minimum, and maximum timings. The AST fixture stays

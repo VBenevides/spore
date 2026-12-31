@@ -6,6 +6,7 @@ Model roles are explicit provider/model routes for bounded jobs such as delegati
 
 | Role | Used for | Resolution |
 | --- | --- | --- |
+| `general` | The choice that the other roles follow | Own route or source, then the current model |
 | `default` | Main conversation | Explicit `model` with a selected provider first, then a configured `default` role, then the selected provider's default model. A fresh configuration has no default route. |
 | `smol` | Small/cheap work, commit and title helpers, task fallback | Own route, then default |
 | `slow` | Deliberately deliberate/large work | Own route, then default |
@@ -32,7 +33,7 @@ A role route is a provider/model pair. The compact string form and the object fo
 
 Accepted providers are `openai`, `anthropic`, `codex`, `claude`, `opencode`, and `opencode-go`. Model identities are limited to 256 non-control, non-whitespace characters. The provider may still reject a well-formed identity at request time.
 
-At most eight roles may be configured. Unknown role names, malformed routes, and invalid model identities fail validation with fixed errors. The configuration is read-only at runtime; use an explicit launch or a trusted configuration file.
+At most nine roles may be configured. A role without a route can name a source in `role_sources`: `current`, a default model slot such as `primary`, or `general`. A role with neither entry follows `general`, and `general` follows the current model. The runtime does not use these choices yet. Unknown role names, malformed routes, and invalid model identities fail validation with fixed errors. The configuration is read-only at runtime; use an explicit launch or a trusted configuration file.
 
 ## Precedence
 
@@ -122,4 +123,4 @@ In this example the main route is `codex/gpt-6.1-sol` because the example select
 
 ## Verification
 
-`crates/spore-harness/tests/roles.rs` covers parsing, fixed validation errors, fallback chains, config-file precedence, and the explicit default override. `crates/spore-server/tests/roles_cli.rs` covers help text, each CLI flag, fixed errors, and startup with valid role configuration. Inventory coverage is in `crates/spore-harness/tests/settings_inventory.rs`.
+`internal/harness/config_rules_test.go` covers parsing, fixed validation errors, fallback chains, config-file precedence, and the explicit default override. `cmd/spore-server/launch_test.go` covers help text, each CLI flag, fixed errors, and startup with valid role configuration. Inventory coverage is in `internal/harness/settings_inventory_test.go`.

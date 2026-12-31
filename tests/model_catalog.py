@@ -158,8 +158,9 @@ class OpenCodeGo(unittest.TestCase):
         ]:
             model = go_entry("fixture")
             model.update(change)
+            source = json.dumps({"fixture": model}).encode()
             with self.assertRaises(ValueError, msg=str(change)):
-                GENERATOR.go_additions(json.dumps({"fixture": model}).encode(), [])
+                GENERATOR.go_additions(source, [])
         with self.assertRaises(ValueError):
             GENERATOR.go_additions(b"{}", [])
 
@@ -172,7 +173,7 @@ class OpenCodeGo(unittest.TestCase):
             GENERATOR.merge_go({"version": 2, "models": []}, [])
 
     def test_the_checked_in_go_catalog_round_trips_byte_for_byte(self):
-        path = ROOT / "crates/spore-models/data/opencode-go.json"
+        path = ROOT / "internal/models/data/opencode-go.json"
         raw = path.read_bytes()
         self.assertEqual(GENERATOR.encode(json.loads(raw)), raw)
 

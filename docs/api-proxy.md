@@ -57,7 +57,8 @@ continues on an indented line below its call. Each row fits the panel width.
 Rows appear newest first by receipt order. Active calls show `-` until they
 complete. Streaming duration includes the response body. An SSE failure can
 have HTTP status `200` with an error entry. Interrupted responses are marked
-separately. Unknown paths are redacted. Logs exclude prompts, response text,
+separately. Unknown paths are redacted. A failed provider call returns and logs
+the provider's error text. Logs otherwise exclude prompts, response text,
 headers, and credentials. The bounded report lives under
 `<state>/auth/api-proxy/` and resets on enable. An open panel refreshes every
 two seconds and keeps the scroll position. A pending refresh never queues a

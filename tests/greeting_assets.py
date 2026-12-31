@@ -27,12 +27,12 @@ class GreetingAssets(unittest.TestCase):
         )
         self.assertEqual(module("generate_greeting").convert(source, 24, 22), rgba)
         self.assertEqual(
-            len((ROOT / "crates/spore-tui/data/greeting.rgba").read_bytes()),
+            len((ROOT / "internal/tui/data/greeting.rgba").read_bytes()),
             16 * 14 * 4,
         )
 
     def test_native_asset_preserves_the_supplied_original_pixels(self):
-        native = ROOT / "crates/spore-tui/data/greeting-kitty.rgba"
+        native = ROOT / "internal/tui/data/greeting-kitty.rgba"
         self.assertEqual(native.stat().st_size, 144 * 140 * 4)
         source = ROOT / ".agent-work/icon/spore-small.ansi"
         if source.exists():
@@ -80,15 +80,6 @@ class GreetingAssets(unittest.TestCase):
         ]:
             with self.assertRaises(ValueError):
                 convert(source)
-
-    def test_word_list_is_valid_without_source_download(self):
-        words = ROOT / "crates/spore-harness/data/eff-large-wordlist.txt"
-        data = words.read_bytes()
-        self.assertEqual(module("update_session_words").validate(data), data)
-        self.assertEqual(len(set(data.splitlines())), 7772)
-        update_session_words = module("update_session_words")
-        with self.assertRaises(ValueError):
-            update_session_words.validate(b"fake-word")
 
 
 if __name__ == "__main__":

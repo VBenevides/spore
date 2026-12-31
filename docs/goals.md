@@ -19,7 +19,7 @@ TUI commands:
 /goal clear
 ```
 
-`set` creates the durable goal and submits its objective as a new turn with the goal-controller instructions. `select` opens the goal-template menu; with `NAME`, it starts that template. `save` stores the current session goal as a custom template; a built-in or existing name is refused. `update` replaces the objective of an existing custom template; built-ins cannot be edited. `delete` removes one custom template; built-ins cannot be deleted. `list` prints every template. `status` prints the current record, `resume` re-arms a paused or normally stopped goal, and `clear` removes it. The `/goal` commands must be sent alone. The server schedules the turns: see [Continuation](#continuation).
+`set` creates the durable goal. The server then starts its first turn, with the objective and the goal-controller instructions, after a short idle delay. The client sends no prompt of its own. `select` opens the goal-template menu; with `NAME`, it starts that template the same way. `save` stores the current session goal as a custom template; a built-in or existing name is refused. `update` replaces the objective of an existing custom template; built-ins cannot be edited. `delete` removes one custom template; built-ins cannot be deleted. `list` prints every template. `status` prints the current record, `resume` re-arms a paused or normally stopped goal, and `clear` removes it. The `/goal` commands must be sent alone. The server schedules the turns: see [Continuation](#continuation).
 
 Server commands:
 
@@ -46,7 +46,7 @@ The existing template picker still opens when you submit bare `/goal select`.
 
 A successful replacement shows `Previous goal (STATUS)` with the previous objective, followed by `New goal:` and the new active goal. The previous status comes from the stored record, not the client's cached goal. The response includes `previous_goal` beside the new goal fields. That field is `null` when there was no previous record.
 
-Goal command results appear as blue output blocks. Each captured invocation starts with `$ /goal ...` on its own first line. `/goal status` with no record shows `No goal is recorded.` below that header. A rejected goal command also keeps its matched invocation above the error. Automatic notices stay above the composer. See [TUI command results](tui.md#command-results-and-automatic-notices).
+Long or multiline goal command results appear as blue output blocks. Each captured invocation starts with `$ /goal ...` on its own first line. Short results, such as `No goal is recorded.`, appear as notices above the composer. See [TUI command results](tui.md#command-results-and-automatic-notices).
 
 ## Built-in templates
 

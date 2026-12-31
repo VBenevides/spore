@@ -1,13 +1,13 @@
 # spore-slim upstream attribution
 
-The embedded prompt/schema/summary contract and corresponding Rust adaptations
+The embedded prompt/schema/summary contract and corresponding harness adaptations
 are derived from `@earendil-works/pi-coding-agent` and `@earendil-works/pi-ai`
 **1.10.0**, by Mario Zechner and the Pi contributors.
 
 Upstream: https://github.com/earendil-works/pi
 
 The npm package declares the MIT license. The extracted upstream source hashes
-are retained in `crates/spore-agent/src/pi_contract.json`. The Rust port and its
+are retained in `internal/agent/data/pi_contract.json`. The native integration and its
 intentional host-security differences are described in `native-backends.md`.
 The package is a development reference only; no upstream JavaScript executes in
 Spore's native backends.

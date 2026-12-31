@@ -4,7 +4,7 @@
 which continues to select the execution sandbox. The default is `spore-regular`;
 neither preset requires Node or an installed Pi SDK.
 
-## Direct Rust implementation
+## Direct implementation
 
 `spore-slim` is a Spore backend derived from Pi **1.10.0**, not the actual Pi SDK.
 Prompts, schemas, truncation, the loop, compaction, and Chat Completions formatting
@@ -17,7 +17,7 @@ the current project contains Spore source files. They do not direct the agent to
 Pi documentation, configuration, extensions, or environment variables.
 
 The pinned upstream prompt/tool/summary contract and source-file hashes are in
-`crates/spore-agent/src/pi_contract.json`. `pi-native/package-lock.json` is an
+`internal/agent/data/pi_contract.json`. `pi-native/package-lock.json` is an
 optional development reference for actual-Pi comparisons, not a runtime input.
 `--pi-sdk` remains accepted for old launch scripts but is deprecated and ignored.
 Metadata reports `pi_sdk_ignored` when supplied. Spore does not execute code at
@@ -72,10 +72,16 @@ selects `spore-slim`. JSON/YAML configurations and saved settings accept these
 aliases. New saves, state snapshots, and journal metadata use the canonical names.
 The default remains `spore-regular`.
 
-Unset selectors inherit the preset, regardless of argument order. Tool schemas
-and output inherit an explicit tools source unless individually overridden.
+Unset selectors inherit the preset, except tool output. Both presets use regular
+output by default, including bounded changed-line previews and recovery metadata.
+Tool schemas inherit an explicit tools source unless individually overridden.
+An explicit `--tool-output-source spore-slim` or saved output override retains the
+legacy format. Output selection does not change the loop or context policy.
 The host still controls explicit system/custom prompt overrides and reviewed
-project reference text.
+project reference text. Shared host guidance directs both presets to use supplied
+facts for dates, versions, paths, and data. It requires reports of conflicting or
+missing facts. Task evidence cannot override host policy. The pinned upstream
+prompt remains unchanged. Actual model compliance is not measured by prompt tests.
 
 Slim provides `read`, `bash`, `edit`, and `write` within the configured allowlist.
 Regular is a superset of this shared core: both accept camelCase edit batches and
@@ -130,7 +136,7 @@ stay unchanged. Slim compaction is an ephemeral provider projection, journaled
 with the exact composition and durable-history-prefix hash. It is restored only
 if both match.
 A change of model, context window, output limit, or retry budget keeps it.
-Legacy SDK projections cannot be mistaken for Rust projections. History,
+Legacy SDK projections cannot be mistaken for native projections. History,
 permissions and edit grants are never reconstructed from a summary.
 
 ### Intentional differences from standalone Pi
@@ -151,7 +157,7 @@ permissions and edit grants are never reconstructed from a summary.
   preserve stderr and status. Pi's no-default-timeout behavior is not adopted.
 - Truncation cannot retain edit rights to hidden content. Truncated shell output
   conservatively revokes receipts, including shell-generated receipts.
-- Transport shares the pooled Rust HTTP/SSE implementation. Chat Completions
+- Transport shares the pooled HTTP/SSE implementation. Chat Completions
   uses Pi text parts, null empty assistant content, reasoning replay, token-limit
   spelling, usage streaming, and no Spore cache-routing key. OpenCode retains
   its accepted `max_tokens` field. CommandCode payload parity has an offline
@@ -172,12 +178,12 @@ also contain `agent_backend` metadata, without adding a record or changing promp
 IDs. Resuming an existing journal does not rewrite it; use the snapshot for the
 current composition. These include resolved component sources,
 Spore and pinned-reference versions, the embedded-contract and implementation
-hashes, `implementation: rust-pi-v1`, `node_required: false`, host adapters, and
+hashes, `implementation: go-pi-v1` (slim compositions), `node_required: false`, host adapters, and
 session/retry/context ownership. The implementation ID and `pi_*` provenance
 fields remain stable. The contract lists upstream source-file hashes. These
 provide provenance, not a complete dependency-tree integrity attestation.
 
-A legacy component label alone does not invalidate a saved Rust projection.
+A legacy component label alone does not invalidate a saved native projection.
 Restore normalizes only the known component names in its composition identity.
 Prompts, tools, and the durable history prefix must still match.
 A real component or prompt change still invalidates the projection without
@@ -189,11 +195,10 @@ Label new benchmarks as `spore-slim` or `spore-regular`. Preserve historical
 Do not treat the rename as evidence of a speed or cost improvement.
 Keep the installed binary hash alongside benchmark results.
 
-All Rust integration tests are offline and enabled by default:
+All integration tests are offline and enabled by default:
 
 ```sh
-cargo test -p spore-agent -p spore-tools -p spore-harness --test native --locked
-cargo test -p spore-models --test pi_transport --locked
+go test -tags grammar_subset,grammar_subset_bash ./internal/agent ./internal/tools ./internal/harness ./internal/models
 ```
 
 These use offline mock providers and a loopback HTTP fixture, not paid provider

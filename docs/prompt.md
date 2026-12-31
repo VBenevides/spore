@@ -15,17 +15,17 @@ The main agent receives, in order:
 7. Delegation guidance only when `delegation_enabled` is true.
 8. A per-turn `<tools>` section generated from the advertised schemas. Each line gives the name and a bounded snippet. Top-level `action` and `operation` enums appear beside the snippet, directly from the schema. Explicit snippets retain multiple sentences within 200 characters. Without a snippet, the first description sentence supplies the summary. Whitespace collapses, and truncated summaries end with an ellipsis.
 
-   The section also explains JSON action arguments and deferred discovery when available. ASK includes only enabled, exposed, read-only tools. ACT includes enabled, exposed tools. The section follows the static prompt and does not appear in `prompt show`.
+   The section also explains JSON action arguments and deferred discovery when available. PLAN includes enabled, exposed, read-only tools, plus `write` and `edit` for `.agent-work/`. EXEC includes enabled, exposed tools. The section follows the static prompt and does not appear in `prompt show`.
 
-The minimal tools are `read`, `write`, `edit`, `bash`, `jobs`, and `service`. Jobs and services are explicit, independent selections, and both require `bash`. With optional deferral enabled, configured tools outside the minimal profile enter the discovery catalog. `discover_tools` stays eager and appears automatically when the catalog is nonempty. Policy and mode still filter the actual request.
+The minimal tools are `read`, `write`, `edit`, `bash`, `jobs`, and `service`. Jobs and services are explicit, independent selections, and both require `bash`. With optional deferral enabled, configured tools outside the minimal profile enter the discovery catalog. `discover_resources` stays eager and appears automatically when the tool catalog is nonempty. Policy and mode still filter the actual request.
 
 Set `defer_optional_tools: false` to advertise every enabled tool schema eagerly. The setting needs a server restart. It never grants execution permission.
 
 The long-running-work policy follows the effective base. Bash defaults to 300 seconds, and bounded commands can request a longer deadline. Cold builds and longer commands use `jobs` with `{"action":"start","id":"build","command":"..."}` when available. That call returns the terminal result and output in the current turn. There is no `wait` action.
 
-Daemons use `service` with `action: "start"` and end at session shutdown or an explicit `stop`. The policy forbids shell polling. Children, ASK sessions, and host-inspection sessions receive conditional guidance rather than a requirement to call unavailable job tools.
+Daemons use `service` with `action: "start"` and end at session shutdown or an explicit `stop`. The policy forbids shell polling. Children, PLAN sessions, and host-inspection sessions receive conditional guidance rather than a requirement to call unavailable job tools.
 
-ASK and ACT do not add separate mode-specific safety text. ASK changes the request tool list to read-only tools only and hard-denies any write call; ACT advertises the enabled tools and applies normal authorization. The delegation guidance does mention that ASK children inherit read-only restrictions.
+PLAN and EXEC do not add separate mode-specific safety text. PLAN keeps read-only tools, plus `write` and `edit`, and denies writes outside `.agent-work/`. EXEC advertises the enabled tools and applies normal authorization. The delegation guidance does mention that PLAN children inherit read-only restrictions.
 
 A delegated child agent receives the same effective base, project snapshot, legacy customization, append text, and effective instruction section, and ADHD rules when enabled, followed by the fixed child directives. Delegation guidance is never part of the static prompt and is appended solely for the main agent when sub-agents are on. Children inherit overrides that exist when the child starts. They cannot change them and do not receive an orchestrator-only prompt. Their dynamic inventory includes only their own advertised tools, not the parent's jobs, services, or delegation tools.
 
@@ -44,25 +44,22 @@ Tool schemas define required fields, limits, and permissions. This reference des
 | `search` | Search files, text, or declarations with one or up to 16 patterns, glob filters, context lines, or file-only results. |
 | `ast_search` | Search syntax patterns through an installed ast-grep adapter. |
 | `inspect` | Run fixed, read-only host queries. `{"operation":"help"}` lists supported operations. |
-| `discover_tools` | List deferred schemas with `{"query":""}`, search one substring, or load an exact name. See [discovery](discovery.md). |
+| `discover_resources` | Set `type` to `Tool` or `Resource`. List or search with `query`, or load an exact name with `load`. See [discovery](discovery.md). |
 | `jobs` | Await bounded commands in the current turn. `{"action":"list"}` lists job and service records. Use `status`, `output`, or `cancel` with an `id`. |
 | `service` | Keep a daemon alive across turns. `{"action":"list"}` lists services. Use `output` or `stop` with an `id`. |
 | `delegate` | Assign bounded work to children. `{"action":"status"}` lists children. Use `wait` to receive completion events. |
-| `resources` | Inspect resource and skill metadata. `{"action":"list"}` lists resources, and `{"action":"prompts"}` lists prompts. Load content explicitly with `read` or `prompt`. |
 | `mcp` | Access reviewed MCP servers. `action: "tools"` lists one server's schemas. Supply its `configuration` and `server`. |
 | `todo` | Read the current session board with `{}`. Updates use a revision and a change operation, not `action: "list"`. |
 | `ask_user_question` | Ask a question with structured options when the host supports interaction. |
 | `checks` | Run configured or detected checks. `{"action":"detect"}` lists detected checks. `{"action":"status"}` reports their state. |
 | `lsp` | Query symbols, references, definitions, diagnostics, and other language-server results. Formatting and rename actions produce previews. |
-| `browser` | Run bounded browser commands through a reviewed adapter. Each call creates a fresh adapter. |
+| `browser_use` | Drive one headless Chromium that stays open for the session. |
 | `debugger` | Run bounded debugger requests through a reviewed adapter. Each call creates a fresh adapter. |
 | `code_worker` | Run code in a persistent session runtime. Use `status` to inspect it and `reset` to clear it. |
-| `web_search` | Search the web with `query` through the enabled web backend. |
-| `url_context` | Fetch source context from `url` through the enabled web backend. |
-| `runtime_contract` | Read static runtime metadata with `{}`. The result grants no authority. |
+| `web_search` | Supply search terms or one complete public HTTPS URL in `query`. A URL fetches page text directly without a search-provider call. |
 
 A tool's `list` action lists its own records. It does not list every native tool.
-MCP `tools` lists remote schemas, not the native inventory. Discovery lists only deferred schemas and includes them after loading.
+MCP `tools` lists remote schemas, not the native inventory. Tool discovery lists only deferred schemas and includes them after loading. Resource discovery lists host-selected content without loading its body.
 An empty discovery result does not hide tools already advertised to the model.
 
 Detached side questions, request documents, and standalone compaction summaries have no executable tools.
@@ -73,7 +70,7 @@ These contexts do not receive a new dynamic tool inventory.
 
 The native base treats both `~/.agent-work` and the workspace's `.agent-work` as writable working areas, including reference checkouts. Agents can create, edit, move, remove, and update files there as needed for the requested task without asking for separate directory-level permission. They must preserve unrelated user work. A directory named `references` is not read-only merely because of its name.
 
-This guidance does not add writable mounts or override explicit read-only roots, ASK restrictions, sandbox boundaries, tool approvals, or secret protections. A `~/.agent-work` directory outside the sandbox's existing writable roots still requires an authorized writable mount. A custom `agent/SYSTEM.md` replaces the native base, so it does not inherit this wording automatically.
+This guidance does not add writable mounts or override explicit read-only roots, PLAN restrictions, sandbox boundaries, tool approvals, or secret protections. A `~/.agent-work` directory outside the sandbox's existing writable roots still requires an authorized writable mount. A custom `agent/SYSTEM.md` replaces the native base, so it does not inherit this wording automatically.
 
 ## Inspect, set, and reset
 

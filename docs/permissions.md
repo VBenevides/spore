@@ -1,12 +1,18 @@
-# Approval policy, ASK/ACT, and the sandbox boundary
+# Approval policy, PLAN/EXEC, and the sandbox boundary
 
 The execution sandbox is the only hard security boundary. Approval policy is a
 separate usability layer that decides when an enabled tool call needs
 confirmation before it runs inside that sandbox.
 
-ASK/ACT is a tool-capability mode, not a security boundary. ASK permits
-read-only tools and refuses mutating tools or shell execution. ACT permits the
-enabled tools. Neither mode strengthens or weakens the sandbox.
+PLAN/EXEC is a tool-capability mode, not a security boundary. PLAN permits
+read-only tools. It also permits `write` and `edit` under `.agent-work/` in the
+workspace, and refuses other mutations. EXEC permits the enabled tools. Neither mode strengthens or weakens the sandbox.
+
+A PLAN write is refused when the path leaves `.agent-work/`, contains `..`, or
+passes through a symlink or a hard-linked file. `write` creates the missing
+folders. The guard and the approval policy still apply. Read-only host
+inspection permits no write. The names `ask` and `act` still load, as do
+`--ask` and `--act`.
 
 ## Approval policy modes
 
@@ -27,9 +33,22 @@ Dangerous writes include opaque interpreter or script commands, protected paths,
 writes outside the workspace, destructive deletes, forced git rewrites, and
 unknown or unanalyzable mutation scopes.
 
+## Autonomous work with approval off
+
+When the effective approval policy is `off`, both presets receive autonomous-work guidance.
+The agent must not wait for routine answers. It uses safe defaults for minor choices and verifies authorized work.
+Missing credentials, destructive ambiguity, or a missing required target must produce a blocker instead of an invented answer.
+The agent stops when the task is complete or blocked. Cancellation and later user instructions still apply.
+
+This guidance grants no extra tool, path, network, billing, or sandbox authority.
+PLAN and forced host inspection retain their limits.
+Live policy changes and session switches determine the guidance for the next composed prompt.
+Custom base prompts retain their content. Conditional host guidance remains separate from the base.
+Prompt text does not prove that a model follows these rules.
+
 ## Guard decisions
 
-The deterministic guard lives in `crates/spore-policy/src/guard.rs`. It
+The deterministic guard lives in `internal/policy/guard.go`. It
 classifies shell commands and file-tool paths after resolving them.
 
 - **Allow** runs the call without a prompt.
@@ -96,7 +115,7 @@ and the file and its directory are fsynced. Missing or invalid state starts
 empty and prompts again; a persistence failure denies the call. Allow once and
 deny never persist.
 
-A grant auto-allows only a guard `Ask`. It never bypasses ASK/ACT, tool
+A grant auto-allows only a guard `Ask`. It never bypasses PLAN/EXEC, tool
 enablement, the sandbox, or a guard or sandbox denial. Grants are
 workspace-scoped and shared across sessions and branches in that workspace.
 There is no grant-management UI yet; to revoke grants, stop Spore and delete
@@ -111,10 +130,12 @@ second security layer:
 - `permission_mode` selects the approval policy for the launch through a preset
   mapping: `strict` selects `strict`, `guarded` selects `lax`, and `permissive`
   and `yolo` select `off`. It does not decide whether the guard is attached and
-  does not change ASK/ACT.
+  does not change PLAN/EXEC. Settings shows an **Approval policy** row instead of
+  this field. A policy saved there, or by `/approval-policy`, removes a saved
+  `permission_mode`.
 - `tool_approvals` no longer controls approval-policy prompts. The gate is
   attached whenever the approval policy is not `off`.
-- ASK/ACT still comes from `mode` and keeps its existing capability rules.
+- PLAN/EXEC still comes from `mode` and keeps its existing capability rules.
 
 ## Configuration
 
@@ -208,11 +229,14 @@ The defaults deny the usual secret locations: `~/.ssh`, `~/.aws`, `~/.gnupg`,
 matching `**/.env`, `**/.env.*`, `**/*.pem`, `**/id_rsa*`, or `**/id_ed25519*`
 anywhere. The account store and the approval lists under the active state
 directory are denied for writes. `.env.example` and `.env.sample` stay readable
-through `allow_exceptions`.
+through `allow_exceptions`, also in the sandbox. `**/*.pem` does not cover
+`certifi/cacert.pem`, which holds public certificates.
 
 The settings page edits the lists. Settings → Sandbox → **File Permissions**
 holds one row per list: Blocked paths, Read-only paths, Allowed exceptions, and
-Extra writable roots. Each row opens the menu on its list.
+Extra writable roots. It also holds one row for each guard list: Allowed
+commands, Denied commands, and Protected paths. Each row opens the menu on its
+list. The guard lists are saved in the configuration file.
 
 The menu shows one tab per list on a fixed line at the top. The line does not
 scroll with the rows. The open list is marked with brackets and a highlight.
@@ -220,10 +244,15 @@ scroll with the rows. The open list is marked with brackets and a highlight.
 too. `Up` and `Down` move inside the
 open list and stop at its first or last row, so an arrow key never changes the
 list. `A` adds a row, `E` edits the selected row, `D` deletes it, `R` resets
-every list to the built-in defaults, and `Esc` closes the prompt first and then
+the four path lists to the built-in defaults, and `Esc` closes the prompt first and then
 the menu. A change that widens access, such as a new writable root or a deleted
 blocked row, asks for a confirmation that names the path. The change applies on
 the next restart.
+
+On a guard list tab, `R` resets that list only. A new or changed allow rule, a
+changed or deleted deny rule or protected path, and each guard list reset ask for
+a confirmation. A rule in both lists still needs an explicit approval. A guard
+edit is refused when the settings changed after the menu opened.
 
 The agent cannot edit the lists.
 
@@ -243,7 +272,7 @@ of key files on request. Every flag is off by default.
 | `credentials_gcloud` | `~/.config/gcloud/application_default_credentials.json` and `~/.config/gcloud/credentials.db` |
 | `credentials_kubernetes` | `~/.kube/config` |
 
-A flag appends narrow rows to `allow_exceptions` when `Config::deny_paths()`
+A flag appends narrow rows to `allow_exceptions` when `Config.DenyPaths()`
 builds the lists. The `deny_read` rows stay in place, so only the named files
 open. A cached SSO token, the legacy gcloud database, and the Kubernetes HTTP
 cache stay denied. No SSH and no GPG flag exists.
@@ -267,6 +296,9 @@ root still follows `outside_write`. The `none` backend has no mount and keeps
 the guard rules, so a write there depends on the approval policy.
 
 ## Downloads and uploads
+
+`browser_use` blocks downloads unless **Browser downloads** is on. See
+[browser downloads](browser.md#downloads).
 
 A safe download is one `GET` that writes one file into the download folder.
 `curl -L -o .agent-work/downloads/k6.tgz <github url>` runs in every mode.
@@ -312,17 +344,19 @@ commands run.
 The `bubblewrap` backend closes this gap. It mounts each denied path over an
 empty file or an empty directory, for the workspace, the extra roots, and
 the visible home at its real path. A `deny_write` path mounts read-only, so a read still works. A
-denied path that does not exist adds no mount. The mask list is built when the
-environment starts, so a file that a command creates later is visible until the
-next environment starts. A list above 256 masks fails with a named error.
+denied path that does not exist adds no mount. The mask list is built again for
+each command, so a secret that a command creates in the workspace is hidden from
+the next one. A
+secret that appears while a command runs is visible to that command. A list
+above 256 masks fails with a named error.
 
 Delegated children inherit the parent guard. Children have no approval UI, so
-their asks fail closed. The sandbox and ASK/ACT capability rules still apply.
+their asks fail closed. The sandbox and PLAN/EXEC capability rules still apply.
 
 ## Read-only host inspection
 
 Forced read-only host inspection is a fixed profile. The application forces
-the approval policy to `strict`, refuses lowering it, and keeps ASK mode. State
+the approval policy to `strict`, refuses lowering it, and keeps PLAN mode. State
 and credential paths remain protected and ask or deny according to the
 inspection guard policy.
 

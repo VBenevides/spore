@@ -1,0 +1,457 @@
+{
+  "$defs": {
+    "Action": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "oneOf": [
+            {
+              "properties": {
+                "element": {
+                  "$ref": "#/$defs/Element"
+                },
+                "point": {
+                  "type": "null"
+                }
+              },
+              "required": [
+                "element"
+              ]
+            },
+            {
+              "properties": {
+                "element": {
+                  "type": "null"
+                },
+                "point": {
+                  "$ref": "#/$defs/Point"
+                }
+              },
+              "required": [
+                "point"
+              ]
+            }
+          ],
+          "properties": {
+            "button": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Button"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "count": {
+              "default": null,
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "element": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Element"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "point": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Point"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "type": {
+              "const": "click",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "point": {
+              "$ref": "#/$defs/Point"
+            },
+            "type": {
+              "const": "move",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "point"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "delta_x": {
+              "format": "double",
+              "type": "number"
+            },
+            "delta_y": {
+              "format": "double",
+              "type": "number"
+            },
+            "target": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Element"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "type": {
+              "const": "scroll",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "delta_x",
+            "delta_y"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "require_focus": {
+              "type": "boolean"
+            },
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "const": "type_text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "text",
+            "require_focus"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "keys": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "keypress",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "keys"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "element": {
+              "$ref": "#/$defs/Element"
+            },
+            "type": {
+              "const": "activate",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "element"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "element": {
+              "$ref": "#/$defs/Element"
+            },
+            "type": {
+              "const": "set_value",
+              "type": "string"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "element",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "focus_window",
+              "type": "string"
+            },
+            "window_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "window_id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "condition": {
+              "$ref": "#/$defs/Condition"
+            },
+            "timeout_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "wait_for",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "condition",
+            "timeout_ms"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Button": {
+      "enum": [
+        "left",
+        "middle",
+        "right"
+      ],
+      "type": "string"
+    },
+    "Condition": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "focused",
+              "type": "string"
+            },
+            "window_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "window_id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "element": {
+              "$ref": "#/$defs/Element"
+            },
+            "type": {
+              "const": "exists",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "element"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "element": {
+              "$ref": "#/$defs/Element"
+            },
+            "type": {
+              "const": "value_equals",
+              "type": "string"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "element",
+            "value"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Delivery": {
+      "enum": [
+        "foreground",
+        "background"
+      ],
+      "type": "string"
+    },
+    "Element": {
+      "additionalProperties": false,
+      "properties": {
+        "ref": {
+          "type": "string"
+        },
+        "snapshot_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "snapshot_id",
+        "ref"
+      ],
+      "type": "object"
+    },
+    "Include": {
+      "additionalProperties": false,
+      "properties": {
+        "accessibility": {
+          "default": false,
+          "type": "boolean"
+        },
+        "ocr": {
+          "default": false,
+          "type": "boolean"
+        },
+        "screenshot": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "Point": {
+      "additionalProperties": false,
+      "properties": {
+        "frame_id": {
+          "type": "string"
+        },
+        "x_px": {
+          "format": "double",
+          "type": "number"
+        },
+        "y_px": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "frame_id",
+        "x_px",
+        "y_px"
+      ],
+      "type": "object"
+    },
+    "WindowTarget": {
+      "additionalProperties": false,
+      "properties": {
+        "window_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "window_id"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "actions": {
+      "items": {
+        "$ref": "#/$defs/Action"
+      },
+      "maxItems": 8,
+      "minItems": 1,
+      "type": "array"
+    },
+    "deadline_ms": {
+      "format": "uint64",
+      "maximum": 30000,
+      "minimum": 1,
+      "type": "integer"
+    },
+    "delivery": {
+      "$ref": "#/$defs/Delivery"
+    },
+    "observation_id": {
+      "type": "string"
+    },
+    "observe_after": {
+      "$ref": "#/$defs/Include",
+      "default": {
+        "accessibility": false,
+        "ocr": false,
+        "screenshot": false
+      }
+    },
+    "request_id": {
+      "type": "string"
+    },
+    "session_id": {
+      "type": "string"
+    },
+    "target": {
+      "$ref": "#/$defs/WindowTarget"
+    }
+  },
+  "required": [
+    "request_id",
+    "session_id",
+    "observation_id",
+    "target",
+    "delivery",
+    "actions",
+    "deadline_ms"
+  ],
+  "title": "ExecuteRequest",
+  "type": "object",
+  "x-schema-version": "1.0"
+}

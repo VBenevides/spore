@@ -52,6 +52,8 @@ _SEARCH_COMMAND_RE = re.compile(
 )
 _TIMEOUT_RE = re.compile(r"\b(?:timed? out|timeout|deadline exceeded)\b", re.IGNORECASE)
 
+CHECKPOINT = "checkpoint.json"
+
 
 class AnalysisError(RuntimeError):
     """The requested input is not a usable benchmark result directory."""
@@ -1382,7 +1384,7 @@ def _milestones(
 def _managed_input(
     run_dir: Path, warnings: list[str], integrity: list[str]
 ) -> AnalysisInput:
-    checkpoint_path = run_dir / "checkpoint.json"
+    checkpoint_path = run_dir / CHECKPOINT
     checkpoint = _load_json_optional(checkpoint_path, warnings, "checkpoint")
     if not isinstance(checkpoint, dict):
         raise AnalysisError(f"checkpoint is not an object: {checkpoint_path}")
@@ -1401,7 +1403,7 @@ def _managed_input(
     sources = [
         "inputs/config.json",
         "inputs/manifest.json",
-        "checkpoint.json",
+        CHECKPOINT,
         "milestones.jsonl",
         *(f"batches/{batch.name}/external/state.json" for batch in batches),
     ]
@@ -1457,7 +1459,7 @@ def _load_analysis_input(run_dir: Path) -> AnalysisInput:
     run_dir = run_dir.expanduser().resolve()
     warnings: list[str] = []
     integrity: list[str] = []
-    if (run_dir / "checkpoint.json").is_file():
+    if (run_dir / CHECKPOINT).is_file():
         return _managed_input(run_dir, warnings, integrity)
     input_path = run_dir / STATE_FILE if run_dir.is_dir() else run_dir
     if not input_path.is_file():

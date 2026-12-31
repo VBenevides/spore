@@ -1,0 +1,226 @@
+{
+ "account": null,
+ "active_turn": null,
+ "adhd": false,
+ "agent_backend": {
+  "agent_loop": "spore-regular",
+  "context": "spore-regular",
+  "host_source_sha256": "<sha256>",
+  "instructions": "spore-regular",
+  "pi_version": null,
+  "preset": "spore-regular",
+  "spore_version": "0.1.5",
+  "system_prompt": "spore-regular",
+  "tool_output": "spore-regular",
+  "tool_schemas": "spore-regular",
+  "tools": "spore-regular",
+  "transport": "spore-regular"
+ },
+ "approval_policy": "off",
+ "auto_resumed": false,
+ "compact_limit": 15616,
+ "compact_policy": {
+  "absolute": 0,
+  "percent": 80,
+  "reserve": 16384
+ },
+ "compacting": false,
+ "context_estimated": false,
+ "context_limit": 32000,
+ "context_percent": 0.015625,
+ "context_used": 5,
+ "default_models": {
+  "primary": null,
+  "quaternary": null,
+  "quinary": null,
+  "secondary": null,
+  "senary": null,
+  "septenary": null,
+  "tertiary": null
+ },
+ "delegation": {
+  "agents": [],
+  "enabled": false,
+  "max_subagents": 2
+ },
+ "fallback": null,
+ "history_entries": 8,
+ "inspection_tools": [],
+ "isolation": {
+  "backend": "none",
+  "filesystem": false,
+  "network": false
+ },
+ "messages": [
+  {
+   "images": [],
+   "is_error": false,
+   "role": "user",
+   "skills": [],
+   "text": "Fix the calculator and run its tests."
+  },
+  {
+   "images": [],
+   "is_error": false,
+   "role": "assistant",
+   "skills": [],
+   "text": ""
+  },
+  {
+   "images": [],
+   "is_error": false,
+   "role": "tool",
+   "skills": [],
+   "text": "exit_code: 0\nVersion: <sha256>\nRead-Range: 1-2\n1: def answer():\n2:     return 40\n"
+  },
+  {
+   "images": [],
+   "is_error": false,
+   "role": "assistant",
+   "skills": [],
+   "text": ""
+  },
+  {
+   "images": [],
+   "is_error": false,
+   "role": "tool",
+   "skills": [],
+   "text": "exit_code: 0\nstdout:\nfile edited with verified version and read range\nMatch-Range: 2-2\nVersion: <sha256>\nChanged-Range: 2-2\n2:     return 42\nCarried-Range: 1-1"
+  },
+  {
+   "images": [],
+   "is_error": false,
+   "role": "assistant",
+   "skills": [],
+   "text": ""
+  },
+  {
+   "images": [],
+   "is_error": false,
+   "role": "tool",
+   "skills": [],
+   "text": "status: ok\nexit_code: 0\nPrivate raw capture: <root>/state/shell/<session>/spore-reduced-<random>/raw.json. Retained until host removal.\nstderr:\ntest_answer (test_calculator.Check.test_answer) ... ok\ntest_environment (test_calculator.Check.test_environment) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK\n"
+  },
+  {
+   "images": [],
+   "is_error": false,
+   "role": "assistant",
+   "skills": [],
+   "text": "Updated answer; tests passed."
+  }
+ ],
+ "mode": "exec",
+ "mode_locked": false,
+ "model": null,
+ "page": {
+  "archived": false,
+  "detached": false,
+  "favorite": false,
+  "index": 0,
+  "prompt_id": 2
+ },
+ "page_count": 1,
+ "permission_mode": null,
+ "profile": null,
+ "provider": null,
+ "quota": null,
+ "raw_history_bytes": 1982,
+ "read_only_host": false,
+ "read_only_reason": null,
+ "reasoning_effort": null,
+ "reasoning_efforts": [],
+ "resource_quota": {
+  "aggregate_memory_bytes": null,
+  "aggregate_processes": null,
+  "backend": "none",
+  "notes": "per-operation limits bound each concurrent operation; aggregate bounds apply to the environment",
+  "per_operation_cpu_millis": null,
+  "per_operation_memory_bytes": null,
+  "per_operation_tmp_bytes": null,
+  "request": {
+   "cpu_millis": null,
+   "max_processes": null,
+   "memory_bytes": null,
+   "tmp_bytes": null
+  }
+ },
+ "route_role": "none",
+ "sandbox_configured": "none",
+ "sandbox_next": "none",
+ "session": "<session>",
+ "skills": [
+  {
+   "description": "Find the root cause of a defect, failure, regression, or unexpected result. Use it for errors, incidents, logs, or failed tests. Produces BUG_REPORT.md.",
+   "model_invocable": false,
+   "name": "bug-analysis"
+  },
+  {
+   "description": "Clean and organize .agent-work. Use only after explicit user invocation. Remove obsolete scratch and archive clutter that must stay.",
+   "model_invocable": false,
+   "name": "clean-agent-work"
+  },
+  {
+   "description": "Audit engineering quality across architecture, security, performance, reliability, and maintainability. Save an evidence-backed, timestamped report. Read-only unless remediation is authorized.",
+   "model_invocable": false,
+   "name": "engineering-audit"
+  },
+  {
+   "description": "Format commit messages with the project type(scope) style. Explicit invocation also creates the requested commit unless the user requests message-only output.",
+   "model_invocable": false,
+   "name": "format-commit"
+  },
+  {
+   "description": "Create a readable, polished PDF report with the installed Typst compiler. Use for PDF documents, reports, briefs, and printable summaries.",
+   "model_invocable": false,
+   "name": "generate-pdf"
+  },
+  {
+   "description": "Rewrite prose in ASD-STE100 Simplified Technical English. Use strict mode for instructions and safety text. Use STE-flavored mode for general documents.",
+   "model_invocable": false,
+   "name": "ste-writing"
+  },
+  {
+   "description": "Convert a work list into a structured TODO.md. Use it to plan features, security patches, and bug fixes. Do not implement or test work.",
+   "model_invocable": false,
+   "name": "todo-planner"
+  },
+  {
+   "description": "Execute all actionable TODO.md items with implementation, tests, commits, and evidence. Use ONLY on explicit /skill:todo-solver invocation, never from task relevance.",
+   "model_invocable": false,
+   "name": "todo-solver"
+  },
+  {
+   "description": "Create or update a changelog from commits unique to the current Git branch and refresh the release date from VERSION. Use ONLY on explicit /skill:update-changelog invocation.",
+   "model_invocable": false,
+   "name": "update-changelog"
+  },
+  {
+   "description": "User-invoked, code-grounded README and docs maintenance with architecture/resource diagrams and a format-commit docs commit after verification.",
+   "model_invocable": false,
+   "name": "update-docs"
+  }
+ ],
+ "snapshot_truncated": false,
+ "state_dir": "<root>/state",
+ "tools": [
+  "read",
+  "search",
+  "write",
+  "edit",
+  "bash",
+  "jobs",
+  "service",
+  "discover_resources",
+  "web_search",
+  "ask_user_question"
+ ],
+ "usage": {
+  "cache_read_tokens": 0,
+  "cache_write_tokens": 0,
+  "input_tokens": 20,
+  "output_tokens": 8,
+  "prompt_tokens": 20
+ },
+ "workspace": "<root>/work",
+ "yolo": false
+}

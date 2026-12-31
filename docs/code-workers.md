@@ -53,14 +53,14 @@ code_worker {"action":"status","worker":"main"}
 
 `run` returns the worker name, the runtime, standard output, standard error, and the truncation
 flag. `reset` stops the runtime and discards its state. `status` reports whether a worker name is
-live. The tool is never read-only, so ASK mode asks for approval and ACT mode runs it.
+live. The tool is never read-only, so PLAN mode asks for approval and EXEC mode runs it.
 
 ## Verification
 
-`crates/spore-policy/tests/sessions.rs` covers state reuse, a clean state after reset, an exit, a
+`internal/sandbox/session_cases_test.go` covers state reuse, a clean state after reset, an exit, a
 deadline, cancellation, every bound, and the sandboxed path. The sandboxed test proves that a
 sandboxed worker keeps a Python variable between two requests, that it writes into the workspace
-bind, and that it cannot read or write a host path. `crates/spore-harness/tests/workers.rs` covers
+bind, and that it cannot read or write a host path. `internal/harness/workers_test.go` covers
 the tool, separate names, an invalid name, an unsupported runtime, a runtime swap, and status.
 
 Not verified: a real long-lived session under `docker`, because that backend refuses the feature by

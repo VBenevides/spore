@@ -6,7 +6,7 @@ Delegation defaults to sharing the parent's workspace instead. Shared children s
 
 ## Prepare
 
-`Subagent::prepare(state_dir, parent)` copies the parent workspace into `state_dir/agents/agent-<hex>`.
+`prepareSubagent(stateDir, parent)` copies the parent workspace into `state_dir/agents/agent-<hex>`.
 
 - Directories and the copy root are created with owner-only permissions.
 - Regular files are copied. The loader records a SHA-256 digest for each copied file.
@@ -47,4 +47,4 @@ Nothing is applied unless every change passes. A second apply is refused. An emp
 
 ## Verification
 
-`crates/spore-harness/tests/subagents.rs` covers secret exclusion, base digests, private permissions, child edits staying local, apply, provenance, a parent edit after the copy, a removed or new parent file, an empty result, the change bound, a symbolic link in the copy, a symbolic link in the parent, discard, and a removed copy.
+`internal/harness/subagents_test.go` covers secret exclusion, base digests, private permissions, child edits staying local, apply, provenance, a parent edit after the copy, a removed or new parent file, an empty result, the change bound, a symbolic link in the copy, a symbolic link in the parent, discard, and a removed copy.

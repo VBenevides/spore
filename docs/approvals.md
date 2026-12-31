@@ -37,10 +37,11 @@ One narrow exemption runs without approval in `off` and `lax`: a `curl` or `wget
   outside roots, and unknown or recursive read scopes.
 - Forced read-only host inspection always runs `strict`; it cannot be lowered.
 
-ASK/ACT is a separate tool-capability mode. ASK refuses `write` and `edit`, any
+PLAN/EXEC is a separate tool-capability mode. PLAN permits `write` and `edit` only
+under `.agent-work/` in the workspace. It refuses other file writes, any
 shell command that the guard cannot prove read-only, and every other mutating
 tool. Read-only tools and read-only shell commands still run, so a review can
-continue without a switch to ACT. ACT permits enabled tools. Neither mode
+continue without a switch to EXEC. EXEC permits enabled tools. Neither mode
 changes the sandbox or the approval policy.
 
 ## Request and reply
@@ -63,7 +64,7 @@ default is deny.
 Allow once runs only that call and never persists. Allow always persists an
 exact grant and then runs the call. Deny never persists.
 
-Approval does not switch ASK to ACT, enable another tool, change the approval
+Approval does not switch PLAN to EXEC, enable another tool, change the approval
 policy, or change the sandbox backend.
 
 ## Persistent grants
@@ -80,7 +81,7 @@ is atomic with mode `0600`, and the file and its directory are fsynced. Missing
 or invalid state starts empty and prompts again. A persistence failure denies
 the call; the in-memory grant changes only after the file is durable.
 
-A grant auto-allows only a guard `Ask`. It never bypasses ASK/ACT, tool
+A grant auto-allows only a guard `Ask`. It never bypasses PLAN/EXEC, tool
 enablement, the sandbox, or a guard or sandbox denial. Grants are
 workspace-scoped and shared across sessions and branches in that workspace.
 There is no grant-management UI yet. To revoke grants, stop Spore and delete

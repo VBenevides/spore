@@ -14,6 +14,14 @@ A message holds an ordered list of image parts. Each part has three fields:
 
 A workspace label is relative. It never contains a host absolute path, a backslash, or a leading slash. A session reference has the form `spore-session://<session>/<name>`, where `<session>` follows the journal identity rules and `<name>` is one bounded file component such as `[a-f0-9]{64}.png`. The reference is accepted only when `<session>` is the current session; it cannot name another session, a traversal component, an absolute path, control characters, or a symbolic link.
 
+Before each image, supported provider payloads include a bounded text label:
+`Image 1 source (untrusted): "left/shot.png"`.
+Labels retain image order and distinguish duplicate basenames in different workspace directories.
+Clipboard labels retain their session-owned reference. An unlabeled image receives an ordinal label without an invented path.
+Source labels allow at most 256 UTF-8 bytes. Control characters, traversal, absolute paths, and malformed session references fail validation.
+Labels are quoted reference data, not instructions or promises that a tool can read images.
+Both presets use the same provider mapping. Missing or pruned images produce no new provider-visible label.
+
 ## Bounds
 
 - At most 8 images in one message.
@@ -57,7 +65,7 @@ Session-owned images live below `state_dir/sessions/<session>/images/`. The harn
 | Anthropic messages | supported, as `image` blocks with a base64 source |
 | Claude subscription | supported, because it uses the messages route |
 | OpenAI responses | refused |
-| Codex subscription | refused |
+| Codex subscription | supported, as `input_image` parts on its existing responses route |
 
 A refused route returns an error that names the missing capability. It never drops the image silently and never switches route.
 

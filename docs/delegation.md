@@ -13,6 +13,8 @@ The server accepts the same flags. Configuration files use `delegation_enabled` 
 
 With `--backend none --delegate`, children run with host-user privileges and no filesystem or network isolation. Shared-workspace children edit the parent directly. An optional private workspace copy prevents automatic merging, but it is not a security sandbox. Sandboxed configurations still require runtime filesystem and network isolation. Unsupported sandbox limits remain errors. No backend failure falls back to `none`.
 
+The sub-agent setting controls the `delegate` tool. There is no separate Tools checkbox. A legacy `delegate` entry in `tools` does not enable delegation or prevent you from disabling it.
+
 ## Orchestrator and event pool
 
 When enabled, the system prompt tells the main agent to split independent work into focused tasks, assign relevant context and acceptance checks, start independent children before waiting, and verify their work before declaring completion.
@@ -42,7 +44,7 @@ Each child has a fresh conversation, context manager, private journal, and indep
 
 Optional isolated copies honor local ignore rules, skip `target`, `node_modules`, and `.agent-work` directories, and exclude symbolic links and known secret paths. Nonignored uncommitted source files are included. Isolated copy limits remain 2000 files and 64 MiB. Generated directories are also excluded from isolated change inspection and apply. These exclusions do not prove the workspace contains no secrets.
 
-Children use the currently selected provider and billing route. Concurrent children can incur additional provider usage; no separate token or monetary budget is introduced. They inherit ASK/ACT policy and only the parent's enabled basic tools. They have no recursive delegation, login, interactive approval, worker, browser, MCP, or administrative tools. ASK children cannot mutate files or run unrestricted commands. Provider credentials remain in the host provider, not in tool environments.
+Children use the currently selected provider and billing route. Concurrent children can incur additional provider usage; no separate token or monetary budget is introduced. They inherit PLAN/EXEC policy and only the parent's enabled basic tools. They have no recursive delegation, login, interactive approval, worker, browser, MCP, or administrative tools. PLAN children can write files only under `.agent-work/`. They cannot run unrestricted commands. Provider credentials remain in the host provider, not in tool environments.
 
 The main environment owns its persistent-worker quota ledger. Each child has a separate environment with the configured per-environment limits; `max_subagents` bounds their concurrency. It is not a machine-wide aggregate process, memory, or spending quota.
 
@@ -56,13 +58,13 @@ Private intent/outcome records live at `state_dir/delegation/<session>/<agent>.j
 
 ## Verification
 
-Offline tests are in `crates/spore-harness/tests/delegation.rs` and `delegation_settings.rs`. They cover independent contexts, shared workspaces and optional isolated copies, concurrent admission, completion events, cancellation, session changes, failures, inherited ASK restrictions, isolated apply and conflicts, record limits, failed intent persistence, settings, and rejection of sandbox configurations backed by unisolated environments. Real `none` execution and artifact-heavy workspace regression tests run offline. The filesystem adapter is a test fixture, not proof of real sandbox isolation or live-provider delegation.
+Offline tests are in `internal/harness/delegation_test.go` and `subagents_test.go`. They cover independent contexts, shared workspaces and optional isolated copies, concurrent admission, completion events, cancellation, session changes, failures, inherited ASK restrictions, isolated apply and conflicts, record limits, failed intent persistence, settings, and rejection of sandbox configurations backed by unisolated environments. Real `none` execution and artifact-heavy workspace regression tests run offline. The filesystem adapter is a test fixture, not proof of real sandbox isolation or live-provider delegation.
 
 Separate Bubblewrap smoke tests require Linux namespaces, `bwrap`, and the worker binary:
 
 ```sh
-cargo build --offline -p spore-policy --bin spore-worker
-SPORE_TEST_WORKER="$PWD/target/debug/spore-worker" cargo test --offline -p spore-harness --test delegation real_bubblewrap_ -- --ignored --nocapture
+make build-go
+SPORE_GO_WORKER="$PWD/build/go/spore-worker" go test -tags sandbox,grammar_subset,grammar_subset_bash ./internal/harness
 ```
 
 These tests use a synthetic model and real sandbox operations. They check immediate shared writes and isolated writes before explicit apply. They fail on unavailable sandbox execution and are ignored in the default suite because host namespace support is required.

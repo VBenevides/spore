@@ -2,7 +2,7 @@
 
 ## Scope
 
-Spore packages Linux x86-64 binaries built with `STATIC=1`. The archive installer does not compile source or require Rust.
+Spore distributes its AI coding harness as static Linux x86-64 binaries. The archive installer does not compile source or require a compiler.
 
 The [README](../README.md#install) covers installation and first use. [State storage](state.md) describes runtime data and cleanup.
 
@@ -55,11 +55,11 @@ Static binaries do not include external programs. The default backend still need
 
 ## Generate a release
 
-The generator requires Git, Make, Cargo, Rust, GNU `readelf`, `tar`, and `sha256sum`. Static compilation also requires the musl target and either Zig or `x86_64-linux-musl-gcc`.
+The generator requires Git, Make, GNU `readelf`, `tar`, and `sha256sum`. It also requires the `go` toolchain at version 1.27 or newer, as declared in [`go.mod`](../go.mod).
 
 ### Ouro pin check
 
-The server installs Ouro on request. The committed Ouro pin has four constants in `crates/spore-harness/src/extensions.rs`: `OURO_VERSION`, `OURO_COMMIT`, `OURO_INSTALLER`, and `OURO_INSTALLER_SHA256`.
+The server installs Ouro on request. The committed Ouro pin has four constants in `internal/harness/extensions.go`: `ouroVersion`, `ouroCommit`, `ouroInstaller`, and `ouroInstallerSHA256`.
 
 The release generator runs `scripts/check_ouro.sh` before the build. The check does these steps:
 
@@ -90,19 +90,13 @@ The scripts need `curl`, `git`, `python3`, and `sha256sum`. The release host mus
 1. Set the release version in the root `VERSION` file.
 2. Add its release heading to `CHANGELOG.md`, such as `## [0.1.0] - 2026-11-30`.
 3. Commit the release inputs and leave the working tree clean.
-4. Install the musl target if it is missing:
-
-```sh
-rustup target add x86_64-unknown-linux-musl
-```
-
-5. Generate the archive:
+4. Generate the archive:
 
 ```sh
 ./scripts/generate_release.sh
 ```
 
-The script runs `make build STATIC=1 PROFILE=release TARGET=x86_64-unknown-linux-musl`. It rejects executables with an ELF interpreter or shared-library dependencies.
+The script runs `make build` for `linux/amd64` with the output in `build/release/`. It rejects executables with an ELF interpreter or shared-library dependencies.
 
 For version `0.1.0`, successful output is:
 
@@ -172,8 +166,8 @@ The generator prepares release files before creating the tag. The installer chec
 
 - [Generator](../scripts/generate_release.sh): input checks, static build, archive, checksum, and local tag, and optional publication.
 - [Installer](../scripts/install_release.sh): checksum policy and installation layout.
-- [Makefile](../Makefile): build targets and native compiler selection.
-- [TUI entry point](../crates/spore-tui/src/main.rs): sibling server lookup.
+- [Makefile](../Makefile): build targets and build tags.
+- [TUI entry point](../internal/tui/launch.go): sibling server lookup.
 - [Regression tests](../tests/test_release_installer.py): isolated Git, archive, and installation checks with mocked compilation and ELF inspection.
 
 Run the offline checks with:

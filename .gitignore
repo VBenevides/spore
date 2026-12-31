@@ -1,17 +1,17 @@
-# Cargo build artifacts
+# Build and release artifacts
 /target/
 
 # Explicit optional Pi SDK installation
 /pi-native/node_modules/
 
-# Rustfmt backup files
+# Formatter backup files for supported project sources
 **/*.rs.bk
 
-# Rust coverage and profiling data
+# Coverage and profiling data
 *.profraw
 *.profdata
 
-# Keep Cargo.lock tracked for reproducible application builds.
+# Local quality state
 /.ouro/
 
 # Local quality artifacts
@@ -30,3 +30,6 @@ __pycache__
 
 # Benchmark fixture repositories are intentionally small/broken workspaces.
 /benchmarks/tasks/*/repo/
+
+# Product build output
+/build/

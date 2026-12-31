@@ -4,7 +4,7 @@ The `debugger` tool runs one bounded Debug Adapter Protocol session. The adapter
 
 ## Enable
 
-Add `debugger` to the host tool list. The tool is refused in ASK mode because an adapter can start a target process. Use ACT mode and a reviewed command file.
+Add `debugger` to the host tool list. The tool is refused in PLAN mode because an adapter can start a target process. Use EXEC mode and a reviewed command file.
 
 ```json
 {
@@ -42,7 +42,7 @@ The call returns one JSON object with `responses` and `events`.
 
 `initialize`, `launch`, `attach`, `setBreakpoints`, `setExceptionBreakpoints`, `configurationDone`, `threads`, `stackTrace`, `scopes`, `variables`, `continue`, `next`, `stepIn`, `stepOut`, `disconnect`, `evaluate`.
 
-Any other command is refused before the adapter starts. `evaluate` and `attach` are code execution and target access. Both stay behind ACT permission and the per-call approval gate when that gate is enabled.
+Any other command is refused before the adapter starts. `evaluate` and `attach` are code execution and target access. Both stay behind EXEC permission and the per-call approval gate when that gate is enabled.
 
 ## Bounds
 
@@ -69,5 +69,5 @@ The exchange is one `Operation::Debug` execution, so the adapter runs where ever
 
 ## Verification
 
-- `crates/spore-policy/tests/debugger.rs` covers a scripted session with responses and events, a malformed frame, an unsupported message type, an unsuccessful response, cancellation, and every input bound. It uses `tests/fixtures/dap_adapter.py`.
-- `crates/spore-harness/tests/debugger.rs` covers ASK refusal, ACT authorization, the reviewed-command requirement, an unapproved adapter, an unfiltered command, an approved scripted session with `evaluate`, and cancellation.
+- `internal/sandbox/adapters_test.go` covers a scripted session with responses and events, a malformed frame, an unsupported message type, an unsuccessful response, cancellation, and every input bound. It uses `tests/fixtures/dap_adapter.py`.
+- `internal/harness/adapter_tools_test.go` covers PLAN refusal, EXEC authorization, the reviewed-command requirement, an unapproved adapter, an unfiltered command, an approved scripted session with `evaluate`, and cancellation.

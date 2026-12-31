@@ -38,10 +38,16 @@ GO_APIS = {
 }
 GO_API = "openai-chat"
 ROOT = Path(__file__).resolve().parent.parent
-OUTPUT = ROOT / "crates/spore-models/data/catalog.json"
-GO_OUTPUT = ROOT / "crates/spore-models/data/opencode-go.json"
+OUTPUT = ROOT / "internal/models/data/catalog.json"
+GO_OUTPUT = ROOT / "internal/models/data/opencode-go.json"
 LIMIT = 8 * 1024 * 1024
 THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
+
+SOURCE_TOO_LARGE = "Catalog source exceeds size limit"
+
+INVALID_ENTRY = "Invalid catalog entry"
+
+INVALID_LIMITS = "Invalid model limits"
 
 
 class HTTPSRedirect(urllib.request.HTTPRedirectHandler):
@@ -64,7 +70,7 @@ def download(url):
                 break
             data.extend(chunk)
             if len(data) > LIMIT:
-                raise ValueError("Catalog source exceeds size limit")
+                raise ValueError(SOURCE_TOO_LARGE)
     return bytes(data)
 
 
@@ -142,17 +148,17 @@ def reasoning_metadata(model):
 def _model_limits(model):
     context, output = model.get("contextWindow"), model.get("maxTokens")
     if type(context) is not int or type(output) is not int:
-        raise ValueError("Invalid model limits")
+        raise ValueError(INVALID_LIMITS)
     if not 1024 <= context <= 10000000:
-        raise ValueError("Invalid model limits")
+        raise ValueError(INVALID_LIMITS)
     if not 1 <= output <= 10000000:
-        raise ValueError("Invalid model limits")
+        raise ValueError(INVALID_LIMITS)
     return context, output
 
 
 def _chat_model(provider, key, model, apis=None):
     if not isinstance(model, dict):
-        raise TypeError("Invalid catalog entry")
+        raise TypeError(INVALID_ENTRY)
     model_id = text(model.get("id"), 256)
     if key not in (model_id, f"chat:{model_id}"):
         raise ValueError("Invalid model identifier")
@@ -193,14 +199,14 @@ def _catalog_entries(routes, facts, reasoning):
 
 def _provider_models(provider, raw, routes, models):
     if len(raw) > LIMIT:
-        raise ValueError("Catalog source exceeds size limit")
+        raise ValueError(SOURCE_TOO_LARGE)
     source = json.loads(raw)
     if not isinstance(source, dict):
         raise TypeError("Invalid provider catalog")
     count = 0
     for key, model in sorted(source.items()):
         if not isinstance(model, dict):
-            raise TypeError("Invalid catalog entry")
+            raise TypeError(INVALID_ENTRY)
         if model.get("type") != "chat":
             continue  # Image generators and classifiers are not coding-agent models.
         facts = _chat_model(provider, key, model)
@@ -237,7 +243,7 @@ def go_additions(raw, existing):
     limit, or level map always wins over Pi's copy.
     """
     if len(raw) > LIMIT:
-        raise ValueError("Catalog source exceeds size limit")
+        raise ValueError(SOURCE_TOO_LARGE)
     source = json.loads(raw)
     if not isinstance(source, dict):
         raise TypeError("Invalid provider catalog")
@@ -246,7 +252,7 @@ def go_additions(raw, existing):
     chat = 0
     for key, model in sorted(source.items()):
         if not isinstance(model, dict):
-            raise TypeError("Invalid catalog entry")
+            raise TypeError(INVALID_ENTRY)
         if model.get("type") != "chat":
             continue
         chat += 1

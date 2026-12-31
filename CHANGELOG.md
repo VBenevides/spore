@@ -2,6 +2,101 @@
 
 All notable changes to Spore are documented here.
 
+## [0.1.5] - 2026-12-31
+
+This release replaces the Rust application with a Go application. It adds browser and desktop control, named OpenAI-compatible endpoints, and one tool for discovery. It also renames the tool modes to PLAN and EXEC and makes more settings editable.
+
+### Breaking Changes
+
+- Replaced `discover_tools` and `resources` with `discover_resources`. Send `type` (`Tool` or `Resource`) with one of `query` or `load`. Saved settings move to the new name, and a tool list without `resources` keeps resource loading off.
+- Removed the `url_context` tool. Use `web_search` with one HTTPS URL as the query. Spore ignores the old name in saved settings and does not enable `web_search` in its place.
+- Removed the `browser` tool, which needed an adapter of your own. Use `browser_use`.
+- Removed the `runtime_contract` tool. Saved settings that name a removed tool still load, and project command files with a `browser` section also load.
+- Renamed the ASK and ACT tool modes to PLAN and EXEC. Spore now saves and reports `plan` and `exec`, so update any client that compares the old values. Older releases cannot read the new names.
+- Changed the `openai-compatible` route name to `oapi_local` in the footer, model selector, saved configuration, and sessions. Older releases cannot read the new name, so back up the configuration before a downgrade.
+- Changed the compatible endpoint login flow to ask for a name first. A client that drives this flow must send the name.
+- Replaced the **Permission mode** settings row with **Approval policy**. The `permission_mode` key and the `--permission-mode` flag still load.
+
+### Features
+
+**Modes**
+- Added plan files: PLAN mode can create and edit files under `.agent-work/` in the workspace. Shell commands still cannot write, and read-only host inspection permits no write.
+- Added the `/mode plan|exec` command values and the `--plan` and `--exec` flags. The `ask` and `act` names still load from commands, flags, configuration, and old sessions.
+
+**Providers**
+- Added several OpenAI-compatible endpoints. Each one has a name, a URL, and its own accounts, and shows as `oapi_{name}/model`.
+- Added each endpoint to Auth & Models → Providers with its URL, in place of the read-only API endpoint row.
+
+**Settings**
+- Added a **Roles** menu in Auth & Models with a new General role. A role can follow General, the current model, a default slot, or a custom model. Roles are saved only and do not change model selection yet.
+- Added rows for context pruning, the container image, the API proxy switch, the reasoning trace, and the clean shell environment.
+- Added edit controls for auto-resume, compaction reserve tokens, and guard actions.
+- Added the guard allow, deny, and protected path lists to the File Permissions menu. Spore asks before it saves a looser value.
+- Added rows that show the effective source of each agent backend component.
+- Added one form for the name, URL, and key of an OpenAI-compatible endpoint.
+
+**Browser and desktop**
+- Added `browser_use`, a headless browser from an optional extension. The model receives a picture of the page after each command except `read`.
+- Added screenshots to `browser_use` tool cards in terminals that show images. Spore saves them in `.agent-work/browser-use` and removes them there after 48 hours.
+- Added a browser downloads setting, which is off by default.
+- Added `computer_use` for Sway and GNOME Wayland. It controls the mouse and keyboard outside the sandbox and stays off by default. For GNOME, run `make gnome-extension`.
+
+**Tools**
+- Added direct page reads to `web_search` when the query is one public HTTPS URL.
+- Added common argument aliases for core tools, and clearer errors for invalid arguments.
+- Added line and byte counts to successful `write` results.
+- Added three groups to the tool menu: Core Tools, Expanded Core Tools, and Extra Tools.
+
+**Sandbox and sessions**
+- Added a CPU map that limits the CPUs of the server and its child processes.
+- Added a saved YOLO choice for each session, which Spore restores on resume.
+- Added secret masking for every value in the secret files that tools can read. Spore also hides secrets that appear after startup.
+
+**Terminal**
+- Added inline image previews to assistant answers for workspace and current-session images. Use a Markdown image link on its own line. Color terminals use native graphics or half-block previews, and text-only views keep the link.
+- Added the input of each call and an output label to tool cards.
+- Added installation progress to `/settings` > Extensions.
+- Added a warning popup before `/settings` sets approval `off` or a looser guard action.
+
+### Bugfixes
+
+- Fixed execution limit rows that you could edit on a backend that cannot enforce them.
+- Fixed a saved job budget that did not apply to the next job.
+- Fixed the empty Experimental tab. It now shows the YOLO control.
+- Moved maximum scratch disk and tool execution limits to the **Sandbox** tab.
+- Added backend and scope labels to the resource limits, and descriptions to four editable rows.
+- Removed the script test fixture row from the menu.
+- Fixed the `read` tool schema, which some providers rejected.
+- Fixed rejected model requests that hid the error text of the provider. The text is limited to 4 KiB, and Spore masks the sent key. Other provider text, such as a part of your prompt, stays visible.
+- Fixed model catalog refresh failures that showed no cause.
+- Fixed Command Code requests that failed with `session_id_required`.
+- Fixed slim chat requests that failed after a change of model provider.
+- Fixed redaction of common setting words such as `none`, `false`, and `localhost`.
+- Fixed file tools and permission rules for `/workspace` and `/references/N` paths in a sandbox.
+- Fixed long foreground output that lost its start.
+- Fixed copied code blocks and table borders.
+- Fixed a view that moved when output arrived after you scrolled back.
+- Confined thumbnail reads to the workspace or current-session image directory, including during background decoding. Rechecked image dimensions before decoding files that changed after layout.
+- Fixed a goal start that could put the goal instructions into the composer. Only the server now starts the first goal turn.
+- Fixed a session resume that delayed requests while Spore processed many saved job outcomes. Spore now shows one summary, and `/jobs` keeps the details.
+- Fixed `browser_use` access to AWS credential services at `fd00:ec2:` addresses. The old rule blocked only the metadata address.
+- Fixed ignored failures when Spore closes, removes, or writes files. Spore stops later writes after an uncertain journal or job write.
+- Fixed maintenance commands that could use a credential after a failed prompt.
+
+### Other
+
+- Changed `make build`, `make install`, and the release scripts to build static Go binaries without a Rust toolchain. `spore-server` is also the sandbox worker.
+- Changed the source identity, so Spore does not reuse context projections that the Rust build cached.
+- Reduced repeated work at startup, at history load, during terminal drawing, and in file search.
+- Changed journal writes to sync at the end of a turn, and before a tool that can change state.
+- Removed `todo`, `delegate`, and `checks` from the tool menu. The sub-agent setting now controls `delegate`.
+- Removed `ast_search`, `lsp`, `debugger`, and `code_worker` from the tool menu. A configuration file can still enable these tools, `todo`, and `checks`. A save from the tool menu turns them off.
+- Removed the Modules settings row, because this build ships no module. The `modules` configuration key still works.
+- Added automatic removal of session images after three days, or above 256 MiB in total.
+- Updated `golang.org/x/net` to v0.64.0 to remove the GO-2026-7051 vulnerability.
+- Changed the benchmark fake model to require TLS. Pass a certificate path and a private key path after the port.
+- Changed the Go lint configuration to report every finding.
+
 ## [0.1.4] - 2026-12-24
 
 This release adds sandbox controls, two agent backends, long-running services, document reading, and new providers.

@@ -14,40 +14,23 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+TAGS = "grammar_subset,grammar_subset_bash"
 TASKS = {
-    "search": (
-        "spore-tools",
-        "search",
-        "search_finds_unicode_text_without_crossing_workspace_roots",
-    ),
-    "edit": (
-        "spore-tools",
-        "files",
-        "read_write_and_exact_edit_use_the_execution_environment",
-    ),
-    "diagnostics": (
-        "spore-harness",
-        None,
-        "diagnostics::tests::successful_edits_distinguish_new_and_existing_diagnostics",
-    ),
-    "recovery": (
-        "spore-harness",
-        "recovery",
-        "explicit_inspection_and_reconciliation_never_replay_or_rewrite_original_records",
-    ),
+    "search": ("./internal/tools", "TestSearchDoesNotCrossWorkspace"),
+    "edit": ("./internal/tools", "TestReadWriteAndEditUseEnvironment"),
+    "diagnostics": ("./internal/harness", "TestDiagnosticsDistinguishNewAndExisting"),
+    "recovery": ("./internal/harness", "TestReconcileAndRecovery"),
     "context_pressure": (
-        "spore-harness",
-        "context",
-        "automatic_compaction_retains_the_complete_current_interaction",
+        "./internal/harness",
+        "TestAutomaticCompactionRetainsTheCurrentInteraction",
     ),
 }
 
 
 def command(task):
-    package, target, test = TASKS[task]
-    args = ["cargo", "test", "-p", package, "--locked", "--offline"]
-    args += ["--test", target] if target else ["--lib"]
-    return args + [test, "--", "--exact"]
+    package, test = TASKS[task]
+    args = ["go", "test", "-tags", TAGS, "-count=1", "-v", "-run", f"^{test}$"]
+    return [*args, package]
 
 
 def score(returncode, output, interrupted=False):
@@ -55,10 +38,9 @@ def score(returncode, output, interrupted=False):
         return "interrupted"
     if returncode != 0:
         return "failed"
-    # A filtered or missing fixture is not a successful task.
-    return (
-        "completed" if b"test result: ok. 1 passed; 0 failed;" in output else "failed"
-    )
+    # A filtered or missing fixture is not a successful task. Only a test that
+    # ran and passed prints this line.
+    return "completed" if b"\n--- PASS: " in b"\n" + output else "failed"
 
 
 def save(path, value):

@@ -6,7 +6,7 @@ set -euo pipefail
 fail() { printf 'error: %s\n' "$*" >&2; exit 1; }
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$root"
-source_file=crates/spore-harness/src/extensions.rs
+source_file=internal/harness/extensions.go
 offline=0
 pin_only=0
 for arg in "$@"; do
@@ -18,18 +18,15 @@ for arg in "$@"; do
 done
 [[ -f $source_file ]] || fail "Missing $source_file."
 read_constant() {
-    awk -v name="$1" '
-        $1 == "const" && $2 == name ":" { active = 1 }
-        active && match($0, /"[^"]*"/) {
-            print substr($0, RSTART + 1, RLENGTH - 2)
-            exit
-        }
-    ' "$source_file"
+    awk -v name="$1" '$1 == name && $2 == "=" && match($0, /"[^"]*"/) {
+        print substr($0, RSTART + 1, RLENGTH - 2)
+        exit
+    }' "$source_file"
 }
-version=$(read_constant OURO_VERSION)
-commit=$(read_constant OURO_COMMIT)
-installer=$(read_constant OURO_INSTALLER)
-checksum=$(read_constant OURO_INSTALLER_SHA256)
+version=$(read_constant ouroVersion)
+commit=$(read_constant ouroCommit)
+installer=$(read_constant ouroInstaller)
+checksum=$(read_constant ouroInstallerSHA256)
 for value in "$version" "$commit" "$installer" "$checksum"; do
     [[ -n $value ]] || fail "Missing an Ouro pin constant in $source_file."
 done

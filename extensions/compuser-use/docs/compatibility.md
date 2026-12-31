@@ -43,9 +43,9 @@ Transitive license review remains required before code reuse.
 - `wayland-mcp` documents `shot_id` checks against layout changes and portal consent. Its current sandbox documentation names niri.
 - These statements describe pinned documentation. They do not establish local compatibility or API equivalence.
 
-The inspection covered the pinned READMEs, OMP's `docs/tools/computer.md`, and the available Rust manifests.
+The inspection covered the pinned READMEs, OMP's `docs/tools/computer.md`, and the available package manifests.
 The first two documents exceeded the initial 64 KiB bound. A later bounded inspection used a 512 KiB ceiling.
-The `wayland-mcp` `pyproject.toml` lookup returned HTTP 404. Its Rust `Cargo.toml` was inspected instead.
+The `wayland-mcp` `pyproject.toml` lookup returned HTTP 404. Its `Cargo.toml` was inspected instead.
 No transitive dependency audit or executable reference test ran.
 
 ## Required fixture matrix

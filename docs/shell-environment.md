@@ -1,6 +1,6 @@
 # Shell environment
 
-Under the `none` backend, shell commands start from the environment of the shell that launched Spore. For example, variables exported in your zsh are visible to commands. Spore preserves `HOME` and `TMPDIR` unless `--shell-home` overrides them. If either is absent, it uses a private fallback for that variable. Spore leaves out `PWD`, `OLDPWD`, `SHLVL`, `_`, every `SPORE_*` variable, and the provider keys `OPENAI_API_KEY`, `OPENAI_COMPATIBLE_API_KEY`, `ANTHROPIC_API_KEY`, `OPENCODE_API_KEY`, `OPENCODE_GO_API_KEY`, `PARALLEL_API_KEY` and `EXA_API_KEY`. Other variables, including tokens such as `GITHUB_TOKEN`, are passed on. Start Spore with `--clean-env` to get a cleared environment instead. This is a launch option, not a saved setting. Entries in `shell_environment` always win. Sandbox backends never inherit.
+Under the `none` backend, shell commands start from the environment of the shell that launched Spore. For example, variables exported in your zsh are visible to commands. Spore preserves `HOME` and `TMPDIR` unless `--shell-home` overrides them. If either is absent, it uses a private fallback for that variable. Spore leaves out `PWD`, `OLDPWD`, `SHLVL`, `_`, every `SPORE_*` variable, and the provider keys `OPENAI_API_KEY`, `OPENAI_COMPATIBLE_API_KEY`, `ANTHROPIC_API_KEY`, `OPENCODE_API_KEY`, `OPENCODE_GO_API_KEY`, `PARALLEL_API_KEY` and `EXA_API_KEY`. Other variables, including tokens such as `GITHUB_TOKEN`, are passed on. Start Spore with `--clean-env` to get a cleared environment instead. Settings > Sandbox > Clean shell environment (`clean_environment`) saves the same choice, and the flag wins over a saved off value. Entries in `shell_environment` always win. Sandbox backends never inherit.
 
 With inheritance off, shell tools run with a cleared environment, so provider keys, session tokens, and unrelated host variables never reach a child shell by accident. Trusted host configuration can add a small allowlisted set of build and toolchain variables and can select a stable home directory for shell commands.
 
@@ -77,7 +77,7 @@ shell_home: /home/dev/.spore/shell
 
 Use absolute host paths. Spore does not expand `~`, run a shell startup file, or consult a login shell to resolve these values. Environment values are at most 4096 bytes and cannot contain NUL. `shell_environment` accepts at most 64 entries, and `shell_home` is at most 4096 bytes.
 
-`PATH` is useful when the toolchain is outside the built-in shell path (`/usr/local/bin:/usr/bin:/bin`). The other keys above keep Go modules, build artifacts, temporary files, the Go workspace, and the toolchain root at stable locations.
+`PATH` is useful when the toolchain is outside the built-in shell path (`/usr/local/bin:/usr/bin:/bin`). The other keys above keep modules, build artifacts, temporary files, the build workspace, and the toolchain root at stable locations.
 
 ## Command line
 
@@ -107,7 +107,7 @@ Command-line environment entries are merged over configuration entries; a comman
 
 Under `none`, HOME and TMPDIR normally retain the launching environment's values, so tools find the user's existing toolchains and configuration. An explicit `shell_home` overrides both. With `--clean-env`, the default is `<state_dir>/shell`, created owner-only (`0700`) when missing. An existing directory is preserved, including its contents.
 
-A trial using `--clean-env` that starts with a fresh state directory therefore also gets a fresh default shell home. Separate trials do not share writable caches by default: each trial's shell home, Go module cache, and build cache live below its own state directory. Point cache variables at explicit absolute host directories, or select one explicit `--shell-home`, when reuse across trials is intended.
+A trial using `--clean-env` that starts with a fresh state directory therefore also gets a fresh default shell home. Separate trials do not share writable caches by default: each trial's shell home, module cache, and build cache live below its own state directory. Point cache variables at explicit absolute host directories, or select one explicit `--shell-home`, when reuse across trials is intended.
 
 ## Allowlist
 
@@ -137,18 +137,18 @@ The allowlist limits accidental exposure; it is not a sandbox. Under `none`, an 
 
 Selecting `--shell-env` or `--shell-home` does not select or weaken the backend. These overrides are ignored by sandbox backends. Bubblewrap independently discovers supported tool installations from the launching process's PATH and standard rustup settings; it does not copy the host shell environment or mount the whole home. See [execution](execution.md) for supported tools, private caches, and limits.
 
-## Go module and build caches
+## Module and build caches
 
-Go derives defaults from HOME when the cache variables are unset. `GOPATH` defaults to `$HOME/go`, `GOMODCACHE` to `$GOPATH/pkg/mod`, `GOCACHE` to the user cache directory below `$HOME`, and temporary build files to `TMPDIR`. A per-call temporary home changes all of those paths on every invocation. Module downloads and compiled packages are then never reused, repeated calls can download the same modules again, offline builds fail after the first call, and concurrent calls cannot coordinate through a shared module cache.
+The `go` executable derives defaults from HOME when the cache variables are unset. `GOPATH` defaults to `$HOME/go`, `GOMODCACHE` to `$GOPATH/pkg/mod`, `GOCACHE` to the user cache directory below `$HOME`, and temporary build files to `TMPDIR`. A per-call temporary home changes all of those paths on every invocation. Module downloads and compiled packages are then never reused, repeated calls can download the same modules again, offline builds fail after the first call, and concurrent calls cannot coordinate through a shared module cache.
 
-The stable home fixes the defaults within a trial. For predictable Go behavior, also set the cache paths explicitly and create the directories before use:
+The stable home fixes the defaults within a trial. Set explicit cache paths for predictable builds. Create the directories before use:
 
 - `PATH` must contain the `go` executable or an absolute toolchain path.
-- `GOROOT` must name the installed Go root that matches that executable.
+- `GOROOT` must name the installed toolchain root that matches that executable.
 - `GOPATH` is the workspace root for the module cache unless `GOMODCACHE` overrides it.
 - `GOMODCACHE` holds downloaded modules. Sharing it across trials reuses downloads but also shares writable state.
 - `GOCACHE` holds compiled build artifacts. Sharing it speeds repeated builds but must tolerate concurrent use.
-- `GOTMPDIR` keeps Go temporary files under the same stable tree instead of an unrelated system directory.
+- `GOTMPDIR` keeps temporary build files under the same stable tree instead of an unrelated system directory.
 
 Per-trial cache paths keep trials independent. Shared absolute cache paths are a deliberate host choice and should be owner-only and writable by the same user.
 

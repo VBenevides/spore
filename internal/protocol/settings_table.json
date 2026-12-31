@@ -1,0 +1,1659 @@
+{
+ "adhd": {
+  "choices": [],
+  "default": false,
+  "description": "Append compact ADHD-friendly presentation rules to the system prompt. Presentation only; safety and project instructions still apply.",
+  "group": "Interface",
+  "kind": "boolean",
+  "max_length": 128,
+  "order": 24,
+  "title": "ADHD-friendly output"
+ },
+ "advisor": {
+  "choices": [],
+  "default": null,
+  "description": "Optional passive advisor role. The advisor cannot use tools or grant permissions.",
+  "group": "AI Capabilities",
+  "kind": "read-only",
+  "max_length": 128,
+  "order": 62,
+  "title": "Advisor"
+ },
+ "agent_backend": {
+  "choices": [
+   "spore-slim",
+   "spore-regular"
+  ],
+  "default": "spore-regular",
+  "description": "Select the agent backend independently of the sandbox. Saving replaces all component overrides and restarts Spore when turns and jobs finish. spore-slim runs in Rust without Pi or Node installed.",
+  "group": "AI Capabilities",
+  "kind": "enum",
+  "max_length": 128,
+  "order": 68,
+  "title": "Backend"
+ },
+ "agent_components.agent_loop": {
+  "choices": [],
+  "default": null,
+  "description": "Read-only launch configuration.",
+  "group": "General",
+  "kind": "read-only",
+  "max_length": 128,
+  "order": 900,
+  "title": "Agent loop source"
+ },
+ "agent_components.context": {
+  "choices": [],
+  "default": null,
+  "description": "Read-only launch configuration.",
+  "group": "General",
+  "kind": "read-only",
+  "max_length": 128,
+  "order": 900,
+  "title": "Context source"
+ },
+ "agent_components.instructions": {
+  "choices": [],
+  "default": null,
+  "description": "Read-only launch configuration.",
+  "group": "General",
+  "kind": "read-only",
+  "max_length": 128,
+  "order": 900,
+  "title": "Instructions source"
+ },
+ "agent_components.system_prompt": {
+  "choices": [],
+  "default": null,
+  "description": "Read-only launch configuration.",
+  "group": "General",
+  "kind": "read-only",
+  "max_length": 128,
+  "order": 900,
+  "title": "System prompt source"
+ },
+ "agent_components.tool_output": {
+  "choices": [],
+  "default": null,
+  "description": "Read-only launch configuration.",
+  "group": "General",
+  "kind": "read-only",
+  "max_length": 128,
+  "order": 900,
+  "title": "Tool output source"
+ },
+ "agent_components.tool_schemas": {
+  "choices": [],
+  "default": null,
+  "description": "Read-only launch configuration.",
+  "group": "General",
+  "kind": "read-only",
+  "max_length": 128,
+  "order": 900,
+  "title": "Tool schemas source"
+ },
+ "agent_components.tools": {
+  "choices": [],
+  "default": null,
+  "description": "Read-only launch configuration.",
+  "group": "General",
+  "kind": "read-only",
+  "max_length": 128,
+  "order": 900,
+  "title": "Tools source"
+ },
+ "agent_components.transport": {
+  "choices": [],
+  "default": null,
+  "description": "Read-only launch configuration.",
+  "group": "General",
+  "kind": "read-only",
+  "max_length": 128,
+  "order": 900,
+  "title": "Transport source"
+ },
+ "api_proxy.compatibility": {
+  "choices": [
+   "auto",
+   "openai",
+   "anthropic",
+   "both"
+  ],
+  "default": "auto",
+  "description": "Read-only launch configuration.",
+  "group": "API Proxy",
+  "kind": "enum",
+  "max_length": 128,
+  "order": 900,
+  "title": "Provider compatibility"
+ },
+ "api_proxy.enabled": {
+  "choices": [],
+  "default": null,
+  "description": "Press Enter to enable or disable the local API proxy. Other proxy rows stay locked while it runs.",
+  "group": "API Proxy",
+  "kind": "read-only",
+  "max_length": 128,
+  "order": 900,
+  "title": "Proxy running"
+ },
+ "api_proxy.max_body_bytes": {
+  "choices": [],
+  "default": 16777216,
+  "description": "Read-only launch configuration.",
+  "group": "API Proxy",
+  "kind": "number",
+  "max_length": 8,
+  "order": 900,
+  "title": "Body limit"
+ },
+ "api_proxy.port": {
+  "choices": [],
+  "default": 9001,
+  "description": "Read-only launch configuration.",
+  "group": "API Proxy",
+  "kind": "number",
+  "max_length": 5,
+  "order": 900,
+  "title": "Port"
+ },
+ "api_proxy.provider_model": {
+  "choices": [],
+  "default": "current",
+  "description": "Read-only launch configuration.",
+  "group": "API Proxy",
+  "kind": "model-route",
+  "max_length": 512,
+  "order": 900,
+  "title": "Provider model"
+ },
+ "api_proxy.reasoning_level": {
+  "choices": [
+   "default",
+   "none",
+   "minimal",
+   "low",
+   "medium",
+   "high",
+   "xhigh",
+   "max"
+  ],
+  "default": "default",
+  "description": "Read-only launch configuration.",
+  "group": "API Proxy",
+  "kind": "enum",
+  "max_length": 128,
+  "order": 900,
+  "title": "Reasoning level"
+ },
+ "approval_policy": {
+  "choices": [
+   "off",
+   "lax",
+   "strict"
+  ],
+  "default": "lax",
+  "description": "Saved approval policy, the same value that /approval-policy sets. off asks for nothing, lax asks for dangerous writes, strict also asks for dangerous reads.",
+  "group": "AI Capabilities",
+  "kind": "enum",
+  "max_length": 16,
+  "order": 900,
+  "title": "Approval policy"
+ },
+ "archived_tool_limit_kb": {
+  "choices": [],
+  "default": 32,
+  "description": "Tool output text in archived pages is truncated to this many kilobytes. 32 KB is the default; 0 keeps every archived output. Model context is never read from archived pages, so only the page display changes.",
+  "group": "General",
+  "kind": "number",
+  "max_length": 4,
+  "order": 54,
+  "title": "Prune archived tools (KB)"
+ },
+ "auth.anthropic": {
+  "choices": [],
+  "default": null,
+  "description": "Credential presence only. Secrets never enter settings.",
+  "group": "AI Capabilities",
+  "kind": "status",
+  "max_length": 128,
+  "order": 900,
+  "title": "Anthropic"
+ },
+ "auth.claude": {
+  "choices": [],
+  "default": null,
+  "description": "Credential presence only. Secrets never enter settings.",
+  "group": "AI Capabilities",
+  "kind": "status",
+  "max_length": 128,
+  "order": 900,
+  "title": "Claude"
+ },
+ "auth.codex": {
+  "choices": [],
+  "default": null,
+  "description": "Credential presence only. Secrets never enter settings.",
+  "group": "AI Capabilities",
+  "kind": "status",
+  "max_length": 128,
+  "order": 900,
+  "title": "Codex"
+ },
+ "auth.commandcode": {
+  "choices": [],
+  "default": null,
+  "description": "Credential presence only. Secrets never enter settings.",
+  "group": "AI Capabilities",
+  "kind": "status",
+  "max_length": 128,
+  "order": 900,
+  "title": "Command Code"
+ },
+ "auth.commandcode-sub": {
+  "choices": [],
+  "default": null,
+  "description": "Credential presence only. Secrets never enter settings.",
+  "group": "AI Capabilities",
+  "kind": "status",
+  "max_length": 128,
+  "order": 900,
+  "title": "Command Code (subscription)"
+ },
+ "auth.openai": {
+  "choices": [],
+  "default": null,
+  "description": "Credential presence only. Secrets never enter settings.",
+  "group": "AI Capabilities",
+  "kind": "status",
+  "max_length": 128,
+  "order": 900,
+  "title": "OpenAI"
+ },
+ "auth.openai-compatible": {
+  "choices": [],
+  "default": null,
+  "description": "Credential presence only. Secrets never enter settings.",
+  "group": "AI Capabilities",
+  "kind": "status",
+  "max_length": 128,
+  "order": 900,
+  "title": "+ OpenAI-compatible endpoint"
+ },
+ "auth.opencode": {
+  "choices": [],
+  "default": null,
+  "description": "Credential presence only. Secrets never enter settings.",
+  "group": "AI Capabilities",
+  "kind": "status",
+  "max_length": 128,
+  "order": 900,
+  "title": "opencode"
+ },
+ "auth.opencode-go": {
+  "choices": [],
+  "default": null,
+  "description": "Credential presence only. Secrets never enter settings.",
+  "group": "AI Capabilities",
+  "kind": "status",
+  "max_length": 128,
+  "order": 900,
+  "title": "opencode-go"
+ },
+ "auto_continue_on_quota": {
+  "choices": [],
+  "default": true,
+  "description": "After a quota rejection moves the route to another account, start one follow-up turn that continues the interrupted task. Applies on the restart that Apply performs.",
+  "group": "Auth & Models",
+  "kind": "boolean",
+  "max_length": 128,
+  "order": 29,
+  "title": "Auto continue on quota"
+ },
+ "auto_resume": {
+  "choices": [],
+  "default": true,
+  "description": "On an interactive start, resume the newest message-bearing session for the current workspace. Launch flags win. Applies to the next launch.",
+  "group": "General",
+  "kind": "boolean",
+  "max_length": 128,
+  "order": 19,
+  "title": "Auto-resume session"
+ },
+ "backend": {
+  "choices": [
+   "bubblewrap",
+   "none"
+  ],
+  "default": "bubblewrap",
+  "description": "Default backend for sessions without a stored choice. Use /sandbox to set only the current session. none has no isolation; Bubblewrap isolates files and network.",
+  "group": "Sandbox",
+  "kind": "enum",
+  "max_length": 16,
+  "order": 2,
+  "title": "Default sandbox backend"
+ },
+ "background_checks": {
+  "choices": [],
+  "default": null,
+  "description": "Read-only launch configuration.",
+  "group": "AI Capabilities",
+  "kind": "read-only",
+  "max_length": 128,
+  "order": 66,
+  "title": "Background checks"
+ },
+ "browser_downloads": {
+  "choices": [
+   false,
+   true
+  ],
+  "default": false,
+  "description": "Let browser_use save files that web pages offer into the download folder, several at once and without a prompt. Applies on the restart that Apply performs.",
+  "group": "AI Capabilities",
+  "kind": "boolean",
+  "max_length": 128,
+  "order": 42,
+  "title": "Browser downloads"
+ },
+ "clean_environment": {
+  "choices": [],
+  "default": false,
+  "description": "On starts shell commands without the host environment, as --clean-env does. shell_environment entries stay. Only the none backend inherits, so other backends ignore it. Applies on the restart that Apply performs.",
+  "group": "Sandbox",
+  "kind": "boolean",
+  "max_length": 128,
+  "order": 26,
+  "title": "Clean shell environment"
+ },
+ "compact_after_tokens": {
+  "choices": [],
+  "default": 0,
+  "description": "Compact at this absolute prompt-token threshold, independent of the model window. Zero disables the absolute trigger.",
+  "group": "Compaction",
+  "kind": "number",
+  "max_length": 7,
+  "order": 34,
+  "title": "Compaction after tokens"
+ },
+ "compact_keep_recent_tokens": {
+  "choices": [],
+  "default": 20000,
+  "description": "Recent agent and tool context kept after a checkpoint. This is a separate budget from the total post-compaction size.",
+  "group": "Compaction",
+  "kind": "number",
+  "max_length": 128,
+  "order": 35,
+  "title": "Recent context tokens"
+ },
+ "compact_reserve_tokens": {
+  "choices": [],
+  "default": 16384,
+  "description": "Token headroom kept below the model window before automatic compaction. Zero uses the full window.",
+  "group": "Compaction",
+  "kind": "number",
+  "max_length": 7,
+  "order": 32,
+  "title": "Compaction reserve tokens"
+ },
+ "compact_summary_tokens": {
+  "choices": [],
+  "default": 16384,
+  "description": "Maximum output tokens for one historical summary. Split interactions use at most 8000.",
+  "group": "Compaction",
+  "kind": "number",
+  "max_length": 128,
+  "order": 36,
+  "title": "Summary output tokens"
+ },
+ "compact_threshold_percent": {
+  "choices": [],
+  "default": 80,
+  "description": "Compact after this relative percentage of the model context window is used. Higher values delay compaction; 100 waits until the window is full.",
+  "group": "Compaction",
+  "kind": "number",
+  "max_length": 3,
+  "order": 33,
+  "title": "Compaction threshold percent"
+ },
+ "container_image": {
+  "choices": [],
+  "default": "",
+  "description": "Local image for the docker and podman backends, which require it. Spore never pulls an image. Other backends ignore it. Set it before you select a container backend.",
+  "group": "Sandbox",
+  "kind": "text",
+  "max_length": 256,
+  "order": 3,
+  "title": "Container image"
+ },
+ "context_prune": {
+  "choices": [],
+  "default": {
+   "enabled": true,
+   "max_chars": 4096
+  },
+  "description": "Reduce old successful tool-result text in the model view. Durable history is unchanged.",
+  "group": "AI Capabilities",
+  "kind": "read-only",
+  "max_length": 128,
+  "order": 37,
+  "title": "Context pruning"
+ },
+ "context_prune.enabled": {
+  "choices": [],
+  "default": true,
+  "description": "Shorten old tool results in the model view. The journal keeps the originals. Applies on the restart that Apply performs.",
+  "group": "AI Capabilities",
+  "kind": "boolean",
+  "max_length": 128,
+  "order": 900,
+  "title": "Context pruning"
+ },
+ "context_prune.max_chars": {
+  "choices": [],
+  "default": 4096,
+  "description": "Characters kept from each old tool result, 256 to 16384. Applies on the restart that Apply performs.",
+  "group": "AI Capabilities",
+  "kind": "number",
+  "max_length": 5,
+  "order": 900,
+  "title": "Pruned result characters"
+ },
+ "credentials_aws": {
+  "choices": [],
+  "default": false,
+  "description": "Let the agent read the AWS shared credentials and config files under the home directory. The access key and secret become model context, and any shell command can read them. Turn this off when the work is done.",
+  "group": "Sandbox",
+  "kind": "boolean",
+  "max_length": 128,
+  "order": 14,
+  "title": "Allow AWS credentials"
+ },
+ "credentials_gcloud": {
+  "choices": [],
+  "default": false,
+  "description": "Let the agent read the Google Cloud application default credentials under the home directory. The refresh token becomes model context, and any shell command can read it. Turn this off when the work is done.",
+  "group": "Sandbox",
+  "kind": "boolean",
+  "max_length": 128,
+  "order": 15,
+  "title": "Allow Google Cloud credentials"
+ },
+ "credentials_kubernetes": {
+  "choices": [],
+  "default": false,
+  "description": "Let the agent read the Kubernetes client configuration under the home directory. The cluster credentials become model context, and any shell command can read them. Turn this off when the work is done.",
+  "group": "Sandbox",
+  "kind": "boolean",
+  "max_length": 128,
+  "order": 16,
+  "title": "Allow Kubernetes credentials"
+ },
+ "default_models": {
+  "choices": [],
+  "default": null,
+  "description": "Read-only launch configuration.",
+  "group": "AI Capabilities",
+  "kind": "read-only",
+  "max_length": 128,
+  "order": 22,
+  "title": "Default models"
+ },
+ "default_models.primary": {
+  "choices": [],
+  "default": null,
+  "description": "Ordered session default: provider/model and thinking. Exhaust accounts for this provider on quota rejection before trying the next route.",
+  "group": "Auth & Models",
+  "kind": "model-route",
+  "max_length": 128,
+  "order": 900,
+  "title": "Primary"
+ },
+ "default_models.quaternary": {
+  "choices": [],
+  "default": null,
+  "description": "Ordered session default: provider/model and thinking. Exhaust accounts for this provider on quota rejection before trying the next route.",
+  "group": "Auth & Models",
+  "kind": "model-route",
+  "max_length": 128,
+  "order": 900,
+  "title": "Quaternary"
+ },
+ "default_models.quinary": {
+  "choices": [],
+  "default": null,
+  "description": "Ordered session default: provider/model and thinking. Exhaust accounts for this provider on quota rejection before trying the next route.",
+  "group": "Auth & Models",
+  "kind": "model-route",
+  "max_length": 128,
+  "order": 900,
+  "title": "Quinary"
+ },
+ "default_models.secondary": {
+  "choices": [],
+  "default": null,
+  "description": "Ordered session default: provider/model and thinking. Exhaust accounts for this provider on quota rejection before trying the next route.",
+  "group": "Auth & Models",
+  "kind": "model-route",
+  "max_length": 128,
+  "order": 900,
+  "title": "Secondary"
+ },
+ "default_models.senary": {
+  "choices": [],
+  "default": null,
+  "description": "Ordered session default: provider/model and thinking. Exhaust accounts for this provider on quota rejection before trying the next route.",
+  "group": "Auth & Models",
+  "kind": "model-route",
+  "max_length": 128,
+  "order": 900,
+  "title": "Senary"
+ },
+ "default_models.septenary": {
+  "choices": [],
+  "default": null,
+  "description": "Ordered session default: provider/model and thinking. Exhaust accounts for this provider on quota rejection before trying the next route.",
+  "group": "Auth & Models",
+  "kind": "model-route",
+  "max_length": 128,
+  "order": 900,
+  "title": "Septenary"
+ },
+ "default_models.tertiary": {
+  "choices": [],
+  "default": null,
+  "description": "Ordered session default: provider/model and thinking. Exhaust accounts for this provider on quota rejection before trying the next route.",
+  "group": "Auth & Models",
+  "kind": "model-route",
+  "max_length": 128,
+  "order": 900,
+  "title": "Tertiary"
+ },
+ "defer_optional_tools": {
+  "choices": [],
+  "default": true,
+  "description": "Keep optional built-in tool schemas hidden until discover_resources loads them for the session.",
+  "group": "AI Capabilities",
+  "kind": "boolean",
+  "max_length": 128,
+  "order": 41,
+  "title": "Defer optional tools"
+ },
+ "deferred_tools": {
+  "choices": [],
+  "default": null,
+  "description": "Read-only launch configuration.",
+  "group": "AI Capabilities",
+  "kind": "read-only",
+  "max_length": 128,
+  "order": 40,
+  "title": "Deferred tools"
+ },
+ "delegation_enabled": {
+  "choices": [
+   false,
+   true
+  ],
+  "default": false,
+  "description": "Allow bounded child agents in private workspace copies. Child results need review.",
+  "group": "AI Capabilities",
+  "kind": "boolean",
+  "max_length": 128,
+  "order": 58,
+  "title": "Delegation enabled"
+ },
+ "endpoint": {
+  "choices": [],
+  "default": null,
+  "description": "Read-only. To change the endpoint, create a new one with /login and the correct URL.",
+  "group": "Auth & Models",
+  "kind": "read-only",
+  "max_length": 128,
+  "order": 47,
+  "title": "API endpoint"
+ },
+ "extensions.browser": {
+  "choices": [],
+  "default": false,
+  "description": "Read-only launch configuration.",
+  "group": "Extensions",
+  "kind": "boolean",
+  "max_length": 128,
+  "order": 900,
+  "title": "Browser"
+ },
+ "extensions.ouro": {
+  "choices": [],
+  "default": true,
+  "description": "Read-only launch configuration.",
+  "group": "Extensions",
+  "kind": "boolean",
+  "max_length": 128,
+  "order": 900,
+  "title": "Ouro"
+ },
+ "extensions.typst": {
+  "choices": [],
+  "default": true,
+  "description": "Read-only launch configuration.",
+  "group": "Extensions",
+  "kind": "boolean",
+  "max_length": 128,
+  "order": 900,
+  "title": "Typst"
+ },
+ "fallback": {
+  "choices": [],
+  "default": null,
+  "description": "Optional provider/model route used when the primary route is unavailable. Use provider/model.",
+  "group": "Auth & Models",
+  "kind": "text",
+  "max_length": 512,
+  "order": 23,
+  "title": "Fallback model"
+ },
+ "git.email": {
+  "choices": [],
+  "default": null,
+  "description": "Git author and committer email. Inherit (Default) reads local user.email, then global. Empty exports an empty email. Custom sets an address. Name and Email are independent.",
+  "group": "General",
+  "kind": "text",
+  "max_length": 254,
+  "order": 56,
+  "title": "Email"
+ },
+ "git.name": {
+  "choices": [],
+  "default": null,
+  "description": "Git author and committer name. Inherit (Default) reads local user.name, then global. Empty disables inheritance and may prevent commits. Custom sets a name.",
+  "group": "General",
+  "kind": "text",
+  "max_length": 256,
+  "order": 55,
+  "title": "Name"
+ },
+ "goals.manage": {
+  "choices": [],
+  "default": null,
+  "description": "Read-only launch configuration.",
+  "group": "AI Capabilities",
+  "kind": "read-only",
+  "max_length": 128,
+  "order": 900,
+  "title": "Goal templates"
+ },
+ "guard.bash_default": {
+  "choices": [
+   "allow",
+   "ask",
+   "deny"
+  ],
+  "default": "ask",
+  "description": "Shell commands that no allow or deny rule names: allow, ask, or deny.",
+  "group": "Sandbox",
+  "kind": "enum",
+  "max_length": 128,
+  "order": 900,
+  "title": "Unlisted commands"
+ },
+ "guard.outside_read": {
+  "choices": [
+   "allow",
+   "ask",
+   "deny"
+  ],
+  "default": "ask",
+  "description": "File tool reads outside the workspace: allow, ask, or deny.",
+  "group": "Sandbox",
+  "kind": "enum",
+  "max_length": 128,
+  "order": 900,
+  "title": "Outside reads"
+ },
+ "guard.outside_shell": {
+  "choices": [
+   "allow",
+   "ask",
+   "deny"
+  ],
+  "default": "ask",
+  "description": "Shell commands that reach outside the workspace: allow, ask, or deny.",
+  "group": "Sandbox",
+  "kind": "enum",
+  "max_length": 128,
+  "order": 900,
+  "title": "Outside shell"
+ },
+ "guard.outside_write": {
+  "choices": [
+   "allow",
+   "ask",
+   "deny"
+  ],
+  "default": "deny",
+  "description": "File tool writes outside the workspace: allow, ask, or deny.",
+  "group": "Sandbox",
+  "kind": "enum",
+  "max_length": 128,
+  "order": 900,
+  "title": "Outside writes"
+ },
+ "guard.protected_read": {
+  "choices": [
+   "allow",
+   "ask",
+   "deny"
+  ],
+  "default": "ask",
+  "description": "Reads of protected paths: allow, ask, or deny.",
+  "group": "Sandbox",
+  "kind": "enum",
+  "max_length": 128,
+  "order": 900,
+  "title": "Protected reads"
+ },
+ "guard.protected_write": {
+  "choices": [
+   "allow",
+   "ask",
+   "deny"
+  ],
+  "default": "deny",
+  "description": "Writes to protected paths: allow, ask, or deny.",
+  "group": "Sandbox",
+  "kind": "enum",
+  "max_length": 128,
+  "order": 900,
+  "title": "Protected writes"
+ },
+ "instruction_files": {
+  "choices": [],
+  "default": null,
+  "description": "Read-only launch configuration.",
+  "group": "AI Capabilities",
+  "kind": "read-only",
+  "max_length": 128,
+  "order": 39,
+  "title": "Instruction files"
+ },
+ "interface.colors": {
+  "choices": [
+   true,
+   false
+  ],
+  "default": true,
+  "description": "Master color switch. Off forces plain output regardless of the selected theme.",
+  "group": "Interface",
+  "kind": "boolean",
+  "max_length": 128,
+  "order": 71,
+  "title": "Colors"
+ },
+ "interface.composer_line_numbers": {
+  "choices": [
+   true,
+   false
+  ],
+  "default": false,
+  "description": "Show logical line numbers in the composer. Display only, never sent to the AI or copied with text.",
+  "group": "Interface",
+  "kind": "boolean",
+  "max_length": 128,
+  "order": 70,
+  "title": "Composer line numbers"
+ },
+ "interface.composer_mode": {
+  "choices": [
+   "default",
+   "vim"
+  ],
+  "default": "default",
+  "description": "Composer keys: default editing or Vim Normal, Insert, and Visual modes.",
+  "group": "Interface",
+  "kind": "enum",
+  "max_length": 16,
+  "order": 69,
+  "title": "Composer mode"
+ },
+ "interface.footer_details": {
+  "choices": [
+   true,
+   false
+  ],
+  "default": true,
+  "description": "Show secondary project and session context in the footer.",
+  "group": "Interface",
+  "kind": "boolean",
+  "max_length": 128,
+  "order": 74,
+  "title": "Footer details"
+ },
+ "interface.status_preset": {
+  "choices": [
+   "compact",
+   "full",
+   "minimal",
+   "custom"
+  ],
+  "default": "compact",
+  "description": "Footer status density: compact, full, minimal, or a custom segment list.",
+  "group": "Interface",
+  "kind": "enum",
+  "max_length": 16,
+  "order": 75,
+  "title": "Status line preset"
+ },
+ "interface.status_segments": {
+  "choices": [],
+  "default": [
+   "mode",
+   "model",
+   "quota",
+   "cache_hit",
+   "ctx",
+   "tokens",
+   "rate",
+   "cost"
+  ],
+  "description": "Custom model/metrics segments in stable order: mode, provider, model, quota, cache_hit, ctx, cache, tokens, rate, cost. Git and workspace are fixed on the first footer row. Aliases such as context, cache-hit, throughput, and tps are accepted.",
+  "group": "Interface",
+  "kind": "list",
+  "max_length": 192,
+  "order": 76,
+  "title": "Status line segments"
+ },
+ "interface.theme": {
+  "choices": [
+   "dark",
+   "light",
+   "system",
+   "none",
+   "ascii",
+   "custom"
+  ],
+  "default": "dark",
+  "description": "Palette: dark, light, system, none, ascii, or custom. System uses terminal signals only.",
+  "group": "Interface",
+  "kind": "enum",
+  "max_length": 16,
+  "order": 72,
+  "title": "Theme"
+ },
+ "interface.tool_details": {
+  "choices": [
+   true,
+   false
+  ],
+  "default": false,
+  "description": "Expand tool details by default in the transcript.",
+  "group": "Interface",
+  "kind": "boolean",
+  "max_length": 128,
+  "order": 73,
+  "title": "Tool details"
+ },
+ "job_budget_ms": {
+  "choices": [],
+  "default": 0,
+  "description": "Time budget for one job in milliseconds. A jobs start with a longer timeout_ms gets a warning and still runs. Zero means no budget. Applies to the next job.",
+  "group": "AI Capabilities",
+  "kind": "number",
+  "max_length": 128,
+  "order": 30,
+  "title": "Job budget ms"
+ },
+ "max_subagents": {
+  "choices": [
+   1,
+   2,
+   3,
+   4,
+   5,
+   6,
+   7,
+   8
+  ],
+  "default": 2,
+  "description": "Maximum concurrent subagents besides the orchestrator, from 1 to 8. Default 2.",
+  "group": "AI Capabilities",
+  "kind": "number",
+  "max_length": 128,
+  "order": 59,
+  "title": "Max subagents"
+ },
+ "mode": {
+  "choices": [
+   "plan",
+   "exec"
+  ],
+  "default": "exec",
+  "description": "PLAN writes only under .agent-work/. EXEC permits the enabled write and execution tools.",
+  "group": "AI Capabilities",
+  "kind": "enum",
+  "max_length": 8,
+  "order": 17,
+  "title": "Tool mode"
+ },
+ "model": {
+  "choices": [],
+  "default": null,
+  "description": "Model identity for the selected route. Empty values are refused.",
+  "group": "Auth & Models",
+  "kind": "text",
+  "max_length": 256,
+  "order": 45,
+  "title": "Model"
+ },
+ "modules": {
+  "choices": [],
+  "default": [],
+  "description": "Compiled optional modules available to this build. Selected modules still need review and policy grants.",
+  "group": "AI Capabilities",
+  "kind": "list",
+  "max_length": 128,
+  "order": 63,
+  "title": "Modules"
+ },
+ "permission_mode": {
+  "choices": [
+   null,
+   "strict",
+   "guarded",
+   "permissive",
+   "yolo"
+  ],
+  "default": null,
+  "description": "Deterministic launch posture: strict hard-PLAN, guarded guard decisions, permissive current EXEC, or yolo unattended EXEC without approvals. Unset keeps the resolved mode and approvals.",
+  "group": "AI Capabilities",
+  "kind": "enum",
+  "max_length": 16,
+  "order": 18,
+  "title": "Permission mode"
+ },
+ "permissions.allow_exceptions": {
+  "choices": [],
+  "default": null,
+  "description": "Read-only launch configuration.",
+  "group": "Sandbox",
+  "kind": "read-only",
+  "max_length": 128,
+  "order": 900,
+  "title": "Allowed exceptions"
+ },
+ "permissions.bash_allow": {
+  "choices": [],
+  "default": null,
+  "description": "Read-only launch configuration.",
+  "group": "Sandbox",
+  "kind": "read-only",
+  "max_length": 128,
+  "order": 900,
+  "title": "Allowed commands"
+ },
+ "permissions.bash_deny": {
+  "choices": [],
+  "default": null,
+  "description": "Read-only launch configuration.",
+  "group": "Sandbox",
+  "kind": "read-only",
+  "max_length": 128,
+  "order": 900,
+  "title": "Denied commands"
+ },
+ "permissions.deny_read": {
+  "choices": [],
+  "default": null,
+  "description": "Read-only launch configuration.",
+  "group": "Sandbox",
+  "kind": "read-only",
+  "max_length": 128,
+  "order": 900,
+  "title": "Blocked paths"
+ },
+ "permissions.deny_write": {
+  "choices": [],
+  "default": null,
+  "description": "Read-only launch configuration.",
+  "group": "Sandbox",
+  "kind": "read-only",
+  "max_length": 128,
+  "order": 900,
+  "title": "Read-only paths"
+ },
+ "permissions.protected_paths": {
+  "choices": [],
+  "default": null,
+  "description": "Read-only launch configuration.",
+  "group": "Sandbox",
+  "kind": "read-only",
+  "max_length": 128,
+  "order": 900,
+  "title": "Protected paths"
+ },
+ "permissions.writable_roots": {
+  "choices": [],
+  "default": null,
+  "description": "Read-only launch configuration.",
+  "group": "Sandbox",
+  "kind": "read-only",
+  "max_length": 128,
+  "order": 900,
+  "title": "Extra writable roots"
+ },
+ "pinned_model": {
+  "choices": [],
+  "default": "auto",
+  "description": "Force all model calls to this provider/model, without automatic route switching even on quota exhaustion. Auto uses the ordered defaults. Press x to reset to auto.",
+  "group": "Auth & Models",
+  "kind": "model-route",
+  "max_length": 512,
+  "order": 0,
+  "title": "Pinned Model"
+ },
+ "post_edit_diagnostics": {
+  "choices": [],
+  "default": null,
+  "description": "Read-only launch configuration.",
+  "group": "AI Capabilities",
+  "kind": "read-only",
+  "max_length": 128,
+  "order": 65,
+  "title": "Post edit diagnostics"
+ },
+ "prewalk": {
+  "choices": [],
+  "default": null,
+  "description": "Prewalk mode: off, auto, or on. Auto switches at the first edit after a plan exists. Set only at launch.",
+  "group": "AI Capabilities",
+  "kind": "read-only",
+  "max_length": 128,
+  "order": 60,
+  "title": "Prewalk mode"
+ },
+ "prewalk_into": {
+  "choices": [],
+  "default": null,
+  "description": "Model role selected by prewalk. It must be configured when prewalk is not off.",
+  "group": "AI Capabilities",
+  "kind": "read-only",
+  "max_length": 128,
+  "order": 61,
+  "title": "Prewalk role"
+ },
+ "profile": {
+  "choices": [],
+  "default": null,
+  "description": "Named launch preset: default, minimal, review, benchmark, or yolo. Set only at launch.",
+  "group": "General",
+  "kind": "read-only",
+  "max_length": 128,
+  "order": 20,
+  "title": "Launch profile"
+ },
+ "project_trust": {
+  "choices": [],
+  "default": null,
+  "description": "Read-only launch configuration.",
+  "group": "AI Capabilities",
+  "kind": "read-only",
+  "max_length": 128,
+  "order": 64,
+  "title": "Project trust"
+ },
+ "provider": {
+  "choices": [
+   "codex",
+   "claude",
+   "commandcode",
+   "commandcode-sub",
+   "openai",
+   "openai-compatible",
+   "anthropic",
+   "opencode",
+   "opencode-go"
+  ],
+  "default": null,
+  "description": "Model provider route. Subscription and API routes keep separate credentials.",
+  "group": "Auth & Models",
+  "kind": "enum",
+  "max_length": 32,
+  "order": 21,
+  "title": "Provider"
+ },
+ "provider_retries": {
+  "choices": [],
+  "default": 2,
+  "description": "Read-only launch configuration.",
+  "group": "Auth & Models",
+  "kind": "read-only",
+  "max_length": 128,
+  "order": 27,
+  "title": "Provider retries"
+ },
+ "provider_rotation": {
+  "choices": [],
+  "default": true,
+  "description": "Move to another stored account only after a quota rejection. Applies on the restart that Apply performs.",
+  "group": "Auth & Models",
+  "kind": "boolean",
+  "max_length": 128,
+  "order": 28,
+  "title": "Provider rotation"
+ },
+ "quota": {
+  "choices": [],
+  "default": {},
+  "description": "Tool-execution resource limits, not a model or provider quota. Applies on the restart that Apply performs.",
+  "group": "Sandbox",
+  "kind": "quota",
+  "max_length": 96,
+  "order": 4,
+  "title": "Quota"
+ },
+ "read_only_roots": {
+  "choices": [],
+  "default": [],
+  "description": "Additional absolute host paths exposed read-only inside the sandbox. They become readable to sandboxed tools; mount only directories that are safe to read.",
+  "group": "Sandbox",
+  "kind": "list",
+  "max_length": 4096,
+  "order": 48,
+  "title": "Read-only mounts"
+ },
+ "reasoning_effort": {
+  "choices": [
+   null,
+   "none",
+   "minimal",
+   "low",
+   "medium",
+   "high",
+   "xhigh",
+   "max"
+  ],
+  "default": null,
+  "description": "Read-only launch configuration.",
+  "group": "Auth & Models",
+  "kind": "enum",
+  "max_length": 128,
+  "order": 31,
+  "title": "Reasoning effort"
+ },
+ "reasoning_trace": {
+  "choices": [],
+  "default": true,
+  "description": "Show and journal the reasoning text that the provider exposes. The thinking level does not change. Launch flags win. Applies on the restart that Apply performs.",
+  "group": "AI Capabilities",
+  "kind": "boolean",
+  "max_length": 128,
+  "order": 25,
+  "title": "Reasoning trace"
+ },
+ "resource_loading_enabled": {
+  "choices": [],
+  "default": null,
+  "description": "Host-only model resource-loading choice. False disables Resource queries and loads without disabling manual skills. Null inherits the selected tools.",
+  "group": "AI Capabilities",
+  "kind": "read-only",
+  "max_length": 128,
+  "order": 44,
+  "title": "Model resource loading"
+ },
+ "resources": {
+  "choices": [],
+  "default": null,
+  "description": "Read-only launch configuration.",
+  "group": "AI Capabilities",
+  "kind": "read-only",
+  "max_length": 128,
+  "order": 44,
+  "title": "Resources"
+ },
+ "roles": {
+  "choices": [],
+  "default": null,
+  "description": "Explicit provider/model routes for named model roles. Credentials and billing routes stay separate.",
+  "group": "Auth & Models",
+  "kind": "read-only",
+  "max_length": 128,
+  "order": 46,
+  "title": "Model roles"
+ },
+ "roles.advisor": {
+  "choices": [
+   "general",
+   "current",
+   "primary",
+   "secondary",
+   "tertiary",
+   "quaternary",
+   "quinary",
+   "senary",
+   "septenary",
+   "Custom"
+  ],
+  "default": "general",
+  "description": "Model that this role uses: General, Current, a default model slot, or a custom provider and model. Saved only: the runtime does not route by role yet.",
+  "group": "Auth & Models",
+  "kind": "enum",
+  "max_length": 512,
+  "order": 900,
+  "title": "Role: advisor"
+ },
+ "roles.commit": {
+  "choices": [
+   "general",
+   "current",
+   "primary",
+   "secondary",
+   "tertiary",
+   "quaternary",
+   "quinary",
+   "senary",
+   "septenary",
+   "Custom"
+  ],
+  "default": "general",
+  "description": "Model that this role uses: General, Current, a default model slot, or a custom provider and model. Saved only: the runtime does not route by role yet.",
+  "group": "Auth & Models",
+  "kind": "enum",
+  "max_length": 512,
+  "order": 900,
+  "title": "Role: commit"
+ },
+ "roles.default": {
+  "choices": [
+   "general",
+   "current",
+   "primary",
+   "secondary",
+   "tertiary",
+   "quaternary",
+   "quinary",
+   "senary",
+   "septenary",
+   "Custom"
+  ],
+  "default": "general",
+  "description": "Model that this role uses: General, Current, a default model slot, or a custom provider and model. Saved only: the runtime does not route by role yet.",
+  "group": "Auth & Models",
+  "kind": "enum",
+  "max_length": 512,
+  "order": 900,
+  "title": "Role: default"
+ },
+ "roles.general": {
+  "choices": [
+   "current",
+   "primary",
+   "secondary",
+   "tertiary",
+   "quaternary",
+   "quinary",
+   "senary",
+   "septenary",
+   "Custom"
+  ],
+  "default": "current",
+  "description": "Model that this role uses: General, Current, a default model slot, or a custom provider and model. Saved only: the runtime does not route by role yet.",
+  "group": "Auth & Models",
+  "kind": "enum",
+  "max_length": 512,
+  "order": 900,
+  "title": "Role: general"
+ },
+ "roles.plan": {
+  "choices": [
+   "general",
+   "current",
+   "primary",
+   "secondary",
+   "tertiary",
+   "quaternary",
+   "quinary",
+   "senary",
+   "septenary",
+   "Custom"
+  ],
+  "default": "general",
+  "description": "Model that this role uses: General, Current, a default model slot, or a custom provider and model. Saved only: the runtime does not route by role yet.",
+  "group": "Auth & Models",
+  "kind": "enum",
+  "max_length": 512,
+  "order": 900,
+  "title": "Role: plan"
+ },
+ "roles.slow": {
+  "choices": [
+   "general",
+   "current",
+   "primary",
+   "secondary",
+   "tertiary",
+   "quaternary",
+   "quinary",
+   "senary",
+   "septenary",
+   "Custom"
+  ],
+  "default": "general",
+  "description": "Model that this role uses: General, Current, a default model slot, or a custom provider and model. Saved only: the runtime does not route by role yet.",
+  "group": "Auth & Models",
+  "kind": "enum",
+  "max_length": 512,
+  "order": 900,
+  "title": "Role: slow"
+ },
+ "roles.smol": {
+  "choices": [
+   "general",
+   "current",
+   "primary",
+   "secondary",
+   "tertiary",
+   "quaternary",
+   "quinary",
+   "senary",
+   "septenary",
+   "Custom"
+  ],
+  "default": "general",
+  "description": "Model that this role uses: General, Current, a default model slot, or a custom provider and model. Saved only: the runtime does not route by role yet.",
+  "group": "Auth & Models",
+  "kind": "enum",
+  "max_length": 512,
+  "order": 900,
+  "title": "Role: smol"
+ },
+ "roles.task": {
+  "choices": [
+   "general",
+   "current",
+   "primary",
+   "secondary",
+   "tertiary",
+   "quaternary",
+   "quinary",
+   "senary",
+   "septenary",
+   "Custom"
+  ],
+  "default": "general",
+  "description": "Model that this role uses: General, Current, a default model slot, or a custom provider and model. Saved only: the runtime does not route by role yet.",
+  "group": "Auth & Models",
+  "kind": "enum",
+  "max_length": 512,
+  "order": 900,
+  "title": "Role: task"
+ },
+ "roles.vision": {
+  "choices": [
+   "general",
+   "current",
+   "primary",
+   "secondary",
+   "tertiary",
+   "quaternary",
+   "quinary",
+   "senary",
+   "septenary",
+   "Custom"
+  ],
+  "default": "general",
+  "description": "Model that this role uses: General, Current, a default model slot, or a custom provider and model. Saved only: the runtime does not route by role yet.",
+  "group": "Auth & Models",
+  "kind": "enum",
+  "max_length": 512,
+  "order": 900,
+  "title": "Role: vision"
+ },
+ "sandbox_cpu_cores": {
+  "choices": [],
+  "default": 0,
+  "description": "Number of CPUs for the session. Zero keeps every allowed CPU. A CPU is one hardware thread, so two of them can share a physical core. Shell commands are limited on bubblewrap and none. Docker and Podman containers ignore the limit and use Tool execution limits.",
+  "group": "Sandbox",
+  "kind": "number",
+  "max_length": 3,
+  "order": 10,
+  "title": "CPU count"
+ },
+ "sandbox_cpu_list": {
+  "choices": [],
+  "default": "",
+  "description": "The CPUs of the Custom map, such as 0-3,8-11. Empty keeps every allowed CPU. A CPU that does not exist or that the launcher did not allow is refused.",
+  "group": "Sandbox",
+  "kind": "text",
+  "max_length": 256,
+  "order": 11,
+  "title": "CPU list"
+ },
+ "sandbox_cpu_map": {
+  "choices": [
+   "first",
+   "last",
+   "random",
+   "custom"
+  ],
+  "default": "first",
+  "description": "How the CPUs of the session are picked. First and Last take the CPU count from one end of the allowed CPUs, Random takes any, and Custom takes the CPU list. The limit covers the server and every process it starts. The terminal client stays outside. A systemd user scope makes the limit strict; without one it is an affinity mask that a child process can widen. Applies on the restart that Apply performs.",
+  "group": "Sandbox",
+  "kind": "enum",
+  "max_length": 8,
+  "order": 9,
+  "title": "CPU map"
+ },
+ "sandbox_memory_mb": {
+  "choices": [],
+  "default": 0,
+  "description": "Maximum memory one shell command may use, in mebibytes. Zero means no limit. The limit uses a cgroup v2 memory bound, so the kernel stops the work instead of the host running out of memory. A host without a delegated cgroup refuses the command instead of ignoring the limit. Applies on bubblewrap and none. Docker and Podman ignore it and use Tool execution limits.",
+  "group": "Sandbox",
+  "kind": "number",
+  "max_length": 7,
+  "order": 12,
+  "title": "Maximum memory (MiB)"
+ },
+ "sandbox_network": {
+  "choices": [
+   false,
+   true
+  ],
+  "default": true,
+  "description": "Bubblewrap shares host networking by default. Disable this to run sandboxed tools without network access. Separate from web_network, which controls web tool access.",
+  "group": "Sandbox",
+  "kind": "boolean",
+  "max_length": 128,
+  "order": 6,
+  "title": "Sandbox network"
+ },
+ "sandbox_read_only_home": {
+  "choices": [],
+  "default": false,
+  "description": "Mount the host HOME read-only at its real path so other repositories are readable, and set HOME to that path. A tool config that holds an absolute path under the home then resolves. The current workspace stays writable at its host path and at /workspace. Spore state stays readable; the account store and known credential paths are masked. Not available with the none backend.",
+  "group": "Sandbox",
+  "kind": "boolean",
+  "max_length": 128,
+  "order": 8,
+  "title": "Make home visible"
+ },
+ "sandbox_scan_limit": {
+  "choices": [],
+  "default": null,
+  "description": "Read-only launch configuration.",
+  "group": "Sandbox",
+  "kind": "read-only",
+  "max_length": 128,
+  "order": 5,
+  "title": "Secret scan limit"
+ },
+ "sandbox_scratch_mb": {
+  "choices": [],
+  "default": 10240,
+  "description": "Maximum disk space for the private scratch of one session, in mebibytes. Zero means no limit. The host measures the allocated size every two seconds while a command runs and ends the command with a named error when the total passes the limit. This is a guard against a runaway command and not a hard ceiling. A fast writer can pass the limit by a large margin before the next check: a test that wrote 1500 MiB against a 64 MiB limit ended with the whole file on disk. A file that a process deleted and still holds open is not counted. The scratch is the private /tmp and the output directory of the sandbox. Project files and build directories inside the project are not counted. Applies to the whole session on bubblewrap only.",
+  "group": "Sandbox",
+  "kind": "number",
+  "max_length": 8,
+  "order": 13,
+  "title": "Maximum scratch disk (MiB)"
+ },
+ "sandbox_ssh_agent": {
+  "choices": [
+   false,
+   true
+  ],
+  "default": false,
+  "description": "Expose the host SSH agent to sandbox commands. Commands can authenticate and sign with loaded keys; private keys are not exposed. This access is not GitHub-scoped. Disabled by default; applies on the restart that Apply performs.",
+  "group": "Sandbox",
+  "kind": "boolean",
+  "max_length": 128,
+  "order": 7,
+  "title": "Sandbox SSH agent"
+ },
+ "script": {
+  "choices": [],
+  "default": null,
+  "description": "Read-only launch configuration.",
+  "group": "AI Capabilities",
+  "kind": "read-only",
+  "max_length": 128,
+  "order": 67,
+  "title": "Script"
+ },
+ "session_retention_days": {
+  "choices": [],
+  "default": 7,
+  "description": "Sessions untouched for this many days are deleted with their images, jobs, and shell scratch at startup. 7 days is the default; 0 keeps every session.",
+  "group": "General",
+  "kind": "number",
+  "max_length": 3,
+  "order": 53,
+  "title": "Keep sessions for (days)"
+ },
+ "shell_environment": {
+  "choices": [],
+  "default": null,
+  "description": "Explicit allowlisted environment map for child shell commands, including build caches and toolchain paths such as PATH, GOPATH, GOMODCACHE, GOCACHE, GOTMPDIR, and GOROOT. The provider process environment is never inherited, and secret-bearing names are refused. Set only through a trusted configuration file or launch flags.",
+  "group": "Sandbox",
+  "kind": "read-only",
+  "max_length": 4096,
+  "order": 50,
+  "title": "Shell environment"
+ },
+ "shell_home": {
+  "choices": [],
+  "default": null,
+  "description": "Stable per-trial HOME and TMPDIR for shell commands under the none backend. Must be an absolute, state-owned path; the default is a private directory inside the session state. Set only through a trusted configuration file or launch flags.",
+  "group": "Sandbox",
+  "kind": "read-only",
+  "max_length": 4096,
+  "order": 51,
+  "title": "Shell home"
+ },
+ "stale_tool_chars": {
+  "choices": [],
+  "default": null,
+  "description": "Read-only launch configuration.",
+  "group": "AI Capabilities",
+  "kind": "read-only",
+  "max_length": 128,
+  "order": 38,
+  "title": "Stale tool chars"
+ },
+ "state_dir": {
+  "choices": [],
+  "default": null,
+  "description": "Private session and credential state. Set only at launch.",
+  "group": "General",
+  "kind": "read-only",
+  "max_length": 128,
+  "order": 52,
+  "title": "Session directory"
+ },
+ "tool_approvals": {
+  "choices": [],
+  "default": null,
+  "description": "Read-only launch configuration.",
+  "group": "AI Capabilities",
+  "kind": "read-only",
+  "max_length": 128,
+  "order": 43,
+  "title": "Tool approvals"
+ },
+ "tools": {
+  "choices": [
+   "read",
+   "search",
+   "write",
+   "edit",
+   "bash",
+   "jobs",
+   "service",
+   "discover_resources",
+   "browser_use",
+   "computer_use",
+   "ask_user_question",
+   "mcp",
+   "web_search"
+  ],
+  "default": [
+   "read",
+   "search",
+   "write",
+   "edit",
+   "bash",
+   "jobs",
+   "service",
+   "discover_resources",
+   "web_search",
+   "ask_user_question"
+  ],
+  "description": "Enabled tools, applied by the restart that a saved change triggers. Mutation tools require EXEC or approval.",
+  "group": "AI Capabilities",
+  "kind": "list",
+  "max_length": 128,
+  "order": 57,
+  "title": "Enabled tools"
+ },
+ "web_network": {
+  "choices": [
+   false,
+   true
+  ],
+  "default": true,
+  "description": "Server egress for web_search queries and direct public HTTPS URL lookup. Separate from sandbox_network, which controls shell network access. Queries and URLs go to public servers, so do not submit secrets. Applies on the restart that Apply performs.",
+  "group": "AI Capabilities",
+  "kind": "boolean",
+  "max_length": 128,
+  "order": 42,
+  "title": "Web network"
+ },
+ "workspace": {
+  "choices": [],
+  "default": null,
+  "description": "Project root for tools. Set only at launch.",
+  "group": "General",
+  "kind": "read-only",
+  "max_length": 128,
+  "order": 1,
+  "title": "Workspace"
+ },
+ "writable_roots": {
+  "choices": [],
+  "default": [],
+  "description": "Additional absolute host paths that stay writable inside the sandbox, mounted at the same path as on the host. The project files are writable, and .git/hooks, .git/config, and .spore stay read-only. The none backend ignores the mount and keeps the guard rules.",
+  "group": "Sandbox",
+  "kind": "list",
+  "max_length": 4096,
+  "order": 49,
+  "title": "Writable project roots"
+ },
+ "yolo": {
+  "choices": [],
+  "default": null,
+  "description": "Press y or Enter. YOLO allows unrestricted file access, including credentials and secrets. Saved for this session, including after restart. New sessions default to off.",
+  "group": "Experimental",
+  "kind": "read-only",
+  "max_length": 128,
+  "order": 900,
+  "title": "YOLO (press y)"
+ }
+}

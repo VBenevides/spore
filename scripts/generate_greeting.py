@@ -17,10 +17,10 @@ def decode(source):
     if not commands:
         raise ValueError("missing Kitty image payload")
     header = commands[0].split(b";", 1)[0]
-    fields = {
-        key: value
-        for key, value in (field.split(b"=", 1) for field in header.split(b","))
-    }
+    fields = {}
+    for field in header.split(b","):
+        key, value = field.split(b"=", 1)
+        fields[key] = value
     if fields.get(b"f") != b"32" or fields.get(b"a") != b"T":
         raise ValueError("expected a Kitty RGBA image")
     width, height = int(fields[b"s"]), int(fields[b"v"])
@@ -63,7 +63,7 @@ if __name__ == "__main__":
     parser.add_argument("source", type=Path)
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
-    output = Path(__file__).resolve().parents[1] / "crates/spore-tui/data/greeting.rgba"
+    output = Path(__file__).resolve().parents[1] / "internal/tui/data/greeting.rgba"
     source = args.source.read_bytes()
     width, height, rgba = decode(source)
     if (width, height) != (144, 140):
