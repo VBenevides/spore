@@ -30,17 +30,28 @@ Bounds are `max_processes` 1 through 16, `memory_bytes` 16 MiB through 16 GiB, `
 
 ## Simple sandbox limits
 
-Three settings give the common case without the quota object. They live in
-Settings > Sandbox > Isolation and apply to every shell command of the session.
+These settings give the common case without the quota object. They live in
+Settings > Sandbox > Isolation.
 
 | Setting | Meaning |
 | --- | --- |
-| `sandbox_cpu_cores` (Maximum CPU cores) | Cores one shell command may use. Zero keeps every core this process may use |
+| `sandbox_cpu_map` (CPU map) | `first` (default), `last`, `random`, or `custom` |
+| `sandbox_cpu_cores` (CPU count) | CPUs of the session for `first`, `last`, and `random`. Zero keeps every allowed CPU |
+| `sandbox_cpu_list` (CPU list) | CPUs of the `custom` map, such as `0-3,8-11`. Empty keeps every allowed CPU |
 | `sandbox_memory_mb` (Maximum memory in MiB) | Memory one shell command may use. Zero means no limit |
 | `sandbox_scratch_mb` (Maximum scratch disk (MiB)) | Disk space the private scratch of one session may use. The default is 10240. Zero means no limit. Bubblewrap only |
 
-The core limit is a CPU affinity mask, so the command cannot spread over more
-cores than the limit. It applies to the `none` and `bubblewrap` backends alike.
+The CPU limit covers the server and every process it starts, so parallel
+commands share the same CPUs. The terminal client stays outside. The CPUs come
+from the set that the launcher allowed. A CPU is one hardware thread. The
+setting description names the CPUs that share a physical core. `random` picks
+when the session starts and keeps the pick across a settings restart.
+
+The limit is strict when the server can start itself in a systemd user scope
+with `AllowedCPUs`. Otherwise it is an affinity mask that a child process can
+widen, and the server says so at startup. Spore does not start a new scope when
+its current cgroup has a memory or CPU quota, because the new scope would leave
+that quota. Docker and Podman containers ignore the CPU limit.
 The memory limit is a cgroup v2 `memory.max` on a per-command cgroup named
 `spore-<pid>-<n>`; swap stays off when the host exposes `memory.swap.max`. When
 the command ends, Spore asks the kernel to kill whatever stayed in the cgroup

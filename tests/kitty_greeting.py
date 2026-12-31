@@ -17,6 +17,10 @@ import acceptance
 
 DELETE_PLACEMENT = b"a=d,d=i"
 
+DELETE_IMAGE = b"a=d,d=I"
+
+UPLOAD_IMAGE = b"a=t,f=32,s=144,v=140"
+
 
 class KittyGreeting(unittest.TestCase):
     def start_case(self, term, disabled, directory, height=30):
@@ -120,8 +124,9 @@ class KittyGreeting(unittest.TestCase):
                     os.write(master, b"\x1b[B")
                     self.collect_for(data, master, 0.5)
                     for command in [b"a=d", b"a=t", b"a=p"]:
-                        self.assertFalse(
-                            command in data[start:],
+                        self.assertNotIn(
+                            command,
+                            data[start:],
                             f"same-size resize unexpectedly emitted {command!r}",
                         )
                     os.write(master, b"\x1b")
@@ -131,7 +136,7 @@ class KittyGreeting(unittest.TestCase):
                         slave, termios.TIOCSWINSZ, struct.pack("HHHH", 55, 110, 0, 0)
                     )
                     os.kill(child.pid, signal.SIGWINCH)
-                    self.wait_for(data, master, b"a=d,d=I", start)
+                    self.wait_for(data, master, DELETE_IMAGE, start)
                     self.wait_for(data, master, b"a=t,f=32", start)
                     self.wait_for(data, master, b"a=p", start)
                     self.check_shutdown(
@@ -158,7 +163,7 @@ class KittyGreeting(unittest.TestCase):
             self.assertNotIn(b"\x1b_G", data)
             return
         self.wait_for(data, master, b"c=16,r=8,C=1,q=2")
-        self.assertEqual(data.count(b"a=t,f=32,s=144,v=140"), 1)
+        self.assertEqual(data.count(UPLOAD_IMAGE), 1)
 
     def check_settings_page(self, native, data, master):
         start = len(data)
@@ -180,8 +185,8 @@ class KittyGreeting(unittest.TestCase):
         start = len(data)
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 35, 120, 0, 0))
         os.kill(child.pid, signal.SIGWINCH)
-        self.wait_for(data, master, b"a=d,d=I", start)
-        self.wait_for(data, master, b"a=t,f=32,s=144,v=140", start)
+        self.wait_for(data, master, DELETE_IMAGE, start)
+        self.wait_for(data, master, UPLOAD_IMAGE, start)
         self.wait_for(data, master, b"a=p", start)
 
     def check_shutdown(self, native, data, master, child, slave, original, uploads=1):
@@ -193,9 +198,9 @@ class KittyGreeting(unittest.TestCase):
         if not native:
             self.assertNotIn(b"\x1b_G", data)
             return
-        self.assertEqual(data.count(b"a=t,f=32,s=144,v=140"), uploads)
-        self.assertLess(data.rfind(b"a=d,d=I"), data.rfind(b"\x1b[?1049l"))
-        self.assertIn(b"a=d,d=I", data)
+        self.assertEqual(data.count(UPLOAD_IMAGE), uploads)
+        self.assertLess(data.rfind(DELETE_IMAGE), data.rfind(b"\x1b[?1049l"))
+        self.assertIn(DELETE_IMAGE, data)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,197 @@
+[
+ {
+  "agent_backend": {
+   "agent_loop": "spore-regular",
+   "context": "spore-regular",
+   "host_source_sha256": "<sha256>",
+   "instructions": "spore-regular",
+   "pi_version": null,
+   "preset": "spore-regular",
+   "spore_version": "0.1.5",
+   "system_prompt": "spore-regular",
+   "tool_output": "spore-regular",
+   "tool_schemas": "spore-regular",
+   "tools": "spore-regular",
+   "transport": "spore-regular"
+  },
+  "page_context_version": 1,
+  "type": "session",
+  "workspace": "<root>/work"
+ },
+ {
+  "at": "<volatile>",
+  "message": {
+   "is_error": false,
+   "provider_data": null,
+   "role": "user",
+   "text": "Fix the calculator and run its tests.",
+   "tool_call_id": null,
+   "tool_calls": []
+  },
+  "type": "message"
+ },
+ {
+  "type": "usage",
+  "usage": {
+   "cache_read_tokens": 0,
+   "cache_write_tokens": 0,
+   "input_tokens": 5,
+   "output_tokens": 2
+  }
+ },
+ {
+  "message": {
+   "is_error": false,
+   "provider_data": null,
+   "role": "assistant",
+   "text": "",
+   "tool_call_id": null,
+   "tool_calls": [
+    {
+     "arguments": {
+      "path": "calculator.py"
+     },
+     "id": "read-1",
+     "name": "read"
+    }
+   ]
+  },
+  "type": "message"
+ },
+ {
+  "id": "read-1",
+  "name": "read",
+  "type": "tool_intent"
+ },
+ {
+  "id": "read-1",
+  "message": {
+   "is_error": false,
+   "provider_data": null,
+   "role": "tool",
+   "text": "exit_code: 0\nVersion: <sha256>\nRead-Range: 1-2\n1: def answer():\n2:     return 40\n",
+   "tool_call_id": "read-1",
+   "tool_calls": []
+  },
+  "type": "tool_outcome"
+ },
+ {
+  "type": "usage",
+  "usage": {
+   "cache_read_tokens": 0,
+   "cache_write_tokens": 0,
+   "input_tokens": 5,
+   "output_tokens": 2
+  }
+ },
+ {
+  "message": {
+   "is_error": false,
+   "provider_data": null,
+   "role": "assistant",
+   "text": "",
+   "tool_call_id": null,
+   "tool_calls": [
+    {
+     "arguments": {
+      "new_text": "return 42",
+      "old_text": "return 40",
+      "path": "calculator.py"
+     },
+     "id": "edit-1",
+     "name": "edit"
+    }
+   ]
+  },
+  "type": "message"
+ },
+ {
+  "id": "edit-1",
+  "name": "edit",
+  "type": "tool_intent"
+ },
+ {
+  "id": "edit-1",
+  "message": {
+   "is_error": false,
+   "provider_data": null,
+   "role": "tool",
+   "text": "exit_code: 0\nstdout:\nfile edited with verified version and read range\nMatch-Range: 2-2\nVersion: <sha256>\nChanged-Range: 2-2\n2:     return 42\nCarried-Range: 1-1",
+   "tool_call_id": "edit-1",
+   "tool_calls": []
+  },
+  "type": "tool_outcome"
+ },
+ {
+  "type": "usage",
+  "usage": {
+   "cache_read_tokens": 0,
+   "cache_write_tokens": 0,
+   "input_tokens": 5,
+   "output_tokens": 2
+  }
+ },
+ {
+  "message": {
+   "is_error": false,
+   "provider_data": null,
+   "role": "assistant",
+   "text": "",
+   "tool_call_id": null,
+   "tool_calls": [
+    {
+     "arguments": {
+      "command": "python3 -m unittest discover -v",
+      "timeout_ms": "<volatile>"
+     },
+     "id": "test-1",
+     "name": "bash"
+    }
+   ]
+  },
+  "type": "message"
+ },
+ {
+  "id": "test-1",
+  "name": "bash",
+  "type": "tool_intent"
+ },
+ {
+  "id": "test-1",
+  "message": {
+   "is_error": false,
+   "provider_data": null,
+   "role": "tool",
+   "text": "status: ok\nexit_code: 0\nPrivate raw capture: <root>/state/shell/<session>/spore-reduced-<random>/raw.json. Retained until host removal.\nstderr:\ntest_answer (test_calculator.Check.test_answer) ... ok\ntest_environment (test_calculator.Check.test_environment) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK\n",
+   "tool_call_id": "test-1",
+   "tool_calls": []
+  },
+  "type": "tool_outcome"
+ },
+ {
+  "type": "usage",
+  "usage": {
+   "cache_read_tokens": 0,
+   "cache_write_tokens": 0,
+   "input_tokens": 5,
+   "output_tokens": 2
+  }
+ },
+ {
+  "message": {
+   "is_error": false,
+   "provider_data": null,
+   "role": "assistant",
+   "text": "Updated answer; tests passed.",
+   "tool_call_id": null,
+   "tool_calls": []
+  },
+  "type": "message"
+ },
+ {
+  "elapsed_ms": "<volatile>",
+  "prompt_id": 2,
+  "status": "completed",
+  "type": "interaction_timing"
+ }
+]

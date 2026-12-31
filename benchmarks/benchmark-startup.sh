@@ -2,7 +2,7 @@
 # Measure TUI startup in a repository: launch, wait for the first ready frame, exit.
 #
 # Usage: benchmarks/benchmark-startup.sh [REPO] [-- extra spore-tui args]
-# Env:   SPORE_BIN   TUI binary (default target/release/spore-tui)
+# Env:   SPORE_BIN   TUI binary (default build/go/spore-tui)
 #        RUNS        number of launches (default 5)
 #        TIMEOUT     seconds per launch (default 20)
 set -euo pipefail
@@ -19,12 +19,12 @@ fi
 extra=("$@")
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-bin=${SPORE_BIN:-$root/target/release/spore-tui}
+bin=${SPORE_BIN:-$root/build/go/spore-tui}
 runs=${RUNS:-5}
 timeout=${TIMEOUT:-20}
 
 if [[ ! -x $bin ]]; then
-  echo "missing $bin; run: cargo build --release --locked -p spore-tui" >&2
+  echo "missing $bin; run: make build" >&2
   exit 1
 fi
 if [[ ! -d $repo ]]; then

@@ -2,7 +2,7 @@
 # Measure idle CPU and memory after the TUI opens a repository and settles.
 #
 # Usage: benchmarks/benchmark-idle.sh [REPO] [-- extra spore-tui args]
-# Env:   SPORE_BIN   TUI binary (default target/release/spore-tui)
+# Env:   SPORE_BIN   TUI binary (default build/go/spore-tui)
 #        SECONDS     idle sampling window (default 30)
 #        TIMEOUT     startup limit in seconds (default 20)
 set -euo pipefail
@@ -19,12 +19,12 @@ fi
 extra=("$@")
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-bin=${SPORE_BIN:-$root/target/release/spore-tui}
+bin=${SPORE_BIN:-$root/build/go/spore-tui}
 window=${SECONDS:-30}
 timeout=${TIMEOUT:-20}
 
 if [[ ! -x $bin ]]; then
-  echo "missing $bin; run: cargo build --release --locked -p spore-tui" >&2
+  echo "missing $bin; run: make build" >&2
   exit 1
 fi
 if [[ ! -d $repo ]]; then

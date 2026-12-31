@@ -38,7 +38,7 @@ Only `desktop` session mode is accepted before the separate-desktop gate.
 - Bound request IDs to 128 ASCII letters, digits, underscores, or hyphens.
 
 Unsupported OCR requests return `UNSUPPORTED`. They never trigger a capture fallback.
-The core validates each action before calling a backend, including requests constructed by Rust callers.
+The core validates each action before calling a backend, including requests constructed by native callers.
 A backend must recheck the deadline immediately before real dispatch.
 
 ## IDs and generations
@@ -86,5 +86,5 @@ The call boundary fills a missing request identity without replacing the backend
 
 Backend implementations receive an immutable validated call. A validated call is not trusted approval.
 The backend owns capability checks and typed operations. The core never starts a process or sends input itself.
-CLI, MCP, and Rust adapters must use the same validation boundary.
+CLI, MCP, and native adapters must use the same validation boundary.
 Live desktop implementation remains blocked by the Phase 0 compatibility gate.

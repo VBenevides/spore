@@ -2,15 +2,19 @@
   <img src="assets/spore-icon.png" alt="Spore" width="160">
 </div>
 
-Spore is an early Rust terminal coding agent built for Linux first. A full-screen terminal client drives a separate headless server over a versioned JSON-RPC protocol, with sandboxed tool execution, durable sessions, provider accounts, and optional delegated agents. The TUI never runs tools or reads credentials itself; the server owns policy, execution, sessions, and state.
+# Spore
+
+Spore is an AI coding harness for the terminal, built for Linux first. It connects models to coding tools, execution policy, durable sessions, and optional delegated agents.
+
+A full-screen terminal client drives a separate headless server over a versioned JSON-RPC protocol. The server owns credentials, tool execution, policy, sessions, and state. The terminal client never runs tools or reads credentials.
 
 ## At a glance
 
 | Area | Default |
 |---|---|
 | Architecture | `spore-tui` client plus a headless `spore-server` child process over JSON-RPC stdio |
-| Policy | **ACT** by default; `--ask` restricts mutations and shell execution. The persistent approval policy defaults to `lax`, which prompts for dangerous writes. `--approval-policy off|lax|strict` selects it for one session. `--permission-mode` is legacy and maps onto it. |
-| Default tools | Eleven tools; optional tool schemas are deferred until discovery. See [tools and deferred schemas](#tools-and-deferred-schemas). |
+| Policy | **EXEC** by default; `--plan` restricts mutations and shell execution. The persistent approval policy defaults to `lax`, which prompts for dangerous writes. `--approval-policy off|lax|strict` selects it for one session. `--permission-mode` is legacy and maps onto it. |
+| Default tools | Ten tools; optional tool schemas are deferred until discovery. See [tools and deferred schemas](#tools-and-deferred-schemas). |
 | Sandbox backends | **Bubblewrap** by default; explicit `none`; optional Linux `docker` and `podman` containers |
 | State directory | `~/.spore`, with `SPORE_STATE_DIR` and legacy XDG discovery |
 | Model selection | **None** until `/login` connects a provider and `/model` selects a primary route |
@@ -42,21 +46,21 @@ spore
 
 The installer copies static binaries without compiling. Default skills and their references are embedded in the binaries, not copied into `~/.spore/skills`. It verifies the archive when the matching checksum exists and stops on a mismatch. Without a checksum, it installs with a warning. Keep the archive until installation finishes.
 
-Linux x86-64, Bash, and standard GNU command-line tools are required. Rust is not required for prebuilt releases. Bubblewrap and unprivileged user namespaces are required for the default backend. Static linking does not bundle external tools.
+Linux x86-64, Bash, and standard GNU command-line tools are required. Prebuilt releases need no compiler. Bubblewrap and unprivileged user namespaces are required for the default backend. Static linking does not bundle external tools.
 
 See [release packaging and installation](docs/releases.md) for checksum limits, upgrades, and release generation.
 
 ### Build from source
 
-Source builds require Linux and Rust 1.89 or newer.
+Source builds require Linux, GNU Make, and the `go` toolchain at version 1.27 or newer, as declared in [`go.mod`](go.mod). No C compiler is required.
 
-Build the workspace:
+Build the static binaries in `build/go/`:
 
 ```bash
 make build
 ```
 
-[`VERSION`](VERSION) is the source of truth for the release version. Edit only that file to set the version. `make build` and `make install` synchronize `Cargo.toml` and `Cargo.lock` before building. To update the version without building, run `make sync-version`. Commit the generated Cargo changes with `VERSION` before packaging a release.
+[`VERSION`](VERSION) is the source of truth for the release version. Edit only that file to set the version. The build embeds it in the binaries.
 
 Install the release binaries and create the state layout:
 
@@ -64,23 +68,9 @@ Install the release binaries and create the state layout:
 make install
 ```
 
-`make install` builds with Cargo's release profile, installs `spore-tui` and `spore-server` under `~/.spore/bin`, and links `~/.local/bin/spore` to the TUI. It creates `~/.spore` with `sessions/`, `agent/`, `skills/`, `auth/`, and `requests/`. Default skills and their references load from the binaries. The `skills/` directory is reserved for user-installed skills and local overrides. Existing local skill files remain unchanged, except for the optional Ouro update described below.
+`make install` installs `spore-tui` and `spore-server` under `~/.spore/bin` and links `~/.local/bin/spore` to the TUI. It creates `~/.spore` with `sessions/`, `agent/`, `skills/`, `auth/`, and `requests/`. Default skills and their references load from the binaries. The `skills/` directory is reserved for user-installed skills and local overrides. Existing local skill files remain unchanged, except for the optional Ouro update described below.
 
-To build fully static binaries that do not depend on the host glibc, use:
-
-```bash
-make install STATIC=1
-# or
-make install-static
-```
-
-This builds `x86_64-unknown-linux-musl` and installs static-pie binaries, so the same `spore` and `spore-server` can run on systems with older glibc. It requires:
-
-```bash
-rustup target add x86_64-unknown-linux-musl
-```
-
-and either `zig` or `x86_64-linux-musl-gcc` on `PATH`. The helper at `scripts/musl-gcc` uses zig when present.
+Every build is static and does not depend on the host glibc. An upgrade replaces both binaries and keeps the state directory.
 
 Ouro is external, not part of Spore's embedded skill bundle. By default, `make install` creates or updates the `ouro-quality` skill with `ouro skill` when `ouro` is on `PATH`. If Ouro is unavailable, installation continues without updating that skill. To disable this step, use:
 
@@ -96,13 +86,13 @@ Ensure `~/.local/bin` is on `PATH`, then run `spore`.
 
 ### Optional executables
 
-Settings → Extensions lists Typst and Ouro with `Name | Description | Default | Installed | Enabled` columns. Both default to enabled. Select a row with the arrow keys, press `i` to install, or press `t` to toggle Enabled. Installed is a read-only indicator.
+Settings → Extensions lists Typst, Ouro, and Browser with `Name | Description | Default | Installed | Enabled` columns. Typst and Ouro default to enabled. Browser is a large download and defaults to off. It adds the `browser_use` tool. See [the install steps](docs/browser.md#install). Select a row with the arrow keys, press `i` to install, or press `t` to toggle Enabled. Installed is a read-only indicator.
 
 `make install` does not bundle or install these executables. At normal server startup, Spore installs missing enabled extensions in the background under `~/.local/bin`. It detects existing executables without running them and never replaces an existing installation. Download or build failures appear as notices and do not block startup. Use `i` to retry.
 
-Typst uses a pinned official release with SHA-256 verification on Linux x86_64 and ARM64. Ouro uses the install command from the [VBenevides/Ouro](https://github.com/VBenevides/Ouro) README, pinned to the `v0.2.0` commit. The script downloads the release binary and verifies its SHA-256, and it requires `curl`. The release binary supports Linux x86-64 only. On other architectures, Spore falls back to the pinned source build, which requires Git and Go 1.23 or later. Spore does not install these prerequisites.
+Typst uses a pinned official release with SHA-256 verification on Linux x86_64 and ARM64. Ouro uses the install command from the [VBenevides/Ouro](https://github.com/VBenevides/Ouro) README, pinned to the `v0.2.0` commit. The script downloads the release binary and verifies its SHA-256, and it requires `curl`. The release binary supports Linux x86-64 only. On other architectures, Spore falls back to the pinned source build. That build requires Git and the `go` toolchain at version 1.23 or newer. Spore does not install these prerequisites.
 
-Enabled controls automatic provisioning, not shell permissions. Disabling an extension does not remove its executable or block an existing system command. ASK, read-only, scripted, and web-network-disabled sessions do not install extensions. Installation does not enable network access or grant tool permissions. A new server process detects newly installed executables for Bubblewrap. Docker and Podman still require tools in their images. Extension installation does not create the Ouro skill.
+Enabled controls automatic provisioning, not shell permissions. Disabling an extension does not remove its executable or block an existing system command. PLAN, read-only, scripted, and web-network-disabled sessions do not install extensions. Installation does not enable network access or grant tool permissions. A new server process detects newly installed executables for Bubblewrap. Docker and Podman still require tools in their images. Extension installation does not create the Ouro skill.
 
 At startup, the server also compares an existing `ouro-quality` skill with `ouro skill`. It replaces a different file and keeps the old text in `SKILL.md.bak`. Set `SPORE_OURO_SKILL_SYNC=off` to stop this check. See [the Ouro quality skill](docs/resources.md#ouro-quality-skill).
 
@@ -127,7 +117,7 @@ No model is selected. Connect a provider with /login, then select a model with /
 
 Each submitted prompt opens one durable page. The engine runs a model/tool loop with no fixed step-count cap: a turn ends when the model returns no tool calls, the turn is cancelled, policy or an error stops it, or a provider context limit remains after one compaction retry. Tool calls execute through the selected backend, and durable records are written before and after effects.
 
-Plain Enter sends a prompt. During an active turn, Enter queues by default and Alt+Enter steers. Use `/send-steer always` or `/send-queue always` to change the session mode. After prompt text, use `//send-steer` or `//send-queue` for a one-shot directive. Bare send-mode commands show usage. Text-only answers that hit the provider output limit are continued at most twice per turn.
+Plain Enter sends a prompt. During an active turn, Enter steers the turn by default, and Alt+Enter always steers. Use `/send-steer always` or `/send-queue always` to change the session mode. After prompt text, use `//send-steer` or `//send-queue` for a one-shot directive. Bare send-mode commands show usage. Text-only answers that hit the provider output limit are continued at most twice per turn.
 
 Older successful tool output is pruned from the model view. Compaction triggers before estimated context pressure reaches the configured limit and archives complete older interactions behind a durable checkpoint, while the original pages remain readable. A provider context-limit rejection forces one compaction and a persisted `Continue the interrupted work` retry; a second rejection is terminal. `/compact` runs compaction immediately. Resume reconstructs context without replaying tools.
 
@@ -152,9 +142,13 @@ Credentials live in `~/.spore/auth/auth.json` with owner-only permissions. Subsc
 
 Bubblewrap is the default backend. It runs each operation in fresh Linux namespaces with the selected workspace writable at `/workspace`, explicit reference roots read-only, a private home and temporary directory, and only mounted system tools available. With `sandbox_read_only_home: true`, the real `$HOME` is additionally mounted read-only at its own host path, for example `/home/user`, so other repositories can be inspected. The workspace remains the only writable project path, and Spore state plus known credentials are masked. Shell networking is on by default for Bubblewrap and can be disabled with `sandbox_network: false`; it never changes the filesystem view.
 
-Known secret paths are masked when the environment is created. This is startup masking, not continuous filename filtering: newly created secret files and copies under other names can remain readable. Keep secrets outside all mounted roots.
+Known secret paths are masked before each command. A secret that appears while a command runs, or a copy under another name, can be read. Keep secrets outside all mounted roots.
 
 `--backend none` explicitly selects unsandboxed host-user execution. It offers no OS isolation. Delegation is off by default. With `--delegate`, children also run with host-user privileges and no OS isolation. Children share the parent workspace and edit it directly by default. Set `isolated: true` on `delegate` spawn for a private copy requiring review and apply. Private workspace copies are not a security sandbox. Docker and Podman are optional container backends that require an explicit local image; Spore never pulls an image. Docker is tested on this host. Podman is implemented but unverified because Podman is not installed here. A backend failure never silently falls back to a weaker one.
+
+### Browser and desktop control
+
+`browser_use` is a headless browser from an optional extension. `computer_use` controls a Sway or GNOME desktop outside the sandbox. Both are off by default. See [browser and desktop control](docs/browser.md).
 
 ### Sessions and context
 
@@ -164,11 +158,11 @@ Interactive launches enable auto-resume by default. The server's own default is 
 
 Compaction preserves the current interaction while removing older prompts, answers, and tool content from active model requests. Archived pages remain readable through the TUI, subject to storage retention and archived-output pruning. Slim sessions keep only the newest full projection snapshot; older snapshot payloads are compacted to metadata. Before a record would cross the 64 MiB journal limit, old records roll over automatically inside the same session so new messages are kept. A rollover permanently removes old message content. Startup runs asynchronous cleanup. The defaults delete closed sessions untouched for seven days and cap archived tool output at 32 KB. Favorites do not exempt sessions. `/storage` opens the controls, and `/storage clean` runs cleanup immediately. Set either bound to `0` to disable it. See [state storage](docs/state.md).
 
-A resumed or switched session loads only the records that the model can still see. The server holds the older records of a journal of 1 MiB or more as small stubs and reads the original text from disk when a page, a branch, or a favorite needs it. The server also returns free heap pages after startup, a turn, a compaction, and a session switch on Linux with glibc. Run `/stats` to see the resident size of the server and the TUI, the peak, and the parsed records by kind. See [memory use](docs/memory.md).
+A resumed or switched session loads only the records that the model can still see. The server holds the older records of a journal of 1 MiB or more as small stubs and reads the original text from disk when a page, a branch, or a favorite needs it. The server asks the runtime to release free heap pages after startup and a session switch. Run `/stats` to see process resident sizes and parsed records by kind. See [memory use](docs/memory.md).
 
 ### Command results and choices
 
-Explicit TUI command results use blue output blocks, with `$ /command arguments` on the first line when the invocation is known. Automatic notices stay above the composer. A space after a command with finite arguments opens its choices, including template names after `/goal select `. Tab or Enter inserts a choice without executing it. See [TUI commands and results](docs/tui.md#commands).
+Short TUI command results appear as notices above the composer. Longer or multiline results use blue output blocks, with `$ /command arguments` on the first line when the invocation is known. A space after a command with finite arguments opens its choices, including template names after `/goal select `. Tab or Enter inserts a choice without executing it. See [TUI commands and results](docs/tui.md#commands).
 
 ### Goals
 
@@ -200,7 +194,7 @@ The kind is detected from the request wording, collisions gain `-2`, `-3`, and s
 
 ### TUI
 
-The terminal client provides a full-screen conversation view, colored prompt/tool/error/skill sections, live working status, and a width-aware footer. The footer shows the workspace and branch, the primary or fallback route, context and usage details, and ACT/ASK plus delegation status.
+The terminal client provides a full-screen conversation view, colored prompt/tool/error/skill sections, live working status, and a width-aware footer. The footer shows the workspace and branch, the primary or fallback route, context and usage details, and EXEC/PLAN plus delegation status.
 
 `/settings` opens a modal over the conversation with General, Auth & Models, AI Capabilities, Sandbox, API Proxy, Extensions, and Experimental tabs. Model, session, account, and login pickers support search and keyboard navigation. The client supports mouse-wheel scrolling, drag-to-select text with clipboard copy, Ctrl+V image attachment (falling back to clipboard text when no image is present), and Ctrl+O/Ctrl+X authorization URL controls during login. Kitty-compatible terminals receive native greeting and attachment previews. Other terminals use half-block or ASCII fallbacks.
 
@@ -210,7 +204,7 @@ The terminal client provides a full-screen conversation view, colored prompt/too
 |---|---|---|
 | Session | `/new`, `/resume`, `/session`, `/status`, `/branch`, `/rewind`, `/tree`, `/compact`, `/stats` | Start or resume sessions, show status, fork at a current or earlier page, browse the session tree, compact now, or show the memory of this instance. |
 | Model and auth | `/model`, `/models`, `/keys`, `/login`, `/accounts`, `/usage` | Select the primary/secondary model, log in, manage accounts, and inspect quota and reset status. |
-| Workflow | `/settings`, `/storage`, `/api-proxy`, `/goal`, `/mode`, `/delegate`, `/adhd`, `/send-queue`, `/send-steer`, `/jobs`, `/services`, `/agents` | Open settings, switch ASK/ACT, toggle delegation or ADHD output, choose the send mode, or inspect background jobs and delegated agents. |
+| Workflow | `/settings`, `/storage`, `/api-proxy`, `/goal`, `/mode`, `/delegate`, `/adhd`, `/send-queue`, `/send-steer`, `/jobs`, `/services`, `/agents` | Open settings, switch PLAN/EXEC, toggle delegation or ADHD output, choose the send mode, or inspect background jobs and delegated agents. |
 | Sandbox | `/sandbox` | Show or set the sandbox backend of this session. `none`, `bubblewrap`, `docker`, and `podman` are accepted, and `default` restores the configured backend. |
 | Context and files | `/attach`, `/fs`, `/clear` | Attach an image, insert a workspace path, or clear the composer without sending. |
 | Detached | `/btw QUESTION`, `/request TEXT` | Ask a side question or generate a feature/bug request document without adding it to later context. |
@@ -224,20 +218,20 @@ General settings live in `~/.spore/config.yml`. Interface-only preferences live 
 
 ### Explicit launch
 
-This command starts a new, unsandboxed ACT session with a fixed provider/model and the seven minimal tools:
+This command starts a new, unsandboxed EXEC session with a fixed provider/model and the seven minimal tools:
 
 ```bash
 spore --no-auto-resume \
   --provider opencode-go --model deepseek-v4.1-flash \
-  --tools-profile minimal --no-delegate --act --no-adhd \
+  --tools-profile minimal --no-delegate --exec --no-adhd \
   --backend none
 ```
 
 - `--no-auto-resume` starts a new session instead of resuming the newest one.
 - `--provider opencode-go --model deepseek-v4.1-flash` pins the primary route.
-- `--tools-profile minimal` forces exactly `read`, `search`, `write`, `edit`, `bash`, `jobs`, and `service`. Use `default` for the settings-UI eleven-tool set.
+- `--tools-profile minimal` forces exactly `read`, `search`, `write`, `edit`, `bash`, `jobs`, and `service`. Use `default` for the settings-UI ten-tool set.
 - `--no-delegate` turns delegation off. Delegation is off by default. `--backend none --delegate` explicitly enables unsandboxed children.
-- `--act` selects ACT mode.
+- `--exec` selects EXEC mode.
 - `--sandbox-ssh-agent` forwards the current SSH agent into Bubblewrap without exposing private keys. It is off by default. Settings → Sandbox can toggle it with an automatic restart. See [SSH agent access](docs/shell-environment.md#optional-sandbox-ssh-agent) for security and host-key requirements.
 - `--no-adhd` disables ADHD-friendly output rules.
 
@@ -250,10 +244,10 @@ Use `--thinking-level none|minimal|low|medium|high|xhigh|max` to set an explicit
 | Profile | Resolved settings |
 |---|---|
 | `default` | Preserve the resolved mode, tools, delegation, and network settings. |
-| `minimal` | ASK with `read` and `search` only; delegation and network are off. |
-| `review` | ACT with `read`, `write`, `edit`, `bash`, and `search`; calls follow the persistent approval policy, so `lax` and `strict` show an approval prompt when the guard flags a call; delegation and network are off. |
-| `benchmark` | ACT with `read` and `search` only; delegation and network are off. |
-| `yolo` | ACT with delegation on; the approval policy is unchanged; intended only for disposable workspaces. |
+| `minimal` | PLAN with `read` and `search` only; delegation and network are off. |
+| `review` | EXEC with `read`, `write`, `edit`, `bash`, and `search`; calls follow the persistent approval policy, so `lax` and `strict` show an approval prompt when the guard flags a call; delegation and network are off. |
+| `benchmark` | EXEC with `read` and `search` only; delegation and network are off. |
+| `yolo` | EXEC with delegation on; the approval policy is unchanged; intended only for disposable workspaces. |
 
 A profile never changes the sandbox backend or the persistent approval policy. Explicit flags win over it, and profiles do not select or rewrite model roles.
 
@@ -275,9 +269,9 @@ directory.
 
 The default is `lax`. A missing state file loads `lax`; invalid or unsafe state
 fails closed to `strict`. Forced read-only host inspection always uses `strict`,
-and the mode cannot be lowered while that posture is active. ASK/ACT is a
-tool-capability mode only: ASK permits read-only tools and refuses mutating tools
-or shell execution, while ACT permits the enabled tools. Neither changes the
+and the mode cannot be lowered while that posture is active. PLAN/EXEC is a
+tool-capability mode only: PLAN permits read-only tools, plus `write` and `edit`
+under `.agent-work/`, while EXEC permits the enabled tools. Neither changes the
 sandbox or the approval policy.
 
 `--approval-policy off|lax|strict` selects the approval policy for one session
@@ -285,7 +279,7 @@ and leaves the state file unchanged. `--permission-mode
 strict|guarded|permissive|yolo` remains accepted for compatibility and maps
 onto that policy: `strict` selects `strict`, `guarded` selects `lax`, and
 `permissive` and `yolo` select `off`. The legacy preset no longer changes
-ASK/ACT and adds no guard layer. Without either flag the persistent policy
+PLAN/EXEC and adds no guard layer. Without either flag the persistent policy
 applies. A read-only host inspection launch always uses `strict`. Clients read
 or change the persistent policy with the `SetApprovalPolicy` protocol command:
 no mode returns the current value, and `off`, `lax`, or `strict` sets it. The
@@ -298,13 +292,13 @@ limitations.
 
 ### Tools and deferred schemas
 
-The factory configuration enables the eleven-tool **Default** set: `read`, `search`, `write`, `edit`, `bash`, `jobs`, `service`, `discover_tools`, `web_search`, `ask_user_question`, and `resources`. The settings UI labels that set **Default**, and the seven-tool set `read`, `search`, `write`, `edit`, `bash`, `jobs`, `service` as **Minimal**. Any other set is **Custom**. Use `jobs start` for long-running work. It waits in the turn and returns the result. Use `service start` for a daemon that must outlive the turn. Do not poll with sleeps.
+The factory configuration enables the ten-tool **Default** set: `read`, `search`, `write`, `edit`, `bash`, `jobs`, `service`, `discover_resources`, `web_search`, and `ask_user_question`. The settings UI labels that set **Default**, and the seven-tool set `read`, `search`, `write`, `edit`, `bash`, `jobs`, `service` as **Minimal**. Any other set is **Custom**. Use `jobs start` for long-running work. It waits in the turn and returns the result. Use `service start` for a daemon that must outlive the turn. Do not poll with sleeps.
 
-Optional schemas are deferred by default. Only the minimal tools and `discover_tools` are advertised initially, even when `search` or another optional tool is enabled; discovery loads the remaining schemas for the session. Turning `defer_optional_tools` off advertises every enabled schema eagerly once the server restarts. Neither choice grants execution permission.
+Optional schemas are deferred by default. Only the minimal tools and `discover_resources` are advertised initially, even when `search` or another optional tool is enabled; discovery loads the remaining schemas for the session. Turning `defer_optional_tools` off advertises every enabled schema eagerly once the server restarts. Neither choice grants execution permission.
 
 ### Prompt overrides and skills
 
-The native base is a short coding-agent prompt. It names the workspace and states that the host owns authorization, approvals, sandboxing, and tool policy. ACT profiles with `edit`, `write`, or `bash` also get implementation guidance. Prompt text never changes runtime policy. See [prompt composition](docs/prompt.md).
+The native base is a short coding-agent prompt. It names the workspace and states that the host owns authorization, approvals, sandboxing, and tool policy. EXEC profiles with `edit`, `write`, or `bash` also get implementation guidance. Prompt text never changes runtime policy. See [prompt composition](docs/prompt.md).
 
 Optional prompt overrides live in the private `~/.spore/agent/` directory:
 
@@ -330,7 +324,7 @@ Spore supports nine provider routes:
 | `commandcode` | `COMMAND_CODE_API_KEY` or a stored key | API billing |
 | `commandcode-sub` | `COMMAND_CODE_SUB_API_KEY` or a stored key | Subscription |
 | `opencode` | `OPENCODE_API_KEY` or a stored API key | API billing |
-| `opencode-go` | Device-code OAuth or `OPENCODE_GO_API_KEY` / stored key | Go subscription or API key |
+| `opencode-go` | Device-code OAuth or `OPENCODE_GO_API_KEY` / stored key | Subscription or API key |
 
 In the TUI, choose **OpenAI-compatible Endpoint** from `/login`. Enter the API base URL, then enter an API key or press Enter to omit it. For example, `http://127.0.0.1:8000/v1` uses `/v1/models` for discovery and `/v1/chat/completions` for chat. An endpoint without a path also uses `/v1`. HTTPS is required except on loopback. The endpoint must return at least one model. The first model is selected. Use `/model` to choose another. Discovery requests are not cached across endpoints.
 
@@ -404,7 +398,7 @@ python3 benchmarks/run.py --all --model provider/model
 
 It measures CLI startup with `--help` or `--version`, idle process-tree RSS on Linux, and hidden-verifier coding tasks with wall time, token usage, and accuracy. `--model` is required for coding tasks and can make billable provider requests. Missing harnesses are skipped. Startup timing is not the TUI's interactive time-to-interactive, and the OpenCode adapter covers startup and idle only. The directory also contains TUI startup and idle scripts that launch the release binaries in a pseudo-terminal.
 
-A separate offline contract suite exercises fixed Rust fixture tasks without provider access:
+A separate offline contract suite checks harness behavior with fixed test tasks and no provider access:
 
 ```bash
 python3 -B scripts/coding_benchmark.py --output .agent-work/benchmarks/run.json
@@ -417,10 +411,9 @@ See [benchmarks/README.md](benchmarks/README.md) and [docs/benchmarks.md](docs/b
 Run the primary checks:
 
 ```bash
-cargo fmt --all -- --check
-cargo test --workspace --locked
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo build --workspace --locked
+gofmt -l cmd internal extensions version.go
+make test-go
+make build
 ```
 
 On Linux with the required tools installed, run the acceptance and PTY checks:
@@ -441,9 +434,19 @@ The full offline matrix is available with:
 python3 -B tests/verification.py
 ```
 
-Ouro **fast** and **complete** quality profiles finish with no required failure. The complete profile reports the optional mutation gates as not run. The Sonar project gate enforces **0 new bugs** and **0 new vulnerabilities**; code-smell, coverage, and duplication conditions are not part of that gate. `make coverage-python` publishes Python line coverage with a 70 percent baseline. Rust coverage is not fed to Sonar.
+Use Ouro for the complete quality gate:
+
+```bash
+ouro quality --root "$PWD" --stage complete --json
+```
+
+Read the structured status and per-gate results before claiming a pass. An unavailable or skipped gate is not a pass. See the [verification record](docs/verification.md) for scoped results and remaining gaps.
+
+The Sonar project gate enforces **0 new bugs** and **0 new vulnerabilities**. Code-smell, coverage, and duplication conditions are not part of that gate. `make coverage-python` publishes Python line coverage with a 70 percent baseline. Coverage for the harness implementation is not fed to Sonar.
 
 ## Documentation
+
+Start with the [documentation index](docs/README.md) for harness setup, architecture, tools, operations, and evidence.
 
 | Topic | Document |
 |---|---|
@@ -452,7 +455,7 @@ Ouro **fast** and **complete** quality profiles finish with no required failure.
 | Headless server and commands | [docs/server.md](docs/server.md) |
 | Authentication and accounts | [docs/authentication.md](docs/authentication.md) |
 | Execution backends | [docs/execution.md](docs/execution.md) |
-| Composable Rust agent backends | [docs/native-backends.md](docs/native-backends.md) |
+| Composable agent backends | [docs/native-backends.md](docs/native-backends.md) |
 | Shell environment | [docs/shell-environment.md](docs/shell-environment.md) |
 | Deterministic secret redaction | [docs/secrets.md](docs/secrets.md) |
 | Approval policy and guard | [docs/permissions.md](docs/permissions.md) |
@@ -474,7 +477,7 @@ Ouro **fast** and **complete** quality profiles finish with no required failure.
 | Project instructions | [docs/instructions.md](docs/instructions.md) |
 | Verified edits | [docs/verified-edits.md](docs/verified-edits.md) |
 | Output reduction | [docs/output-reduction.md](docs/output-reduction.md) |
-| ASK inspections | [docs/ask-inspections.md](docs/ask-inspections.md) |
+| PLAN inspections | [docs/ask-inspections.md](docs/ask-inspections.md) |
 | Document reading and images | [docs/document-read.md](docs/document-read.md), [docs/multimodal.md](docs/multimodal.md) |
 | Web tools and browser | [docs/web.md](docs/web.md), [docs/browser.md](docs/browser.md) |
 | Code workers and debugger | [docs/code-workers.md](docs/code-workers.md), [docs/debugger.md](docs/debugger.md) |
@@ -490,25 +493,33 @@ Ouro **fast** and **complete** quality profiles finish with no required failure.
 | Benchmarks | [docs/benchmarks.md](docs/benchmarks.md) |
 | Verification evidence | [docs/verification.md](docs/verification.md) |
 | Architecture | [docs/architecture.md](docs/architecture.md) |
+| Approval requests and grants | [docs/approvals.md](docs/approvals.md) |
+| Resource limits and CPU map | [docs/quotas.md](docs/quotas.md) |
 
 ## Limits and security
 
 - Linux is the first supported platform. Native Windows and macOS sandbox backends are not provided.
-- Bubblewrap shares the host kernel and is not a virtual machine. It enforces no disk quota, and CPU and memory bounds come only from the two sandbox settings below. Container backends keep their own per-container limits.
-- **Maximum CPU cores** and **Maximum memory in MiB** apply to each shell command. The core bound is a CPU affinity mask. The memory bound is a cgroup v2 `memory.max` with swap off, and a host without a writable delegated cgroup refuses the command instead of ignoring the limit. Zero removes either bound. See [docs/quotas.md](docs/quotas.md).
-- Secret masking happens at sandbox creation and is not continuous filename filtering. New secret files and copies under other names can remain readable.
+- Bubblewrap shares the host kernel and is not a virtual machine. It enforces no disk quota, and CPU and memory bounds come only from the sandbox settings below. Container backends keep their own per-container limits.
+- **CPU map** and **CPU count** limit the CPUs of the server and every process it starts. The limit is strict in a systemd user scope. Otherwise it is an affinity mask that a child process can widen. Docker and Podman containers ignore it.
+- **Maximum memory (MiB)** applies to each shell command. The memory bound is a cgroup v2 `memory.max` with swap off. A host without a writable delegated cgroup refuses the command instead of ignoring the limit. A memory value of zero removes this bound. A CPU count of zero keeps every allowed CPU. See [docs/quotas.md](docs/quotas.md).
+- Secret masking is not continuous filename filtering. Bubblewrap scans for secret files again before each command. A file that appears while a command runs, or a copy under another name, can remain readable.
 - `--backend none` provides no filesystem or network isolation against the host user. Use it only when host execution is intended.
 - Docker is tested against a local daemon. Podman is implemented but unverified because Podman is not installed on this host.
-- Live subscription login, authenticated SSH sessions, real Kitty/tmux/SSH visuals, a real browser adapter, and live public MCP HTTP endpoints remain unverified. Automated tests use fixtures and PTY byte checks.
-- MCP HTTP is opt-in and bounded; MCP stdio, browser, debugger, and code-worker behavior have their own enablement, reviewed-command, and sandbox requirements.
+- Live subscription login, authenticated SSH sessions, real Kitty/tmux/SSH visuals, and live public MCP HTTP endpoints remain unverified. Automated tests use fixtures and PTY byte checks.
+- MCP HTTP is opt-in and bounded; MCP stdio, debugger, and code-worker behavior have their own enablement, reviewed-command, and sandbox requirements. `browser_use` needs the Browser extension.
 
 ## Components
 
-- `spore-protocol`: client commands, server events, and shared protocol types.
-- `spore-models`: provider adapters, authentication, model discovery, and usage.
-- `spore-agent`: agent loop, context, sessions, and tool contracts.
-- `spore-policy`: execution policy, backend adapters, and quotas.
-- `spore-tools`: built-in file, search, shell, and optional tool implementations.
-- `spore-harness`: application composition, configuration, sessions, delegation, and state.
-- `spore-server`: headless JSON-RPC executable and maintenance CLI.
-- `spore-tui`: separate terminal client.
+- `cmd/spore-tui` and `internal/tui`: the terminal client.
+- `cmd/spore-server` and `internal/server`: the headless JSON-RPC server, maintenance CLI, and sandbox worker.
+- `cmd/spore-worker`: a standalone sandbox worker.
+- `internal/protocol`: client commands, server events, and shared protocol types.
+- `internal/models`: provider adapters, authentication, model discovery, and usage.
+- `internal/agent`: agent loop, context, journal records, and tool contracts.
+- `internal/policy`: authorization, shell guard, and path rules.
+- `internal/sandbox`: execution backends and confined file and search operations.
+- `internal/tools`: built-in file, search, and shell tools.
+- `internal/documents`: document parsing.
+- `internal/harness`: application composition, configuration, sessions, delegation, and optional tools.
+
+The legacy implementation is not part of this tree. Tests retain captured reference fixtures and pinned asset checks.

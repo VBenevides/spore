@@ -37,8 +37,8 @@ user code, and polls in a server background task. Pending and `slow_down` respon
 are retried, while `expired_token` and `access_denied` end the login with a fixed
 message. On success the OAuth credential is stored as a separate account, selected
 for the route, and any existing Go API key is preserved. The model layer exposes
-the device-code core for OpenCode Go only (`Kind::supports_device_login`); Zen and
-the other providers return false and are refused by `DeviceFlow::for_kind`.
+the device-code core for OpenCode Go only (`Kind.SupportsDeviceLogin`); Zen and
+the other providers return false and are refused by `NewDeviceFlow`.
 
 The core follows the OpenCode Console protocol:
 
@@ -75,8 +75,8 @@ The core follows the OpenCode Console protocol:
 
 Device codes are bounded to fifteen minutes, poll intervals to 1–60 seconds, token
 lifetimes to 30 days, and all OAuth responses to 64 KiB. Transport requests time out
-and are cancellation-aware. `DeviceAuthorization`, `DevicePoll`, and errors never
-print device codes, tokens, provider error text, or response bodies. The server URL
+and are cancellation-aware. Errors show the server's error text with the sent
+tokens masked. A token reply is never printed. The server URL
 defaults to `https://opencode.ai/console`; a host may override it only through
 `SPORE_OPENCODE_CONSOLE_URL` (or the compatibility alias `OPENCODE_CONSOLE_URL`).
 The endpoint must use HTTPS, except for explicit loopback fixtures. Parsers and the

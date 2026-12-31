@@ -6,20 +6,17 @@ set -euo pipefail
 fail() { printf 'error: %s\n' "$*" >&2; exit 1; }
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 read_pin() {
-    awk -v name="$1" '
-        $1 == "const" && $2 == name ":" { active = 1 }
-        active && match($0, /"[^"]*"/) {
-            print substr($0, RSTART + 1, RLENGTH - 2)
-            exit
-        }
-    ' crates/spore-harness/src/extensions.rs
+    awk -v name="$1" '$1 == name && $2 == "=" && match($0, /"[^"]*"/) {
+        print substr($0, RSTART + 1, RLENGTH - 2)
+        exit
+    }' internal/harness/extensions.go
 }
 ouro_pin_note() {
     local version commit installer checksum
-    version=$(read_pin OURO_VERSION)
-    commit=$(read_pin OURO_COMMIT)
-    installer=$(read_pin OURO_INSTALLER)
-    checksum=$(read_pin OURO_INSTALLER_SHA256)
+    version=$(read_pin ouroVersion)
+    commit=$(read_pin ouroCommit)
+    installer=$(read_pin ouroInstaller)
+    checksum=$(read_pin ouroInstallerSHA256)
     [[ -n $version && -n $commit && -n $installer && -n $checksum ]] \
         || fail 'The Ouro pin is incomplete.'
     printf 'Ouro pin:\n- Version: %s\n- Commit: %s\n- Installer: %s\n- SHA-256: %s' \
@@ -47,7 +44,6 @@ awk -v version="$version" '$1 == "##" && ($2 == "[" version "]" || $2 == version
 tag="v$version"
 git rev-parse --verify HEAD >/dev/null
 [[ -z $(git status --porcelain --untracked-files=normal) ]] || fail 'Commit or remove pending changes before generating a release.'
-bash scripts/sync_version.sh --check
 head=$(git rev-parse HEAD)
 name="spore-v$version-linux-x86_64"
 output="$root/target/releases"
@@ -102,10 +98,10 @@ build_release() {
     local binary source headers program dynamic
     work=$(mktemp -d "$output/.installer.XXXXXX")
     trap 'rm -rf -- "$work"' EXIT
-    make build STATIC=1 PROFILE=release TARGET=x86_64-unknown-linux-musl
+    GOOS=linux GOARCH=amd64 make build TARGET_DIR=build/release
     mkdir -p "$work/$name/bin"
     for binary in spore-tui spore-server; do
-        source="target/x86_64-unknown-linux-musl/release/$binary"
+        source="build/release/$binary"
         [[ -x $source ]] || fail "Missing executable: $source"
         headers=$(readelf -h "$source")
         [[ $headers == *'Advanced Micro Devices X86-64'* ]] || fail "$source is not an x86-64 ELF executable."

@@ -1,0 +1,11 @@
+{
+  "name": "spore-browser-helper",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test browser-helper.test.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

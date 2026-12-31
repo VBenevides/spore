@@ -294,6 +294,19 @@ def idle_memory(harness: Harness, seconds: float) -> dict:
 _STDOUT_BUFFERS: dict[int, bytes] = {}
 
 
+def _parse_frame(line: bytes, stats: dict | None) -> dict | None:
+    """Decode one line, and count a line that holds no JSON object."""
+    try:
+        frame = json.loads(line)
+    except json.JSONDecodeError:
+        frame = None
+    if isinstance(frame, dict):
+        return frame
+    if stats is not None:
+        stats["invalid_frames"] = stats.get("invalid_frames", 0) + 1
+    return None
+
+
 def read_json_line(stream, deadline: float, stats: dict | None = None) -> dict | None:
     # Read the raw descriptor. A TextIOWrapper can buffer a second line after
     # readline(), which makes select() report the descriptor as idle and drops
@@ -304,14 +317,9 @@ def read_json_line(stream, deadline: float, stats: dict | None = None) -> dict |
         line, separator, rest = buffer.partition(b"\n")
         if separator:
             _STDOUT_BUFFERS[descriptor] = rest
-            try:
-                frame = json.loads(line)
-            except json.JSONDecodeError:
-                frame = None
-            if isinstance(frame, dict):
+            frame = _parse_frame(line, stats)
+            if frame is not None:
                 return frame
-            if stats is not None:
-                stats["invalid_frames"] = stats.get("invalid_frames", 0) + 1
             continue
         remaining = deadline - time.monotonic()
         ready, _, _ = select.select([descriptor], [], [], min(remaining, 0.2))
@@ -340,14 +348,13 @@ def _spore_server_path(harness: Harness) -> str | None:
 def _benchmark_state_dir() -> Path:
     state = Path(tempfile.mkdtemp(prefix="spore-bench-state-"))
     auth = DEFAULT_STATE / "auth" / "auth.json"
-    if not auth.is_file():
-        return state
-    target_dir = state / "auth"
-    target_dir.mkdir(mode=0o700, exist_ok=True)
-    target_dir.chmod(0o700)
-    target = target_dir / "auth.json"
-    shutil.copyfile(auth, target)
-    target.chmod(0o600)
+    if auth.is_file():
+        target_dir = state / "auth"
+        target_dir.mkdir(mode=0o700, exist_ok=True)
+        target_dir.chmod(0o700)
+        target = target_dir / "auth.json"
+        shutil.copyfile(auth, target)
+        target.chmod(0o600)
     return state
 
 
@@ -442,6 +449,16 @@ def _record_event(trail: dict, kind: object) -> None:
     trail["last_event"] = kind
 
 
+def _finished_text(data: dict) -> str:
+    """Return the final text, or raise for a turn that did not complete."""
+    status = data.get("status")
+    text = data.get("text", "") or ""
+    if status not in (None, "completed"):
+        detail = f": {text[:200]}" if text else ""
+        raise RuntimeError(f"turn {status}{detail}")
+    return text
+
+
 def _consume_frame(
     frame: dict, tokens: dict[str, int], trail: dict | None = None
 ) -> str | None:
@@ -463,12 +480,7 @@ def _consume_frame(
     if kind == "tool_approval_requested":
         raise RuntimeError("tool approval requested and not answered")
     if kind == "turn_finished":
-        status = data.get("status")
-        text = data.get("text", "") or ""
-        if status not in (None, "completed"):
-            detail = f": {text[:200]}" if text else ""
-            raise RuntimeError(f"turn {status}{detail}")
-        return text
+        return _finished_text(data)
     if kind == "question_state" and data.get("question"):
         raise RuntimeError("task asked the benchmark a question")
     return None
@@ -841,23 +853,18 @@ def build_baseline(commit: str) -> Harness:
     work = Path(tempfile.mkdtemp(prefix=f"spore-baseline-{commit[:7]}-"))
     subprocess.run(["tar", "-x", "-C", str(work)], input=archive, check=True)
     env = os.environ.copy()
-    env["CARGO_TARGET_DIR"] = str(work / "target")
     print(f"building baseline {commit} in {work}", file=sys.stderr)
-    subprocess.run(
-        [
-            "cargo",
-            "build",
-            "--locked",
-            "-p",
-            "spore-tui",
-            "-p",
-            "spore-server",
-        ],
-        cwd=work,
-        env=env,
-        check=True,
-    )
-    binary = work / "target" / "debug" / "spore-tui"
+    if (work / "go.mod").is_file():
+        # The archive has no Git directory, so Go cannot stamp a revision.
+        env["GOFLAGS"] = "-buildvcs=false"
+        subprocess.run(["make", "build"], cwd=work, env=env, check=True)
+        binary = work / "build" / "go" / "spore-tui"
+    else:
+        # A baseline from before the Go port needs the Rust toolchain.
+        env["CARGO_TARGET_DIR"] = str(work / "target")
+        command = ["cargo", "build", "--locked", "-p", "spore-tui"]
+        subprocess.run([*command, "-p", "spore-server"], cwd=work, env=env, check=True)
+        binary = work / "target" / "debug" / "spore-tui"
     return Harness(
         name=f"baseline-{commit[:7]}",
         command=[str(binary)],
@@ -968,9 +975,10 @@ def _parse_args() -> argparse.Namespace:
 
 def _load_harnesses(args: argparse.Namespace) -> list[Harness]:
     harnesses = parse_harnesses(args.harness)
-    adapters = {
-        name: command for name, command in (item.split("=", 1) for item in args.adapter)
-    }
+    adapters = {}
+    for item in args.adapter:
+        name, path = item.split("=", 1)
+        adapters[name] = path
     for harness in harnesses:
         if harness.name in adapters:
             harness.adapter = adapters[harness.name]

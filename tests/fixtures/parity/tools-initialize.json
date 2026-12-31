@@ -1,0 +1,232 @@
+{
+ "id": "1",
+ "jsonrpc": "2.0",
+ "result": {
+  "capabilities": [
+   "prompt",
+   "btw",
+   "request",
+   "exec",
+   "cancel",
+   "compact",
+   "state",
+   "sessions",
+   "models",
+   "accounts",
+   "login",
+   "settings",
+   "api_proxy",
+   "jobs",
+   "questions",
+   "tasks",
+   "steer",
+   "storage"
+  ],
+  "state": {
+   "account": null,
+   "accounts": [],
+   "adhd": false,
+   "agent_backend": {
+    "agent_loop": "spore-regular",
+    "context": "spore-regular",
+    "host_source_sha256": "<sha256>",
+    "instructions": "spore-regular",
+    "pi_version": null,
+    "preset": "spore-regular",
+    "spore_version": "0.1.5",
+    "system_prompt": "spore-regular",
+    "tool_output": "spore-regular",
+    "tool_schemas": "spore-regular",
+    "tools": "spore-regular",
+    "transport": "spore-regular"
+   },
+   "approval_policy": "off",
+   "auto_resumed": false,
+   "compact_limit": 15616,
+   "compact_policy": {
+    "absolute": 0,
+    "percent": 80,
+    "reserve": 16384
+   },
+   "context_limit": 32000,
+   "default_models": {
+    "primary": null,
+    "quaternary": null,
+    "quinary": null,
+    "secondary": null,
+    "senary": null,
+    "septenary": null,
+    "tertiary": null
+   },
+   "delegation": {
+    "agents": [],
+    "enabled": false,
+    "max_subagents": 2
+   },
+   "fallback": null,
+   "history_entries": 0,
+   "inspection_tools": [],
+   "isolation": {
+    "backend": "none",
+    "filesystem": false,
+    "network": false
+   },
+   "messages": [],
+   "mode": "exec",
+   "mode_locked": false,
+   "model": null,
+   "page": null,
+   "page_count": 0,
+   "permission_mode": null,
+   "profile": null,
+   "provider": null,
+   "quota": null,
+   "raw_history_bytes": 2,
+   "read_only_host": false,
+   "read_only_reason": null,
+   "reasoning_effort": null,
+   "reasoning_efforts": [],
+   "resource_quota": {
+    "aggregate_memory_bytes": null,
+    "aggregate_processes": null,
+    "backend": "none",
+    "notes": "per-operation limits bound each concurrent operation; aggregate bounds apply to the environment",
+    "per_operation_cpu_millis": null,
+    "per_operation_memory_bytes": null,
+    "per_operation_tmp_bytes": null,
+    "request": {
+     "cpu_millis": null,
+     "max_processes": null,
+     "memory_bytes": null,
+     "tmp_bytes": null
+    }
+   },
+   "route_role": "none",
+   "sandbox_configured": "none",
+   "sandbox_next": "none",
+   "session": "<session>",
+   "skills": [
+    {
+     "description": "Find the root cause of a defect, failure, regression, or unexpected result. Use it for errors, incidents, logs, or failed tests. Produces BUG_REPORT.md.",
+     "model_invocable": false,
+     "name": "bug-analysis"
+    },
+    {
+     "description": "Clean and organize .agent-work. Use only after explicit user invocation. Remove obsolete scratch and archive clutter that must stay.",
+     "model_invocable": false,
+     "name": "clean-agent-work"
+    },
+    {
+     "description": "Audit engineering quality across architecture, security, performance, reliability, and maintainability. Save an evidence-backed, timestamped report. Read-only unless remediation is authorized.",
+     "model_invocable": false,
+     "name": "engineering-audit"
+    },
+    {
+     "description": "Format commit messages with the project type(scope) style. Explicit invocation also creates the requested commit unless the user requests message-only output.",
+     "model_invocable": false,
+     "name": "format-commit"
+    },
+    {
+     "description": "Create a readable, polished PDF report with the installed Typst compiler. Use for PDF documents, reports, briefs, and printable summaries.",
+     "model_invocable": false,
+     "name": "generate-pdf"
+    },
+    {
+     "description": "Rewrite prose in ASD-STE100 Simplified Technical English. Use strict mode for instructions and safety text. Use STE-flavored mode for general documents.",
+     "model_invocable": false,
+     "name": "ste-writing"
+    },
+    {
+     "description": "Convert a work list into a structured TODO.md. Use it to plan features, security patches, and bug fixes. Do not implement or test work.",
+     "model_invocable": false,
+     "name": "todo-planner"
+    },
+    {
+     "description": "Execute all actionable TODO.md items with implementation, tests, commits, and evidence. Use ONLY on explicit /skill:todo-solver invocation, never from task relevance.",
+     "model_invocable": false,
+     "name": "todo-solver"
+    },
+    {
+     "description": "Create or update a changelog from commits unique to the current Git branch and refresh the release date from VERSION. Use ONLY on explicit /skill:update-changelog invocation.",
+     "model_invocable": false,
+     "name": "update-changelog"
+    },
+    {
+     "description": "User-invoked, code-grounded README and docs maintenance with architecture/resource diagrams and a format-commit docs commit after verification.",
+     "model_invocable": false,
+     "name": "update-docs"
+    }
+   ],
+   "snapshot_truncated": false,
+   "startup_steps": [
+    [
+     "Server configuration",
+     "<volatile>"
+    ],
+    [
+     "Initial state preparation",
+     "<volatile>"
+    ],
+    [
+     "State and guard preparation",
+     "<volatile>"
+    ],
+    [
+     "Model route selection",
+     "<volatile>"
+    ],
+    [
+     "Session open",
+     "<volatile>"
+    ],
+    [
+     "Execution environment",
+     "<volatile>"
+    ],
+    [
+     "Provider setup",
+     "<volatile>"
+    ],
+    [
+     "History load",
+     "<volatile>"
+    ],
+    [
+     "Tools and modules",
+     "<volatile>"
+    ],
+    [
+     "Workspace context",
+     "<volatile>"
+    ],
+    [
+     "Initial server snapshot",
+     "<volatile>"
+    ]
+   ],
+   "state_dir": "<root>/state",
+   "tools": [
+    "read",
+    "search",
+    "write",
+    "edit",
+    "bash",
+    "jobs",
+    "service",
+    "discover_resources",
+    "web_search",
+    "ask_user_question"
+   ],
+   "usage": {
+    "cache_read_tokens": 0,
+    "cache_write_tokens": 0,
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "prompt_tokens": 0
+   },
+   "workspace": "<root>/work",
+   "yolo": false
+  },
+  "version": 1
+ }
+}

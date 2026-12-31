@@ -1,10 +1,12 @@
 # Headless server
 
-Build with `cargo build --workspace`. Run `target/debug/spore-server --help` for launch options.
+`spore-server` runs the Spore AI coding harness without a terminal. It owns model requests, tool execution, credentials, and session state.
+
+Build with `make build`. Run `build/go/spore-server --help` for launch options.
 
 A fresh configuration selects no provider and no model. A prompt in that state fails with `No model is selected. Connect a provider with /login, then select a model with /model.` In the TUI, run `/login` and then `/model`. Headless launches can use `--provider PROVIDER` and optionally `--model ID`; `--provider` alone uses that provider's built-in model default, while a bare `--model` without a provider leaves the route unselected.
 
-The default backend is Bubblewrap and the default policy is ACT with approval policy `lax`: safe enabled write, edit, and shell calls run without prompts, while dangerous writes ask. `--act` remains accepted but is redundant on a fresh configuration; select `--ask` to restrict mutations and shell execution. Delegation is off by default. Enable it with `--delegate` or `delegation_enabled: true`. Children use the selected backend. With explicit `--backend none`, children run with host-user privileges and no OS isolation.
+The default backend is Bubblewrap and the default policy is EXEC with approval policy `lax`: safe enabled write, edit, and shell calls run without prompts, while dangerous writes ask. `--exec` remains accepted but is redundant on a fresh configuration; select `--plan` to restrict mutations and shell execution. Delegation is off by default. Enable it with `--delegate` or `delegation_enabled: true`. Children use the selected backend. With explicit `--backend none`, children run with host-user privileges and no OS isolation.
 
 ## Authentication
 
@@ -40,9 +42,9 @@ The fixed base safety text is always first and cannot be removed. User customiza
 ## Launch examples
 
 ```text
-spore-server --provider codex --workspace /path/to/project --act
-spore-server --provider claude --workspace /path/to/project --act
-spore-server --provider anthropic --backend none --act
+spore-server --provider codex --workspace /path/to/project --exec
+spore-server --provider claude --workspace /path/to/project --exec
+spore-server --provider anthropic --backend none --exec
 ```
 
 Select agent components separately from the execution sandbox:
@@ -72,7 +74,7 @@ Host execution (`--backend none`) inherits a filtered launching environment by d
 
 ## Read-only host inspection
 
-`--read-only-host` forces backend `none`, a locked ASK tool mode with no ACT, and the `strict` approval policy, which cannot be lowered. Only the `read` and `inspect` tools are advertised; edits, shell, jobs, and delegation are unavailable, along with web and sandbox networking. A guard covers the Spore state directory and common credential locations. Auto-resume is disabled. The `state` snapshot reports `read_only_host`, `mode_locked`, `read_only_reason`, and `inspection_tools`. Settings stay editable so the local configuration can still be corrected; credential and model writes are rejected, and the API proxy listener cannot be started.
+`--read-only-host` forces backend `none`, a locked PLAN tool mode with no EXEC, and the `strict` approval policy, which cannot be lowered. Only the `read` and `inspect` tools are advertised; edits, shell, jobs, and delegation are unavailable, along with web and sandbox networking. A guard covers the Spore state directory and common credential locations. Auto-resume is disabled. The `state` snapshot reports `read_only_host`, `mode_locked`, `read_only_reason`, and `inspection_tools`. Settings stay editable so the local configuration can still be corrected; credential and model writes are rejected, and the API proxy listener cannot be started.
 
 The server may enter read-only host mode automatically when startup fails because the state directory is inside the inspected workspace or the sandbox secret-path scan exceeds its entry limit; `read_only_reason` records the trigger. Unsupported startup failures remain errors.
 
@@ -100,7 +102,7 @@ Completed replies remain `btw_message` records. Pending records do not duplicate
 
 `state` includes effective isolation, model, usage, and a bounded transcript preview. During a turn it includes the last completed snapshot and the active turn identifier. Use streaming events for current progress.
 
-Approval policy is persistent and separate from the sandbox. `SetApprovalPolicy` with no `mode` returns the current policy; `off`, `lax`, or `strict` sets it and requires an idle application. The approval gate is attached whenever the policy is not `off`, independently of the legacy `tool_approvals` setting, which does not gate prompts. Under `lax` or `strict` the server emits `tool_approval_requested` when the guard asks, with the choices `deny`, `allow_once`, and `allow_always`; a client replies with `approve_tool` carrying the `session`, request `id`, `digest`, explicit boolean `allow`, and optional boolean `remember`, which defaults to false and is honored only when `allow` is true. The reply is `{"answered":true,"single_use":!remember,"remembered":allow && remember}`. The server consumes a matching reply once, saves a single-use receipt before the durable tool intent and execution, and rejects wrong, duplicate, stale, cancelled, cross-session, or disconnected replies. The default is deny. A reply is bound to the session, request ID, digest, policy revision, and current pending request. An allow-always reply persists one exact owner-only grant for the canonical workspace, tool, and scope: the exact `bash` command, exact `read`/`write`/`edit` path, or exact serialized arguments for other tools. Grants live in `state_dir/approval-grants.json` and auto-allow only a matching guard ask; they never bypass a guard or sandbox denial, ASK/ACT, or tool enablement. Forced read-only host inspection always uses `strict` and rejects approval-policy changes. ACT and backend selection still require trusted launch configuration. See [approval policy](permissions.md) and [approval prompts](approvals.md).
+Approval policy is persistent and separate from the sandbox. `SetApprovalPolicy` with no `mode` returns the current policy; `off`, `lax`, or `strict` sets it and requires an idle application. The approval gate is attached whenever the policy is not `off`, independently of the legacy `tool_approvals` setting, which does not gate prompts. Under `lax` or `strict` the server emits `tool_approval_requested` when the guard asks, with the choices `deny`, `allow_once`, and `allow_always`; a client replies with `approve_tool` carrying the `session`, request `id`, `digest`, explicit boolean `allow`, and optional boolean `remember`, which defaults to false and is honored only when `allow` is true. The reply is `{"answered":true,"single_use":!remember,"remembered":allow && remember}`. The server consumes a matching reply once, saves a single-use receipt before the durable tool intent and execution, and rejects wrong, duplicate, stale, cancelled, cross-session, or disconnected replies. The default is deny. A reply is bound to the session, request ID, digest, policy revision, and current pending request. An allow-always reply persists one exact owner-only grant for the canonical workspace, tool, and scope: the exact `bash` command, exact `read`/`write`/`edit` path, or exact serialized arguments for other tools. Grants live in `state_dir/approval-grants.json` and auto-allow only a matching guard ask; they never bypass a guard or sandbox denial, PLAN/EXEC, or tool enablement. Forced read-only host inspection always uses `strict` and rejects approval-policy changes. EXEC and backend selection still require trusted launch configuration. See [approval policy](permissions.md) and [approval prompts](approvals.md).
 
 EOF, shutdown, Ctrl+C, and failed output delivery stop owned work. A resumed session with incomplete tool effects refuses automatic replay. Use the [inspection and reconciliation workflow](recovery.md) after inspecting actual effects. Start a new session if effects remain uncertain.
 
@@ -108,6 +110,6 @@ EOF, shutdown, Ctrl+C, and failed output delivery stop owned work. A resumed ses
 
 ## Secret redaction
 
-Known sensitive environment and dotenv values are replaced with `[SECRET REDACTED]` in model request text and displayed command/job results. The filter covers original, Base64, reversed, and character-spaced forms. See [deterministic secret redaction](secrets.md) for discovery rules, fail-closed limits, and exclusions.
+Sensitive environment values and the values in secret files are replaced with `[SECRET REDACTED]` in model request text and displayed command/job results. The filter covers original, Base64, reversed, and character-spaced forms. See [deterministic secret redaction](secrets.md) for discovery rules, fail-closed limits, and exclusions.
 
 Local journals and raw capture files are not rewritten. Protocol identities and authentication headers remain unchanged.

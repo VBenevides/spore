@@ -1,5 +1,9 @@
 # Harness Prompts
 
+This historical comparison records an earlier implementation.
+The `crates/` paths below identify original sources that are not part of this checkout.
+For current behavior, see [prompt composition](docs/prompt.md) and [architecture](docs/architecture.md).
+
 A source-based reference for the three harnesses used in this workspace:
 
 - **Spore** — this repository, `/home/wdtg/Projects/spore`
@@ -14,7 +18,7 @@ Prompt text is dynamic in all three harnesses: tools, guidelines, project files,
 
 | Harness | Main prompt source | Tool model | Mode handling |
 |---|---|---|---|
-| **Spore** | Rust constant in `crates/spore-harness/src/prompt.rs`, plus optional user/project text and extension-like sections | Explicit enabled tool list; ASK filters to read-only tools | ASK removes write tools and hard-denies writes; implementation checks are added only for ACT profiles with mutation tools |
+| **Spore** | Prompt constants in `crates/spore-harness/src/prompt.rs`, plus optional user/project text and extension-like sections | Explicit enabled tool list; ASK filters to read-only tools | ASK removes write tools and hard-denies writes; implementation checks are added only for ACT profiles with mutation tools |
 | **µPi** | Pi's `core/system-prompt.js`, with the µPi/PIBOLT preamble branch | Pi built-ins plus extension/custom tools; dynamic tool snippets | No ASK/ACT mode in the base Pi prompt |
 | **pig-plugins** | Embedded `prompts/agent/default/SYSTEM.md` used as a full `customPrompt`, plus conditional extension appends | Pi core tools plus a large set of deferred plugin tools | `ask-mode` appends an explicit read-only prompt and host-side blocks |
 
@@ -26,7 +30,7 @@ This section describes the prompt of the default `spore-regular` backend. `spore
 
 ## Description
 
-Spore is a Rust coding-agent harness with a TUI, JSON-RPC server, policy/sandbox layer, and provider abstraction. It has a live ASK/ACT policy, reviewed project instructions, optional delegation to child agents that share the workspace or use a private copy, compaction, and session/page history.
+Spore is an AI coding harness with a TUI, JSON-RPC server, policy/sandbox layer, and provider abstraction. It has a live ASK/ACT policy, reviewed project instructions, optional delegation to child agents that share the workspace or use a private copy, compaction, and session/page history.
 
 ## Tools available
 

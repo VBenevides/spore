@@ -1,0 +1,1314 @@
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+{"account_id":"a","active":true,"cooldown_until":1,"expires_at":2,"kind":"api_key","label":"l","last_used_at":3,"provider":"p","remaining_percent":5,"status":"quota"}
+account {}
+ERR
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3,"zz":1}
+ERR
+account {"account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":null,"account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":"x","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+{"account_id":"a","active":true,"cooldown_until":1,"expires_at":2,"kind":"api_key","label":"l","last_used_at":3,"provider":"x","remaining_percent":5,"status":"quota"}
+account {"provider":0,"account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":-1,"account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":300,"account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":70000,"account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":"p","label":"l","kind":"api_key","active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":"p","account_id":null,"label":"l","kind":"api_key","active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":"p","account_id":"x","label":"l","kind":"api_key","active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+{"account_id":"x","active":true,"cooldown_until":1,"expires_at":2,"kind":"api_key","label":"l","last_used_at":3,"provider":"p","remaining_percent":5,"status":"quota"}
+account {"provider":"p","account_id":0,"label":"l","kind":"api_key","active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":"p","account_id":-1,"label":"l","kind":"api_key","active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":"p","account_id":300,"label":"l","kind":"api_key","active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":"p","account_id":70000,"label":"l","kind":"api_key","active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":"p","account_id":"a","kind":"api_key","active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+{"account_id":"a","active":true,"cooldown_until":1,"expires_at":2,"kind":"api_key","label":null,"last_used_at":3,"provider":"p","remaining_percent":5,"status":"quota"}
+account {"provider":"p","account_id":"a","label":null,"kind":"api_key","active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+{"account_id":"a","active":true,"cooldown_until":1,"expires_at":2,"kind":"api_key","label":null,"last_used_at":3,"provider":"p","remaining_percent":5,"status":"quota"}
+account {"provider":"p","account_id":"a","label":"x","kind":"api_key","active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+{"account_id":"a","active":true,"cooldown_until":1,"expires_at":2,"kind":"api_key","label":"x","last_used_at":3,"provider":"p","remaining_percent":5,"status":"quota"}
+account {"provider":"p","account_id":"a","label":0,"kind":"api_key","active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":"p","account_id":"a","label":-1,"kind":"api_key","active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":"p","account_id":"a","label":300,"kind":"api_key","active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":"p","account_id":"a","label":70000,"kind":"api_key","active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":"p","account_id":"a","label":"l","active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":"p","account_id":"a","label":"l","kind":null,"active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":"p","account_id":"a","label":"l","kind":"x","active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":"p","account_id":"a","label":"l","kind":0,"active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":"p","account_id":"a","label":"l","kind":-1,"active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":"p","account_id":"a","label":"l","kind":300,"active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":"p","account_id":"a","label":"l","kind":70000,"active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":null,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":"x","status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":0,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":-1,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":300,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":70000,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":null,"remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"x","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":0,"remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":-1,"remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":300,"remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":70000,"remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3}
+{"account_id":"a","active":true,"cooldown_until":1,"expires_at":2,"kind":"api_key","label":"l","last_used_at":3,"provider":"p","remaining_percent":null,"status":"quota"}
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","remaining_percent":null,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+{"account_id":"a","active":true,"cooldown_until":1,"expires_at":2,"kind":"api_key","label":"l","last_used_at":3,"provider":"p","remaining_percent":null,"status":"quota"}
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","remaining_percent":"x","cooldown_until":1,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","remaining_percent":0,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+{"account_id":"a","active":true,"cooldown_until":1,"expires_at":2,"kind":"api_key","label":"l","last_used_at":3,"provider":"p","remaining_percent":0,"status":"quota"}
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","remaining_percent":-1,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","remaining_percent":300,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","remaining_percent":70000,"cooldown_until":1,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","remaining_percent":5,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","remaining_percent":5,"cooldown_until":null,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","remaining_percent":5,"cooldown_until":"x","expires_at":2,"last_used_at":3}
+ERR
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","remaining_percent":5,"cooldown_until":0,"expires_at":2,"last_used_at":3}
+{"account_id":"a","active":true,"cooldown_until":0,"expires_at":2,"kind":"api_key","label":"l","last_used_at":3,"provider":"p","remaining_percent":5,"status":"quota"}
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","remaining_percent":5,"cooldown_until":-1,"expires_at":2,"last_used_at":3}
+ERR
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","remaining_percent":5,"cooldown_until":300,"expires_at":2,"last_used_at":3}
+{"account_id":"a","active":true,"cooldown_until":300,"expires_at":2,"kind":"api_key","label":"l","last_used_at":3,"provider":"p","remaining_percent":5,"status":"quota"}
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","remaining_percent":5,"cooldown_until":70000,"expires_at":2,"last_used_at":3}
+{"account_id":"a","active":true,"cooldown_until":70000,"expires_at":2,"kind":"api_key","label":"l","last_used_at":3,"provider":"p","remaining_percent":5,"status":"quota"}
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"last_used_at":3}
+{"account_id":"a","active":true,"cooldown_until":1,"kind":"api_key","label":"l","last_used_at":3,"provider":"p","remaining_percent":5,"status":"quota"}
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":null,"last_used_at":3}
+{"account_id":"a","active":true,"cooldown_until":1,"kind":"api_key","label":"l","last_used_at":3,"provider":"p","remaining_percent":5,"status":"quota"}
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":"x","last_used_at":3}
+ERR
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":0,"last_used_at":3}
+{"account_id":"a","active":true,"cooldown_until":1,"expires_at":0,"kind":"api_key","label":"l","last_used_at":3,"provider":"p","remaining_percent":5,"status":"quota"}
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":-1,"last_used_at":3}
+ERR
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":300,"last_used_at":3}
+{"account_id":"a","active":true,"cooldown_until":1,"expires_at":300,"kind":"api_key","label":"l","last_used_at":3,"provider":"p","remaining_percent":5,"status":"quota"}
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":70000,"last_used_at":3}
+{"account_id":"a","active":true,"cooldown_until":1,"expires_at":70000,"kind":"api_key","label":"l","last_used_at":3,"provider":"p","remaining_percent":5,"status":"quota"}
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2}
+{"account_id":"a","active":true,"cooldown_until":1,"expires_at":2,"kind":"api_key","label":"l","provider":"p","remaining_percent":5,"status":"quota"}
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":null}
+{"account_id":"a","active":true,"cooldown_until":1,"expires_at":2,"kind":"api_key","label":"l","provider":"p","remaining_percent":5,"status":"quota"}
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":"x"}
+ERR
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":0}
+{"account_id":"a","active":true,"cooldown_until":1,"expires_at":2,"kind":"api_key","label":"l","last_used_at":0,"provider":"p","remaining_percent":5,"status":"quota"}
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":-1}
+ERR
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":300}
+{"account_id":"a","active":true,"cooldown_until":1,"expires_at":2,"kind":"api_key","label":"l","last_used_at":300,"provider":"p","remaining_percent":5,"status":"quota"}
+account {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","remaining_percent":5,"cooldown_until":1,"expires_at":2,"last_used_at":70000}
+{"account_id":"a","active":true,"cooldown_until":1,"expires_at":2,"kind":"api_key","label":"l","last_used_at":70000,"provider":"p","remaining_percent":5,"status":"quota"}
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+{"account_id":"a","active":true,"cooldown_until":1,"expires_at":2,"kind":"api_key","label":"l","last_used_at":3,"local":{"seven_days":{"input_tokens":0,"interactions":1,"output_tokens":0},"thirty_days":{"input_tokens":0,"interactions":0,"output_tokens":0}},"provider":"p","quota":{"five_hour":{"remaining_percent":1,"resets_at":2}},"quota_error":"e","status":"quota"}
+usage {}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}},"zz":1}
+{"account_id":"a","active":true,"cooldown_until":1,"expires_at":2,"kind":"api_key","label":"l","last_used_at":3,"local":{"seven_days":{"input_tokens":0,"interactions":1,"output_tokens":0},"thirty_days":{"input_tokens":0,"interactions":0,"output_tokens":0}},"provider":"p","quota":{"five_hour":{"remaining_percent":1,"resets_at":2}},"quota_error":"e","status":"quota"}
+usage {"account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":null,"account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"x","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+{"account_id":"a","active":true,"cooldown_until":1,"expires_at":2,"kind":"api_key","label":"l","last_used_at":3,"local":{"seven_days":{"input_tokens":0,"interactions":1,"output_tokens":0},"thirty_days":{"input_tokens":0,"interactions":0,"output_tokens":0}},"provider":"x","quota":{"five_hour":{"remaining_percent":1,"resets_at":2}},"quota_error":"e","status":"quota"}
+usage {"provider":0,"account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":-1,"account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":300,"account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":70000,"account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":null,"label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"x","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+{"account_id":"x","active":true,"cooldown_until":1,"expires_at":2,"kind":"api_key","label":"l","last_used_at":3,"local":{"seven_days":{"input_tokens":0,"interactions":1,"output_tokens":0},"thirty_days":{"input_tokens":0,"interactions":0,"output_tokens":0}},"provider":"p","quota":{"five_hour":{"remaining_percent":1,"resets_at":2}},"quota_error":"e","status":"quota"}
+usage {"provider":"p","account_id":0,"label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":-1,"label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":300,"label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":70000,"label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+{"account_id":"a","active":true,"cooldown_until":1,"expires_at":2,"kind":"api_key","label":null,"last_used_at":3,"local":{"seven_days":{"input_tokens":0,"interactions":1,"output_tokens":0},"thirty_days":{"input_tokens":0,"interactions":0,"output_tokens":0}},"provider":"p","quota":{"five_hour":{"remaining_percent":1,"resets_at":2}},"quota_error":"e","status":"quota"}
+usage {"provider":"p","account_id":"a","label":null,"kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+{"account_id":"a","active":true,"cooldown_until":1,"expires_at":2,"kind":"api_key","label":null,"last_used_at":3,"local":{"seven_days":{"input_tokens":0,"interactions":1,"output_tokens":0},"thirty_days":{"input_tokens":0,"interactions":0,"output_tokens":0}},"provider":"p","quota":{"five_hour":{"remaining_percent":1,"resets_at":2}},"quota_error":"e","status":"quota"}
+usage {"provider":"p","account_id":"a","label":"x","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+{"account_id":"a","active":true,"cooldown_until":1,"expires_at":2,"kind":"api_key","label":"x","last_used_at":3,"local":{"seven_days":{"input_tokens":0,"interactions":1,"output_tokens":0},"thirty_days":{"input_tokens":0,"interactions":0,"output_tokens":0}},"provider":"p","quota":{"five_hour":{"remaining_percent":1,"resets_at":2}},"quota_error":"e","status":"quota"}
+usage {"provider":"p","account_id":"a","label":0,"kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":-1,"kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":300,"kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":70000,"kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":null,"active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":"x","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":0,"active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":-1,"active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":300,"active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":70000,"active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":null,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":"x","status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":0,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":-1,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":300,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":70000,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":null,"cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"x","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":0,"cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":-1,"cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":300,"cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":70000,"cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":null,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":"x","expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":0,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+{"account_id":"a","active":true,"cooldown_until":0,"expires_at":2,"kind":"api_key","label":"l","last_used_at":3,"local":{"seven_days":{"input_tokens":0,"interactions":1,"output_tokens":0},"thirty_days":{"input_tokens":0,"interactions":0,"output_tokens":0}},"provider":"p","quota":{"five_hour":{"remaining_percent":1,"resets_at":2}},"quota_error":"e","status":"quota"}
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":-1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":300,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+{"account_id":"a","active":true,"cooldown_until":300,"expires_at":2,"kind":"api_key","label":"l","last_used_at":3,"local":{"seven_days":{"input_tokens":0,"interactions":1,"output_tokens":0},"thirty_days":{"input_tokens":0,"interactions":0,"output_tokens":0}},"provider":"p","quota":{"five_hour":{"remaining_percent":1,"resets_at":2}},"quota_error":"e","status":"quota"}
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":70000,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+{"account_id":"a","active":true,"cooldown_until":70000,"expires_at":2,"kind":"api_key","label":"l","last_used_at":3,"local":{"seven_days":{"input_tokens":0,"interactions":1,"output_tokens":0},"thirty_days":{"input_tokens":0,"interactions":0,"output_tokens":0}},"provider":"p","quota":{"five_hour":{"remaining_percent":1,"resets_at":2}},"quota_error":"e","status":"quota"}
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+{"account_id":"a","active":true,"cooldown_until":1,"kind":"api_key","label":"l","last_used_at":3,"local":{"seven_days":{"input_tokens":0,"interactions":1,"output_tokens":0},"thirty_days":{"input_tokens":0,"interactions":0,"output_tokens":0}},"provider":"p","quota":{"five_hour":{"remaining_percent":1,"resets_at":2}},"quota_error":"e","status":"quota"}
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":null,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+{"account_id":"a","active":true,"cooldown_until":1,"kind":"api_key","label":"l","last_used_at":3,"local":{"seven_days":{"input_tokens":0,"interactions":1,"output_tokens":0},"thirty_days":{"input_tokens":0,"interactions":0,"output_tokens":0}},"provider":"p","quota":{"five_hour":{"remaining_percent":1,"resets_at":2}},"quota_error":"e","status":"quota"}
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":"x","last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":0,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+{"account_id":"a","active":true,"cooldown_until":1,"expires_at":0,"kind":"api_key","label":"l","last_used_at":3,"local":{"seven_days":{"input_tokens":0,"interactions":1,"output_tokens":0},"thirty_days":{"input_tokens":0,"interactions":0,"output_tokens":0}},"provider":"p","quota":{"five_hour":{"remaining_percent":1,"resets_at":2}},"quota_error":"e","status":"quota"}
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":-1,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":300,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+{"account_id":"a","active":true,"cooldown_until":1,"expires_at":300,"kind":"api_key","label":"l","last_used_at":3,"local":{"seven_days":{"input_tokens":0,"interactions":1,"output_tokens":0},"thirty_days":{"input_tokens":0,"interactions":0,"output_tokens":0}},"provider":"p","quota":{"five_hour":{"remaining_percent":1,"resets_at":2}},"quota_error":"e","status":"quota"}
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":70000,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+{"account_id":"a","active":true,"cooldown_until":1,"expires_at":70000,"kind":"api_key","label":"l","last_used_at":3,"local":{"seven_days":{"input_tokens":0,"interactions":1,"output_tokens":0},"thirty_days":{"input_tokens":0,"interactions":0,"output_tokens":0}},"provider":"p","quota":{"five_hour":{"remaining_percent":1,"resets_at":2}},"quota_error":"e","status":"quota"}
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+{"account_id":"a","active":true,"cooldown_until":1,"expires_at":2,"kind":"api_key","label":"l","local":{"seven_days":{"input_tokens":0,"interactions":1,"output_tokens":0},"thirty_days":{"input_tokens":0,"interactions":0,"output_tokens":0}},"provider":"p","quota":{"five_hour":{"remaining_percent":1,"resets_at":2}},"quota_error":"e","status":"quota"}
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":null,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+{"account_id":"a","active":true,"cooldown_until":1,"expires_at":2,"kind":"api_key","label":"l","local":{"seven_days":{"input_tokens":0,"interactions":1,"output_tokens":0},"thirty_days":{"input_tokens":0,"interactions":0,"output_tokens":0}},"provider":"p","quota":{"five_hour":{"remaining_percent":1,"resets_at":2}},"quota_error":"e","status":"quota"}
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":"x","quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":0,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+{"account_id":"a","active":true,"cooldown_until":1,"expires_at":2,"kind":"api_key","label":"l","last_used_at":0,"local":{"seven_days":{"input_tokens":0,"interactions":1,"output_tokens":0},"thirty_days":{"input_tokens":0,"interactions":0,"output_tokens":0}},"provider":"p","quota":{"five_hour":{"remaining_percent":1,"resets_at":2}},"quota_error":"e","status":"quota"}
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":-1,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":300,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+{"account_id":"a","active":true,"cooldown_until":1,"expires_at":2,"kind":"api_key","label":"l","last_used_at":300,"local":{"seven_days":{"input_tokens":0,"interactions":1,"output_tokens":0},"thirty_days":{"input_tokens":0,"interactions":0,"output_tokens":0}},"provider":"p","quota":{"five_hour":{"remaining_percent":1,"resets_at":2}},"quota_error":"e","status":"quota"}
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":70000,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+{"account_id":"a","active":true,"cooldown_until":1,"expires_at":2,"kind":"api_key","label":"l","last_used_at":70000,"local":{"seven_days":{"input_tokens":0,"interactions":1,"output_tokens":0},"thirty_days":{"input_tokens":0,"interactions":0,"output_tokens":0}},"provider":"p","quota":{"five_hour":{"remaining_percent":1,"resets_at":2}},"quota_error":"e","status":"quota"}
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":null,"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":"x","quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":0,"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":-1,"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":300,"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":70000,"quota_error":"e","local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"local":{"seven_days":{"interactions":1}}}
+{"account_id":"a","active":true,"cooldown_until":1,"expires_at":2,"kind":"api_key","label":"l","last_used_at":3,"local":{"seven_days":{"input_tokens":0,"interactions":1,"output_tokens":0},"thirty_days":{"input_tokens":0,"interactions":0,"output_tokens":0}},"provider":"p","quota":{"five_hour":{"remaining_percent":1,"resets_at":2}},"status":"quota"}
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":null,"local":{"seven_days":{"interactions":1}}}
+{"account_id":"a","active":true,"cooldown_until":1,"expires_at":2,"kind":"api_key","label":"l","last_used_at":3,"local":{"seven_days":{"input_tokens":0,"interactions":1,"output_tokens":0},"thirty_days":{"input_tokens":0,"interactions":0,"output_tokens":0}},"provider":"p","quota":{"five_hour":{"remaining_percent":1,"resets_at":2}},"status":"quota"}
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"x","local":{"seven_days":{"interactions":1}}}
+{"account_id":"a","active":true,"cooldown_until":1,"expires_at":2,"kind":"api_key","label":"l","last_used_at":3,"local":{"seven_days":{"input_tokens":0,"interactions":1,"output_tokens":0},"thirty_days":{"input_tokens":0,"interactions":0,"output_tokens":0}},"provider":"p","quota":{"five_hour":{"remaining_percent":1,"resets_at":2}},"quota_error":"x","status":"quota"}
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":0,"local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":-1,"local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":300,"local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":70000,"local":{"seven_days":{"interactions":1}}}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e"}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":null}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":"x"}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":0}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":-1}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":300}
+ERR
+usage {"provider":"p","account_id":"a","label":"l","kind":"api_key","active":true,"status":"quota","cooldown_until":1,"expires_at":2,"last_used_at":3,"quota":{"five_hour":{"remaining_percent":1,"resets_at":2},"weekly":null},"quota_error":"e","local":70000}
+ERR
+job {"session_id":"s","id":"j","owner_turn":"t","kind":"service","status":"blocked","sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":false}
+{"cancellation_pending":false,"exit_code":-1,"id":"j","kind":"service","owner_turn":"t","sequence":1,"session_id":"s","status":"blocked","truncated":true}
+job {}
+ERR
+job {"session_id":"s","id":"j","owner_turn":"t","kind":"service","status":"blocked","sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":false,"zz":1}
+ERR
+job {"id":"j","owner_turn":"t","kind":"service","status":"blocked","sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":false}
+ERR
+job {"session_id":null,"id":"j","owner_turn":"t","kind":"service","status":"blocked","sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":false}
+ERR
+job {"session_id":"x","id":"j","owner_turn":"t","kind":"service","status":"blocked","sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":false}
+{"cancellation_pending":false,"exit_code":-1,"id":"j","kind":"service","owner_turn":"t","sequence":1,"session_id":"x","status":"blocked","truncated":true}
+job {"session_id":0,"id":"j","owner_turn":"t","kind":"service","status":"blocked","sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":false}
+ERR
+job {"session_id":-1,"id":"j","owner_turn":"t","kind":"service","status":"blocked","sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":false}
+ERR
+job {"session_id":300,"id":"j","owner_turn":"t","kind":"service","status":"blocked","sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":false}
+ERR
+job {"session_id":70000,"id":"j","owner_turn":"t","kind":"service","status":"blocked","sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":false}
+ERR
+job {"session_id":"s","owner_turn":"t","kind":"service","status":"blocked","sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":false}
+ERR
+job {"session_id":"s","id":null,"owner_turn":"t","kind":"service","status":"blocked","sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":false}
+ERR
+job {"session_id":"s","id":"x","owner_turn":"t","kind":"service","status":"blocked","sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":false}
+{"cancellation_pending":false,"exit_code":-1,"id":"x","kind":"service","owner_turn":"t","sequence":1,"session_id":"s","status":"blocked","truncated":true}
+job {"session_id":"s","id":0,"owner_turn":"t","kind":"service","status":"blocked","sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":false}
+ERR
+job {"session_id":"s","id":-1,"owner_turn":"t","kind":"service","status":"blocked","sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":false}
+ERR
+job {"session_id":"s","id":300,"owner_turn":"t","kind":"service","status":"blocked","sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":false}
+ERR
+job {"session_id":"s","id":70000,"owner_turn":"t","kind":"service","status":"blocked","sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":false}
+ERR
+job {"session_id":"s","id":"j","kind":"service","status":"blocked","sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":false}
+{"cancellation_pending":false,"exit_code":-1,"id":"j","kind":"service","owner_turn":"","sequence":1,"session_id":"s","status":"blocked","truncated":true}
+job {"session_id":"s","id":"j","owner_turn":null,"kind":"service","status":"blocked","sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":false}
+ERR
+job {"session_id":"s","id":"j","owner_turn":"x","kind":"service","status":"blocked","sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":false}
+{"cancellation_pending":false,"exit_code":-1,"id":"j","kind":"service","owner_turn":"x","sequence":1,"session_id":"s","status":"blocked","truncated":true}
+job {"session_id":"s","id":"j","owner_turn":0,"kind":"service","status":"blocked","sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":false}
+ERR
+job {"session_id":"s","id":"j","owner_turn":-1,"kind":"service","status":"blocked","sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":false}
+ERR
+job {"session_id":"s","id":"j","owner_turn":300,"kind":"service","status":"blocked","sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":false}
+ERR
+job {"session_id":"s","id":"j","owner_turn":70000,"kind":"service","status":"blocked","sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":false}
+ERR
+job {"session_id":"s","id":"j","owner_turn":"t","status":"blocked","sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":false}
+{"cancellation_pending":false,"exit_code":-1,"id":"j","kind":"job","owner_turn":"t","sequence":1,"session_id":"s","status":"blocked","truncated":true}
+job {"session_id":"s","id":"j","owner_turn":"t","kind":null,"status":"blocked","sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":false}
+ERR
+job {"session_id":"s","id":"j","owner_turn":"t","kind":"x","status":"blocked","sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":false}
+ERR
+job {"session_id":"s","id":"j","owner_turn":"t","kind":0,"status":"blocked","sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":false}
+ERR
+job {"session_id":"s","id":"j","owner_turn":"t","kind":-1,"status":"blocked","sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":false}
+ERR
+job {"session_id":"s","id":"j","owner_turn":"t","kind":300,"status":"blocked","sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":false}
+ERR
+job {"session_id":"s","id":"j","owner_turn":"t","kind":70000,"status":"blocked","sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":false}
+ERR
+job {"session_id":"s","id":"j","owner_turn":"t","kind":"service","sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":false}
+ERR
+job {"session_id":"s","id":"j","owner_turn":"t","kind":"service","status":null,"sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":false}
+ERR
+job {"session_id":"s","id":"j","owner_turn":"t","kind":"service","status":"x","sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":false}
+ERR
+job {"session_id":"s","id":"j","owner_turn":"t","kind":"service","status":0,"sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":false}
+ERR
+job {"session_id":"s","id":"j","owner_turn":"t","kind":"service","status":-1,"sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":false}
+ERR
+job {"session_id":"s","id":"j","owner_turn":"t","kind":"service","status":300,"sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":false}
+ERR
+job {"session_id":"s","id":"j","owner_turn":"t","kind":"service","status":70000,"sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":false}
+ERR
+job {"session_id":"s","id":"j","owner_turn":"t","kind":"service","status":"blocked","exit_code":-1,"truncated":true,"cancellation_pending":false}
+ERR
+job {"session_id":"s","id":"j","owner_turn":"t","kind":"service","status":"blocked","sequence":null,"exit_code":-1,"truncated":true,"cancellation_pending":false}
+ERR
+job {"session_id":"s","id":"j","owner_turn":"t","kind":"service","status":"blocked","sequence":"x","exit_code":-1,"truncated":true,"cancellation_pending":false}
+ERR
+job {"session_id":"s","id":"j","owner_turn":"t","kind":"service","status":"blocked","sequence":0,"exit_code":-1,"truncated":true,"cancellation_pending":false}
+{"cancellation_pending":false,"exit_code":-1,"id":"j","kind":"service","owner_turn":"t","sequence":0,"session_id":"s","status":"blocked","truncated":true}
+job {"session_id":"s","id":"j","owner_turn":"t","kind":"service","status":"blocked","sequence":-1,"exit_code":-1,"truncated":true,"cancellation_pending":false}
+ERR
+job {"session_id":"s","id":"j","owner_turn":"t","kind":"service","status":"blocked","sequence":300,"exit_code":-1,"truncated":true,"cancellation_pending":false}
+{"cancellation_pending":false,"exit_code":-1,"id":"j","kind":"service","owner_turn":"t","sequence":300,"session_id":"s","status":"blocked","truncated":true}
+job {"session_id":"s","id":"j","owner_turn":"t","kind":"service","status":"blocked","sequence":70000,"exit_code":-1,"truncated":true,"cancellation_pending":false}
+{"cancellation_pending":false,"exit_code":-1,"id":"j","kind":"service","owner_turn":"t","sequence":70000,"session_id":"s","status":"blocked","truncated":true}
+job {"session_id":"s","id":"j","owner_turn":"t","kind":"service","status":"blocked","sequence":1,"truncated":true,"cancellation_pending":false}
+{"cancellation_pending":false,"exit_code":null,"id":"j","kind":"service","owner_turn":"t","sequence":1,"session_id":"s","status":"blocked","truncated":true}
+job {"session_id":"s","id":"j","owner_turn":"t","kind":"service","status":"blocked","sequence":1,"exit_code":null,"truncated":true,"cancellation_pending":false}
+{"cancellation_pending":false,"exit_code":null,"id":"j","kind":"service","owner_turn":"t","sequence":1,"session_id":"s","status":"blocked","truncated":true}
+job {"session_id":"s","id":"j","owner_turn":"t","kind":"service","status":"blocked","sequence":1,"exit_code":"x","truncated":true,"cancellation_pending":false}
+ERR
+job {"session_id":"s","id":"j","owner_turn":"t","kind":"service","status":"blocked","sequence":1,"exit_code":0,"truncated":true,"cancellation_pending":false}
+{"cancellation_pending":false,"exit_code":0,"id":"j","kind":"service","owner_turn":"t","sequence":1,"session_id":"s","status":"blocked","truncated":true}
+job {"session_id":"s","id":"j","owner_turn":"t","kind":"service","status":"blocked","sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":false}
+{"cancellation_pending":false,"exit_code":-1,"id":"j","kind":"service","owner_turn":"t","sequence":1,"session_id":"s","status":"blocked","truncated":true}
+job {"session_id":"s","id":"j","owner_turn":"t","kind":"service","status":"blocked","sequence":1,"exit_code":300,"truncated":true,"cancellation_pending":false}
+{"cancellation_pending":false,"exit_code":300,"id":"j","kind":"service","owner_turn":"t","sequence":1,"session_id":"s","status":"blocked","truncated":true}
+job {"session_id":"s","id":"j","owner_turn":"t","kind":"service","status":"blocked","sequence":1,"exit_code":70000,"truncated":true,"cancellation_pending":false}
+{"cancellation_pending":false,"exit_code":70000,"id":"j","kind":"service","owner_turn":"t","sequence":1,"session_id":"s","status":"blocked","truncated":true}
+job {"session_id":"s","id":"j","owner_turn":"t","kind":"service","status":"blocked","sequence":1,"exit_code":-1,"cancellation_pending":false}
+ERR
+job {"session_id":"s","id":"j","owner_turn":"t","kind":"service","status":"blocked","sequence":1,"exit_code":-1,"truncated":null,"cancellation_pending":false}
+ERR
+job {"session_id":"s","id":"j","owner_turn":"t","kind":"service","status":"blocked","sequence":1,"exit_code":-1,"truncated":"x","cancellation_pending":false}
+ERR
+job {"session_id":"s","id":"j","owner_turn":"t","kind":"service","status":"blocked","sequence":1,"exit_code":-1,"truncated":0,"cancellation_pending":false}
+ERR
+job {"session_id":"s","id":"j","owner_turn":"t","kind":"service","status":"blocked","sequence":1,"exit_code":-1,"truncated":-1,"cancellation_pending":false}
+ERR
+job {"session_id":"s","id":"j","owner_turn":"t","kind":"service","status":"blocked","sequence":1,"exit_code":-1,"truncated":300,"cancellation_pending":false}
+ERR
+job {"session_id":"s","id":"j","owner_turn":"t","kind":"service","status":"blocked","sequence":1,"exit_code":-1,"truncated":70000,"cancellation_pending":false}
+ERR
+job {"session_id":"s","id":"j","owner_turn":"t","kind":"service","status":"blocked","sequence":1,"exit_code":-1,"truncated":true}
+ERR
+job {"session_id":"s","id":"j","owner_turn":"t","kind":"service","status":"blocked","sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":null}
+ERR
+job {"session_id":"s","id":"j","owner_turn":"t","kind":"service","status":"blocked","sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":"x"}
+ERR
+job {"session_id":"s","id":"j","owner_turn":"t","kind":"service","status":"blocked","sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":0}
+ERR
+job {"session_id":"s","id":"j","owner_turn":"t","kind":"service","status":"blocked","sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":-1}
+ERR
+job {"session_id":"s","id":"j","owner_turn":"t","kind":"service","status":"blocked","sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":300}
+ERR
+job {"session_id":"s","id":"j","owner_turn":"t","kind":"service","status":"blocked","sequence":1,"exit_code":-1,"truncated":true,"cancellation_pending":70000}
+ERR
+entry {"session_id":"s","id":"j","kind":"job","status":"stalled","exit_code":1,"command":"c","started_at":1,"finished_at":2}
+{"command":"c","exit_code":1,"finished_at":2,"id":"j","kind":"job","session_id":"s","started_at":1,"status":"stalled"}
+entry {}
+ERR
+entry {"session_id":"s","id":"j","kind":"job","status":"stalled","exit_code":1,"command":"c","started_at":1,"finished_at":2,"zz":1}
+ERR
+entry {"id":"j","kind":"job","status":"stalled","exit_code":1,"command":"c","started_at":1,"finished_at":2}
+ERR
+entry {"session_id":null,"id":"j","kind":"job","status":"stalled","exit_code":1,"command":"c","started_at":1,"finished_at":2}
+ERR
+entry {"session_id":"x","id":"j","kind":"job","status":"stalled","exit_code":1,"command":"c","started_at":1,"finished_at":2}
+{"command":"c","exit_code":1,"finished_at":2,"id":"j","kind":"job","session_id":"x","started_at":1,"status":"stalled"}
+entry {"session_id":0,"id":"j","kind":"job","status":"stalled","exit_code":1,"command":"c","started_at":1,"finished_at":2}
+ERR
+entry {"session_id":-1,"id":"j","kind":"job","status":"stalled","exit_code":1,"command":"c","started_at":1,"finished_at":2}
+ERR
+entry {"session_id":300,"id":"j","kind":"job","status":"stalled","exit_code":1,"command":"c","started_at":1,"finished_at":2}
+ERR
+entry {"session_id":70000,"id":"j","kind":"job","status":"stalled","exit_code":1,"command":"c","started_at":1,"finished_at":2}
+ERR
+entry {"session_id":"s","kind":"job","status":"stalled","exit_code":1,"command":"c","started_at":1,"finished_at":2}
+ERR
+entry {"session_id":"s","id":null,"kind":"job","status":"stalled","exit_code":1,"command":"c","started_at":1,"finished_at":2}
+ERR
+entry {"session_id":"s","id":"x","kind":"job","status":"stalled","exit_code":1,"command":"c","started_at":1,"finished_at":2}
+{"command":"c","exit_code":1,"finished_at":2,"id":"x","kind":"job","session_id":"s","started_at":1,"status":"stalled"}
+entry {"session_id":"s","id":0,"kind":"job","status":"stalled","exit_code":1,"command":"c","started_at":1,"finished_at":2}
+ERR
+entry {"session_id":"s","id":-1,"kind":"job","status":"stalled","exit_code":1,"command":"c","started_at":1,"finished_at":2}
+ERR
+entry {"session_id":"s","id":300,"kind":"job","status":"stalled","exit_code":1,"command":"c","started_at":1,"finished_at":2}
+ERR
+entry {"session_id":"s","id":70000,"kind":"job","status":"stalled","exit_code":1,"command":"c","started_at":1,"finished_at":2}
+ERR
+entry {"session_id":"s","id":"j","status":"stalled","exit_code":1,"command":"c","started_at":1,"finished_at":2}
+{"command":"c","exit_code":1,"finished_at":2,"id":"j","kind":"job","session_id":"s","started_at":1,"status":"stalled"}
+entry {"session_id":"s","id":"j","kind":null,"status":"stalled","exit_code":1,"command":"c","started_at":1,"finished_at":2}
+ERR
+entry {"session_id":"s","id":"j","kind":"x","status":"stalled","exit_code":1,"command":"c","started_at":1,"finished_at":2}
+ERR
+entry {"session_id":"s","id":"j","kind":0,"status":"stalled","exit_code":1,"command":"c","started_at":1,"finished_at":2}
+ERR
+entry {"session_id":"s","id":"j","kind":-1,"status":"stalled","exit_code":1,"command":"c","started_at":1,"finished_at":2}
+ERR
+entry {"session_id":"s","id":"j","kind":300,"status":"stalled","exit_code":1,"command":"c","started_at":1,"finished_at":2}
+ERR
+entry {"session_id":"s","id":"j","kind":70000,"status":"stalled","exit_code":1,"command":"c","started_at":1,"finished_at":2}
+ERR
+entry {"session_id":"s","id":"j","kind":"job","exit_code":1,"command":"c","started_at":1,"finished_at":2}
+ERR
+entry {"session_id":"s","id":"j","kind":"job","status":null,"exit_code":1,"command":"c","started_at":1,"finished_at":2}
+ERR
+entry {"session_id":"s","id":"j","kind":"job","status":"x","exit_code":1,"command":"c","started_at":1,"finished_at":2}
+ERR
+entry {"session_id":"s","id":"j","kind":"job","status":0,"exit_code":1,"command":"c","started_at":1,"finished_at":2}
+ERR
+entry {"session_id":"s","id":"j","kind":"job","status":-1,"exit_code":1,"command":"c","started_at":1,"finished_at":2}
+ERR
+entry {"session_id":"s","id":"j","kind":"job","status":300,"exit_code":1,"command":"c","started_at":1,"finished_at":2}
+ERR
+entry {"session_id":"s","id":"j","kind":"job","status":70000,"exit_code":1,"command":"c","started_at":1,"finished_at":2}
+ERR
+entry {"session_id":"s","id":"j","kind":"job","status":"stalled","command":"c","started_at":1,"finished_at":2}
+{"command":"c","exit_code":null,"finished_at":2,"id":"j","kind":"job","session_id":"s","started_at":1,"status":"stalled"}
+entry {"session_id":"s","id":"j","kind":"job","status":"stalled","exit_code":null,"command":"c","started_at":1,"finished_at":2}
+{"command":"c","exit_code":null,"finished_at":2,"id":"j","kind":"job","session_id":"s","started_at":1,"status":"stalled"}
+entry {"session_id":"s","id":"j","kind":"job","status":"stalled","exit_code":"x","command":"c","started_at":1,"finished_at":2}
+ERR
+entry {"session_id":"s","id":"j","kind":"job","status":"stalled","exit_code":0,"command":"c","started_at":1,"finished_at":2}
+{"command":"c","exit_code":0,"finished_at":2,"id":"j","kind":"job","session_id":"s","started_at":1,"status":"stalled"}
+entry {"session_id":"s","id":"j","kind":"job","status":"stalled","exit_code":-1,"command":"c","started_at":1,"finished_at":2}
+{"command":"c","exit_code":-1,"finished_at":2,"id":"j","kind":"job","session_id":"s","started_at":1,"status":"stalled"}
+entry {"session_id":"s","id":"j","kind":"job","status":"stalled","exit_code":300,"command":"c","started_at":1,"finished_at":2}
+{"command":"c","exit_code":300,"finished_at":2,"id":"j","kind":"job","session_id":"s","started_at":1,"status":"stalled"}
+entry {"session_id":"s","id":"j","kind":"job","status":"stalled","exit_code":70000,"command":"c","started_at":1,"finished_at":2}
+{"command":"c","exit_code":70000,"finished_at":2,"id":"j","kind":"job","session_id":"s","started_at":1,"status":"stalled"}
+entry {"session_id":"s","id":"j","kind":"job","status":"stalled","exit_code":1,"started_at":1,"finished_at":2}
+ERR
+entry {"session_id":"s","id":"j","kind":"job","status":"stalled","exit_code":1,"command":null,"started_at":1,"finished_at":2}
+ERR
+entry {"session_id":"s","id":"j","kind":"job","status":"stalled","exit_code":1,"command":"x","started_at":1,"finished_at":2}
+{"command":"x","exit_code":1,"finished_at":2,"id":"j","kind":"job","session_id":"s","started_at":1,"status":"stalled"}
+entry {"session_id":"s","id":"j","kind":"job","status":"stalled","exit_code":1,"command":0,"started_at":1,"finished_at":2}
+ERR
+entry {"session_id":"s","id":"j","kind":"job","status":"stalled","exit_code":1,"command":-1,"started_at":1,"finished_at":2}
+ERR
+entry {"session_id":"s","id":"j","kind":"job","status":"stalled","exit_code":1,"command":300,"started_at":1,"finished_at":2}
+ERR
+entry {"session_id":"s","id":"j","kind":"job","status":"stalled","exit_code":1,"command":70000,"started_at":1,"finished_at":2}
+ERR
+entry {"session_id":"s","id":"j","kind":"job","status":"stalled","exit_code":1,"command":"c","finished_at":2}
+ERR
+entry {"session_id":"s","id":"j","kind":"job","status":"stalled","exit_code":1,"command":"c","started_at":null,"finished_at":2}
+ERR
+entry {"session_id":"s","id":"j","kind":"job","status":"stalled","exit_code":1,"command":"c","started_at":"x","finished_at":2}
+ERR
+entry {"session_id":"s","id":"j","kind":"job","status":"stalled","exit_code":1,"command":"c","started_at":0,"finished_at":2}
+{"command":"c","exit_code":1,"finished_at":2,"id":"j","kind":"job","session_id":"s","started_at":0,"status":"stalled"}
+entry {"session_id":"s","id":"j","kind":"job","status":"stalled","exit_code":1,"command":"c","started_at":-1,"finished_at":2}
+ERR
+entry {"session_id":"s","id":"j","kind":"job","status":"stalled","exit_code":1,"command":"c","started_at":300,"finished_at":2}
+{"command":"c","exit_code":1,"finished_at":2,"id":"j","kind":"job","session_id":"s","started_at":300,"status":"stalled"}
+entry {"session_id":"s","id":"j","kind":"job","status":"stalled","exit_code":1,"command":"c","started_at":70000,"finished_at":2}
+{"command":"c","exit_code":1,"finished_at":2,"id":"j","kind":"job","session_id":"s","started_at":70000,"status":"stalled"}
+entry {"session_id":"s","id":"j","kind":"job","status":"stalled","exit_code":1,"command":"c","started_at":1}
+ERR
+entry {"session_id":"s","id":"j","kind":"job","status":"stalled","exit_code":1,"command":"c","started_at":1,"finished_at":null}
+ERR
+entry {"session_id":"s","id":"j","kind":"job","status":"stalled","exit_code":1,"command":"c","started_at":1,"finished_at":"x"}
+ERR
+entry {"session_id":"s","id":"j","kind":"job","status":"stalled","exit_code":1,"command":"c","started_at":1,"finished_at":0}
+{"command":"c","exit_code":1,"finished_at":0,"id":"j","kind":"job","session_id":"s","started_at":1,"status":"stalled"}
+entry {"session_id":"s","id":"j","kind":"job","status":"stalled","exit_code":1,"command":"c","started_at":1,"finished_at":-1}
+ERR
+entry {"session_id":"s","id":"j","kind":"job","status":"stalled","exit_code":1,"command":"c","started_at":1,"finished_at":300}
+{"command":"c","exit_code":1,"finished_at":300,"id":"j","kind":"job","session_id":"s","started_at":1,"status":"stalled"}
+entry {"session_id":"s","id":"j","kind":"job","status":"stalled","exit_code":1,"command":"c","started_at":1,"finished_at":70000}
+{"command":"c","exit_code":1,"finished_at":70000,"id":"j","kind":"job","session_id":"s","started_at":1,"status":"stalled"}
+agent {"session_id":"s","id":"a","task":"t","status":"x","started_at":1,"finished_at":2,"output":"o","output_truncated":false,"error":"e"}
+{"error":"e","finished_at":2,"id":"a","output":"o","output_truncated":false,"session_id":"s","started_at":1,"status":"x","task":"t"}
+agent {}
+ERR
+agent {"session_id":"s","id":"a","task":"t","status":"x","started_at":1,"finished_at":2,"output":"o","output_truncated":false,"error":"e","zz":1}
+ERR
+agent {"id":"a","task":"t","status":"x","started_at":1,"finished_at":2,"output":"o","output_truncated":false,"error":"e"}
+ERR
+agent {"session_id":null,"id":"a","task":"t","status":"x","started_at":1,"finished_at":2,"output":"o","output_truncated":false,"error":"e"}
+ERR
+agent {"session_id":"x","id":"a","task":"t","status":"x","started_at":1,"finished_at":2,"output":"o","output_truncated":false,"error":"e"}
+{"error":"e","finished_at":2,"id":"a","output":"o","output_truncated":false,"session_id":"x","started_at":1,"status":"x","task":"t"}
+agent {"session_id":0,"id":"a","task":"t","status":"x","started_at":1,"finished_at":2,"output":"o","output_truncated":false,"error":"e"}
+ERR
+agent {"session_id":-1,"id":"a","task":"t","status":"x","started_at":1,"finished_at":2,"output":"o","output_truncated":false,"error":"e"}
+ERR
+agent {"session_id":300,"id":"a","task":"t","status":"x","started_at":1,"finished_at":2,"output":"o","output_truncated":false,"error":"e"}
+ERR
+agent {"session_id":70000,"id":"a","task":"t","status":"x","started_at":1,"finished_at":2,"output":"o","output_truncated":false,"error":"e"}
+ERR
+agent {"session_id":"s","task":"t","status":"x","started_at":1,"finished_at":2,"output":"o","output_truncated":false,"error":"e"}
+ERR
+agent {"session_id":"s","id":null,"task":"t","status":"x","started_at":1,"finished_at":2,"output":"o","output_truncated":false,"error":"e"}
+ERR
+agent {"session_id":"s","id":"x","task":"t","status":"x","started_at":1,"finished_at":2,"output":"o","output_truncated":false,"error":"e"}
+{"error":"e","finished_at":2,"id":"x","output":"o","output_truncated":false,"session_id":"s","started_at":1,"status":"x","task":"t"}
+agent {"session_id":"s","id":0,"task":"t","status":"x","started_at":1,"finished_at":2,"output":"o","output_truncated":false,"error":"e"}
+ERR
+agent {"session_id":"s","id":-1,"task":"t","status":"x","started_at":1,"finished_at":2,"output":"o","output_truncated":false,"error":"e"}
+ERR
+agent {"session_id":"s","id":300,"task":"t","status":"x","started_at":1,"finished_at":2,"output":"o","output_truncated":false,"error":"e"}
+ERR
+agent {"session_id":"s","id":70000,"task":"t","status":"x","started_at":1,"finished_at":2,"output":"o","output_truncated":false,"error":"e"}
+ERR
+agent {"session_id":"s","id":"a","status":"x","started_at":1,"finished_at":2,"output":"o","output_truncated":false,"error":"e"}
+ERR
+agent {"session_id":"s","id":"a","task":null,"status":"x","started_at":1,"finished_at":2,"output":"o","output_truncated":false,"error":"e"}
+ERR
+agent {"session_id":"s","id":"a","task":"x","status":"x","started_at":1,"finished_at":2,"output":"o","output_truncated":false,"error":"e"}
+{"error":"e","finished_at":2,"id":"a","output":"o","output_truncated":false,"session_id":"s","started_at":1,"status":"x","task":"x"}
+agent {"session_id":"s","id":"a","task":0,"status":"x","started_at":1,"finished_at":2,"output":"o","output_truncated":false,"error":"e"}
+ERR
+agent {"session_id":"s","id":"a","task":-1,"status":"x","started_at":1,"finished_at":2,"output":"o","output_truncated":false,"error":"e"}
+ERR
+agent {"session_id":"s","id":"a","task":300,"status":"x","started_at":1,"finished_at":2,"output":"o","output_truncated":false,"error":"e"}
+ERR
+agent {"session_id":"s","id":"a","task":70000,"status":"x","started_at":1,"finished_at":2,"output":"o","output_truncated":false,"error":"e"}
+ERR
+agent {"session_id":"s","id":"a","task":"t","started_at":1,"finished_at":2,"output":"o","output_truncated":false,"error":"e"}
+ERR
+agent {"session_id":"s","id":"a","task":"t","status":null,"started_at":1,"finished_at":2,"output":"o","output_truncated":false,"error":"e"}
+ERR
+agent {"session_id":"s","id":"a","task":"t","status":"x","started_at":1,"finished_at":2,"output":"o","output_truncated":false,"error":"e"}
+{"error":"e","finished_at":2,"id":"a","output":"o","output_truncated":false,"session_id":"s","started_at":1,"status":"x","task":"t"}
+agent {"session_id":"s","id":"a","task":"t","status":0,"started_at":1,"finished_at":2,"output":"o","output_truncated":false,"error":"e"}
+ERR
+agent {"session_id":"s","id":"a","task":"t","status":-1,"started_at":1,"finished_at":2,"output":"o","output_truncated":false,"error":"e"}
+ERR
+agent {"session_id":"s","id":"a","task":"t","status":300,"started_at":1,"finished_at":2,"output":"o","output_truncated":false,"error":"e"}
+ERR
+agent {"session_id":"s","id":"a","task":"t","status":70000,"started_at":1,"finished_at":2,"output":"o","output_truncated":false,"error":"e"}
+ERR
+agent {"session_id":"s","id":"a","task":"t","status":"x","finished_at":2,"output":"o","output_truncated":false,"error":"e"}
+ERR
+agent {"session_id":"s","id":"a","task":"t","status":"x","started_at":null,"finished_at":2,"output":"o","output_truncated":false,"error":"e"}
+ERR
+agent {"session_id":"s","id":"a","task":"t","status":"x","started_at":"x","finished_at":2,"output":"o","output_truncated":false,"error":"e"}
+ERR
+agent {"session_id":"s","id":"a","task":"t","status":"x","started_at":0,"finished_at":2,"output":"o","output_truncated":false,"error":"e"}
+{"error":"e","finished_at":2,"id":"a","output":"o","output_truncated":false,"session_id":"s","started_at":0,"status":"x","task":"t"}
+agent {"session_id":"s","id":"a","task":"t","status":"x","started_at":-1,"finished_at":2,"output":"o","output_truncated":false,"error":"e"}
+ERR
+agent {"session_id":"s","id":"a","task":"t","status":"x","started_at":300,"finished_at":2,"output":"o","output_truncated":false,"error":"e"}
+{"error":"e","finished_at":2,"id":"a","output":"o","output_truncated":false,"session_id":"s","started_at":300,"status":"x","task":"t"}
+agent {"session_id":"s","id":"a","task":"t","status":"x","started_at":70000,"finished_at":2,"output":"o","output_truncated":false,"error":"e"}
+{"error":"e","finished_at":2,"id":"a","output":"o","output_truncated":false,"session_id":"s","started_at":70000,"status":"x","task":"t"}
+agent {"session_id":"s","id":"a","task":"t","status":"x","started_at":1,"output":"o","output_truncated":false,"error":"e"}
+ERR
+agent {"session_id":"s","id":"a","task":"t","status":"x","started_at":1,"finished_at":null,"output":"o","output_truncated":false,"error":"e"}
+ERR
+agent {"session_id":"s","id":"a","task":"t","status":"x","started_at":1,"finished_at":"x","output":"o","output_truncated":false,"error":"e"}
+ERR
+agent {"session_id":"s","id":"a","task":"t","status":"x","started_at":1,"finished_at":0,"output":"o","output_truncated":false,"error":"e"}
+{"error":"e","finished_at":0,"id":"a","output":"o","output_truncated":false,"session_id":"s","started_at":1,"status":"x","task":"t"}
+agent {"session_id":"s","id":"a","task":"t","status":"x","started_at":1,"finished_at":-1,"output":"o","output_truncated":false,"error":"e"}
+ERR
+agent {"session_id":"s","id":"a","task":"t","status":"x","started_at":1,"finished_at":300,"output":"o","output_truncated":false,"error":"e"}
+{"error":"e","finished_at":300,"id":"a","output":"o","output_truncated":false,"session_id":"s","started_at":1,"status":"x","task":"t"}
+agent {"session_id":"s","id":"a","task":"t","status":"x","started_at":1,"finished_at":70000,"output":"o","output_truncated":false,"error":"e"}
+{"error":"e","finished_at":70000,"id":"a","output":"o","output_truncated":false,"session_id":"s","started_at":1,"status":"x","task":"t"}
+agent {"session_id":"s","id":"a","task":"t","status":"x","started_at":1,"finished_at":2,"output_truncated":false,"error":"e"}
+ERR
+agent {"session_id":"s","id":"a","task":"t","status":"x","started_at":1,"finished_at":2,"output":null,"output_truncated":false,"error":"e"}
+ERR
+agent {"session_id":"s","id":"a","task":"t","status":"x","started_at":1,"finished_at":2,"output":"x","output_truncated":false,"error":"e"}
+{"error":"e","finished_at":2,"id":"a","output":"x","output_truncated":false,"session_id":"s","started_at":1,"status":"x","task":"t"}
+agent {"session_id":"s","id":"a","task":"t","status":"x","started_at":1,"finished_at":2,"output":0,"output_truncated":false,"error":"e"}
+ERR
+agent {"session_id":"s","id":"a","task":"t","status":"x","started_at":1,"finished_at":2,"output":-1,"output_truncated":false,"error":"e"}
+ERR
+agent {"session_id":"s","id":"a","task":"t","status":"x","started_at":1,"finished_at":2,"output":300,"output_truncated":false,"error":"e"}
+ERR
+agent {"session_id":"s","id":"a","task":"t","status":"x","started_at":1,"finished_at":2,"output":70000,"output_truncated":false,"error":"e"}
+ERR
+agent {"session_id":"s","id":"a","task":"t","status":"x","started_at":1,"finished_at":2,"output":"o","error":"e"}
+ERR
+agent {"session_id":"s","id":"a","task":"t","status":"x","started_at":1,"finished_at":2,"output":"o","output_truncated":null,"error":"e"}
+ERR
+agent {"session_id":"s","id":"a","task":"t","status":"x","started_at":1,"finished_at":2,"output":"o","output_truncated":"x","error":"e"}
+ERR
+agent {"session_id":"s","id":"a","task":"t","status":"x","started_at":1,"finished_at":2,"output":"o","output_truncated":0,"error":"e"}
+ERR
+agent {"session_id":"s","id":"a","task":"t","status":"x","started_at":1,"finished_at":2,"output":"o","output_truncated":-1,"error":"e"}
+ERR
+agent {"session_id":"s","id":"a","task":"t","status":"x","started_at":1,"finished_at":2,"output":"o","output_truncated":300,"error":"e"}
+ERR
+agent {"session_id":"s","id":"a","task":"t","status":"x","started_at":1,"finished_at":2,"output":"o","output_truncated":70000,"error":"e"}
+ERR
+agent {"session_id":"s","id":"a","task":"t","status":"x","started_at":1,"finished_at":2,"output":"o","output_truncated":false}
+{"error":null,"finished_at":2,"id":"a","output":"o","output_truncated":false,"session_id":"s","started_at":1,"status":"x","task":"t"}
+agent {"session_id":"s","id":"a","task":"t","status":"x","started_at":1,"finished_at":2,"output":"o","output_truncated":false,"error":null}
+{"error":null,"finished_at":2,"id":"a","output":"o","output_truncated":false,"session_id":"s","started_at":1,"status":"x","task":"t"}
+agent {"session_id":"s","id":"a","task":"t","status":"x","started_at":1,"finished_at":2,"output":"o","output_truncated":false,"error":"x"}
+{"error":"x","finished_at":2,"id":"a","output":"o","output_truncated":false,"session_id":"s","started_at":1,"status":"x","task":"t"}
+agent {"session_id":"s","id":"a","task":"t","status":"x","started_at":1,"finished_at":2,"output":"o","output_truncated":false,"error":0}
+ERR
+agent {"session_id":"s","id":"a","task":"t","status":"x","started_at":1,"finished_at":2,"output":"o","output_truncated":false,"error":-1}
+ERR
+agent {"session_id":"s","id":"a","task":"t","status":"x","started_at":1,"finished_at":2,"output":"o","output_truncated":false,"error":300}
+ERR
+agent {"session_id":"s","id":"a","task":"t","status":"x","started_at":1,"finished_at":2,"output":"o","output_truncated":false,"error":70000}
+ERR
+message {"role":"r","text":"t","tool":"n","is_error":false}
+{"is_error":false,"role":"r","text":"t","tool":"n"}
+message {}
+ERR
+message {"role":"r","text":"t","tool":"n","is_error":false,"zz":1}
+ERR
+message {"text":"t","tool":"n","is_error":false}
+ERR
+message {"role":null,"text":"t","tool":"n","is_error":false}
+ERR
+message {"role":"x","text":"t","tool":"n","is_error":false}
+{"is_error":false,"role":"x","text":"t","tool":"n"}
+message {"role":0,"text":"t","tool":"n","is_error":false}
+ERR
+message {"role":-1,"text":"t","tool":"n","is_error":false}
+ERR
+message {"role":300,"text":"t","tool":"n","is_error":false}
+ERR
+message {"role":70000,"text":"t","tool":"n","is_error":false}
+ERR
+message {"role":"r","tool":"n","is_error":false}
+ERR
+message {"role":"r","text":null,"tool":"n","is_error":false}
+ERR
+message {"role":"r","text":"x","tool":"n","is_error":false}
+{"is_error":false,"role":"r","text":"x","tool":"n"}
+message {"role":"r","text":0,"tool":"n","is_error":false}
+ERR
+message {"role":"r","text":-1,"tool":"n","is_error":false}
+ERR
+message {"role":"r","text":300,"tool":"n","is_error":false}
+ERR
+message {"role":"r","text":70000,"tool":"n","is_error":false}
+ERR
+message {"role":"r","text":"t","is_error":false}
+{"is_error":false,"role":"r","text":"t","tool":null}
+message {"role":"r","text":"t","tool":null,"is_error":false}
+{"is_error":false,"role":"r","text":"t","tool":null}
+message {"role":"r","text":"t","tool":"x","is_error":false}
+{"is_error":false,"role":"r","text":"t","tool":"x"}
+message {"role":"r","text":"t","tool":0,"is_error":false}
+ERR
+message {"role":"r","text":"t","tool":-1,"is_error":false}
+ERR
+message {"role":"r","text":"t","tool":300,"is_error":false}
+ERR
+message {"role":"r","text":"t","tool":70000,"is_error":false}
+ERR
+message {"role":"r","text":"t","tool":"n"}
+ERR
+message {"role":"r","text":"t","tool":"n","is_error":null}
+ERR
+message {"role":"r","text":"t","tool":"n","is_error":"x"}
+ERR
+message {"role":"r","text":"t","tool":"n","is_error":0}
+ERR
+message {"role":"r","text":"t","tool":"n","is_error":-1}
+ERR
+message {"role":"r","text":"t","tool":"n","is_error":300}
+ERR
+message {"role":"r","text":"t","tool":"n","is_error":70000}
+ERR
+page {"prompt_id":1,"index":2,"archived":true,"favorite":true,"detached":true}
+{"archived":true,"detached":true,"favorite":true,"index":2,"prompt_id":1}
+page {}
+ERR
+page {"prompt_id":1,"index":2,"archived":true,"favorite":true,"detached":true,"zz":1}
+{"archived":true,"detached":true,"favorite":true,"index":2,"prompt_id":1}
+page {"index":2,"archived":true,"favorite":true,"detached":true}
+ERR
+page {"prompt_id":null,"index":2,"archived":true,"favorite":true,"detached":true}
+ERR
+page {"prompt_id":"x","index":2,"archived":true,"favorite":true,"detached":true}
+ERR
+page {"prompt_id":0,"index":2,"archived":true,"favorite":true,"detached":true}
+{"archived":true,"detached":true,"favorite":true,"index":2,"prompt_id":0}
+page {"prompt_id":-1,"index":2,"archived":true,"favorite":true,"detached":true}
+ERR
+page {"prompt_id":300,"index":2,"archived":true,"favorite":true,"detached":true}
+{"archived":true,"detached":true,"favorite":true,"index":2,"prompt_id":300}
+page {"prompt_id":70000,"index":2,"archived":true,"favorite":true,"detached":true}
+{"archived":true,"detached":true,"favorite":true,"index":2,"prompt_id":70000}
+page {"prompt_id":1,"archived":true,"favorite":true,"detached":true}
+ERR
+page {"prompt_id":1,"index":null,"archived":true,"favorite":true,"detached":true}
+ERR
+page {"prompt_id":1,"index":"x","archived":true,"favorite":true,"detached":true}
+ERR
+page {"prompt_id":1,"index":0,"archived":true,"favorite":true,"detached":true}
+{"archived":true,"detached":true,"favorite":true,"index":0,"prompt_id":1}
+page {"prompt_id":1,"index":-1,"archived":true,"favorite":true,"detached":true}
+ERR
+page {"prompt_id":1,"index":300,"archived":true,"favorite":true,"detached":true}
+{"archived":true,"detached":true,"favorite":true,"index":300,"prompt_id":1}
+page {"prompt_id":1,"index":70000,"archived":true,"favorite":true,"detached":true}
+{"archived":true,"detached":true,"favorite":true,"index":70000,"prompt_id":1}
+page {"prompt_id":1,"index":2,"favorite":true,"detached":true}
+{"archived":null,"detached":true,"favorite":true,"index":2,"prompt_id":1}
+page {"prompt_id":1,"index":2,"archived":null,"favorite":true,"detached":true}
+{"archived":null,"detached":true,"favorite":true,"index":2,"prompt_id":1}
+page {"prompt_id":1,"index":2,"archived":"x","favorite":true,"detached":true}
+ERR
+page {"prompt_id":1,"index":2,"archived":0,"favorite":true,"detached":true}
+ERR
+page {"prompt_id":1,"index":2,"archived":-1,"favorite":true,"detached":true}
+ERR
+page {"prompt_id":1,"index":2,"archived":300,"favorite":true,"detached":true}
+ERR
+page {"prompt_id":1,"index":2,"archived":70000,"favorite":true,"detached":true}
+ERR
+page {"prompt_id":1,"index":2,"archived":true,"detached":true}
+{"archived":true,"detached":true,"favorite":false,"index":2,"prompt_id":1}
+page {"prompt_id":1,"index":2,"archived":true,"favorite":null,"detached":true}
+ERR
+page {"prompt_id":1,"index":2,"archived":true,"favorite":"x","detached":true}
+ERR
+page {"prompt_id":1,"index":2,"archived":true,"favorite":0,"detached":true}
+ERR
+page {"prompt_id":1,"index":2,"archived":true,"favorite":-1,"detached":true}
+ERR
+page {"prompt_id":1,"index":2,"archived":true,"favorite":300,"detached":true}
+ERR
+page {"prompt_id":1,"index":2,"archived":true,"favorite":70000,"detached":true}
+ERR
+page {"prompt_id":1,"index":2,"archived":true,"favorite":true}
+{"archived":true,"detached":false,"favorite":true,"index":2,"prompt_id":1}
+page {"prompt_id":1,"index":2,"archived":true,"favorite":true,"detached":null}
+ERR
+page {"prompt_id":1,"index":2,"archived":true,"favorite":true,"detached":"x"}
+ERR
+page {"prompt_id":1,"index":2,"archived":true,"favorite":true,"detached":0}
+ERR
+page {"prompt_id":1,"index":2,"archived":true,"favorite":true,"detached":-1}
+ERR
+page {"prompt_id":1,"index":2,"archived":true,"favorite":true,"detached":300}
+ERR
+page {"prompt_id":1,"index":2,"archived":true,"favorite":true,"detached":70000}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":"c","default":false,"description":"d","group":"g","key":"k","kind":"k","max_length":3,"order":4,"restriction":"r","saved":[null],"scope":"s","source":"s","value":{"b":1.0}}],"revision":1}
+snapshot {}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4,"zz":1}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":"c","default":false,"description":"d","group":"g","key":"k","kind":"k","max_length":3,"order":4,"restriction":"r","saved":[null],"scope":"s","source":"s","value":{"b":1.0}}],"revision":1}
+snapshot {"revision":1,"entries":[{"group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":null,"group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"x","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":"c","default":false,"description":"d","group":"g","key":"x","kind":"k","max_length":3,"order":4,"restriction":"r","saved":[null],"scope":"s","source":"s","value":{"b":1.0}}],"revision":1}
+snapshot {"revision":1,"entries":[{"key":0,"group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":-1,"group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":300,"group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":70000,"group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":null,"value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"x","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":"c","default":false,"description":"d","group":"x","key":"k","kind":"k","max_length":3,"order":4,"restriction":"r","saved":[null],"scope":"s","source":"s","value":{"b":1.0}}],"revision":1}
+snapshot {"revision":1,"entries":[{"key":"k","group":0,"value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":-1,"value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":300,"value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":70000,"value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":null,"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":"c","default":false,"description":"d","group":"g","key":"k","kind":"k","max_length":3,"order":4,"restriction":"r","saved":[null],"scope":"s","source":"s","value":null}],"revision":1}
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":"x","saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":"c","default":false,"description":"d","group":"g","key":"k","kind":"k","max_length":3,"order":4,"restriction":"r","saved":[null],"scope":"s","source":"s","value":"x"}],"revision":1}
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":0,"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":"c","default":false,"description":"d","group":"g","key":"k","kind":"k","max_length":3,"order":4,"restriction":"r","saved":[null],"scope":"s","source":"s","value":0}],"revision":1}
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":-1,"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":"c","default":false,"description":"d","group":"g","key":"k","kind":"k","max_length":3,"order":4,"restriction":"r","saved":[null],"scope":"s","source":"s","value":-1}],"revision":1}
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":300,"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":"c","default":false,"description":"d","group":"g","key":"k","kind":"k","max_length":3,"order":4,"restriction":"r","saved":[null],"scope":"s","source":"s","value":300}],"revision":1}
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":70000,"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":"c","default":false,"description":"d","group":"g","key":"k","kind":"k","max_length":3,"order":4,"restriction":"r","saved":[null],"scope":"s","source":"s","value":70000}],"revision":1}
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":"c","default":false,"description":"d","group":"g","key":"k","kind":"k","max_length":3,"order":4,"restriction":"r","saved":null,"scope":"s","source":"s","value":{"b":1.0}}],"revision":1}
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":null,"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":"c","default":false,"description":"d","group":"g","key":"k","kind":"k","max_length":3,"order":4,"restriction":"r","saved":null,"scope":"s","source":"s","value":{"b":1.0}}],"revision":1}
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":"x","source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":"c","default":false,"description":"d","group":"g","key":"k","kind":"k","max_length":3,"order":4,"restriction":"r","saved":"x","scope":"s","source":"s","value":{"b":1.0}}],"revision":1}
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":0,"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":"c","default":false,"description":"d","group":"g","key":"k","kind":"k","max_length":3,"order":4,"restriction":"r","saved":0,"scope":"s","source":"s","value":{"b":1.0}}],"revision":1}
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":-1,"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":"c","default":false,"description":"d","group":"g","key":"k","kind":"k","max_length":3,"order":4,"restriction":"r","saved":-1,"scope":"s","source":"s","value":{"b":1.0}}],"revision":1}
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":300,"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":"c","default":false,"description":"d","group":"g","key":"k","kind":"k","max_length":3,"order":4,"restriction":"r","saved":300,"scope":"s","source":"s","value":{"b":1.0}}],"revision":1}
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":70000,"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":"c","default":false,"description":"d","group":"g","key":"k","kind":"k","max_length":3,"order":4,"restriction":"r","saved":70000,"scope":"s","source":"s","value":{"b":1.0}}],"revision":1}
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":null,"scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"x","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":"c","default":false,"description":"d","group":"g","key":"k","kind":"k","max_length":3,"order":4,"restriction":"r","saved":[null],"scope":"s","source":"x","value":{"b":1.0}}],"revision":1}
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":0,"scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":-1,"scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":300,"scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":70000,"scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":null,"application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"x","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":"c","default":false,"description":"d","group":"g","key":"k","kind":"k","max_length":3,"order":4,"restriction":"r","saved":[null],"scope":"x","source":"s","value":{"b":1.0}}],"revision":1}
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":0,"application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":-1,"application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":300,"application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":70000,"application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":null,"restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"x","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+{"entries":[{"application":"x","choices":[null,"a"],"confirmation":"c","default":false,"description":"d","group":"g","key":"k","kind":"k","max_length":3,"order":4,"restriction":"r","saved":[null],"scope":"s","source":"s","value":{"b":1.0}}],"revision":1}
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":0,"restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":-1,"restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":300,"restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":70000,"restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":"c","default":false,"description":"d","group":"g","key":"k","kind":"k","max_length":3,"order":4,"restriction":null,"saved":[null],"scope":"s","source":"s","value":{"b":1.0}}],"revision":1}
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":null,"choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":"c","default":false,"description":"d","group":"g","key":"k","kind":"k","max_length":3,"order":4,"restriction":null,"saved":[null],"scope":"s","source":"s","value":{"b":1.0}}],"revision":1}
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"x","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":"c","default":false,"description":"d","group":"g","key":"k","kind":"k","max_length":3,"order":4,"restriction":"x","saved":[null],"scope":"s","source":"s","value":{"b":1.0}}],"revision":1}
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":0,"choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":-1,"choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":300,"choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":70000,"choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":null,"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":"x","confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":0,"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":-1,"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":300,"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":70000,"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":null,"default":false,"description":"d","group":"g","key":"k","kind":"k","max_length":3,"order":4,"restriction":"r","saved":[null],"scope":"s","source":"s","value":{"b":1.0}}],"revision":1}
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":null,"kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":null,"default":false,"description":"d","group":"g","key":"k","kind":"k","max_length":3,"order":4,"restriction":"r","saved":[null],"scope":"s","source":"s","value":{"b":1.0}}],"revision":1}
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"x","kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":"x","default":false,"description":"d","group":"g","key":"k","kind":"k","max_length":3,"order":4,"restriction":"r","saved":[null],"scope":"s","source":"s","value":{"b":1.0}}],"revision":1}
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":0,"kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":-1,"kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":300,"kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":70000,"kind":"k","description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","description":"d","default":false,"max_length":3,"order":4}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":"c","default":false,"description":"d","group":"g","key":"k","kind":"","max_length":3,"order":4,"restriction":"r","saved":[null],"scope":"s","source":"s","value":{"b":1.0}}],"revision":1}
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":null,"description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"x","description":"d","default":false,"max_length":3,"order":4}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":"c","default":false,"description":"d","group":"g","key":"k","kind":"x","max_length":3,"order":4,"restriction":"r","saved":[null],"scope":"s","source":"s","value":{"b":1.0}}],"revision":1}
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":0,"description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":-1,"description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":300,"description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":70000,"description":"d","default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","default":false,"max_length":3,"order":4}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":"c","default":false,"description":"","group":"g","key":"k","kind":"k","max_length":3,"order":4,"restriction":"r","saved":[null],"scope":"s","source":"s","value":{"b":1.0}}],"revision":1}
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":null,"default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"x","default":false,"max_length":3,"order":4}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":"c","default":false,"description":"x","group":"g","key":"k","kind":"k","max_length":3,"order":4,"restriction":"r","saved":[null],"scope":"s","source":"s","value":{"b":1.0}}],"revision":1}
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":0,"default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":-1,"default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":300,"default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":70000,"default":false,"max_length":3,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","max_length":3,"order":4}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":"c","default":null,"description":"d","group":"g","key":"k","kind":"k","max_length":3,"order":4,"restriction":"r","saved":[null],"scope":"s","source":"s","value":{"b":1.0}}],"revision":1}
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":null,"max_length":3,"order":4}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":"c","default":null,"description":"d","group":"g","key":"k","kind":"k","max_length":3,"order":4,"restriction":"r","saved":[null],"scope":"s","source":"s","value":{"b":1.0}}],"revision":1}
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":"x","max_length":3,"order":4}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":"c","default":"x","description":"d","group":"g","key":"k","kind":"k","max_length":3,"order":4,"restriction":"r","saved":[null],"scope":"s","source":"s","value":{"b":1.0}}],"revision":1}
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":0,"max_length":3,"order":4}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":"c","default":0,"description":"d","group":"g","key":"k","kind":"k","max_length":3,"order":4,"restriction":"r","saved":[null],"scope":"s","source":"s","value":{"b":1.0}}],"revision":1}
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":-1,"max_length":3,"order":4}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":"c","default":-1,"description":"d","group":"g","key":"k","kind":"k","max_length":3,"order":4,"restriction":"r","saved":[null],"scope":"s","source":"s","value":{"b":1.0}}],"revision":1}
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":300,"max_length":3,"order":4}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":"c","default":300,"description":"d","group":"g","key":"k","kind":"k","max_length":3,"order":4,"restriction":"r","saved":[null],"scope":"s","source":"s","value":{"b":1.0}}],"revision":1}
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":70000,"max_length":3,"order":4}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":"c","default":70000,"description":"d","group":"g","key":"k","kind":"k","max_length":3,"order":4,"restriction":"r","saved":[null],"scope":"s","source":"s","value":{"b":1.0}}],"revision":1}
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"order":4}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":"c","default":false,"description":"d","group":"g","key":"k","kind":"k","max_length":0,"order":4,"restriction":"r","saved":[null],"scope":"s","source":"s","value":{"b":1.0}}],"revision":1}
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":null,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":"x","order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":0,"order":4}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":"c","default":false,"description":"d","group":"g","key":"k","kind":"k","max_length":0,"order":4,"restriction":"r","saved":[null],"scope":"s","source":"s","value":{"b":1.0}}],"revision":1}
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":-1,"order":4}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":300,"order":4}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":"c","default":false,"description":"d","group":"g","key":"k","kind":"k","max_length":300,"order":4,"restriction":"r","saved":[null],"scope":"s","source":"s","value":{"b":1.0}}],"revision":1}
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":70000,"order":4}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":"c","default":false,"description":"d","group":"g","key":"k","kind":"k","max_length":70000,"order":4,"restriction":"r","saved":[null],"scope":"s","source":"s","value":{"b":1.0}}],"revision":1}
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":"c","default":false,"description":"d","group":"g","key":"k","kind":"k","max_length":3,"order":0,"restriction":"r","saved":[null],"scope":"s","source":"s","value":{"b":1.0}}],"revision":1}
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":null}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":"x"}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":0}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":"c","default":false,"description":"d","group":"g","key":"k","kind":"k","max_length":3,"order":0,"restriction":"r","saved":[null],"scope":"s","source":"s","value":{"b":1.0}}],"revision":1}
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":-1}]}
+ERR
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":300}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":"c","default":false,"description":"d","group":"g","key":"k","kind":"k","max_length":3,"order":300,"restriction":"r","saved":[null],"scope":"s","source":"s","value":{"b":1.0}}],"revision":1}
+snapshot {"revision":1,"entries":[{"key":"k","group":"g","value":{"b":1.0},"saved":[null],"source":"s","scope":"s","application":"a","restriction":"r","choices":[null,"a"],"confirmation":"c","kind":"k","description":"d","default":false,"max_length":3,"order":70000}]}
+{"entries":[{"application":"a","choices":[null,"a"],"confirmation":"c","default":false,"description":"d","group":"g","key":"k","kind":"k","max_length":3,"order":70000,"restriction":"r","saved":[null],"scope":"s","source":"s","value":{"b":1.0}}],"revision":1}
+proxy {"port":1,"provider_model":"current","reasoning_level":"low","compatibility":"both","max_body_bytes":2048}
+{"compatibility":"both","max_body_bytes":2048,"port":1,"provider_model":"current","reasoning_level":"low"}
+proxy {}
+{"compatibility":"auto","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"port":1,"provider_model":"current","reasoning_level":"low","compatibility":"both","max_body_bytes":2048,"zz":1}
+ERR
+proxy {"provider_model":"current","reasoning_level":"low","compatibility":"both","max_body_bytes":2048}
+{"compatibility":"both","max_body_bytes":2048,"port":9001,"provider_model":"current","reasoning_level":"low"}
+proxy {"port":null,"provider_model":"current","reasoning_level":"low","compatibility":"both","max_body_bytes":2048}
+ERR
+proxy {"port":"x","provider_model":"current","reasoning_level":"low","compatibility":"both","max_body_bytes":2048}
+ERR
+proxy {"port":0,"provider_model":"current","reasoning_level":"low","compatibility":"both","max_body_bytes":2048}
+{"compatibility":"both","max_body_bytes":2048,"port":0,"provider_model":"current","reasoning_level":"low"}
+proxy {"port":-1,"provider_model":"current","reasoning_level":"low","compatibility":"both","max_body_bytes":2048}
+ERR
+proxy {"port":300,"provider_model":"current","reasoning_level":"low","compatibility":"both","max_body_bytes":2048}
+{"compatibility":"both","max_body_bytes":2048,"port":300,"provider_model":"current","reasoning_level":"low"}
+proxy {"port":70000,"provider_model":"current","reasoning_level":"low","compatibility":"both","max_body_bytes":2048}
+ERR
+proxy {"port":1,"reasoning_level":"low","compatibility":"both","max_body_bytes":2048}
+{"compatibility":"both","max_body_bytes":2048,"port":1,"provider_model":"current","reasoning_level":"low"}
+proxy {"port":1,"provider_model":null,"reasoning_level":"low","compatibility":"both","max_body_bytes":2048}
+ERR
+proxy {"port":1,"provider_model":"x","reasoning_level":"low","compatibility":"both","max_body_bytes":2048}
+{"compatibility":"both","max_body_bytes":2048,"port":1,"provider_model":"x","reasoning_level":"low"}
+proxy {"port":1,"provider_model":0,"reasoning_level":"low","compatibility":"both","max_body_bytes":2048}
+ERR
+proxy {"port":1,"provider_model":-1,"reasoning_level":"low","compatibility":"both","max_body_bytes":2048}
+ERR
+proxy {"port":1,"provider_model":300,"reasoning_level":"low","compatibility":"both","max_body_bytes":2048}
+ERR
+proxy {"port":1,"provider_model":70000,"reasoning_level":"low","compatibility":"both","max_body_bytes":2048}
+ERR
+proxy {"port":1,"provider_model":"current","compatibility":"both","max_body_bytes":2048}
+{"compatibility":"both","max_body_bytes":2048,"port":1,"provider_model":"current","reasoning_level":"default"}
+proxy {"port":1,"provider_model":"current","reasoning_level":null,"compatibility":"both","max_body_bytes":2048}
+ERR
+proxy {"port":1,"provider_model":"current","reasoning_level":"x","compatibility":"both","max_body_bytes":2048}
+{"compatibility":"both","max_body_bytes":2048,"port":1,"provider_model":"current","reasoning_level":"x"}
+proxy {"port":1,"provider_model":"current","reasoning_level":0,"compatibility":"both","max_body_bytes":2048}
+ERR
+proxy {"port":1,"provider_model":"current","reasoning_level":-1,"compatibility":"both","max_body_bytes":2048}
+ERR
+proxy {"port":1,"provider_model":"current","reasoning_level":300,"compatibility":"both","max_body_bytes":2048}
+ERR
+proxy {"port":1,"provider_model":"current","reasoning_level":70000,"compatibility":"both","max_body_bytes":2048}
+ERR
+proxy {"port":1,"provider_model":"current","reasoning_level":"low","max_body_bytes":2048}
+{"compatibility":"auto","max_body_bytes":2048,"port":1,"provider_model":"current","reasoning_level":"low"}
+proxy {"port":1,"provider_model":"current","reasoning_level":"low","compatibility":null,"max_body_bytes":2048}
+{"compatibility":"auto","max_body_bytes":2048,"port":1,"provider_model":"current","reasoning_level":"low"}
+proxy {"port":1,"provider_model":"current","reasoning_level":"low","compatibility":"x","max_body_bytes":2048}
+ERR
+proxy {"port":1,"provider_model":"current","reasoning_level":"low","compatibility":0,"max_body_bytes":2048}
+ERR
+proxy {"port":1,"provider_model":"current","reasoning_level":"low","compatibility":-1,"max_body_bytes":2048}
+ERR
+proxy {"port":1,"provider_model":"current","reasoning_level":"low","compatibility":300,"max_body_bytes":2048}
+ERR
+proxy {"port":1,"provider_model":"current","reasoning_level":"low","compatibility":70000,"max_body_bytes":2048}
+ERR
+proxy {"port":1,"provider_model":"current","reasoning_level":"low","compatibility":"both"}
+{"compatibility":"both","max_body_bytes":16777216,"port":1,"provider_model":"current","reasoning_level":"low"}
+proxy {"port":1,"provider_model":"current","reasoning_level":"low","compatibility":"both","max_body_bytes":null}
+ERR
+proxy {"port":1,"provider_model":"current","reasoning_level":"low","compatibility":"both","max_body_bytes":"x"}
+ERR
+proxy {"port":1,"provider_model":"current","reasoning_level":"low","compatibility":"both","max_body_bytes":0}
+{"compatibility":"both","max_body_bytes":0,"port":1,"provider_model":"current","reasoning_level":"low"}
+proxy {"port":1,"provider_model":"current","reasoning_level":"low","compatibility":"both","max_body_bytes":-1}
+ERR
+proxy {"port":1,"provider_model":"current","reasoning_level":"low","compatibility":"both","max_body_bytes":300}
+{"compatibility":"both","max_body_bytes":300,"port":1,"provider_model":"current","reasoning_level":"low"}
+proxy {"port":1,"provider_model":"current","reasoning_level":"low","compatibility":"both","max_body_bytes":70000}
+{"compatibility":"both","max_body_bytes":70000,"port":1,"provider_model":"current","reasoning_level":"low"}
+extensions {"typst":false,"ouro":true}
+{"ouro":true,"typst":false}
+extensions {}
+{"ouro":true,"typst":true}
+extensions {"typst":false,"ouro":true,"zz":1}
+ERR
+extensions {"ouro":true}
+{"ouro":true,"typst":true}
+extensions {"typst":null,"ouro":true}
+ERR
+extensions {"typst":"x","ouro":true}
+ERR
+extensions {"typst":0,"ouro":true}
+ERR
+extensions {"typst":-1,"ouro":true}
+ERR
+extensions {"typst":300,"ouro":true}
+ERR
+extensions {"typst":70000,"ouro":true}
+ERR
+extensions {"typst":false}
+{"ouro":true,"typst":false}
+extensions {"typst":false,"ouro":null}
+ERR
+extensions {"typst":false,"ouro":"x"}
+ERR
+extensions {"typst":false,"ouro":0}
+ERR
+extensions {"typst":false,"ouro":-1}
+ERR
+extensions {"typst":false,"ouro":300}
+ERR
+extensions {"typst":false,"ouro":70000}
+ERR
+proxy {"compatibility":null,"chat_completions":null,"responses":null,"messages":null}
+{"compatibility":"auto","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":null,"chat_completions":null,"responses":null,"messages":true}
+{"compatibility":"auto","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":null,"chat_completions":null,"responses":null,"messages":false}
+{"compatibility":"auto","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":null,"chat_completions":null,"responses":true,"messages":null}
+{"compatibility":"auto","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":null,"chat_completions":null,"responses":true,"messages":true}
+{"compatibility":"auto","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":null,"chat_completions":null,"responses":true,"messages":false}
+{"compatibility":"auto","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":null,"chat_completions":null,"responses":false,"messages":null}
+{"compatibility":"auto","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":null,"chat_completions":null,"responses":false,"messages":true}
+{"compatibility":"auto","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":null,"chat_completions":null,"responses":false,"messages":false}
+{"compatibility":"auto","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":null,"chat_completions":true,"responses":null,"messages":null}
+{"compatibility":"auto","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":null,"chat_completions":true,"responses":null,"messages":true}
+{"compatibility":"both","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":null,"chat_completions":true,"responses":null,"messages":false}
+{"compatibility":"openai","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":null,"chat_completions":true,"responses":true,"messages":null}
+{"compatibility":"auto","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":null,"chat_completions":true,"responses":true,"messages":true}
+{"compatibility":"both","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":null,"chat_completions":true,"responses":true,"messages":false}
+{"compatibility":"openai","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":null,"chat_completions":true,"responses":false,"messages":null}
+{"compatibility":"auto","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":null,"chat_completions":true,"responses":false,"messages":true}
+{"compatibility":"both","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":null,"chat_completions":true,"responses":false,"messages":false}
+{"compatibility":"openai","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":null,"chat_completions":false,"responses":null,"messages":null}
+{"compatibility":"auto","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":null,"chat_completions":false,"responses":null,"messages":true}
+{"compatibility":"auto","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":null,"chat_completions":false,"responses":null,"messages":false}
+{"compatibility":"auto","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":null,"chat_completions":false,"responses":true,"messages":null}
+{"compatibility":"auto","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":null,"chat_completions":false,"responses":true,"messages":true}
+{"compatibility":"both","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":null,"chat_completions":false,"responses":true,"messages":false}
+{"compatibility":"openai","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":null,"chat_completions":false,"responses":false,"messages":null}
+{"compatibility":"auto","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":null,"chat_completions":false,"responses":false,"messages":true}
+{"compatibility":"anthropic","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":null,"chat_completions":false,"responses":false,"messages":false}
+{"compatibility":"auto","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":"anthropic","chat_completions":null,"responses":null,"messages":null}
+{"compatibility":"anthropic","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":"anthropic","chat_completions":null,"responses":null,"messages":true}
+{"compatibility":"anthropic","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":"anthropic","chat_completions":null,"responses":null,"messages":false}
+{"compatibility":"anthropic","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":"anthropic","chat_completions":null,"responses":true,"messages":null}
+{"compatibility":"anthropic","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":"anthropic","chat_completions":null,"responses":true,"messages":true}
+{"compatibility":"anthropic","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":"anthropic","chat_completions":null,"responses":true,"messages":false}
+{"compatibility":"anthropic","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":"anthropic","chat_completions":null,"responses":false,"messages":null}
+{"compatibility":"anthropic","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":"anthropic","chat_completions":null,"responses":false,"messages":true}
+{"compatibility":"anthropic","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":"anthropic","chat_completions":null,"responses":false,"messages":false}
+{"compatibility":"anthropic","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":"anthropic","chat_completions":true,"responses":null,"messages":null}
+{"compatibility":"anthropic","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":"anthropic","chat_completions":true,"responses":null,"messages":true}
+{"compatibility":"anthropic","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":"anthropic","chat_completions":true,"responses":null,"messages":false}
+{"compatibility":"anthropic","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":"anthropic","chat_completions":true,"responses":true,"messages":null}
+{"compatibility":"anthropic","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":"anthropic","chat_completions":true,"responses":true,"messages":true}
+{"compatibility":"anthropic","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":"anthropic","chat_completions":true,"responses":true,"messages":false}
+{"compatibility":"anthropic","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":"anthropic","chat_completions":true,"responses":false,"messages":null}
+{"compatibility":"anthropic","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":"anthropic","chat_completions":true,"responses":false,"messages":true}
+{"compatibility":"anthropic","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":"anthropic","chat_completions":true,"responses":false,"messages":false}
+{"compatibility":"anthropic","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":"anthropic","chat_completions":false,"responses":null,"messages":null}
+{"compatibility":"anthropic","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":"anthropic","chat_completions":false,"responses":null,"messages":true}
+{"compatibility":"anthropic","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":"anthropic","chat_completions":false,"responses":null,"messages":false}
+{"compatibility":"anthropic","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":"anthropic","chat_completions":false,"responses":true,"messages":null}
+{"compatibility":"anthropic","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":"anthropic","chat_completions":false,"responses":true,"messages":true}
+{"compatibility":"anthropic","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":"anthropic","chat_completions":false,"responses":true,"messages":false}
+{"compatibility":"anthropic","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":"anthropic","chat_completions":false,"responses":false,"messages":null}
+{"compatibility":"anthropic","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":"anthropic","chat_completions":false,"responses":false,"messages":true}
+{"compatibility":"anthropic","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+proxy {"compatibility":"anthropic","chat_completions":false,"responses":false,"messages":false}
+{"compatibility":"anthropic","max_body_bytes":16777216,"port":9001,"provider_model":"current","reasoning_level":"default"}
+parse []
+{"action":"status"}
+parse ["status"]
+{"action":"status"}
+parse ["log"]
+{"action":"log"}
+parse ["enable"]
+{"action":"enable"}
+parse ["disable"]
+{"action":"disable"}
+parse ["set"]
+"Usage: /api-proxy {set name=value...,status,log,enable,disable}"
+parse ["status","x"]
+"Usage: /api-proxy {set name=value...,status,log,enable,disable}"
+parse ["no"]
+"Usage: /api-proxy {set name=value...,status,log,enable,disable}"
+parse ["set","port"]
+"Use name=value for each setting"
+parse ["set","port=+80"]
+{"action":"set","changes":{"api_proxy.port":80}}
+parse ["set","port=0"]
+"Invalid API proxy setting"
+parse ["set","port=65536"]
+"Invalid proxy port"
+parse ["set","port=1","port=2"]
+"Duplicate API proxy setting"
+parse ["set","max-body-bytes=1023"]
+"Invalid API proxy setting"
+parse ["set","max_body_bytes=x"]
+"Invalid body limit"
+parse ["set","provider-model=openai/m","compatibility=both"]
+{"action":"set","changes":{"api_proxy.compatibility":"both","api_proxy.provider_model":"openai/m"}}
+parse ["set","reasoning-level=max"]
+{"action":"set","changes":{"api_proxy.reasoning_level":"max"}}
+parse ["set","compatibility=no"]
+"Invalid API proxy setting"
+parse ["set","enabled=true"]
+"Unknown API proxy setting"
+parse ["set","provider-model=a=b"]
+"Invalid API proxy setting"

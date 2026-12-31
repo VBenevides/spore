@@ -19,7 +19,13 @@ Follow that workflow's commit scope and checkpoints instead.
 2. Inspect `git diff` and `git diff --cached`.
 3. Identify the requested changes. If their scope is unclear, ask the user before staging.
 4. Preserve unrelated changes and existing staged work. Do not include them in the commit.
-5. Run relevant checks. Report failures and unavailable checks. Do not claim checks that did not run.
+5. Run only the checks for the files and behavior in this commit.
+   - Test only the changed packages or modules and their direct dependents.
+   - Format, lint, and build only when the changed files affect these checks.
+   - For documentation or text changes only, do not run code tests or builds.
+   - Reuse a passing result if no relevant file changed after it.
+   - Do not run the full suite unless the user requests it. This rule overrides a general pre-submission command list.
+   - Report failures and unavailable checks. Do not claim checks that did not run.
 6. Stage only the requested paths or hunks. If unrelated staged work prevents isolation, stop and ask the user.
 7. Review the staged diff for scope, secrets, and accidental files.
 8. Format the message with the rules below. Create the commit with the prescribed transport.

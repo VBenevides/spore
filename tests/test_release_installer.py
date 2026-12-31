@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+PIN_SOURCE = "internal/harness/extensions.go"
 
 
 class ReleaseInstallerTests(unittest.TestCase):
@@ -23,20 +24,16 @@ class ReleaseInstallerTests(unittest.TestCase):
             "check_ouro.sh",
             "generate_release.sh",
             "install_release.sh",
-            "sync_version.sh",
             "update_ouro.sh",
         ):
             shutil.copy2(ROOT / "scripts" / name, self.repo / "scripts" / name)
         (self.repo / "VERSION").write_text("1.2.3\n")
-        (self.repo / "Cargo.toml").write_text(
-            '[workspace]\nmembers = []\n\n[workspace.package]\nversion = "1.2.3"\n'
-        )
         (self.repo / "CHANGELOG.md").write_text(
             "# Changelog\n\n"
             "## [1.2.3] - 2026-11-30\n\n### Features\n\n- Added the notes fixture.\n\n"
             "## [1.2.2] - 2026-11-01\n\n- Older change.\n"
         )
-        (self.repo / ".gitignore").write_text("/target/\n")
+        (self.repo / ".gitignore").write_text("/target/\n/build/\n")
         self.fixtures = self.root / "fixtures"
         self.fixtures.mkdir()
         self.ouro_tag = "v0.2.0"
@@ -55,16 +52,8 @@ class ReleaseInstallerTests(unittest.TestCase):
             '[{"tag_name": "v0.2.0", "draft": false, "prerelease": false}]\n'
         )
         (self.fixtures / "install.sh").write_text(self.ouro_script)
-        source = self.repo / "crates/spore-harness/src/extensions.rs"
-        source.parent.mkdir(parents=True)
-        source.write_text(
-            "// Offline fixture for the Ouro pin.\n"
-            f'const OURO_VERSION: &str = "{self.ouro_version}";\n'
-            f'const OURO_COMMIT: &str = "{self.ouro_commit}";\n'
-            f'const OURO_INSTALLER: &str = "{self.ouro_url}";\n'
-            "const OURO_INSTALLER_SHA256: &str =\n"
-            f'    "{self.ouro_hash}";\n'
-        )
+        (self.repo / PIN_SOURCE).parent.mkdir(parents=True)
+        self.write_pin()
         skill = self.repo / "skills" / "example"
         (skill / "references").mkdir(parents=True)
         (skill / "SKILL.md").write_text("Example skill\n")
@@ -75,10 +64,10 @@ class ReleaseInstallerTests(unittest.TestCase):
         self.tool(
             "make",
             """#!/bin/sh
-mkdir -p target/x86_64-unknown-linux-musl/release
+mkdir -p build/release
 for binary in spore-tui spore-server; do
- printf '#!/bin/sh\\nexit 0\\n' > "target/x86_64-unknown-linux-musl/release/$binary"
- chmod +x "target/x86_64-unknown-linux-musl/release/$binary"
+ printf '#!/bin/sh\\nexit 0\\n' > "build/release/$binary"
+ chmod +x "build/release/$binary"
 done
 """,
         )
@@ -215,14 +204,13 @@ esac
         version = self.ouro_version if version is None else version
         commit = self.ouro_commit if commit is None else commit
         url = self.ouro_url if url is None else url
-        source = self.repo / "crates/spore-harness/src/extensions.rs"
-        source.write_text(
-            "// Offline fixture for the Ouro pin.\n"
-            f'const OURO_VERSION: &str = "{version}";\n'
-            f'const OURO_COMMIT: &str = "{commit}";\n'
-            f'const OURO_INSTALLER: &str = "{url}";\n'
-            "const OURO_INSTALLER_SHA256: &str =\n"
-            f'    "{self.ouro_hash}";\n'
+        (self.repo / PIN_SOURCE).write_text(
+            "package harness\n\n// Offline fixture for the Ouro pin.\nconst (\n"
+            f'\touroVersion = "{version}"\n'
+            f'\touroCommit = "{commit}"\n'
+            f'\touroInstaller       = "{url}"\n'
+            f'\touroInstallerSHA256 = "{self.ouro_hash}"\n'
+            ")\n"
         )
 
     def extract(self):
@@ -311,6 +299,43 @@ esac
         self.extract()
         self.assertFalse((self.package / "skills").exists())
 
+    def test_release_archive_keeps_its_layout(self):
+        self.extract()
+        with tarfile.open(self.archive) as archive:
+            names = sorted(m.name for m in archive.getmembers() if m.isfile())
+        files = ("CHANGELOG.md", "VERSION", "bin/spore-server", "bin/spore-tui")
+        self.assertEqual(
+            names, [f"{self.package.name}/{file}" for file in (*files, "install.sh")]
+        )
+
+    def test_upgrade_replaces_binaries_and_keeps_state(self):
+        self.extract()
+        home = Path(self.env["SPORE_HOME"])
+        state = {
+            "config.yml": "provider: codex\n",
+            "sessions/abc.jsonl": '{"version":1}\n',
+            "auth/accounts.json": "{}\n",
+        }
+        for name, text in {
+            **state,
+            "bin/spore-tui": "rust",
+            "bin/spore-server": "rust",
+        }.items():
+            (home / name).parent.mkdir(parents=True, exist_ok=True)
+            (home / name).write_text(text)
+        command = Path(self.env["LOCAL_BIN"]) / "spore"
+        command.parent.mkdir(parents=True)
+        command.symlink_to(home / "bin/spore-tui")
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for name in ("spore-tui", "spore-server"):
+            self.assertEqual(
+                (home / "bin" / name).read_bytes(),
+                (self.package / "bin" / name).read_bytes(),
+            )
+        for name, text in state.items():
+            self.assertEqual((home / name).read_text(), text)
+
     def test_checksum_mismatch_stops_before_installation(self):
         self.extract()
         with self.archive.open("ab") as archive:
@@ -341,17 +366,6 @@ esac
         (self.repo / "CHANGELOG.md").write_text("## [1.2.3]\n")
         self.assertNotEqual(self.generate().returncode, 0)
         self.assertEqual(self.git("tag", "--list").stdout, "")
-
-    def test_cargo_version_mismatch_stops_before_build_and_tag(self):
-        (self.repo / "Cargo.toml").write_text(
-            '[workspace]\nmembers = []\n\n[workspace.package]\nversion = "1.2.2"\n'
-        )
-        self.commit()
-        result = self.generate()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Cargo version differs from VERSION", result.stderr)
-        self.assertEqual(self.git("tag", "--list").stdout, "")
-        self.assertFalse((self.repo / "target").exists())
 
     def test_dynamic_binary_creates_no_tag(self):
         self.tool(
@@ -583,9 +597,9 @@ exit 0
         (self.fixtures / "install.sh").write_text(new_script)
         result = self.update_ouro()
         self.assertEqual(result.returncode, 0, result.stderr)
-        text = (self.repo / "crates/spore-harness/src/extensions.rs").read_text()
-        self.assertIn('const OURO_VERSION: &str = "0.2.1";', text)
-        self.assertIn(f'const OURO_COMMIT: &str = "{new_commit}";', text)
+        text = (self.repo / PIN_SOURCE).read_text()
+        self.assertIn('ouroVersion = "0.2.1"', text)
+        self.assertIn(f'ouroCommit = "{new_commit}"', text)
         self.assertIn(f"{new_commit}/install.sh", text)
         self.assertIn(hashlib.sha256(new_script.encode()).hexdigest(), text)
 

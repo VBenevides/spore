@@ -1,8 +1,8 @@
 # Skills, prompts, and user resources
 
-The host `resources` configuration is an explicit catalog. Each entry has a unique `name`, `kind`, short `description`, and relative workspace `path`. Supported kinds are `skill`, `prompt`, `resource`, and `skill_root`. The configured catalog is empty by default. Separately, the workspace `skills/` directory and the global `<state_dir>/skills` directory are built-in native default roots, so skills there are discovered without a configuration entry. New installations enable the read-only `resources` tool in the Default tools profile, with its schema deferred until discovery. Existing explicit tool lists are preserved; add `resources` in Settings → Tools or in host `tools` if it is absent. The Minimal profile does not enable it.
+The host `resources` configuration is an explicit catalog. Each entry has a unique `name`, `kind`, short `description`, and relative workspace `path`. Supported kinds are `skill`, `prompt`, `resource`, and `skill_root`. The configured catalog is empty by default. Separately, the workspace `skills/` directory and the global `<state_dir>/skills` directory are built-in native default roots, so skills there are discovered without a configuration entry. New installations enable the eager, read-only `discover_resources` tool in the Default tools profile. The Minimal profile does not enable it. Legacy tool lists migrate without enabling content access that was previously disabled. See [discovery migration](discovery.md#saved-configuration-migration).
 
-Use `{"action":"list"}` for model-visible metadata and `{"action":"help"}` for local help. Use `{"action":"load","name":"exact_name"}` to activate one resource as model-visible reference text. Loading does not execute code, change host instructions, interpolate a template, or grant permissions.
+Use `{"type":"Resource","query":""}` with `discover_resources` for up to 20 model-visible metadata entries. Search one name or description substring with `query`. Use `{"type":"Resource","load":"exact_name"}` to load one resource as model-visible reference text. Loading does not execute code, change host instructions, interpolate a template, or grant permissions.
 
 ## SKILL.md loading and frontmatter
 
@@ -23,7 +23,7 @@ Reference instructions follow here.
 - Loaded `text` contains the body after frontmatter. Normalized frontmatter is returned separately for display. It remains untrusted reference data.
 - A catalog skill without frontmatter keeps the previous behavior and remains model-invocable.
 
-The model-facing `list` omits skills whose reviewed frontmatter sets `disable-model-invocation: true`; `load` refuses them as well. This only restricts model invocation. The host-only `Resources::invoke_manual` API can invoke such a skill after an explicit manual choice. It still rereads the file, verifies the exact hash, enforces the same size bounds, and returns text only. The TUI exposes configured and native (workspace and global state) skill metadata in the composer: mid-text `/` offers `/skill:<name>` mentions, and line-start `/` lists commands before skills. Native defaults therefore appear without a `resources` entry. Completion only inserts the token; sending a prompt with `/skill:<name>` is an explicit host-side manual load. When the model loads a skill through `resources`, the TUI renders the verified skill body as a violet `SKILL` section (prompt/resource loads remain tool output). A user prompt may also contain one or more `/skill:<name>` tokens; the host loads each named skill through the manual invocation path, injects all bodies into the turn, and emits one violet section per skill. Up to 8 skills and 64 KiB of injected body are accepted; unknown or failed names remain literal prompt text.
+The model-facing resource query omits skills whose reviewed frontmatter sets `disable-model-invocation: true`; `load` refuses them as well. This only restricts model invocation. The host-only `Resources.InvokeManual` API can invoke such a skill after an explicit manual choice. It still rereads the file, verifies the exact hash, enforces the same size bounds, and returns text only. The TUI exposes configured and native (workspace and global state) skill metadata in the composer: mid-text `/` offers `/skill:<name>` mentions, and line-start `/` lists commands before skills. Native defaults therefore appear without a `resources` entry. Completion only inserts the token; sending a prompt with `/skill:<name>` is an explicit host-side manual load. When the model loads a skill through `discover_resources`, the TUI renders the verified skill body as a violet `SKILL` section (prompt/resource loads remain tool output). A user prompt may also contain one or more `/skill:<name>` tokens; the host loads each named skill through the manual invocation path, injects all bodies into the turn, and emits one violet section per skill. Up to 8 skills and 64 KiB of injected body are accepted; unknown or failed names remain literal prompt text.
 
 Repeated manual invocations reuse an exact skill envelope already present in active user history. The new prompt keeps the invocation token and includes a short instruction to use that skill. The host still verifies the current skill and references on each invocation. If the envelope changed or left active context, the host includes the full definition again. A summary or partial definition does not count. This applies to normal prompts and side questions. The journal retains earlier full definitions, but subsequent prompts do not duplicate them while they remain active.
 
@@ -51,17 +51,17 @@ Identical duplicate skill files across roots (same name, same bytes, both skills
 
 `global-skills` is a source label, not a directory. The host does not send the absolute state path to the model. A manual skill envelope includes the verified body and instructions for reference access. A model-facing `load` response includes the same instructions in `reference_help`.
 
-For an installed global skill or a bundled skill, load a linked reference through the `resources` tool. Resolve the link relative to the skill's `SKILL.md`:
+For an installed global skill or a bundled skill, load a linked reference through `discover_resources`. Resolve the link relative to the skill's `SKILL.md`:
 
 ```json
-{"action":"reference","name":"format-commit/references/STE_WRITING.md"}
+{"type":"Resource","load":"format-commit/references/STE_WRITING.md"}
 ```
 
-If `resources` is deferred, obtain its schema through `discover_tools`. If the tool is disabled or unavailable, report the limitation. Do not guess paths such as `~/.spore/global-skills`.
+The discovery interface stays eager when enabled. If the tool or content loading is disabled or unavailable, report the limitation. Do not guess paths such as `~/.spore/global-skills`.
 
 The host selects the skill from the verified catalog. For a global skill, it reads the reference from that skill's directory, not from the embedded bundle. Missing or invalid local references fail without a bundled fallback. Reads reject traversal, absolute paths, symlinks, public files, invalid UTF-8, NUL, oversized content, and inactive skills. Each successful read returns text, its SHA-256, and the untrusted-reference label. References are never executed or expanded recursively.
 
-Workspace and explicitly configured skills keep their existing workspace-relative locations and file-trust rules. The `reference` action does not add a read exception for them.
+Workspace and explicitly configured skills keep their existing workspace-relative locations and file-trust rules. Reference loading does not add a read exception for them.
 
 ## Configured skill roots
 
@@ -94,9 +94,9 @@ Scripted runs and read-only hosts do not run it.
 
 Every configured loaded file requires a host `project_trust` approval binding its canonical project root, relative path, and exact SHA-256. Native files under `<workspace>/skills` and `<state_dir>/skills` are the exceptions and are re-verified from canonical, regular-file bytes on each discovery or load; global state files additionally require owner-only directories and file. The server rereads and verifies configured files for each list that needs skill metadata and each load. A changed or missing configured file fails until reviewed again.
 
-Model-facing `list` returns only `name`, `kind`, and `description`; it never includes a filesystem path or file body. Model-facing `load` returns the bounded body text, hash, normalized frontmatter, and reference-data labels, but omits the filesystem path. The host-only `Resources::skills()` and `Resources::invoke_manual()` results retain a workspace-relative path for workspace roots and an absolute path for global state roots. Snapshot skill metadata is limited to name, description, and `model_invocable`.
+Each model-facing resource query result contains only `name`, `kind`, and `description`; it never includes a filesystem path or file body. Model-facing `load` returns the bounded body text, hash, normalized frontmatter, and reference-data labels, but omits the filesystem path. The host-only `Resources::skills()` and `Resources::invoke_manual()` results retain a workspace-relative path for workspace roots and an absolute path for global state roots. Snapshot skill metadata is limited to name, description, and `model_invocable`.
 
-Metadata comes from host configuration and validated SKILL.md frontmatter, not arbitrary file text. Markdown references, imports, and self-references are not followed automatically. This prevents recursive activation and implicit access to adjacent files. The explicit `reference` action reads only the selected global skill's files or an exact bundled reference. Other configured references retain their normal file-trust requirements.
+Metadata comes from host configuration and validated SKILL.md frontmatter, not arbitrary file text. Markdown references, imports, and self-references are not followed automatically. This prevents recursive activation and implicit access to adjacent files. Explicit reference loading reads only the selected global skill's files or an exact bundled reference. Other configured references retain their normal file-trust requirements.
 
 Limits are 32 entries, 8 skill roots, 64 scanned entries and skill candidates per root, 4,096 frontmatter bytes or 64 frontmatter lines, 64-byte names, 256-byte descriptions and relative paths, 16,000 file bytes, and 24,000 encoded output bytes. Conflicting duplicate names or kinds, traversal, symlinks, nonregular files, public global state permissions, invalid UTF-8, NUL, unknown kinds, extra metadata fields, and oversized output fail closed.
 

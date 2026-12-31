@@ -55,10 +55,10 @@ The store retains at most 128 blocks and 1 MiB of serialized JSON. Result text i
 
 | Component | Responsibility | Interface and ownership |
 | --- | --- | --- |
-| [Command routing](../crates/spore-tui/src/commands.rs) | Associate results with explicit commands | Local calls and matched JSON-RPC response IDs |
-| [Command output store](../crates/spore-tui/src/command_output.rs) | Bound, anchor, save, and reload blocks | TUI-owned `command-output.json` |
-| [Persistence helpers](../crates/spore-tui/src/persistence.rs) | Validate private reads and atomic writes | Local filesystem, separate from server journals |
-| [Transcript rendering](../crates/spore-tui/src/client/render.rs) | Insert visible blocks on their owning page | Display-only sections and cache signatures |
+| [Command routing](../internal/tui/commands_core.go) | Associate results with explicit commands | Local calls and matched JSON-RPC response IDs |
+| [Command output store](../internal/tui/command_output.go) | Bound, anchor, save, and reload blocks | TUI-owned `command-output.json` |
+| [Persistence helpers](../internal/tui/persistence.go) | Validate private reads and atomic writes | Local filesystem, separate from server journals |
+| [Transcript rendering](../internal/tui/client_render.go) | Insert visible blocks on their owning page | Display-only sections and cache signatures |
 
 See [command results and automatic notices](tui.md#command-results-and-automatic-notices) for the visible behavior.
 
@@ -85,7 +85,11 @@ Each journal has a 64 MiB cap. Before appending a record that would cross it, Sp
 
 Storage cleanup does not parse an idle journal. It takes the writer lock and reads the first line to check the workspace. Pruning streams the journal once and rewrites only a journal that has an output over the limit or an older full projection snapshot. A pruned text keeps its original size in a notice, so a later pass does not cut it again. Slim projection pruning also refreshes the latest projection's history digest for the shortened archived prefix. See [memory use](memory.md).
 
-Implementation: [storage policy](../crates/spore-harness/src/storage.rs) and [journal maintenance](../crates/spore-harness/src/sessions.rs).
+Implementation: [storage policy](../internal/harness/storage.go) and [journal maintenance](../internal/harness/sessions.go).
+
+## Journal durability
+
+Outside a turn, each journal record is synced before the append returns. During a turn, the records share a sync. The server syncs the journal before it starts a tool that can change state, and at turn end. A tool can change state if it is not read-only or does not support parallel calls. A stopped process loses no appended record. A power loss can lose the records after the last sync, but never a record before it. At most about 256 KiB wait for a sync. The next open removes a damaged tail of that size.
 
 ## Privacy and validation
 

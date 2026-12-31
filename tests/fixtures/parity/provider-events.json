@@ -1,0 +1,149 @@
+[
+ {
+  "data": {
+   "jobs": [],
+   "session_id": "<session>"
+  },
+  "event": "jobs_state",
+  "sequence": 1,
+  "turn_id": null
+ },
+ {
+  "event": "turn_started",
+  "sequence": 2,
+  "turn_id": "<session>-2"
+ },
+ {
+  "data": {
+   "page": {
+    "archived": false,
+    "detached": false,
+    "favorite": false,
+    "index": 0,
+    "prompt_id": 3
+   },
+   "total": 1
+  },
+  "event": "page_state",
+  "sequence": 3,
+  "turn_id": "<session>-2"
+ },
+ {
+  "data": {
+   "agent_backend": "spore-regular",
+   "profile": "default",
+   "prompt_sha256": "<sha256>",
+   "purpose": "main",
+   "request_id": 1,
+   "tool_schema_sha256": "<sha256>"
+  },
+  "event": "request_started",
+  "sequence": 4,
+  "turn_id": "<session>-2"
+ },
+ {
+  "data": {
+   "activity": "waiting_for_model"
+  },
+  "event": "request_activity",
+  "sequence": 5,
+  "turn_id": "<session>-2"
+ },
+ {
+  "data": {
+   "elapsed_ms": "<volatile>",
+   "request_id": 1
+  },
+  "event": "request_sent",
+  "sequence": 6,
+  "turn_id": "<session>-2"
+ },
+ {
+  "data": {
+   "headers": {
+    "date": "<http-date>"
+   },
+   "request_id": 1,
+   "retries": 0,
+   "status": 200
+  },
+  "event": "request_headers",
+  "sequence": 7,
+  "turn_id": "<session>-2"
+ },
+ {
+  "data": {
+   "elapsed_ms": "<volatile>",
+   "request_id": 1
+  },
+  "event": "request_first_response",
+  "sequence": 8,
+  "turn_id": "<session>-2"
+ },
+ {
+  "data": {
+   "text": "Hel"
+  },
+  "event": "text_delta",
+  "sequence": 9,
+  "turn_id": "<session>-2"
+ },
+ {
+  "data": {
+   "text": "lo."
+  },
+  "event": "text_delta",
+  "sequence": 10,
+  "turn_id": "<session>-2"
+ },
+ {
+  "data": {
+   "attempt": 1,
+   "input_tokens": 5,
+   "purpose": "main",
+   "request_id": 1,
+   "sizes": {
+    "other_context_chars": 109,
+    "system_prompt_chars": 2431,
+    "tool_definition_chars": 5462,
+    "tool_result_chars": 0
+   }
+  },
+  "event": "request_composition",
+  "sequence": 11,
+  "turn_id": "<session>-2"
+ },
+ {
+  "data": {
+   "elapsed_ms": "<volatile>",
+   "first_response_ms": "<volatile>",
+   "outcome": "completed",
+   "request_id": 1
+  },
+  "event": "request_finished",
+  "sequence": 12,
+  "turn_id": "<session>-2"
+ },
+ {
+  "data": {
+   "cache_read_tokens": 0,
+   "cache_write_tokens": 0,
+   "input_tokens": 5,
+   "output_tokens": 2
+  },
+  "event": "usage",
+  "sequence": 13,
+  "turn_id": "<session>-2"
+ },
+ {
+  "data": {
+   "elapsed_ms": "<volatile>",
+   "prompt_id": 3,
+   "status": "completed",
+   "text": "Hello."
+  },
+  "event": "turn_finished",
+  "sequence": 14,
+  "turn_id": "<session>-2"
+ }
+]

@@ -20,7 +20,7 @@ from pathlib import Path
 
 import acceptance
 
-JOURNAL_GLOB = "*.jsonl"
+JOURNAL_GLOB = "sessions/*.jsonl"
 
 
 class Screen:
@@ -85,6 +85,8 @@ class Screen:
     def _escape(self, index):
         if index + 1 == len(self.pending):
             return None
+        if self.pending[index + 1] == "(":
+            return None if index + 2 >= len(self.pending) else index + 3
         if self.pending[index + 1] != "[":
             return index + 2
         match = re.match(r"\x1b\[([0-?]*)([ -/]*)([@-~])", self.pending[index:])
@@ -101,6 +103,9 @@ class Screen:
             return
         if character == "\n":
             self.row += 1
+            return
+        if character == "\x08":
+            self.column = max(self.column - 1, 0)
             return
         if not character.isprintable():
             return
@@ -126,29 +131,28 @@ class Commands(unittest.TestCase):
         try:
             original = rpc.initial["result"]["state"]["session"]
             rpc.send("list_sessions")
-            self.assertEqual(rpc.receive()["result"]["sessions"][0]["id"], original)
+            # A session without a prompt is not listed.
+            self.assertEqual(rpc.reply()["result"]["sessions"], [])
             rpc.send("list_models")
-            self.assertEqual(
-                rpc.receive()["result"]["models"][0]["provider"], "scripted"
-            )
+            self.assertEqual(rpc.reply()["result"]["models"][0]["provider"], "scripted")
             rpc.send("select_model", {"provider": "scripted", "model": "scripted"})
-            self.assertEqual(rpc.receive()["result"]["session"], original)
+            self.assertEqual(rpc.reply()["result"]["session"], original)
             rpc.send("login", {"provider": "codex"})
-            self.assertEqual(rpc.receive()["result"]["method"], "oauth")
+            self.assertEqual(rpc.reply()["result"]["method"], "oauth")
             rpc.send("login_complete", {"input": "fake-code#wrong-state"})
-            self.assertIn("error", rpc.receive())
+            self.assertIn("error", rpc.reply())
             rpc.send("login", {"provider": "openai"})
-            self.assertEqual(rpc.receive()["result"]["method"], "api_key")
+            self.assertEqual(rpc.reply()["result"]["method"], "api_key")
             rpc.send("login_cancel")
-            rpc.receive()
+            rpc.reply()
             rpc.send("login_complete", {"input": "unused-fake-key"})
-            self.assertIn("error", rpc.receive())
+            self.assertIn("error", rpc.reply())
             rpc.send("state")
-            self.assertEqual(rpc.receive()["result"]["session"], original)
+            self.assertEqual(rpc.reply()["result"]["session"], original)
             rpc.send("new_session")
-            self.assertNotEqual(rpc.receive()["result"]["session"], original)
+            self.assertNotEqual(rpc.reply()["result"]["session"], original)
             rpc.send("resume", {"session": original})
-            self.assertEqual(rpc.receive()["result"]["session"], original)
+            self.assertEqual(rpc.reply()["result"]["session"], original)
         finally:
             rpc.close()
 
@@ -190,7 +194,7 @@ class Commands(unittest.TestCase):
                     return
                 ready, _, _ = select.select([master], [], [], 0.1)
                 if ready:
-                    chunk = os.read(master, 65536)
+                    chunk = acceptance.read_terminal(master)
                     capture.extend(chunk)
                     screen.feed(chunk)
                 if child.poll() is not None:
@@ -198,11 +202,19 @@ class Commands(unittest.TestCase):
             self.fail(f"terminal did not show {marker!r}: {screen.text().strip()!r}")
 
         try:
-            wait_for(b"Ready")
+            wait_for(b"approval")
+            time.sleep(1.0)
             original = next((self.project.root / "state").glob(JOURNAL_GLOB))
+            # A session needs a prompt before /resume lists it.
+            os.write(master, b"first prompt\r")
+            wait_for(b"ERROR")
             os.write(master, b"/login\r")
-            wait_for(b"ChatGPT subscription")
-            os.write(master, b"\x1b[B\x1b[B\r")  # OpenAI API key.
+            wait_for(b"API Keys")
+            os.write(master, b"\x1b[B\r")
+            wait_for(b"OpenAI")
+            os.write(master, b"/openai")
+            wait_for(b"Search: openai")
+            os.write(master, b"\r")
             wait_for(b"Input hidden")
             secret = b"test-tui-private-key-not-a-real-credential"
             os.write(master, secret + b"\r")
@@ -214,54 +226,56 @@ class Commands(unittest.TestCase):
             os.write(master, b"/model\r")
             wait_for(b"Select model")
             catalog = json.loads(
-                (acceptance.ROOT / "crates/spore-models/data/catalog.json").read_text()
+                (acceptance.ROOT / "internal/models/data/catalog.json").read_text()
             )
-            total = len(catalog["models"])
+            # The list holds the models of the providers with credentials.
+            total = sum(model["provider"] == "open_ai" for model in catalog["models"])
             wait_for(f"1/{total}".encode())
             os.write(master, b"/gpt-6.2-sol")
             wait_for(b"Search: gpt-6.2-sol")
             self.assertIn("gpt-6.2-sol", screen.text())
             os.write(master, b"\x1b")  # Clear search without closing the model picker.
-            wait_for(f"1/{total}".encode())
-            os.write(master, b"a")
+            wait_for(f"{total} models".encode())
+            os.write(master, b"+")
             wait_for(b"select Provider")
             os.write(master, b"\x1b[B\r")  # Claude subscription.
             wait_for(b"enter Model ID below")
             os.write(master, b"fixture-custom-model\r")
             wait_for(b"Select model")
             saved_models = json.loads(
-                (self.project.root / "state/models.json").read_text()
+                (self.project.work / ".spore/models.json").read_text()
             )
             self.assertEqual(
                 saved_models["models"],
                 [{"provider": "claude", "model": "fixture-custom-model"}],
             )
-            os.write(
-                master, b"\r"
-            )  # The saved pair is highlighted; no request is sent.
-            wait_for(b"Model:")
+            # The new pair is hidden without a Claude account, so the earlier
+            # highlight stays. Enter selects it and sends no request.
+            os.write(master, b"\r")
+            wait_for(b"Primary model:")
             records = [
                 json.loads(line)["entry"] for line in original.read_text().splitlines()
             ]
             self.assertTrue(
                 any(
-                    r.get("type") == "model" and r["provider"] == "claude"
+                    r.get("type") == "model" and r["model"] == "gpt-6.2-sol"
                     for r in records
                 )
             )
             os.write(master, b"\x1b")  # Current-model action returns to settings.
             time.sleep(0.1)
             os.write(master, b"/new\r")
-            wait_for(b"New session:")
+            wait_for(b"What would you like to work on?")
             self.assertEqual(
                 len(list((self.project.root / "state").glob(JOURNAL_GLOB))), 2
             )
+            time.sleep(0.5)
             os.write(master, b"/resume\r")
             wait_for(b"Resume session")
             os.write(master, b"\r")  # Defaults to the previous, non-current session.
-            wait_for(b"Resumed session:")
+            wait_for(b"| first prompt")
             os.write(master, b"/model codex gpt-6.1-sol\r")
-            wait_for(b"Model:")
+            wait_for(b"Primary model: codex/gpt-6.1-sol")
             records = [
                 json.loads(line)["entry"] for line in original.read_text().splitlines()
             ]
@@ -269,7 +283,7 @@ class Commands(unittest.TestCase):
             os.write(master, b"\x1b")
             time.sleep(0.1)
             os.write(master, b"/login codex\r")
-            wait_for(b"Input hidden")
+            wait_for(b"Input is hidden")
             os.write(
                 master, b"\x18"
             )  # Ctrl+X. The fixture never changes the real clipboard.
@@ -281,7 +295,7 @@ class Commands(unittest.TestCase):
             )
             self.assertNotIn(secret.decode(), clipboard.read_text())
             os.write(master, b"\x1b")
-            wait_for(b"Ready")
+            wait_for(b"approval")
             os.write(master, b"\x04")
             self.assertEqual(child.wait(timeout=12), 0)
             self.assertEqual(termios.tcgetattr(slave), before)

@@ -1,7 +1,7 @@
 # Authentication
 
 Version 1 accepts nine provider routes. The catalog in
-`crates/spore-protocol/src/providers.rs` is the authoritative list.
+`internal/protocol/catalog.go` is the authoritative list.
 
 The table lists the four original routes:
 
@@ -30,7 +30,7 @@ One provider route can hold up to eight accounts. Each account has a stable `acc
 List, select, or remove accounts with the server command:
 
 ```text
-target/debug/spore-server accounts codex
+build/go/spore-server accounts codex
 spore-server accounts codex --select account-0123456789abcdef
 spore-server accounts codex --remove account-0123456789abcdef
 ```
@@ -81,15 +81,30 @@ The host `provider_retries` setting accepts 0–2 additional attempts and defaul
 
 Backoff is 100 then 200 milliseconds without provider guidance. An integer `Retry-After` of at most two seconds is honored. Longer values, HTTP-date values, and invalid guidance stop automatic recovery instead of triggering an early retry. Each attempt has its own total request deadline and idle limit. Cancellation interrupts backoff and transport waits.
 
-Requests retain the same endpoint, model, account, and credential route. Recovery never switches a subscription request to API-key billing. Exhausted retries preserve the final failure as their cause. Error displays do not include response payloads or credentials.
+Requests retain the same endpoint, model, account, and credential route. Recovery never switches a subscription request to API-key billing. Exhausted retries preserve the final failure as their cause. Error displays show the provider's own response text on one line, cut to 4 KiB. The key or token that the request sent is masked, and terminal control characters are removed. The same text is saved in the session journal (the diagnostic field keeps the first 240 characters).
 
-## Opt-in API check
+## OpenAI-compatible endpoints
 
-Set the appropriate environment variable outside the agent worker. Then run either command:
+You can configure several endpoints. Each endpoint has a name, a URL, and its
+own accounts. Its route is `oapi_{name}`, so the footer and the model selector
+show `oapi_{name}/model`.
 
-```text
-cargo run -p spore-models --example live
-cargo run -p spore-models --example live -- anthropic
+To add an endpoint, choose **+ OpenAI-compatible endpoint** in Auth & Models →
+Providers, or run `/login openai-compatible`. One form holds the name, the URL,
+and an optional API key. Tab or the arrow keys move between fields. Enter goes to
+the next field, and saves on the API key field. An error keeps the form open with
+your values. A name has 1 to 32 lowercase letters, digits, `-`, or `_`.
+`/login oapi_{name}` opens the form with the current URL, to change it or add a
+key. Removing the last account of an endpoint removes the endpoint.
+
+The configuration file stores the URLs:
+
+```yaml
+endpoints:
+  local: http://127.0.0.1:8081
+  openrouter: https://openrouter.ai/api/v1
 ```
 
-These commands make billable provider requests. Offline tests use local fixtures and require no real keys.
+The older `endpoint` key and the `openai-compatible` route name mean
+`oapi_local`. `OPENAI_COMPATIBLE_API_KEY` applies to `oapi_local` only, so Spore
+never sends it to another endpoint.

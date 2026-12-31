@@ -1,8 +1,7 @@
 SHELL := /bin/sh
 
-CARGO ?= cargo
-PROFILE ?= release
-STATIC ?= 0
+GO ?= go
+TARGET_DIR ?= build/go
 SPORE_HOME ?= $(HOME)/.spore
 SPORE_BIN := $(SPORE_HOME)/bin
 LOCAL_BIN ?= $(HOME)/.local/bin
@@ -14,51 +13,39 @@ $(error include-ouro must be 0 or 1)
 endif
 endif
 
-ifeq ($(PROFILE),release)
-CARGO_PROFILE_FLAG := --release
-else
-CARGO_PROFILE_FLAG :=
-endif
+# The tags keep only the Bash grammar of the pure Go shell parser.
+GO_TAGS := grammar_subset,grammar_subset_bash
 
-ifeq ($(STATIC),1)
-TARGET ?= x86_64-unknown-linux-musl
-TARGET_FLAG := --target $(TARGET)
-TARGET_DIR ?= target/$(TARGET)/$(PROFILE)
-BUILD_ENV := CC_x86_64_unknown_linux_musl="$(CURDIR)/scripts/musl-gcc"
-else
-TARGET :=
-TARGET_FLAG :=
-TARGET_DIR ?= target/$(PROFILE)
-BUILD_ENV :=
-endif
-
-.PHONY: all build sync-version install install-static install-ouro-skill uninstall clean coverage-python
+.PHONY: all source-inputs build build-go test test-go install install-static install-ouro-skill uninstall clean coverage-python gnome-extension
 
 all: build
 
-ifeq ($(STATIC),1)
-build: check-static-target
+# Refresh the production-only source embed list before builds and checks.
+source-inputs:
+	CGO_ENABLED=0 $(GO) generate ./internal
 
-check-static-target:
-	@rustup target list --installed 2>/dev/null | grep -qx "$(TARGET)" || { \
-		echo "missing Rust target $(TARGET); run: rustup target add $(TARGET)" >&2; \
-		exit 1; \
-	}
-endif
+# Product builds are static. The server is also the sandbox and document worker.
+build: source-inputs
+	CGO_ENABLED=0 $(GO) build -tags $(GO_TAGS) -trimpath -ldflags '-s -w' -o $(TARGET_DIR)/ ./cmd/spore-tui ./cmd/spore-server
 
-sync-version:
-	CARGO="$(CARGO)" bash scripts/sync_version.sh
+# All commands, with symbols. Tests use them.
+build-go: source-inputs
+	CGO_ENABLED=0 $(GO) build -tags $(GO_TAGS) -trimpath -o build/go/ ./cmd/...
+
+test: test-go
+
+# The race detector needs cgo. Product builds do not use it.
+test-go: source-inputs
+	CGO_ENABLED=0 $(GO) vet -tags $(GO_TAGS) ./...
+	CGO_ENABLED=1 $(GO) test -tags $(GO_TAGS) -race ./...
 
 coverage-python:
 	uvx --with coverage --with pytest coverage run --source=. -m pytest tests scripts/test_generate_greeting.py benchmarks/pig_spore/tests benchmarks/tests/test_run.py -q
 	uvx --with coverage coverage xml -o coverage.xml
 	python3 scripts/check_coverage.py --minimum 70
 
-build: sync-version
-	$(BUILD_ENV) $(CARGO) build --workspace $(CARGO_PROFILE_FLAG) $(TARGET_FLAG) --locked
-
-install-static:
-	$(MAKE) install STATIC=1
+# Every build is static. The target stays for old instructions.
+install-static: install
 
 install: build
 	install -d -m 700 "$(SPORE_HOME)"
@@ -89,6 +76,12 @@ install-ouro-skill:
 		install -m 600 "$$tmp" "$(SPORE_HOME)/skills/ouro-quality/SKILL.md"
 	@printf 'Installed Ouro skill at %s/skills/ouro-quality/SKILL.md\n' "$(SPORE_HOME)"
 
+# The GNOME side of computer_use. GNOME loads it at the next login.
+GNOME_EXTENSION := spore-desktop@spore
+gnome-extension:
+	install -D -m 644 -t "$(HOME)/.local/share/gnome-shell/extensions/$(GNOME_EXTENSION)" extensions/gnome-shell/$(GNOME_EXTENSION)/metadata.json extensions/gnome-shell/$(GNOME_EXTENSION)/extension.js
+	@printf 'Log out and in, then run: gnome-extensions enable %s\n' "$(GNOME_EXTENSION)"
+
 uninstall:
 	rm -f "$(LOCAL_BIN)/spore"
 	rm -f "$(SPORE_BIN)/spore-tui" "$(SPORE_BIN)/spore-server"
@@ -96,4 +89,4 @@ uninstall:
 	@printf 'Removed Spore binaries and command; %s state was left intact.\n' "$(SPORE_HOME)"
 
 clean:
-	$(CARGO) clean
+	rm -rf build/go

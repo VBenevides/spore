@@ -1,0 +1,440 @@
+[
+ {
+  "data": {
+   "jobs": [],
+   "session_id": "<session>"
+  },
+  "event": "jobs_state",
+  "sequence": 1,
+  "turn_id": null
+ },
+ {
+  "event": "turn_started",
+  "sequence": 2,
+  "turn_id": "<session>-1"
+ },
+ {
+  "data": {
+   "page": {
+    "archived": false,
+    "detached": false,
+    "favorite": false,
+    "index": 0,
+    "prompt_id": 2
+   },
+   "total": 1
+  },
+  "event": "page_state",
+  "sequence": 3,
+  "turn_id": "<session>-1"
+ },
+ {
+  "data": {
+   "agent_backend": "spore-regular",
+   "profile": "default",
+   "prompt_sha256": "<sha256>",
+   "purpose": "main",
+   "request_id": 1,
+   "tool_schema_sha256": "<sha256>"
+  },
+  "event": "request_started",
+  "sequence": 4,
+  "turn_id": "<session>-1"
+ },
+ {
+  "data": {
+   "elapsed_ms": "<volatile>",
+   "request_id": 1
+  },
+  "event": "request_first_response",
+  "sequence": 5,
+  "turn_id": "<session>-1"
+ },
+ {
+  "data": {
+   "attempt": 1,
+   "input_tokens": 5,
+   "purpose": "main",
+   "request_id": 1,
+   "sizes": {
+    "other_context_chars": 136,
+    "system_prompt_chars": 2431,
+    "tool_definition_chars": 5462,
+    "tool_result_chars": 0
+   }
+  },
+  "event": "request_composition",
+  "sequence": 6,
+  "turn_id": "<session>-1"
+ },
+ {
+  "data": {
+   "elapsed_ms": "<volatile>",
+   "first_response_ms": "<volatile>",
+   "outcome": "completed",
+   "request_id": 1
+  },
+  "event": "request_finished",
+  "sequence": 7,
+  "turn_id": "<session>-1"
+ },
+ {
+  "data": {
+   "cache_read_tokens": 0,
+   "cache_write_tokens": 0,
+   "input_tokens": 5,
+   "output_tokens": 2
+  },
+  "event": "usage",
+  "sequence": 8,
+  "turn_id": "<session>-1"
+ },
+ {
+  "data": {
+   "arguments": {
+    "action": null,
+    "command": null,
+    "content": null,
+    "id": null,
+    "limit": null,
+    "load": null,
+    "new_text": null,
+    "offset": null,
+    "old_text": null,
+    "path": "calculator.py",
+    "query": null,
+    "session": null,
+    "task": null,
+    "timeout_ms": null,
+    "wait_ms": null
+   },
+   "id": "read-1",
+   "name": "read"
+  },
+  "event": "tool_started",
+  "sequence": 9,
+  "turn_id": "<session>-1"
+ },
+ {
+  "data": {
+   "id": "read-1",
+   "is_error": false,
+   "output": "exit_code: 0\nVersion: <sha256>\nRead-Range: 1-2\n1: def answer():\n2:     return 40\n"
+  },
+  "event": "tool_finished",
+  "sequence": 10,
+  "turn_id": "<session>-1"
+ },
+ {
+  "data": {
+   "duration_ms": "<volatile>",
+   "id": "read-1",
+   "name": "read"
+  },
+  "event": "tool_timing",
+  "sequence": 11,
+  "turn_id": "<session>-1"
+ },
+ {
+  "data": {
+   "agent_backend": "spore-regular",
+   "profile": "default",
+   "prompt_sha256": "<sha256>",
+   "purpose": "main",
+   "request_id": 2,
+   "tool_schema_sha256": "<sha256>"
+  },
+  "event": "request_started",
+  "sequence": 12,
+  "turn_id": "<session>-1"
+ },
+ {
+  "data": {
+   "elapsed_ms": "<volatile>",
+   "request_id": 2
+  },
+  "event": "request_first_response",
+  "sequence": 13,
+  "turn_id": "<session>-1"
+ },
+ {
+  "data": {
+   "attempt": 1,
+   "input_tokens": 5,
+   "purpose": "main",
+   "request_id": 2,
+   "sizes": {
+    "other_context_chars": 306,
+    "system_prompt_chars": 2431,
+    "tool_definition_chars": 5462,
+    "tool_result_chars": 245
+   }
+  },
+  "event": "request_composition",
+  "sequence": 14,
+  "turn_id": "<session>-1"
+ },
+ {
+  "data": {
+   "elapsed_ms": "<volatile>",
+   "first_response_ms": "<volatile>",
+   "outcome": "completed",
+   "request_id": 2
+  },
+  "event": "request_finished",
+  "sequence": 15,
+  "turn_id": "<session>-1"
+ },
+ {
+  "data": {
+   "cache_read_tokens": 0,
+   "cache_write_tokens": 0,
+   "input_tokens": 5,
+   "output_tokens": 2
+  },
+  "event": "usage",
+  "sequence": 16,
+  "turn_id": "<session>-1"
+ },
+ {
+  "data": {
+   "arguments": {
+    "action": null,
+    "command": null,
+    "content": null,
+    "id": null,
+    "limit": null,
+    "load": null,
+    "new_text": "return 42",
+    "offset": null,
+    "old_text": "return 40",
+    "path": "calculator.py",
+    "query": null,
+    "session": null,
+    "task": null,
+    "timeout_ms": null,
+    "wait_ms": null
+   },
+   "id": "edit-1",
+   "name": "edit"
+  },
+  "event": "tool_started",
+  "sequence": 17,
+  "turn_id": "<session>-1"
+ },
+ {
+  "data": {
+   "id": "edit-1",
+   "is_error": false,
+   "output": "exit_code: 0\nstdout:\nfile edited with verified version and read range\nMatch-Range: 2-2\nVersion: <sha256>\nChanged-Range: 2-2\n2:     return 42\nCarried-Range: 1-1"
+  },
+  "event": "tool_finished",
+  "sequence": 18,
+  "turn_id": "<session>-1"
+ },
+ {
+  "data": {
+   "duration_ms": "<volatile>",
+   "id": "edit-1",
+   "name": "edit"
+  },
+  "event": "tool_timing",
+  "sequence": 19,
+  "turn_id": "<session>-1"
+ },
+ {
+  "data": {
+   "agent_backend": "spore-regular",
+   "profile": "default",
+   "prompt_sha256": "<sha256>",
+   "purpose": "main",
+   "request_id": 3,
+   "tool_schema_sha256": "<sha256>"
+  },
+  "event": "request_started",
+  "sequence": 20,
+  "turn_id": "<session>-1"
+ },
+ {
+  "data": {
+   "elapsed_ms": "<volatile>",
+   "request_id": 3
+  },
+  "event": "request_first_response",
+  "sequence": 21,
+  "turn_id": "<session>-1"
+ },
+ {
+  "data": {
+   "attempt": 1,
+   "input_tokens": 5,
+   "purpose": "main",
+   "request_id": 3,
+   "sizes": {
+    "other_context_chars": 522,
+    "system_prompt_chars": 2431,
+    "tool_definition_chars": 5462,
+    "tool_result_chars": 570
+   }
+  },
+  "event": "request_composition",
+  "sequence": 22,
+  "turn_id": "<session>-1"
+ },
+ {
+  "data": {
+   "elapsed_ms": "<volatile>",
+   "first_response_ms": "<volatile>",
+   "outcome": "completed",
+   "request_id": 3
+  },
+  "event": "request_finished",
+  "sequence": 23,
+  "turn_id": "<session>-1"
+ },
+ {
+  "data": {
+   "cache_read_tokens": 0,
+   "cache_write_tokens": 0,
+   "input_tokens": 5,
+   "output_tokens": 2
+  },
+  "event": "usage",
+  "sequence": 24,
+  "turn_id": "<session>-1"
+ },
+ {
+  "data": {
+   "arguments": {
+    "action": null,
+    "command": "python3 -m unittest discover -v",
+    "content": null,
+    "id": null,
+    "limit": null,
+    "load": null,
+    "new_text": null,
+    "offset": null,
+    "old_text": null,
+    "path": null,
+    "query": null,
+    "session": null,
+    "task": null,
+    "timeout_ms": "<volatile>",
+    "wait_ms": null
+   },
+   "id": "test-1",
+   "name": "bash"
+  },
+  "event": "tool_started",
+  "sequence": 25,
+  "turn_id": "<session>-1"
+ },
+ {
+  "data": {
+   "id": "test-1",
+   "is_error": false,
+   "output": "status: ok\nexit_code: 0\nPrivate raw capture: <root>/state/shell/<session>/spore-reduced-<random>/raw.json. Retained until host removal.\nstderr:\ntest_answer (test_calculator.Check.test_answer) ... ok\ntest_environment (test_calculator.Check.test_environment) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK\n"
+  },
+  "event": "tool_finished",
+  "sequence": 26,
+  "turn_id": "<session>-1"
+ },
+ {
+  "data": {
+   "duration_ms": "<volatile>",
+   "id": "test-1",
+   "name": "bash"
+  },
+  "event": "tool_timing",
+  "sequence": 27,
+  "turn_id": "<session>-1"
+ },
+ {
+  "data": {
+   "agent_backend": "spore-regular",
+   "profile": "default",
+   "prompt_sha256": "<sha256>",
+   "purpose": "main",
+   "request_id": 4,
+   "tool_schema_sha256": "<sha256>"
+  },
+  "event": "request_started",
+  "sequence": 28,
+  "turn_id": "<session>-1"
+ },
+ {
+  "data": {
+   "elapsed_ms": "<volatile>",
+   "request_id": 4
+  },
+  "event": "request_first_response",
+  "sequence": 29,
+  "turn_id": "<session>-1"
+ },
+ {
+  "data": {
+   "text": "Updated answer; "
+  },
+  "event": "text_delta",
+  "sequence": 30,
+  "turn_id": "<session>-1"
+ },
+ {
+  "data": {
+   "text": "tests passed."
+  },
+  "event": "text_delta",
+  "sequence": 31,
+  "turn_id": "<session>-1"
+ },
+ {
+  "data": {
+   "attempt": 1,
+   "input_tokens": 5,
+   "purpose": "main",
+   "request_id": 4,
+   "sizes": {
+    "other_context_chars": 731,
+    "system_prompt_chars": 2431,
+    "tool_definition_chars": 5462,
+    "tool_result_chars": 1109
+   }
+  },
+  "event": "request_composition",
+  "sequence": 32,
+  "turn_id": "<session>-1"
+ },
+ {
+  "data": {
+   "elapsed_ms": "<volatile>",
+   "first_response_ms": "<volatile>",
+   "outcome": "completed",
+   "request_id": 4
+  },
+  "event": "request_finished",
+  "sequence": 33,
+  "turn_id": "<session>-1"
+ },
+ {
+  "data": {
+   "cache_read_tokens": 0,
+   "cache_write_tokens": 0,
+   "input_tokens": 5,
+   "output_tokens": 2
+  },
+  "event": "usage",
+  "sequence": 34,
+  "turn_id": "<session>-1"
+ },
+ {
+  "data": {
+   "elapsed_ms": "<volatile>",
+   "prompt_id": 2,
+   "status": "completed",
+   "text": "Updated answer; tests passed."
+  },
+  "event": "turn_finished",
+  "sequence": 35,
+  "turn_id": "<session>-1"
+ }
+]

@@ -46,7 +46,11 @@ replacements on one file belong in the same `edits` array.
 ```
 
 `write` creates or replaces a complete UTF-8 file under the existing host rules.
-It is not an exact-edit operation.
+It is not an exact-edit operation. Both default presets report `Written`, `Lines`, and `Bytes` after a successful write.
+Counts use the supplied committed UTF-8 content, without another file read.
+An empty file has zero lines. A final newline terminates the preceding line and does not add another line.
+Byte counts include exact UTF-8 bytes and CRLF bytes. Failed writes do not report successful counts.
+Explicit legacy output selection retains its previous reply format.
 
 In slim, a successful `write` records a read receipt for the text that the model
 supplied. The receipt covers the whole file, so the next `edit` of that file does
@@ -55,6 +59,36 @@ An external change makes it stale. A file over 50 KiB or 2,000 lines, or a file
 with a NUL byte, records no receipt and needs a real `read`. An `edit` consumes
 the receipt as it does any other. Regular reads the file internally when no
 receipt exists.
+
+## Argument aliases
+
+Both presets accept these aliases. Schemas keep the canonical field names.
+
+| Canonical field | Accepted aliases |
+|---|---|
+| `path` | `file_path`, `filePath`, `filename`, `file`, `absolute_path` |
+| `bash.command` | `cmd`, `script` |
+| `bash.timeout` (seconds) | `timeout_seconds`, `timeoutSeconds`, `timeout_sec` |
+| `read.offset` | `start_line`, `line` |
+| `read.limit` | `lines`, `max_lines` |
+| `write.content` | `contents`, `text`, `data` |
+| `edit.oldText` | `old_string`, `old_str`, `old`, legacy `old_text` |
+| `edit.newText` | `new_string`, `new_str`, `new`, legacy `new_text` |
+
+Aliases also work in supported `files[]` entries and edit hunks.
+Normalization runs before authorization, approvals, hooks, and execution.
+Canonical-plus-alias fields, competing aliases, and duplicate JSON keys fail even when values agree.
+Types stay strict. Numeric strings do not become numbers, and empty replacement strings remain valid.
+Aliases do not expand slim's tool subset or weaken path and edit-receipt checks.
+
+## Argument errors
+
+Invalid core calls identify the field, type, conflict, or batch entry that needs repair.
+The error includes required fields, units, and one minimal JSON shape.
+Examples show syntax only. They do not grant permission or edit receipts.
+Argument validation rejects duplicate JSON keys and runs before execution effects.
+Errors do not echo supplied values or unknown field names.
+Runtime permission failures and stale edit receipts retain their own diagnostics.
 
 ## Regular extensions and legacy calls
 
@@ -69,10 +103,10 @@ transaction. Regular's native search accepts `query` or up to 16 `queries`,
 `include`/`exclude` globs, 0–20 context lines, and `files_only`; results report
 an explicit outcome and skipped denial, unreadable, binary, and symlink counts.
 Regular keeps its versioned output headers, displayed edit previews, search
-results, capture references, and execution status. The common interface does
-not require byte-identical output: slim keeps its own text formatting.
-Displayed regular edit previews can authorize follow-up edits. A hidden slim
-preview cannot grant new read rights.
+results, capture references, and execution status. Both presets use regular output
+by default. The common interface does not require byte-identical output.
+Explicit legacy output selection retains its previous format. Displayed edit
+previews can authorize follow-up edits. Hidden previews cannot grant read rights.
 
 Legacy `old_text` / `new_text` single edits and snake_case batch entries remain
 accepted for existing clients and conversation history. New schemas advertise

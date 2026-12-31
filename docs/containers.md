@@ -31,7 +31,7 @@ The container engine and local daemon are trusted host components. Docker socket
 ## Checks and limits of evidence
 
 ```text
-cargo test -p spore-policy --test containers --all-features --locked --offline
+SPORE_TEST_IMAGE=ubuntu:24.04 go test -tags grammar_subset,grammar_subset_bash ./internal/sandbox
 python -B tests/acceptance.py --backend docker --container-image LOCAL_IMAGE
 ```
 

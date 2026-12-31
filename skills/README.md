@@ -1,6 +1,6 @@
 # Spore default skills
 
-These ten skills are Spore-native defaults, available from the workspace `skills/` root and the binary bundle. Engineering audit consolidates the former architecture-review and code-analysis workflows.
+These ten skills are defaults for the Spore AI coding harness. They are available from the workspace `skills/` root and the binary bundle. Engineering audit consolidates the former architecture-review and code-analysis workflows.
 
 ## Skills
 

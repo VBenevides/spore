@@ -19,24 +19,24 @@ spec.loader.exec_module(baseline)
 
 
 class BaselineParserTests(unittest.TestCase):
-    def test_parses_metrics_and_peak_memory(self):
-        metrics, peak = baseline.parse_metrics(
-            "session_list count=300 samples=15 median_ms=9.046 p95_ms=10.522\n"
-            "tui_frame lines=10000 samples=30 median_ms=0.935 p95_ms=1.201 min_ms=0.9 max_ms=1.3\n"
-            "peak_rss_kb=11828\n"
+    def test_parses_go_benchmark_samples(self):
+        metrics = baseline.parse_metrics(
+            "goos: linux\n"
+            "BenchmarkViewportWarmFrame-8   \t 1000\t 2000000 ns/op\n"
+            "BenchmarkViewportWarmFrame-8   \t 1000\t 1000000 ns/op\t 0 B/op\n"
+            "BenchmarkComposer 5000 7.5 ns/op\n"
+            "PASS\n"
         )
-        self.assertEqual(peak, 11828)
         self.assertEqual(
             [item["label"] for item in metrics],
-            ["session_list count=300", "tui_frame lines=10000"],
+            ["BenchmarkViewportWarmFrame", "BenchmarkComposer"],
         )
-        self.assertEqual(metrics[0]["p50_ms"], 9.046)
-        self.assertEqual(metrics[1]["p95_ms"], 1.201)
+        self.assertEqual(metrics[0]["p50_ms"], 2.0)
+        self.assertEqual(metrics[0]["p95_ms"], 2.0)
+        self.assertEqual(metrics[1]["p50_ms"], 7.5e-6)
 
-    def test_unavailable_peak_memory_is_not_a_number(self):
-        metrics, peak = baseline.parse_metrics("peak_rss_kb=unavailable\n")
-        self.assertEqual(metrics, [])
-        self.assertIsNone(peak)
+    def test_output_without_a_benchmark_has_no_metric(self):
+        self.assertEqual(baseline.parse_metrics("PASS\nok  pkg 0.1s\n"), [])
 
     def test_summary_reports_spread_for_each_run(self):
         summary = baseline.summarize(

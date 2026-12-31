@@ -1,0 +1,6 @@
+{
+  "uuid": "spore-desktop@spore",
+  "name": "Spore Desktop",
+  "description": "Lets the computer_use tool of Spore see and control this desktop. While it is enabled, any program of your user can do the same.",
+  "shell-version": ["45", "46", "47", "48", "49", "50", "51"]
+}

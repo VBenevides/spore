@@ -5,7 +5,7 @@ This directory is a thin, durable wrapper around an external
 pilot and produces run artifacts plus an analysis report:
 
 - `pig-plugins (minimal)` — the pig-plugins CLI with `--profile minimal`
-- `spore` — Spore's minimal-tools profile, running unattended inside Harbor's task
+- `spore` — the Spore AI coding harness with minimal tools, running unattended inside Harbor's task
   sandbox
 
 The checked-in configuration is a **smoke-sized throughput comparison**, not a

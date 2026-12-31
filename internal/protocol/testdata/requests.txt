@@ -1,0 +1,2124 @@
+{"jsonrpc":"2.0","id":"1","method":"initialize","params":{"version":1}}
+{"id":"1","jsonrpc":"2.0","method":"initialize","params":{"version":1}}
+{"jsonrpc":"2.0","id":"1","method":"prompt","params":{"text":"a <b> &   \u0000 é","attachments":["x.png"]}}
+{"id":"1","jsonrpc":"2.0","method":"prompt","params":{"attachments":["x.png"],"text":"a <b> &   \u0000 é"}}
+{"jsonrpc":"2.0","id":"1","method":"btw","params":{"text":"q","session":"s"}}
+{"id":"1","jsonrpc":"2.0","method":"btw","params":{"session":"s","text":"q"}}
+{"jsonrpc":"2.0","id":"1","method":"request","params":{"text":"r"}}
+{"id":"1","jsonrpc":"2.0","method":"request","params":{"text":"r"}}
+{"jsonrpc":"2.0","id":"1","method":"exec","params":{"command":"ls"}}
+{"id":"1","jsonrpc":"2.0","method":"exec","params":{"command":"ls"}}
+{"jsonrpc":"2.0","id":"1","method":"cancel"}
+{"id":"1","jsonrpc":"2.0","method":"cancel"}
+{"jsonrpc":"2.0","id":"1","method":"compact"}
+{"id":"1","jsonrpc":"2.0","method":"compact"}
+{"jsonrpc":"2.0","id":"1","method":"goal_status"}
+{"id":"1","jsonrpc":"2.0","method":"goal_status"}
+{"jsonrpc":"2.0","id":"1","method":"goal_set","params":{"objective":"o"}}
+{"id":"1","jsonrpc":"2.0","method":"goal_set","params":{"objective":"o"}}
+{"jsonrpc":"2.0","id":"1","method":"goal_clear"}
+{"id":"1","jsonrpc":"2.0","method":"goal_clear"}
+{"jsonrpc":"2.0","id":"1","method":"goal_list"}
+{"id":"1","jsonrpc":"2.0","method":"goal_list"}
+{"jsonrpc":"2.0","id":"1","method":"permission_list"}
+{"id":"1","jsonrpc":"2.0","method":"permission_list"}
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":"l","action":"add","index":0,"value":"v","revision":18446744073709551615}}
+{"id":"1","jsonrpc":"2.0","method":"permission_edit","params":{"action":"add","index":0,"list":"l","revision":18446744073709551615,"value":"v"}}
+{"jsonrpc":"2.0","id":"1","method":"goal_save","params":{"name":"n"}}
+{"id":"1","jsonrpc":"2.0","method":"goal_save","params":{"name":"n"}}
+{"jsonrpc":"2.0","id":"1","method":"goal_select","params":{"name":"n"}}
+{"id":"1","jsonrpc":"2.0","method":"goal_select","params":{"name":"n"}}
+{"jsonrpc":"2.0","id":"1","method":"goal_update","params":{"name":"n","objective":"o"}}
+{"id":"1","jsonrpc":"2.0","method":"goal_update","params":{"name":"n","objective":"o"}}
+{"jsonrpc":"2.0","id":"1","method":"goal_delete","params":{"name":"n"}}
+{"id":"1","jsonrpc":"2.0","method":"goal_delete","params":{"name":"n"}}
+{"jsonrpc":"2.0","id":"1","method":"goal_resume"}
+{"id":"1","jsonrpc":"2.0","method":"goal_resume"}
+{"jsonrpc":"2.0","id":"1","method":"goal_pause"}
+{"id":"1","jsonrpc":"2.0","method":"goal_pause"}
+{"jsonrpc":"2.0","id":"1","method":"job_cancel","params":{"session":"s","id":"j_1"}}
+{"id":"1","jsonrpc":"2.0","method":"job_cancel","params":{"id":"j_1","session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"stats"}
+{"id":"1","jsonrpc":"2.0","method":"stats"}
+{"jsonrpc":"2.0","id":"1","method":"state"}
+{"id":"1","jsonrpc":"2.0","method":"state"}
+{"jsonrpc":"2.0","id":"1","method":"new_session"}
+{"id":"1","jsonrpc":"2.0","method":"new_session"}
+{"jsonrpc":"2.0","id":"1","method":"resume","params":{"session":"s-1"}}
+{"id":"1","jsonrpc":"2.0","method":"resume","params":{"session":"s-1"}}
+{"jsonrpc":"2.0","id":"1","method":"branch_session","params":{"session":"s","page":2,"name":"n"}}
+{"id":"1","jsonrpc":"2.0","method":"branch_session","params":{"name":"n","page":2,"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"rewind_session","params":{"session":"s","page":2}}
+{"id":"1","jsonrpc":"2.0","method":"rewind_session","params":{"page":2,"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"session_tree","params":{"session":"s-1"}}
+{"id":"1","jsonrpc":"2.0","method":"session_tree","params":{"session":"s-1"}}
+{"jsonrpc":"2.0","id":"1","method":"list_sessions"}
+{"id":"1","jsonrpc":"2.0","method":"list_sessions"}
+{"jsonrpc":"2.0","id":"1","method":"delete_session","params":{"session":"s","target":"t"}}
+{"id":"1","jsonrpc":"2.0","method":"delete_session","params":{"session":"s","target":"t"}}
+{"jsonrpc":"2.0","id":"1","method":"list_session_trash"}
+{"id":"1","jsonrpc":"2.0","method":"list_session_trash"}
+{"jsonrpc":"2.0","id":"1","method":"restore_session","params":{"session":"s-1"}}
+{"id":"1","jsonrpc":"2.0","method":"restore_session","params":{"session":"s-1"}}
+{"jsonrpc":"2.0","id":"1","method":"jobs","params":{"session":"s-1"}}
+{"id":"1","jsonrpc":"2.0","method":"jobs","params":{"session":"s-1"}}
+{"jsonrpc":"2.0","id":"1","method":"list_jobs","params":{}}
+{"id":"1","jsonrpc":"2.0","method":"list_jobs","params":{}}
+{"jsonrpc":"2.0","id":"1","method":"job_output","params":{"session":"s","id":"j_1"}}
+{"id":"1","jsonrpc":"2.0","method":"job_output","params":{"id":"j_1","session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"list_agents","params":{"session":"s"}}
+{"id":"1","jsonrpc":"2.0","method":"list_agents","params":{"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"agent_detail","params":{"session":"s","agent":"a"}}
+{"id":"1","jsonrpc":"2.0","method":"agent_detail","params":{"agent":"a","session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"answer_question","params":{"question_id":"q","session":"s","selections":[1,0],"custom":null,"cancel":false}}
+{"id":"1","jsonrpc":"2.0","method":"answer_question","params":{"cancel":false,"custom":null,"question_id":"q","selections":[1,0],"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"approve_tool","params":{"session":"s","id":"i-1","digest":"a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0","allow":true}}
+{"id":"1","jsonrpc":"2.0","method":"approve_tool","params":{"allow":true,"digest":"a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0","id":"i-1","remember":false,"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"read_tasks","params":{"session":"s-1"}}
+{"id":"1","jsonrpc":"2.0","method":"read_tasks","params":{"session":"s-1"}}
+{"jsonrpc":"2.0","id":"1","method":"update_tasks","params":{"session":"s","revision":1,"change":{"op":"complete","task":"t","evidence":"e"}}}
+{"id":"1","jsonrpc":"2.0","method":"update_tasks","params":{"change":{"evidence":"e","op":"complete","task":"t"},"revision":1,"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"steer","params":{"session":"s","turn_id":"t","id":"i","text":"x"}}
+{"id":"1","jsonrpc":"2.0","method":"steer","params":{"id":"i","session":"s","text":"x","turn_id":"t"}}
+{"jsonrpc":"2.0","id":"1","method":"list_models"}
+{"id":"1","jsonrpc":"2.0","method":"list_models"}
+{"jsonrpc":"2.0","id":"1","method":"list_accounts","params":{}}
+{"id":"1","jsonrpc":"2.0","method":"list_accounts","params":{}}
+{"jsonrpc":"2.0","id":"1","method":"usage"}
+{"id":"1","jsonrpc":"2.0","method":"usage"}
+{"jsonrpc":"2.0","id":"1","method":"set_adhd","params":{"enabled":true}}
+{"id":"1","jsonrpc":"2.0","method":"set_adhd","params":{"enabled":true}}
+{"jsonrpc":"2.0","id":"1","method":"set_mode","params":{"mode":"plan"}}
+{"id":"1","jsonrpc":"2.0","method":"set_mode","params":{"mode":"plan"}}
+{"jsonrpc":"2.0","id":"1","method":"set_yolo","params":{}}
+{"id":"1","jsonrpc":"2.0","method":"set_yolo","params":{}}
+{"jsonrpc":"2.0","id":"1","method":"set_approval_policy","params":{"mode":"lax"}}
+{"id":"1","jsonrpc":"2.0","method":"set_approval_policy","params":{"mode":"lax"}}
+{"jsonrpc":"2.0","id":"1","method":"set_sandbox","params":{"backend":"none"}}
+{"id":"1","jsonrpc":"2.0","method":"set_sandbox","params":{"backend":"none","reset":false}}
+{"jsonrpc":"2.0","id":"1","method":"approval_profile"}
+{"id":"1","jsonrpc":"2.0","method":"approval_profile"}
+{"jsonrpc":"2.0","id":"1","method":"set_delegation","params":{"enabled":false}}
+{"id":"1","jsonrpc":"2.0","method":"set_delegation","params":{"enabled":false}}
+{"jsonrpc":"2.0","id":"1","method":"set_fallback","params":{"route":"a/b"}}
+{"id":"1","jsonrpc":"2.0","method":"set_fallback","params":{"route":"a/b"}}
+{"jsonrpc":"2.0","id":"1","method":"select_account","params":{"provider":"codex","account_id":"a-1"}}
+{"id":"1","jsonrpc":"2.0","method":"select_account","params":{"account_id":"a-1","provider":"codex"}}
+{"jsonrpc":"2.0","id":"1","method":"logout_account","params":{"provider":"codex","account_id":"a-1"}}
+{"id":"1","jsonrpc":"2.0","method":"logout_account","params":{"account_id":"a-1","provider":"codex"}}
+{"jsonrpc":"2.0","id":"1","method":"move_account","params":{"provider":"codex","account_id":"a-1","delta":-1}}
+{"id":"1","jsonrpc":"2.0","method":"move_account","params":{"account_id":"a-1","delta":-1,"provider":"codex"}}
+{"jsonrpc":"2.0","id":"1","method":"get_settings"}
+{"id":"1","jsonrpc":"2.0","method":"get_settings"}
+{"jsonrpc":"2.0","id":"1","method":"install_extension","params":{"name":"typst"}}
+{"id":"1","jsonrpc":"2.0","method":"install_extension","params":{"name":"typst"}}
+{"jsonrpc":"2.0","id":"1","method":"clean_storage"}
+{"id":"1","jsonrpc":"2.0","method":"clean_storage"}
+{"jsonrpc":"2.0","id":"1","method":"api_proxy","params":{"action":"set","changes":{"api_proxy.port":1}}}
+{"id":"1","jsonrpc":"2.0","method":"api_proxy","params":{"action":"set","changes":{"api_proxy.port":1}}}
+{"jsonrpc":"2.0","id":"1","method":"read_interaction","params":{"index":3,"direction":-1,"offset":0,"tail":true}}
+{"id":"1","jsonrpc":"2.0","method":"read_interaction","params":{"direction":-1,"index":3,"offset":0,"tail":true}}
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"adhd":true,"model":null}}}
+{"id":"1","jsonrpc":"2.0","method":"apply_settings","params":{"changes":{"adhd":true,"model":null},"revision":1}}
+{"jsonrpc":"2.0","id":"1","method":"set_favorite","params":{"session":"s","prompt_id":1,"favorite":true}}
+{"id":"1","jsonrpc":"2.0","method":"set_favorite","params":{"favorite":true,"prompt_id":1,"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"read_favorite","params":{"session":"s","prompt_id":null,"direction":1}}
+{"id":"1","jsonrpc":"2.0","method":"read_favorite","params":{"direction":1,"prompt_id":null,"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"add_model","params":{"provider":"openai","model":"m<>&"}}
+{"id":"1","jsonrpc":"2.0","method":"add_model","params":{"model":"m<>&","provider":"openai"}}
+{"jsonrpc":"2.0","id":"1","method":"remove_model","params":{"provider":"openai","model":"m<>&"}}
+{"id":"1","jsonrpc":"2.0","method":"remove_model","params":{"model":"m<>&","provider":"openai"}}
+{"jsonrpc":"2.0","id":"1","method":"select_model","params":{"provider":"openai","model":"m<>&"}}
+{"id":"1","jsonrpc":"2.0","method":"select_model","params":{"model":"m<>&","provider":"openai"}}
+{"jsonrpc":"2.0","id":"1","method":"set_thinking","params":{}}
+{"id":"1","jsonrpc":"2.0","method":"set_thinking","params":{"effort":null}}
+{"jsonrpc":"2.0","id":"1","method":"login","params":{"provider":"codex"}}
+{"id":"1","jsonrpc":"2.0","method":"login","params":{"provider":"codex"}}
+{"jsonrpc":"2.0","id":"1","method":"login_complete","params":{"input":"secret"}}
+{"id":"1","jsonrpc":"2.0","method":"login_complete","params":{"input":"secret"}}
+{"jsonrpc":"2.0","id":"1","method":"login_endpoint","params":{"name":"n","url":"u","key":"k"}}
+{"id":"1","jsonrpc":"2.0","method":"login_endpoint","params":{"key":"k","name":"n","url":"u"}}
+{"jsonrpc":"2.0","id":"1","method":"login_cancel"}
+{"id":"1","jsonrpc":"2.0","method":"login_cancel"}
+{"jsonrpc":"2.0","id":"1","method":"approve","params":{"approval_id":"a","allow":false}}
+{"id":"1","jsonrpc":"2.0","method":"approve","params":{"allow":false,"approval_id":"a"}}
+{"jsonrpc":"2.0","id":"1","method":"shutdown"}
+{"id":"1","jsonrpc":"2.0","method":"shutdown"}
+{"jsonrpc":"2.0","id":"1","method":"initialize"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"initialize","params":{"version":1,"Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"initialize","params":{"version":1}}
+{"jsonrpc":"2.0","id":"1","method":"initialize","params":{}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"initialize","params":{"VERSION":1}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"initialize","params":{"version":null}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"initialize","params":{"version":0}}
+ERR invalid protocol request: unsupported protocol version 0
+{"jsonrpc":"2.0","id":"1","method":"initialize","params":{"version":-1}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"initialize","params":{"version":2}}
+ERR invalid protocol request: unsupported protocol version 2
+{"jsonrpc":"2.0","id":"1","method":"initialize","params":{"version":256}}
+ERR invalid protocol request: unsupported protocol version 256
+{"jsonrpc":"2.0","id":"1","method":"initialize","params":{"version":1.5}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"initialize","params":{"version":4294967297}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"prompt"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"prompt","params":{"text":"a <b> &   \u0000 é","attachments":["x.png"],"Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"prompt","params":{"attachments":["x.png"],"text":"a <b> &   \u0000 é"}}
+{"jsonrpc":"2.0","id":"1","method":"prompt","params":{"attachments":["x.png"]}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"prompt","params":{"attachments":["x.png"],"TEXT":"a <b> &   \u0000 é"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"prompt","params":{"text":null,"attachments":["x.png"]}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"prompt","params":{"text":"","attachments":["x.png"]}}
+{"id":"1","jsonrpc":"2.0","method":"prompt","params":{"attachments":["x.png"],"text":""}}
+{"jsonrpc":"2.0","id":"1","method":"prompt","params":{"text":" ","attachments":["x.png"]}}
+{"id":"1","jsonrpc":"2.0","method":"prompt","params":{"attachments":["x.png"],"text":" "}}
+{"jsonrpc":"2.0","id":"1","method":"prompt","params":{"text":"a/b","attachments":["x.png"]}}
+{"id":"1","jsonrpc":"2.0","method":"prompt","params":{"attachments":["x.png"],"text":"a/b"}}
+{"jsonrpc":"2.0","id":"1","method":"prompt","params":{"text":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","attachments":["x.png"]}}
+{"id":"1","jsonrpc":"2.0","method":"prompt","params":{"attachments":["x.png"],"text":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+{"jsonrpc":"2.0","id":"1","method":"prompt","params":{"text":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","attachments":["x.png"]}}
+{"id":"1","jsonrpc":"2.0","method":"prompt","params":{"attachments":["x.png"],"text":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+{"jsonrpc":"2.0","id":"1","method":"prompt","params":{"text":"\n","attachments":["x.png"]}}
+{"id":"1","jsonrpc":"2.0","method":"prompt","params":{"attachments":["x.png"],"text":"\n"}}
+{"jsonrpc":"2.0","id":"1","method":"prompt","params":{"text":"a <b> &   \u0000 é"}}
+{"id":"1","jsonrpc":"2.0","method":"prompt","params":{"text":"a <b> &   \u0000 é"}}
+{"jsonrpc":"2.0","id":"1","method":"prompt","params":{"text":"a <b> &   \u0000 é","ATTACHMENTS":["x.png"]}}
+{"id":"1","jsonrpc":"2.0","method":"prompt","params":{"text":"a <b> &   \u0000 é"}}
+{"jsonrpc":"2.0","id":"1","method":"prompt","params":{"text":"a <b> &   \u0000 é","attachments":null}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"btw"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"btw","params":{"text":"q","session":"s","Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"btw","params":{"session":"s","text":"q"}}
+{"jsonrpc":"2.0","id":"1","method":"btw","params":{"session":"s"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"btw","params":{"session":"s","TEXT":"q"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"btw","params":{"text":null,"session":"s"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"btw","params":{"text":"","session":"s"}}
+ERR invalid protocol request: invalid btw text
+{"jsonrpc":"2.0","id":"1","method":"btw","params":{"text":" ","session":"s"}}
+ERR invalid protocol request: invalid btw text
+{"jsonrpc":"2.0","id":"1","method":"btw","params":{"text":"a/b","session":"s"}}
+{"id":"1","jsonrpc":"2.0","method":"btw","params":{"session":"s","text":"a/b"}}
+{"jsonrpc":"2.0","id":"1","method":"btw","params":{"text":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","session":"s"}}
+{"id":"1","jsonrpc":"2.0","method":"btw","params":{"session":"s","text":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+{"jsonrpc":"2.0","id":"1","method":"btw","params":{"text":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","session":"s"}}
+{"id":"1","jsonrpc":"2.0","method":"btw","params":{"session":"s","text":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+{"jsonrpc":"2.0","id":"1","method":"btw","params":{"text":"\n","session":"s"}}
+ERR invalid protocol request: invalid btw text
+{"jsonrpc":"2.0","id":"1","method":"btw","params":{"text":"q"}}
+{"id":"1","jsonrpc":"2.0","method":"btw","params":{"text":"q"}}
+{"jsonrpc":"2.0","id":"1","method":"btw","params":{"text":"q","SESSION":"s"}}
+{"id":"1","jsonrpc":"2.0","method":"btw","params":{"text":"q"}}
+{"jsonrpc":"2.0","id":"1","method":"btw","params":{"text":"q","session":null}}
+{"id":"1","jsonrpc":"2.0","method":"btw","params":{"text":"q"}}
+{"jsonrpc":"2.0","id":"1","method":"btw","params":{"text":"q","session":""}}
+ERR invalid protocol request: invalid btw session identity
+{"jsonrpc":"2.0","id":"1","method":"btw","params":{"text":"q","session":" "}}
+ERR invalid protocol request: invalid btw session identity
+{"jsonrpc":"2.0","id":"1","method":"btw","params":{"text":"q","session":"a/b"}}
+ERR invalid protocol request: invalid btw session identity
+{"jsonrpc":"2.0","id":"1","method":"btw","params":{"text":"q","session":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+ERR invalid protocol request: invalid btw session identity
+{"jsonrpc":"2.0","id":"1","method":"btw","params":{"text":"q","session":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+ERR invalid protocol request: invalid btw session identity
+{"jsonrpc":"2.0","id":"1","method":"btw","params":{"text":"q","session":"\n"}}
+ERR invalid protocol request: invalid btw session identity
+{"jsonrpc":"2.0","id":"1","method":"request"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"request","params":{"text":"r","Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"request","params":{"text":"r"}}
+{"jsonrpc":"2.0","id":"1","method":"request","params":{}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"request","params":{"TEXT":"r"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"request","params":{"text":null}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"request","params":{"text":""}}
+ERR invalid protocol request: invalid request text
+{"jsonrpc":"2.0","id":"1","method":"request","params":{"text":" "}}
+ERR invalid protocol request: invalid request text
+{"jsonrpc":"2.0","id":"1","method":"request","params":{"text":"a/b"}}
+{"id":"1","jsonrpc":"2.0","method":"request","params":{"text":"a/b"}}
+{"jsonrpc":"2.0","id":"1","method":"request","params":{"text":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+{"id":"1","jsonrpc":"2.0","method":"request","params":{"text":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+{"jsonrpc":"2.0","id":"1","method":"request","params":{"text":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+{"id":"1","jsonrpc":"2.0","method":"request","params":{"text":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+{"jsonrpc":"2.0","id":"1","method":"request","params":{"text":"\n"}}
+ERR invalid protocol request: invalid request text
+{"jsonrpc":"2.0","id":"1","method":"exec"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"exec","params":{"command":"ls","Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"exec","params":{"command":"ls"}}
+{"jsonrpc":"2.0","id":"1","method":"exec","params":{}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"exec","params":{"COMMAND":"ls"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"exec","params":{"command":null}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"exec","params":{"command":""}}
+ERR invalid protocol request: invalid exec command
+{"jsonrpc":"2.0","id":"1","method":"exec","params":{"command":" "}}
+ERR invalid protocol request: invalid exec command
+{"jsonrpc":"2.0","id":"1","method":"exec","params":{"command":"a/b"}}
+{"id":"1","jsonrpc":"2.0","method":"exec","params":{"command":"a/b"}}
+{"jsonrpc":"2.0","id":"1","method":"exec","params":{"command":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+{"id":"1","jsonrpc":"2.0","method":"exec","params":{"command":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+{"jsonrpc":"2.0","id":"1","method":"exec","params":{"command":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+{"id":"1","jsonrpc":"2.0","method":"exec","params":{"command":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+{"jsonrpc":"2.0","id":"1","method":"exec","params":{"command":"\n"}}
+ERR invalid protocol request: invalid exec command
+{"jsonrpc":"2.0","id":"1","method":"cancel","params":{}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"cancel","params":null}
+{"id":"1","jsonrpc":"2.0","method":"cancel"}
+{"jsonrpc":"2.0","id":"1","method":"compact","params":{}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"compact","params":null}
+{"id":"1","jsonrpc":"2.0","method":"compact"}
+{"jsonrpc":"2.0","id":"1","method":"goal_status","params":{}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"goal_status","params":null}
+{"id":"1","jsonrpc":"2.0","method":"goal_status"}
+{"jsonrpc":"2.0","id":"1","method":"goal_set"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"goal_set","params":{"objective":"o","Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"goal_set","params":{"objective":"o"}}
+{"jsonrpc":"2.0","id":"1","method":"goal_set","params":{}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"goal_set","params":{"OBJECTIVE":"o"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"goal_set","params":{"objective":null}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"goal_set","params":{"objective":""}}
+{"id":"1","jsonrpc":"2.0","method":"goal_set","params":{"objective":""}}
+{"jsonrpc":"2.0","id":"1","method":"goal_set","params":{"objective":" "}}
+{"id":"1","jsonrpc":"2.0","method":"goal_set","params":{"objective":" "}}
+{"jsonrpc":"2.0","id":"1","method":"goal_set","params":{"objective":"a/b"}}
+{"id":"1","jsonrpc":"2.0","method":"goal_set","params":{"objective":"a/b"}}
+{"jsonrpc":"2.0","id":"1","method":"goal_set","params":{"objective":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+{"id":"1","jsonrpc":"2.0","method":"goal_set","params":{"objective":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+{"jsonrpc":"2.0","id":"1","method":"goal_set","params":{"objective":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+{"id":"1","jsonrpc":"2.0","method":"goal_set","params":{"objective":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+{"jsonrpc":"2.0","id":"1","method":"goal_set","params":{"objective":"\n"}}
+{"id":"1","jsonrpc":"2.0","method":"goal_set","params":{"objective":"\n"}}
+{"jsonrpc":"2.0","id":"1","method":"goal_clear","params":{}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"goal_clear","params":null}
+{"id":"1","jsonrpc":"2.0","method":"goal_clear"}
+{"jsonrpc":"2.0","id":"1","method":"goal_list","params":{}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"goal_list","params":null}
+{"id":"1","jsonrpc":"2.0","method":"goal_list"}
+{"jsonrpc":"2.0","id":"1","method":"permission_list","params":{}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"permission_list","params":null}
+{"id":"1","jsonrpc":"2.0","method":"permission_list"}
+{"jsonrpc":"2.0","id":"1","method":"permission_edit"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":"l","action":"add","index":0,"value":"v","revision":18446744073709551615,"Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"permission_edit","params":{"action":"add","index":0,"list":"l","revision":18446744073709551615,"value":"v"}}
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"action":"add","index":0,"value":"v","revision":18446744073709551615}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"action":"add","index":0,"value":"v","revision":18446744073709551615,"LIST":"l"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":null,"action":"add","index":0,"value":"v","revision":18446744073709551615}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":"","action":"add","index":0,"value":"v","revision":18446744073709551615}}
+{"id":"1","jsonrpc":"2.0","method":"permission_edit","params":{"action":"add","index":0,"list":"","revision":18446744073709551615,"value":"v"}}
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":" ","action":"add","index":0,"value":"v","revision":18446744073709551615}}
+{"id":"1","jsonrpc":"2.0","method":"permission_edit","params":{"action":"add","index":0,"list":" ","revision":18446744073709551615,"value":"v"}}
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":"a/b","action":"add","index":0,"value":"v","revision":18446744073709551615}}
+{"id":"1","jsonrpc":"2.0","method":"permission_edit","params":{"action":"add","index":0,"list":"a/b","revision":18446744073709551615,"value":"v"}}
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","action":"add","index":0,"value":"v","revision":18446744073709551615}}
+{"id":"1","jsonrpc":"2.0","method":"permission_edit","params":{"action":"add","index":0,"list":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","revision":18446744073709551615,"value":"v"}}
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","action":"add","index":0,"value":"v","revision":18446744073709551615}}
+{"id":"1","jsonrpc":"2.0","method":"permission_edit","params":{"action":"add","index":0,"list":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","revision":18446744073709551615,"value":"v"}}
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":"\n","action":"add","index":0,"value":"v","revision":18446744073709551615}}
+{"id":"1","jsonrpc":"2.0","method":"permission_edit","params":{"action":"add","index":0,"list":"\n","revision":18446744073709551615,"value":"v"}}
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":"l","index":0,"value":"v","revision":18446744073709551615}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":"l","index":0,"value":"v","revision":18446744073709551615,"ACTION":"add"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":"l","action":null,"index":0,"value":"v","revision":18446744073709551615}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":"l","action":"","index":0,"value":"v","revision":18446744073709551615}}
+{"id":"1","jsonrpc":"2.0","method":"permission_edit","params":{"action":"","index":0,"list":"l","revision":18446744073709551615,"value":"v"}}
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":"l","action":" ","index":0,"value":"v","revision":18446744073709551615}}
+{"id":"1","jsonrpc":"2.0","method":"permission_edit","params":{"action":" ","index":0,"list":"l","revision":18446744073709551615,"value":"v"}}
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":"l","action":"a/b","index":0,"value":"v","revision":18446744073709551615}}
+{"id":"1","jsonrpc":"2.0","method":"permission_edit","params":{"action":"a/b","index":0,"list":"l","revision":18446744073709551615,"value":"v"}}
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":"l","action":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","index":0,"value":"v","revision":18446744073709551615}}
+{"id":"1","jsonrpc":"2.0","method":"permission_edit","params":{"action":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","index":0,"list":"l","revision":18446744073709551615,"value":"v"}}
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":"l","action":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","index":0,"value":"v","revision":18446744073709551615}}
+{"id":"1","jsonrpc":"2.0","method":"permission_edit","params":{"action":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","index":0,"list":"l","revision":18446744073709551615,"value":"v"}}
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":"l","action":"\n","index":0,"value":"v","revision":18446744073709551615}}
+{"id":"1","jsonrpc":"2.0","method":"permission_edit","params":{"action":"\n","index":0,"list":"l","revision":18446744073709551615,"value":"v"}}
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":"l","action":"add","value":"v","revision":18446744073709551615}}
+{"id":"1","jsonrpc":"2.0","method":"permission_edit","params":{"action":"add","list":"l","revision":18446744073709551615,"value":"v"}}
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":"l","action":"add","value":"v","revision":18446744073709551615,"INDEX":0}}
+{"id":"1","jsonrpc":"2.0","method":"permission_edit","params":{"action":"add","list":"l","revision":18446744073709551615,"value":"v"}}
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":"l","action":"add","index":null,"value":"v","revision":18446744073709551615}}
+{"id":"1","jsonrpc":"2.0","method":"permission_edit","params":{"action":"add","list":"l","revision":18446744073709551615,"value":"v"}}
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":"l","action":"add","index":0,"value":"v","revision":18446744073709551615}}
+{"id":"1","jsonrpc":"2.0","method":"permission_edit","params":{"action":"add","index":0,"list":"l","revision":18446744073709551615,"value":"v"}}
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":"l","action":"add","index":-1,"value":"v","revision":18446744073709551615}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":"l","action":"add","index":2,"value":"v","revision":18446744073709551615}}
+{"id":"1","jsonrpc":"2.0","method":"permission_edit","params":{"action":"add","index":2,"list":"l","revision":18446744073709551615,"value":"v"}}
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":"l","action":"add","index":256,"value":"v","revision":18446744073709551615}}
+{"id":"1","jsonrpc":"2.0","method":"permission_edit","params":{"action":"add","index":256,"list":"l","revision":18446744073709551615,"value":"v"}}
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":"l","action":"add","index":1.5,"value":"v","revision":18446744073709551615}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":"l","action":"add","index":4294967297,"value":"v","revision":18446744073709551615}}
+{"id":"1","jsonrpc":"2.0","method":"permission_edit","params":{"action":"add","index":4294967297,"list":"l","revision":18446744073709551615,"value":"v"}}
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":"l","action":"add","index":0,"revision":18446744073709551615}}
+{"id":"1","jsonrpc":"2.0","method":"permission_edit","params":{"action":"add","index":0,"list":"l","revision":18446744073709551615}}
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":"l","action":"add","index":0,"revision":18446744073709551615,"VALUE":"v"}}
+{"id":"1","jsonrpc":"2.0","method":"permission_edit","params":{"action":"add","index":0,"list":"l","revision":18446744073709551615}}
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":"l","action":"add","index":0,"value":null,"revision":18446744073709551615}}
+{"id":"1","jsonrpc":"2.0","method":"permission_edit","params":{"action":"add","index":0,"list":"l","revision":18446744073709551615}}
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":"l","action":"add","index":0,"value":"","revision":18446744073709551615}}
+{"id":"1","jsonrpc":"2.0","method":"permission_edit","params":{"action":"add","index":0,"list":"l","revision":18446744073709551615,"value":""}}
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":"l","action":"add","index":0,"value":" ","revision":18446744073709551615}}
+{"id":"1","jsonrpc":"2.0","method":"permission_edit","params":{"action":"add","index":0,"list":"l","revision":18446744073709551615,"value":" "}}
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":"l","action":"add","index":0,"value":"a/b","revision":18446744073709551615}}
+{"id":"1","jsonrpc":"2.0","method":"permission_edit","params":{"action":"add","index":0,"list":"l","revision":18446744073709551615,"value":"a/b"}}
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":"l","action":"add","index":0,"value":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","revision":18446744073709551615}}
+{"id":"1","jsonrpc":"2.0","method":"permission_edit","params":{"action":"add","index":0,"list":"l","revision":18446744073709551615,"value":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":"l","action":"add","index":0,"value":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","revision":18446744073709551615}}
+{"id":"1","jsonrpc":"2.0","method":"permission_edit","params":{"action":"add","index":0,"list":"l","revision":18446744073709551615,"value":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":"l","action":"add","index":0,"value":"\n","revision":18446744073709551615}}
+{"id":"1","jsonrpc":"2.0","method":"permission_edit","params":{"action":"add","index":0,"list":"l","revision":18446744073709551615,"value":"\n"}}
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":"l","action":"add","index":0,"value":"v"}}
+{"id":"1","jsonrpc":"2.0","method":"permission_edit","params":{"action":"add","index":0,"list":"l","value":"v"}}
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":"l","action":"add","index":0,"value":"v","REVISION":18446744073709551615}}
+{"id":"1","jsonrpc":"2.0","method":"permission_edit","params":{"action":"add","index":0,"list":"l","value":"v"}}
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":"l","action":"add","index":0,"value":"v","revision":null}}
+{"id":"1","jsonrpc":"2.0","method":"permission_edit","params":{"action":"add","index":0,"list":"l","value":"v"}}
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":"l","action":"add","index":0,"value":"v","revision":0}}
+{"id":"1","jsonrpc":"2.0","method":"permission_edit","params":{"action":"add","index":0,"list":"l","revision":0,"value":"v"}}
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":"l","action":"add","index":0,"value":"v","revision":-1}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":"l","action":"add","index":0,"value":"v","revision":2}}
+{"id":"1","jsonrpc":"2.0","method":"permission_edit","params":{"action":"add","index":0,"list":"l","revision":2,"value":"v"}}
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":"l","action":"add","index":0,"value":"v","revision":256}}
+{"id":"1","jsonrpc":"2.0","method":"permission_edit","params":{"action":"add","index":0,"list":"l","revision":256,"value":"v"}}
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":"l","action":"add","index":0,"value":"v","revision":1.5}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"permission_edit","params":{"list":"l","action":"add","index":0,"value":"v","revision":4294967297}}
+{"id":"1","jsonrpc":"2.0","method":"permission_edit","params":{"action":"add","index":0,"list":"l","revision":4294967297,"value":"v"}}
+{"jsonrpc":"2.0","id":"1","method":"goal_save"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"goal_save","params":{"name":"n","Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"goal_save","params":{"name":"n"}}
+{"jsonrpc":"2.0","id":"1","method":"goal_save","params":{}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"goal_save","params":{"NAME":"n"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"goal_save","params":{"name":null}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"goal_save","params":{"name":""}}
+{"id":"1","jsonrpc":"2.0","method":"goal_save","params":{"name":""}}
+{"jsonrpc":"2.0","id":"1","method":"goal_save","params":{"name":" "}}
+{"id":"1","jsonrpc":"2.0","method":"goal_save","params":{"name":" "}}
+{"jsonrpc":"2.0","id":"1","method":"goal_save","params":{"name":"a/b"}}
+{"id":"1","jsonrpc":"2.0","method":"goal_save","params":{"name":"a/b"}}
+{"jsonrpc":"2.0","id":"1","method":"goal_save","params":{"name":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+{"id":"1","jsonrpc":"2.0","method":"goal_save","params":{"name":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+{"jsonrpc":"2.0","id":"1","method":"goal_save","params":{"name":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+{"id":"1","jsonrpc":"2.0","method":"goal_save","params":{"name":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+{"jsonrpc":"2.0","id":"1","method":"goal_save","params":{"name":"\n"}}
+{"id":"1","jsonrpc":"2.0","method":"goal_save","params":{"name":"\n"}}
+{"jsonrpc":"2.0","id":"1","method":"goal_select"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"goal_select","params":{"name":"n","Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"goal_select","params":{"name":"n"}}
+{"jsonrpc":"2.0","id":"1","method":"goal_select","params":{}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"goal_select","params":{"NAME":"n"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"goal_select","params":{"name":null}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"goal_select","params":{"name":""}}
+{"id":"1","jsonrpc":"2.0","method":"goal_select","params":{"name":""}}
+{"jsonrpc":"2.0","id":"1","method":"goal_select","params":{"name":" "}}
+{"id":"1","jsonrpc":"2.0","method":"goal_select","params":{"name":" "}}
+{"jsonrpc":"2.0","id":"1","method":"goal_select","params":{"name":"a/b"}}
+{"id":"1","jsonrpc":"2.0","method":"goal_select","params":{"name":"a/b"}}
+{"jsonrpc":"2.0","id":"1","method":"goal_select","params":{"name":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+{"id":"1","jsonrpc":"2.0","method":"goal_select","params":{"name":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+{"jsonrpc":"2.0","id":"1","method":"goal_select","params":{"name":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+{"id":"1","jsonrpc":"2.0","method":"goal_select","params":{"name":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+{"jsonrpc":"2.0","id":"1","method":"goal_select","params":{"name":"\n"}}
+{"id":"1","jsonrpc":"2.0","method":"goal_select","params":{"name":"\n"}}
+{"jsonrpc":"2.0","id":"1","method":"goal_update"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"goal_update","params":{"name":"n","objective":"o","Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"goal_update","params":{"name":"n","objective":"o"}}
+{"jsonrpc":"2.0","id":"1","method":"goal_update","params":{"objective":"o"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"goal_update","params":{"objective":"o","NAME":"n"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"goal_update","params":{"name":null,"objective":"o"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"goal_update","params":{"name":"","objective":"o"}}
+{"id":"1","jsonrpc":"2.0","method":"goal_update","params":{"name":"","objective":"o"}}
+{"jsonrpc":"2.0","id":"1","method":"goal_update","params":{"name":" ","objective":"o"}}
+{"id":"1","jsonrpc":"2.0","method":"goal_update","params":{"name":" ","objective":"o"}}
+{"jsonrpc":"2.0","id":"1","method":"goal_update","params":{"name":"a/b","objective":"o"}}
+{"id":"1","jsonrpc":"2.0","method":"goal_update","params":{"name":"a/b","objective":"o"}}
+{"jsonrpc":"2.0","id":"1","method":"goal_update","params":{"name":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","objective":"o"}}
+{"id":"1","jsonrpc":"2.0","method":"goal_update","params":{"name":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","objective":"o"}}
+{"jsonrpc":"2.0","id":"1","method":"goal_update","params":{"name":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","objective":"o"}}
+{"id":"1","jsonrpc":"2.0","method":"goal_update","params":{"name":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","objective":"o"}}
+{"jsonrpc":"2.0","id":"1","method":"goal_update","params":{"name":"\n","objective":"o"}}
+{"id":"1","jsonrpc":"2.0","method":"goal_update","params":{"name":"\n","objective":"o"}}
+{"jsonrpc":"2.0","id":"1","method":"goal_update","params":{"name":"n"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"goal_update","params":{"name":"n","OBJECTIVE":"o"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"goal_update","params":{"name":"n","objective":null}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"goal_update","params":{"name":"n","objective":""}}
+{"id":"1","jsonrpc":"2.0","method":"goal_update","params":{"name":"n","objective":""}}
+{"jsonrpc":"2.0","id":"1","method":"goal_update","params":{"name":"n","objective":" "}}
+{"id":"1","jsonrpc":"2.0","method":"goal_update","params":{"name":"n","objective":" "}}
+{"jsonrpc":"2.0","id":"1","method":"goal_update","params":{"name":"n","objective":"a/b"}}
+{"id":"1","jsonrpc":"2.0","method":"goal_update","params":{"name":"n","objective":"a/b"}}
+{"jsonrpc":"2.0","id":"1","method":"goal_update","params":{"name":"n","objective":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+{"id":"1","jsonrpc":"2.0","method":"goal_update","params":{"name":"n","objective":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+{"jsonrpc":"2.0","id":"1","method":"goal_update","params":{"name":"n","objective":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+{"id":"1","jsonrpc":"2.0","method":"goal_update","params":{"name":"n","objective":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+{"jsonrpc":"2.0","id":"1","method":"goal_update","params":{"name":"n","objective":"\n"}}
+{"id":"1","jsonrpc":"2.0","method":"goal_update","params":{"name":"n","objective":"\n"}}
+{"jsonrpc":"2.0","id":"1","method":"goal_delete"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"goal_delete","params":{"name":"n","Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"goal_delete","params":{"name":"n"}}
+{"jsonrpc":"2.0","id":"1","method":"goal_delete","params":{}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"goal_delete","params":{"NAME":"n"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"goal_delete","params":{"name":null}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"goal_delete","params":{"name":""}}
+{"id":"1","jsonrpc":"2.0","method":"goal_delete","params":{"name":""}}
+{"jsonrpc":"2.0","id":"1","method":"goal_delete","params":{"name":" "}}
+{"id":"1","jsonrpc":"2.0","method":"goal_delete","params":{"name":" "}}
+{"jsonrpc":"2.0","id":"1","method":"goal_delete","params":{"name":"a/b"}}
+{"id":"1","jsonrpc":"2.0","method":"goal_delete","params":{"name":"a/b"}}
+{"jsonrpc":"2.0","id":"1","method":"goal_delete","params":{"name":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+{"id":"1","jsonrpc":"2.0","method":"goal_delete","params":{"name":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+{"jsonrpc":"2.0","id":"1","method":"goal_delete","params":{"name":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+{"id":"1","jsonrpc":"2.0","method":"goal_delete","params":{"name":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+{"jsonrpc":"2.0","id":"1","method":"goal_delete","params":{"name":"\n"}}
+{"id":"1","jsonrpc":"2.0","method":"goal_delete","params":{"name":"\n"}}
+{"jsonrpc":"2.0","id":"1","method":"goal_resume","params":{}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"goal_resume","params":null}
+{"id":"1","jsonrpc":"2.0","method":"goal_resume"}
+{"jsonrpc":"2.0","id":"1","method":"goal_pause","params":{}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"goal_pause","params":null}
+{"id":"1","jsonrpc":"2.0","method":"goal_pause"}
+{"jsonrpc":"2.0","id":"1","method":"job_cancel"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"job_cancel","params":{"session":"s","id":"j_1","Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"job_cancel","params":{"id":"j_1","session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"job_cancel","params":{"id":"j_1"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"job_cancel","params":{"id":"j_1","SESSION":"s"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"job_cancel","params":{"session":null,"id":"j_1"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"job_cancel","params":{"session":"","id":"j_1"}}
+ERR invalid protocol request: invalid job cancel identity
+{"jsonrpc":"2.0","id":"1","method":"job_cancel","params":{"session":" ","id":"j_1"}}
+ERR invalid protocol request: invalid job cancel identity
+{"jsonrpc":"2.0","id":"1","method":"job_cancel","params":{"session":"a/b","id":"j_1"}}
+ERR invalid protocol request: invalid job cancel identity
+{"jsonrpc":"2.0","id":"1","method":"job_cancel","params":{"session":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","id":"j_1"}}
+ERR invalid protocol request: invalid job cancel identity
+{"jsonrpc":"2.0","id":"1","method":"job_cancel","params":{"session":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","id":"j_1"}}
+ERR invalid protocol request: invalid job cancel identity
+{"jsonrpc":"2.0","id":"1","method":"job_cancel","params":{"session":"\n","id":"j_1"}}
+ERR invalid protocol request: invalid job cancel identity
+{"jsonrpc":"2.0","id":"1","method":"job_cancel","params":{"session":"s"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"job_cancel","params":{"session":"s","ID":"j_1"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"job_cancel","params":{"session":"s","id":null}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"job_cancel","params":{"session":"s","id":""}}
+ERR invalid protocol request: invalid job cancel identity
+{"jsonrpc":"2.0","id":"1","method":"job_cancel","params":{"session":"s","id":" "}}
+ERR invalid protocol request: invalid job cancel identity
+{"jsonrpc":"2.0","id":"1","method":"job_cancel","params":{"session":"s","id":"a/b"}}
+ERR invalid protocol request: invalid job cancel identity
+{"jsonrpc":"2.0","id":"1","method":"job_cancel","params":{"session":"s","id":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+ERR invalid protocol request: invalid job cancel identity
+{"jsonrpc":"2.0","id":"1","method":"job_cancel","params":{"session":"s","id":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+ERR invalid protocol request: invalid job cancel identity
+{"jsonrpc":"2.0","id":"1","method":"job_cancel","params":{"session":"s","id":"\n"}}
+ERR invalid protocol request: invalid job cancel identity
+{"jsonrpc":"2.0","id":"1","method":"stats","params":{}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"stats","params":null}
+{"id":"1","jsonrpc":"2.0","method":"stats"}
+{"jsonrpc":"2.0","id":"1","method":"state","params":{}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"state","params":null}
+{"id":"1","jsonrpc":"2.0","method":"state"}
+{"jsonrpc":"2.0","id":"1","method":"new_session","params":{}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"new_session","params":null}
+{"id":"1","jsonrpc":"2.0","method":"new_session"}
+{"jsonrpc":"2.0","id":"1","method":"resume"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"resume","params":{"session":"s-1","Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"resume","params":{"session":"s-1"}}
+{"jsonrpc":"2.0","id":"1","method":"resume","params":{}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"resume","params":{"SESSION":"s-1"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"resume","params":{"session":null}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"resume","params":{"session":""}}
+{"id":"1","jsonrpc":"2.0","method":"resume","params":{"session":""}}
+{"jsonrpc":"2.0","id":"1","method":"resume","params":{"session":" "}}
+{"id":"1","jsonrpc":"2.0","method":"resume","params":{"session":" "}}
+{"jsonrpc":"2.0","id":"1","method":"resume","params":{"session":"a/b"}}
+{"id":"1","jsonrpc":"2.0","method":"resume","params":{"session":"a/b"}}
+{"jsonrpc":"2.0","id":"1","method":"resume","params":{"session":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+{"id":"1","jsonrpc":"2.0","method":"resume","params":{"session":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+{"jsonrpc":"2.0","id":"1","method":"resume","params":{"session":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+{"id":"1","jsonrpc":"2.0","method":"resume","params":{"session":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+{"jsonrpc":"2.0","id":"1","method":"resume","params":{"session":"\n"}}
+{"id":"1","jsonrpc":"2.0","method":"resume","params":{"session":"\n"}}
+{"jsonrpc":"2.0","id":"1","method":"branch_session"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"branch_session","params":{"session":"s","page":2,"name":"n","Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"branch_session","params":{"name":"n","page":2,"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"branch_session","params":{"page":2,"name":"n"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"branch_session","params":{"page":2,"name":"n","SESSION":"s"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"branch_session","params":{"session":null,"page":2,"name":"n"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"branch_session","params":{"session":"","page":2,"name":"n"}}
+ERR invalid protocol request: invalid branch request
+{"jsonrpc":"2.0","id":"1","method":"branch_session","params":{"session":" ","page":2,"name":"n"}}
+ERR invalid protocol request: invalid branch request
+{"jsonrpc":"2.0","id":"1","method":"branch_session","params":{"session":"a/b","page":2,"name":"n"}}
+ERR invalid protocol request: invalid branch request
+{"jsonrpc":"2.0","id":"1","method":"branch_session","params":{"session":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","page":2,"name":"n"}}
+ERR invalid protocol request: invalid branch request
+{"jsonrpc":"2.0","id":"1","method":"branch_session","params":{"session":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","page":2,"name":"n"}}
+ERR invalid protocol request: invalid branch request
+{"jsonrpc":"2.0","id":"1","method":"branch_session","params":{"session":"\n","page":2,"name":"n"}}
+ERR invalid protocol request: invalid branch request
+{"jsonrpc":"2.0","id":"1","method":"branch_session","params":{"session":"s","name":"n"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"branch_session","params":{"session":"s","name":"n","PAGE":2}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"branch_session","params":{"session":"s","page":null,"name":"n"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"branch_session","params":{"session":"s","page":0,"name":"n"}}
+ERR invalid protocol request: invalid branch request
+{"jsonrpc":"2.0","id":"1","method":"branch_session","params":{"session":"s","page":-1,"name":"n"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"branch_session","params":{"session":"s","page":2,"name":"n"}}
+{"id":"1","jsonrpc":"2.0","method":"branch_session","params":{"name":"n","page":2,"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"branch_session","params":{"session":"s","page":256,"name":"n"}}
+{"id":"1","jsonrpc":"2.0","method":"branch_session","params":{"name":"n","page":256,"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"branch_session","params":{"session":"s","page":1.5,"name":"n"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"branch_session","params":{"session":"s","page":4294967297,"name":"n"}}
+{"id":"1","jsonrpc":"2.0","method":"branch_session","params":{"name":"n","page":4294967297,"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"branch_session","params":{"session":"s","page":2}}
+{"id":"1","jsonrpc":"2.0","method":"branch_session","params":{"page":2,"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"branch_session","params":{"session":"s","page":2,"NAME":"n"}}
+{"id":"1","jsonrpc":"2.0","method":"branch_session","params":{"page":2,"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"branch_session","params":{"session":"s","page":2,"name":null}}
+{"id":"1","jsonrpc":"2.0","method":"branch_session","params":{"page":2,"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"branch_session","params":{"session":"s","page":2,"name":""}}
+ERR invalid protocol request: invalid branch request
+{"jsonrpc":"2.0","id":"1","method":"branch_session","params":{"session":"s","page":2,"name":" "}}
+ERR invalid protocol request: invalid branch request
+{"jsonrpc":"2.0","id":"1","method":"branch_session","params":{"session":"s","page":2,"name":"a/b"}}
+ERR invalid protocol request: invalid branch request
+{"jsonrpc":"2.0","id":"1","method":"branch_session","params":{"session":"s","page":2,"name":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+ERR invalid protocol request: invalid branch request
+{"jsonrpc":"2.0","id":"1","method":"branch_session","params":{"session":"s","page":2,"name":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+ERR invalid protocol request: invalid branch request
+{"jsonrpc":"2.0","id":"1","method":"branch_session","params":{"session":"s","page":2,"name":"\n"}}
+ERR invalid protocol request: invalid branch request
+{"jsonrpc":"2.0","id":"1","method":"rewind_session"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"rewind_session","params":{"session":"s","page":2,"Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"rewind_session","params":{"page":2,"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"rewind_session","params":{"page":2}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"rewind_session","params":{"page":2,"SESSION":"s"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"rewind_session","params":{"session":null,"page":2}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"rewind_session","params":{"session":"","page":2}}
+ERR invalid protocol request: invalid rewind request
+{"jsonrpc":"2.0","id":"1","method":"rewind_session","params":{"session":" ","page":2}}
+ERR invalid protocol request: invalid rewind request
+{"jsonrpc":"2.0","id":"1","method":"rewind_session","params":{"session":"a/b","page":2}}
+ERR invalid protocol request: invalid rewind request
+{"jsonrpc":"2.0","id":"1","method":"rewind_session","params":{"session":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","page":2}}
+ERR invalid protocol request: invalid rewind request
+{"jsonrpc":"2.0","id":"1","method":"rewind_session","params":{"session":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","page":2}}
+ERR invalid protocol request: invalid rewind request
+{"jsonrpc":"2.0","id":"1","method":"rewind_session","params":{"session":"\n","page":2}}
+ERR invalid protocol request: invalid rewind request
+{"jsonrpc":"2.0","id":"1","method":"rewind_session","params":{"session":"s"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"rewind_session","params":{"session":"s","PAGE":2}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"rewind_session","params":{"session":"s","page":null}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"rewind_session","params":{"session":"s","page":0}}
+ERR invalid protocol request: invalid rewind request
+{"jsonrpc":"2.0","id":"1","method":"rewind_session","params":{"session":"s","page":-1}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"rewind_session","params":{"session":"s","page":2}}
+{"id":"1","jsonrpc":"2.0","method":"rewind_session","params":{"page":2,"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"rewind_session","params":{"session":"s","page":256}}
+{"id":"1","jsonrpc":"2.0","method":"rewind_session","params":{"page":256,"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"rewind_session","params":{"session":"s","page":1.5}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"rewind_session","params":{"session":"s","page":4294967297}}
+{"id":"1","jsonrpc":"2.0","method":"rewind_session","params":{"page":4294967297,"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"session_tree"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"session_tree","params":{"session":"s-1","Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"session_tree","params":{"session":"s-1"}}
+{"jsonrpc":"2.0","id":"1","method":"session_tree","params":{}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"session_tree","params":{"SESSION":"s-1"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"session_tree","params":{"session":null}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"session_tree","params":{"session":""}}
+ERR invalid protocol request: invalid session tree identity
+{"jsonrpc":"2.0","id":"1","method":"session_tree","params":{"session":" "}}
+ERR invalid protocol request: invalid session tree identity
+{"jsonrpc":"2.0","id":"1","method":"session_tree","params":{"session":"a/b"}}
+ERR invalid protocol request: invalid session tree identity
+{"jsonrpc":"2.0","id":"1","method":"session_tree","params":{"session":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+ERR invalid protocol request: invalid session tree identity
+{"jsonrpc":"2.0","id":"1","method":"session_tree","params":{"session":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+ERR invalid protocol request: invalid session tree identity
+{"jsonrpc":"2.0","id":"1","method":"session_tree","params":{"session":"\n"}}
+ERR invalid protocol request: invalid session tree identity
+{"jsonrpc":"2.0","id":"1","method":"list_sessions","params":{}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"list_sessions","params":null}
+{"id":"1","jsonrpc":"2.0","method":"list_sessions"}
+{"jsonrpc":"2.0","id":"1","method":"delete_session"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"delete_session","params":{"session":"s","target":"t","Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"delete_session","params":{"session":"s","target":"t"}}
+{"jsonrpc":"2.0","id":"1","method":"delete_session","params":{"target":"t"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"delete_session","params":{"target":"t","SESSION":"s"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"delete_session","params":{"session":null,"target":"t"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"delete_session","params":{"session":"","target":"t"}}
+ERR invalid protocol request: invalid trash session identity
+{"jsonrpc":"2.0","id":"1","method":"delete_session","params":{"session":" ","target":"t"}}
+ERR invalid protocol request: invalid trash session identity
+{"jsonrpc":"2.0","id":"1","method":"delete_session","params":{"session":"a/b","target":"t"}}
+ERR invalid protocol request: invalid trash session identity
+{"jsonrpc":"2.0","id":"1","method":"delete_session","params":{"session":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","target":"t"}}
+ERR invalid protocol request: invalid trash session identity
+{"jsonrpc":"2.0","id":"1","method":"delete_session","params":{"session":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","target":"t"}}
+ERR invalid protocol request: invalid trash session identity
+{"jsonrpc":"2.0","id":"1","method":"delete_session","params":{"session":"\n","target":"t"}}
+ERR invalid protocol request: invalid trash session identity
+{"jsonrpc":"2.0","id":"1","method":"delete_session","params":{"session":"s"}}
+{"id":"1","jsonrpc":"2.0","method":"delete_session","params":{"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"delete_session","params":{"session":"s","TARGET":"t"}}
+{"id":"1","jsonrpc":"2.0","method":"delete_session","params":{"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"delete_session","params":{"session":"s","target":null}}
+{"id":"1","jsonrpc":"2.0","method":"delete_session","params":{"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"delete_session","params":{"session":"s","target":""}}
+ERR invalid protocol request: invalid trash session identity
+{"jsonrpc":"2.0","id":"1","method":"delete_session","params":{"session":"s","target":" "}}
+ERR invalid protocol request: invalid trash session identity
+{"jsonrpc":"2.0","id":"1","method":"delete_session","params":{"session":"s","target":"a/b"}}
+ERR invalid protocol request: invalid trash session identity
+{"jsonrpc":"2.0","id":"1","method":"delete_session","params":{"session":"s","target":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+ERR invalid protocol request: invalid trash session identity
+{"jsonrpc":"2.0","id":"1","method":"delete_session","params":{"session":"s","target":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+ERR invalid protocol request: invalid trash session identity
+{"jsonrpc":"2.0","id":"1","method":"delete_session","params":{"session":"s","target":"\n"}}
+ERR invalid protocol request: invalid trash session identity
+{"jsonrpc":"2.0","id":"1","method":"list_session_trash","params":{}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"list_session_trash","params":null}
+{"id":"1","jsonrpc":"2.0","method":"list_session_trash"}
+{"jsonrpc":"2.0","id":"1","method":"restore_session"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"restore_session","params":{"session":"s-1","Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"restore_session","params":{"session":"s-1"}}
+{"jsonrpc":"2.0","id":"1","method":"restore_session","params":{}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"restore_session","params":{"SESSION":"s-1"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"restore_session","params":{"session":null}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"restore_session","params":{"session":""}}
+ERR invalid protocol request: invalid trash session identity
+{"jsonrpc":"2.0","id":"1","method":"restore_session","params":{"session":" "}}
+ERR invalid protocol request: invalid trash session identity
+{"jsonrpc":"2.0","id":"1","method":"restore_session","params":{"session":"a/b"}}
+ERR invalid protocol request: invalid trash session identity
+{"jsonrpc":"2.0","id":"1","method":"restore_session","params":{"session":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+ERR invalid protocol request: invalid trash session identity
+{"jsonrpc":"2.0","id":"1","method":"restore_session","params":{"session":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+ERR invalid protocol request: invalid trash session identity
+{"jsonrpc":"2.0","id":"1","method":"restore_session","params":{"session":"\n"}}
+ERR invalid protocol request: invalid trash session identity
+{"jsonrpc":"2.0","id":"1","method":"jobs"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"jobs","params":{"session":"s-1","Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"jobs","params":{"session":"s-1"}}
+{"jsonrpc":"2.0","id":"1","method":"jobs","params":{}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"jobs","params":{"SESSION":"s-1"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"jobs","params":{"session":null}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"jobs","params":{"session":""}}
+ERR invalid protocol request: invalid job session identity
+{"jsonrpc":"2.0","id":"1","method":"jobs","params":{"session":" "}}
+ERR invalid protocol request: invalid job session identity
+{"jsonrpc":"2.0","id":"1","method":"jobs","params":{"session":"a/b"}}
+ERR invalid protocol request: invalid job session identity
+{"jsonrpc":"2.0","id":"1","method":"jobs","params":{"session":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+ERR invalid protocol request: invalid job session identity
+{"jsonrpc":"2.0","id":"1","method":"jobs","params":{"session":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+ERR invalid protocol request: invalid job session identity
+{"jsonrpc":"2.0","id":"1","method":"jobs","params":{"session":"\n"}}
+ERR invalid protocol request: invalid job session identity
+{"jsonrpc":"2.0","id":"1","method":"list_jobs"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"list_jobs","params":{"Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"list_jobs","params":{}}
+{"jsonrpc":"2.0","id":"1","method":"job_output"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"job_output","params":{"session":"s","id":"j_1","Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"job_output","params":{"id":"j_1","session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"job_output","params":{"id":"j_1"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"job_output","params":{"id":"j_1","SESSION":"s"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"job_output","params":{"session":null,"id":"j_1"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"job_output","params":{"session":"","id":"j_1"}}
+ERR invalid protocol request: invalid job output identity
+{"jsonrpc":"2.0","id":"1","method":"job_output","params":{"session":" ","id":"j_1"}}
+ERR invalid protocol request: invalid job output identity
+{"jsonrpc":"2.0","id":"1","method":"job_output","params":{"session":"a/b","id":"j_1"}}
+ERR invalid protocol request: invalid job output identity
+{"jsonrpc":"2.0","id":"1","method":"job_output","params":{"session":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","id":"j_1"}}
+ERR invalid protocol request: invalid job output identity
+{"jsonrpc":"2.0","id":"1","method":"job_output","params":{"session":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","id":"j_1"}}
+ERR invalid protocol request: invalid job output identity
+{"jsonrpc":"2.0","id":"1","method":"job_output","params":{"session":"\n","id":"j_1"}}
+ERR invalid protocol request: invalid job output identity
+{"jsonrpc":"2.0","id":"1","method":"job_output","params":{"session":"s"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"job_output","params":{"session":"s","ID":"j_1"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"job_output","params":{"session":"s","id":null}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"job_output","params":{"session":"s","id":""}}
+ERR invalid protocol request: invalid job output identity
+{"jsonrpc":"2.0","id":"1","method":"job_output","params":{"session":"s","id":" "}}
+ERR invalid protocol request: invalid job output identity
+{"jsonrpc":"2.0","id":"1","method":"job_output","params":{"session":"s","id":"a/b"}}
+ERR invalid protocol request: invalid job output identity
+{"jsonrpc":"2.0","id":"1","method":"job_output","params":{"session":"s","id":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+ERR invalid protocol request: invalid job output identity
+{"jsonrpc":"2.0","id":"1","method":"job_output","params":{"session":"s","id":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+ERR invalid protocol request: invalid job output identity
+{"jsonrpc":"2.0","id":"1","method":"job_output","params":{"session":"s","id":"\n"}}
+ERR invalid protocol request: invalid job output identity
+{"jsonrpc":"2.0","id":"1","method":"list_agents"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"list_agents","params":{"session":"s","Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"list_agents","params":{"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"list_agents","params":{}}
+{"id":"1","jsonrpc":"2.0","method":"list_agents","params":{}}
+{"jsonrpc":"2.0","id":"1","method":"list_agents","params":{"SESSION":"s"}}
+{"id":"1","jsonrpc":"2.0","method":"list_agents","params":{}}
+{"jsonrpc":"2.0","id":"1","method":"list_agents","params":{"session":null}}
+{"id":"1","jsonrpc":"2.0","method":"list_agents","params":{}}
+{"jsonrpc":"2.0","id":"1","method":"list_agents","params":{"session":""}}
+ERR invalid protocol request: invalid listed session identity
+{"jsonrpc":"2.0","id":"1","method":"list_agents","params":{"session":" "}}
+ERR invalid protocol request: invalid listed session identity
+{"jsonrpc":"2.0","id":"1","method":"list_agents","params":{"session":"a/b"}}
+ERR invalid protocol request: invalid listed session identity
+{"jsonrpc":"2.0","id":"1","method":"list_agents","params":{"session":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+ERR invalid protocol request: invalid listed session identity
+{"jsonrpc":"2.0","id":"1","method":"list_agents","params":{"session":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+ERR invalid protocol request: invalid listed session identity
+{"jsonrpc":"2.0","id":"1","method":"list_agents","params":{"session":"\n"}}
+ERR invalid protocol request: invalid listed session identity
+{"jsonrpc":"2.0","id":"1","method":"agent_detail"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"agent_detail","params":{"session":"s","agent":"a","Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"agent_detail","params":{"agent":"a","session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"agent_detail","params":{"agent":"a"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"agent_detail","params":{"agent":"a","SESSION":"s"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"agent_detail","params":{"session":null,"agent":"a"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"agent_detail","params":{"session":"","agent":"a"}}
+ERR invalid protocol request: invalid agent detail identity
+{"jsonrpc":"2.0","id":"1","method":"agent_detail","params":{"session":" ","agent":"a"}}
+ERR invalid protocol request: invalid agent detail identity
+{"jsonrpc":"2.0","id":"1","method":"agent_detail","params":{"session":"a/b","agent":"a"}}
+ERR invalid protocol request: invalid agent detail identity
+{"jsonrpc":"2.0","id":"1","method":"agent_detail","params":{"session":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","agent":"a"}}
+ERR invalid protocol request: invalid agent detail identity
+{"jsonrpc":"2.0","id":"1","method":"agent_detail","params":{"session":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","agent":"a"}}
+ERR invalid protocol request: invalid agent detail identity
+{"jsonrpc":"2.0","id":"1","method":"agent_detail","params":{"session":"\n","agent":"a"}}
+ERR invalid protocol request: invalid agent detail identity
+{"jsonrpc":"2.0","id":"1","method":"agent_detail","params":{"session":"s"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"agent_detail","params":{"session":"s","AGENT":"a"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"agent_detail","params":{"session":"s","agent":null}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"agent_detail","params":{"session":"s","agent":""}}
+ERR invalid protocol request: invalid agent detail identity
+{"jsonrpc":"2.0","id":"1","method":"agent_detail","params":{"session":"s","agent":" "}}
+ERR invalid protocol request: invalid agent detail identity
+{"jsonrpc":"2.0","id":"1","method":"agent_detail","params":{"session":"s","agent":"a/b"}}
+ERR invalid protocol request: invalid agent detail identity
+{"jsonrpc":"2.0","id":"1","method":"agent_detail","params":{"session":"s","agent":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+ERR invalid protocol request: invalid agent detail identity
+{"jsonrpc":"2.0","id":"1","method":"agent_detail","params":{"session":"s","agent":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+ERR invalid protocol request: invalid agent detail identity
+{"jsonrpc":"2.0","id":"1","method":"agent_detail","params":{"session":"s","agent":"\n"}}
+ERR invalid protocol request: invalid agent detail identity
+{"jsonrpc":"2.0","id":"1","method":"answer_question"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"answer_question","params":{"question_id":"q","session":"s","selections":[1,0],"custom":null,"cancel":false,"Extra":1}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"answer_question","params":{"session":"s","selections":[1,0],"custom":null,"cancel":false}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"answer_question","params":{"session":"s","selections":[1,0],"custom":null,"cancel":false,"QUESTION_ID":"q"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"answer_question","params":{"question_id":null,"session":"s","selections":[1,0],"custom":null,"cancel":false}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"answer_question","params":{"question_id":"","session":"s","selections":[1,0],"custom":null,"cancel":false}}
+ERR invalid protocol request: invalid structured answer
+{"jsonrpc":"2.0","id":"1","method":"answer_question","params":{"question_id":" ","session":"s","selections":[1,0],"custom":null,"cancel":false}}
+{"id":"1","jsonrpc":"2.0","method":"answer_question","params":{"cancel":false,"custom":null,"question_id":" ","selections":[1,0],"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"answer_question","params":{"question_id":"a/b","session":"s","selections":[1,0],"custom":null,"cancel":false}}
+{"id":"1","jsonrpc":"2.0","method":"answer_question","params":{"cancel":false,"custom":null,"question_id":"a/b","selections":[1,0],"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"answer_question","params":{"question_id":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","session":"s","selections":[1,0],"custom":null,"cancel":false}}
+{"id":"1","jsonrpc":"2.0","method":"answer_question","params":{"cancel":false,"custom":null,"question_id":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","selections":[1,0],"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"answer_question","params":{"question_id":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","session":"s","selections":[1,0],"custom":null,"cancel":false}}
+ERR invalid protocol request: invalid structured answer
+{"jsonrpc":"2.0","id":"1","method":"answer_question","params":{"question_id":"\n","session":"s","selections":[1,0],"custom":null,"cancel":false}}
+{"id":"1","jsonrpc":"2.0","method":"answer_question","params":{"cancel":false,"custom":null,"question_id":"\n","selections":[1,0],"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"answer_question","params":{"question_id":"q","selections":[1,0],"custom":null,"cancel":false}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"answer_question","params":{"question_id":"q","selections":[1,0],"custom":null,"cancel":false,"SESSION":"s"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"answer_question","params":{"question_id":"q","session":null,"selections":[1,0],"custom":null,"cancel":false}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"answer_question","params":{"question_id":"q","session":"","selections":[1,0],"custom":null,"cancel":false}}
+ERR invalid protocol request: invalid structured answer
+{"jsonrpc":"2.0","id":"1","method":"answer_question","params":{"question_id":"q","session":" ","selections":[1,0],"custom":null,"cancel":false}}
+ERR invalid protocol request: invalid structured answer
+{"jsonrpc":"2.0","id":"1","method":"answer_question","params":{"question_id":"q","session":"a/b","selections":[1,0],"custom":null,"cancel":false}}
+ERR invalid protocol request: invalid structured answer
+{"jsonrpc":"2.0","id":"1","method":"answer_question","params":{"question_id":"q","session":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","selections":[1,0],"custom":null,"cancel":false}}
+ERR invalid protocol request: invalid structured answer
+{"jsonrpc":"2.0","id":"1","method":"answer_question","params":{"question_id":"q","session":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","selections":[1,0],"custom":null,"cancel":false}}
+ERR invalid protocol request: invalid structured answer
+{"jsonrpc":"2.0","id":"1","method":"answer_question","params":{"question_id":"q","session":"\n","selections":[1,0],"custom":null,"cancel":false}}
+ERR invalid protocol request: invalid structured answer
+{"jsonrpc":"2.0","id":"1","method":"answer_question","params":{"question_id":"q","session":"s","custom":null,"cancel":false}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"answer_question","params":{"question_id":"q","session":"s","custom":null,"cancel":false,"SELECTIONS":[1,0]}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"answer_question","params":{"question_id":"q","session":"s","selections":null,"custom":null,"cancel":false}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"answer_question","params":{"question_id":"q","session":"s","selections":[1,0],"cancel":false}}
+{"id":"1","jsonrpc":"2.0","method":"answer_question","params":{"cancel":false,"custom":null,"question_id":"q","selections":[1,0],"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"answer_question","params":{"question_id":"q","session":"s","selections":[1,0],"cancel":false,"CUSTOM":null}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"answer_question","params":{"question_id":"q","session":"s","selections":[1,0],"custom":null,"cancel":false}}
+{"id":"1","jsonrpc":"2.0","method":"answer_question","params":{"cancel":false,"custom":null,"question_id":"q","selections":[1,0],"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"answer_question","params":{"question_id":"q","session":"s","selections":[1,0],"custom":null}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"answer_question","params":{"question_id":"q","session":"s","selections":[1,0],"custom":null,"CANCEL":false}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"answer_question","params":{"question_id":"q","session":"s","selections":[1,0],"custom":null,"cancel":null}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"approve_tool"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"approve_tool","params":{"session":"s","id":"i-1","digest":"a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0","allow":true,"Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"approve_tool","params":{"allow":true,"digest":"a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0","id":"i-1","remember":false,"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"approve_tool","params":{"id":"i-1","digest":"a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0","allow":true}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"approve_tool","params":{"id":"i-1","digest":"a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0","allow":true,"SESSION":"s"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"approve_tool","params":{"session":null,"id":"i-1","digest":"a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0","allow":true}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"approve_tool","params":{"session":"","id":"i-1","digest":"a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0","allow":true}}
+ERR invalid protocol request: invalid tool approval identity
+{"jsonrpc":"2.0","id":"1","method":"approve_tool","params":{"session":" ","id":"i-1","digest":"a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0","allow":true}}
+ERR invalid protocol request: invalid tool approval identity
+{"jsonrpc":"2.0","id":"1","method":"approve_tool","params":{"session":"a/b","id":"i-1","digest":"a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0","allow":true}}
+ERR invalid protocol request: invalid tool approval identity
+{"jsonrpc":"2.0","id":"1","method":"approve_tool","params":{"session":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","id":"i-1","digest":"a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0","allow":true}}
+ERR invalid protocol request: invalid tool approval identity
+{"jsonrpc":"2.0","id":"1","method":"approve_tool","params":{"session":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","id":"i-1","digest":"a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0","allow":true}}
+ERR invalid protocol request: invalid tool approval identity
+{"jsonrpc":"2.0","id":"1","method":"approve_tool","params":{"session":"\n","id":"i-1","digest":"a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0","allow":true}}
+ERR invalid protocol request: invalid tool approval identity
+{"jsonrpc":"2.0","id":"1","method":"approve_tool","params":{"session":"s","digest":"a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0","allow":true}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"approve_tool","params":{"session":"s","digest":"a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0","allow":true,"ID":"i-1"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"approve_tool","params":{"session":"s","id":null,"digest":"a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0","allow":true}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"approve_tool","params":{"session":"s","id":"","digest":"a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0","allow":true}}
+ERR invalid protocol request: invalid tool approval identity
+{"jsonrpc":"2.0","id":"1","method":"approve_tool","params":{"session":"s","id":" ","digest":"a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0","allow":true}}
+ERR invalid protocol request: invalid tool approval identity
+{"jsonrpc":"2.0","id":"1","method":"approve_tool","params":{"session":"s","id":"a/b","digest":"a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0","allow":true}}
+ERR invalid protocol request: invalid tool approval identity
+{"jsonrpc":"2.0","id":"1","method":"approve_tool","params":{"session":"s","id":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","digest":"a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0","allow":true}}
+{"id":"1","jsonrpc":"2.0","method":"approve_tool","params":{"allow":true,"digest":"a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0","id":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","remember":false,"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"approve_tool","params":{"session":"s","id":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","digest":"a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0","allow":true}}
+ERR invalid protocol request: invalid tool approval identity
+{"jsonrpc":"2.0","id":"1","method":"approve_tool","params":{"session":"s","id":"\n","digest":"a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0","allow":true}}
+ERR invalid protocol request: invalid tool approval identity
+{"jsonrpc":"2.0","id":"1","method":"approve_tool","params":{"session":"s","id":"i-1","allow":true}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"approve_tool","params":{"session":"s","id":"i-1","allow":true,"DIGEST":"a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"approve_tool","params":{"session":"s","id":"i-1","digest":null,"allow":true}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"approve_tool","params":{"session":"s","id":"i-1","digest":"","allow":true}}
+ERR invalid protocol request: invalid tool approval identity
+{"jsonrpc":"2.0","id":"1","method":"approve_tool","params":{"session":"s","id":"i-1","digest":" ","allow":true}}
+ERR invalid protocol request: invalid tool approval identity
+{"jsonrpc":"2.0","id":"1","method":"approve_tool","params":{"session":"s","id":"i-1","digest":"a/b","allow":true}}
+ERR invalid protocol request: invalid tool approval identity
+{"jsonrpc":"2.0","id":"1","method":"approve_tool","params":{"session":"s","id":"i-1","digest":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","allow":true}}
+ERR invalid protocol request: invalid tool approval identity
+{"jsonrpc":"2.0","id":"1","method":"approve_tool","params":{"session":"s","id":"i-1","digest":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","allow":true}}
+ERR invalid protocol request: invalid tool approval identity
+{"jsonrpc":"2.0","id":"1","method":"approve_tool","params":{"session":"s","id":"i-1","digest":"\n","allow":true}}
+ERR invalid protocol request: invalid tool approval identity
+{"jsonrpc":"2.0","id":"1","method":"approve_tool","params":{"session":"s","id":"i-1","digest":"a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"approve_tool","params":{"session":"s","id":"i-1","digest":"a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0","ALLOW":true}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"approve_tool","params":{"session":"s","id":"i-1","digest":"a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0","allow":null}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"read_tasks"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"read_tasks","params":{"session":"s-1","Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"read_tasks","params":{"session":"s-1"}}
+{"jsonrpc":"2.0","id":"1","method":"read_tasks","params":{}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"read_tasks","params":{"SESSION":"s-1"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"read_tasks","params":{"session":null}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"read_tasks","params":{"session":""}}
+ERR invalid protocol request: invalid task session identity
+{"jsonrpc":"2.0","id":"1","method":"read_tasks","params":{"session":" "}}
+ERR invalid protocol request: invalid task session identity
+{"jsonrpc":"2.0","id":"1","method":"read_tasks","params":{"session":"a/b"}}
+ERR invalid protocol request: invalid task session identity
+{"jsonrpc":"2.0","id":"1","method":"read_tasks","params":{"session":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+ERR invalid protocol request: invalid task session identity
+{"jsonrpc":"2.0","id":"1","method":"read_tasks","params":{"session":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+ERR invalid protocol request: invalid task session identity
+{"jsonrpc":"2.0","id":"1","method":"read_tasks","params":{"session":"\n"}}
+ERR invalid protocol request: invalid task session identity
+{"jsonrpc":"2.0","id":"1","method":"update_tasks"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"update_tasks","params":{"session":"s","revision":1,"change":{"op":"complete","task":"t","evidence":"e"},"Extra":1}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"update_tasks","params":{"revision":1,"change":{"op":"complete","task":"t","evidence":"e"}}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"update_tasks","params":{"revision":1,"change":{"op":"complete","task":"t","evidence":"e"},"SESSION":"s"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"update_tasks","params":{"session":null,"revision":1,"change":{"op":"complete","task":"t","evidence":"e"}}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"update_tasks","params":{"session":"","revision":1,"change":{"op":"complete","task":"t","evidence":"e"}}}
+ERR invalid protocol request: invalid bounded task state
+{"jsonrpc":"2.0","id":"1","method":"update_tasks","params":{"session":" ","revision":1,"change":{"op":"complete","task":"t","evidence":"e"}}}
+ERR invalid protocol request: invalid bounded task state
+{"jsonrpc":"2.0","id":"1","method":"update_tasks","params":{"session":"a/b","revision":1,"change":{"op":"complete","task":"t","evidence":"e"}}}
+ERR invalid protocol request: invalid bounded task state
+{"jsonrpc":"2.0","id":"1","method":"update_tasks","params":{"session":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","revision":1,"change":{"op":"complete","task":"t","evidence":"e"}}}
+ERR invalid protocol request: invalid bounded task state
+{"jsonrpc":"2.0","id":"1","method":"update_tasks","params":{"session":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","revision":1,"change":{"op":"complete","task":"t","evidence":"e"}}}
+ERR invalid protocol request: invalid bounded task state
+{"jsonrpc":"2.0","id":"1","method":"update_tasks","params":{"session":"\n","revision":1,"change":{"op":"complete","task":"t","evidence":"e"}}}
+ERR invalid protocol request: invalid bounded task state
+{"jsonrpc":"2.0","id":"1","method":"update_tasks","params":{"session":"s","change":{"op":"complete","task":"t","evidence":"e"}}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"update_tasks","params":{"session":"s","change":{"op":"complete","task":"t","evidence":"e"},"REVISION":1}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"update_tasks","params":{"session":"s","revision":null,"change":{"op":"complete","task":"t","evidence":"e"}}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"update_tasks","params":{"session":"s","revision":0,"change":{"op":"complete","task":"t","evidence":"e"}}}
+{"id":"1","jsonrpc":"2.0","method":"update_tasks","params":{"change":{"evidence":"e","op":"complete","task":"t"},"revision":0,"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"update_tasks","params":{"session":"s","revision":-1,"change":{"op":"complete","task":"t","evidence":"e"}}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"update_tasks","params":{"session":"s","revision":2,"change":{"op":"complete","task":"t","evidence":"e"}}}
+{"id":"1","jsonrpc":"2.0","method":"update_tasks","params":{"change":{"evidence":"e","op":"complete","task":"t"},"revision":2,"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"update_tasks","params":{"session":"s","revision":256,"change":{"op":"complete","task":"t","evidence":"e"}}}
+{"id":"1","jsonrpc":"2.0","method":"update_tasks","params":{"change":{"evidence":"e","op":"complete","task":"t"},"revision":256,"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"update_tasks","params":{"session":"s","revision":1.5,"change":{"op":"complete","task":"t","evidence":"e"}}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"update_tasks","params":{"session":"s","revision":4294967297,"change":{"op":"complete","task":"t","evidence":"e"}}}
+{"id":"1","jsonrpc":"2.0","method":"update_tasks","params":{"change":{"evidence":"e","op":"complete","task":"t"},"revision":4294967297,"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"update_tasks","params":{"session":"s","revision":1}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"update_tasks","params":{"session":"s","revision":1,"CHANGE":{"op":"complete","task":"t","evidence":"e"}}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"update_tasks","params":{"session":"s","revision":1,"change":null}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"steer"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"steer","params":{"session":"s","turn_id":"t","id":"i","text":"x","Extra":1}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"steer","params":{"turn_id":"t","id":"i","text":"x"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"steer","params":{"turn_id":"t","id":"i","text":"x","SESSION":"s"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"steer","params":{"session":null,"turn_id":"t","id":"i","text":"x"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"steer","params":{"session":"","turn_id":"t","id":"i","text":"x"}}
+ERR invalid protocol request: invalid steering input
+{"jsonrpc":"2.0","id":"1","method":"steer","params":{"session":" ","turn_id":"t","id":"i","text":"x"}}
+ERR invalid protocol request: invalid steering input
+{"jsonrpc":"2.0","id":"1","method":"steer","params":{"session":"a/b","turn_id":"t","id":"i","text":"x"}}
+ERR invalid protocol request: invalid steering input
+{"jsonrpc":"2.0","id":"1","method":"steer","params":{"session":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","turn_id":"t","id":"i","text":"x"}}
+ERR invalid protocol request: invalid steering input
+{"jsonrpc":"2.0","id":"1","method":"steer","params":{"session":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","turn_id":"t","id":"i","text":"x"}}
+ERR invalid protocol request: invalid steering input
+{"jsonrpc":"2.0","id":"1","method":"steer","params":{"session":"\n","turn_id":"t","id":"i","text":"x"}}
+ERR invalid protocol request: invalid steering input
+{"jsonrpc":"2.0","id":"1","method":"steer","params":{"session":"s","id":"i","text":"x"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"steer","params":{"session":"s","id":"i","text":"x","TURN_ID":"t"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"steer","params":{"session":"s","turn_id":null,"id":"i","text":"x"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"steer","params":{"session":"s","turn_id":"","id":"i","text":"x"}}
+ERR invalid protocol request: invalid steering input
+{"jsonrpc":"2.0","id":"1","method":"steer","params":{"session":"s","turn_id":" ","id":"i","text":"x"}}
+{"id":"1","jsonrpc":"2.0","method":"steer","params":{"id":"i","session":"s","text":"x","turn_id":" "}}
+{"jsonrpc":"2.0","id":"1","method":"steer","params":{"session":"s","turn_id":"a/b","id":"i","text":"x"}}
+{"id":"1","jsonrpc":"2.0","method":"steer","params":{"id":"i","session":"s","text":"x","turn_id":"a/b"}}
+{"jsonrpc":"2.0","id":"1","method":"steer","params":{"session":"s","turn_id":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","id":"i","text":"x"}}
+{"id":"1","jsonrpc":"2.0","method":"steer","params":{"id":"i","session":"s","text":"x","turn_id":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+{"jsonrpc":"2.0","id":"1","method":"steer","params":{"session":"s","turn_id":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","id":"i","text":"x"}}
+ERR invalid protocol request: invalid steering input
+{"jsonrpc":"2.0","id":"1","method":"steer","params":{"session":"s","turn_id":"\n","id":"i","text":"x"}}
+{"id":"1","jsonrpc":"2.0","method":"steer","params":{"id":"i","session":"s","text":"x","turn_id":"\n"}}
+{"jsonrpc":"2.0","id":"1","method":"steer","params":{"session":"s","turn_id":"t","text":"x"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"steer","params":{"session":"s","turn_id":"t","text":"x","ID":"i"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"steer","params":{"session":"s","turn_id":"t","id":null,"text":"x"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"steer","params":{"session":"s","turn_id":"t","id":"","text":"x"}}
+ERR invalid protocol request: invalid steering input
+{"jsonrpc":"2.0","id":"1","method":"steer","params":{"session":"s","turn_id":"t","id":" ","text":"x"}}
+ERR invalid protocol request: invalid steering input
+{"jsonrpc":"2.0","id":"1","method":"steer","params":{"session":"s","turn_id":"t","id":"a/b","text":"x"}}
+ERR invalid protocol request: invalid steering input
+{"jsonrpc":"2.0","id":"1","method":"steer","params":{"session":"s","turn_id":"t","id":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","text":"x"}}
+ERR invalid protocol request: invalid steering input
+{"jsonrpc":"2.0","id":"1","method":"steer","params":{"session":"s","turn_id":"t","id":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","text":"x"}}
+ERR invalid protocol request: invalid steering input
+{"jsonrpc":"2.0","id":"1","method":"steer","params":{"session":"s","turn_id":"t","id":"\n","text":"x"}}
+ERR invalid protocol request: invalid steering input
+{"jsonrpc":"2.0","id":"1","method":"steer","params":{"session":"s","turn_id":"t","id":"i"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"steer","params":{"session":"s","turn_id":"t","id":"i","TEXT":"x"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"steer","params":{"session":"s","turn_id":"t","id":"i","text":null}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"steer","params":{"session":"s","turn_id":"t","id":"i","text":""}}
+ERR invalid protocol request: invalid steering input
+{"jsonrpc":"2.0","id":"1","method":"steer","params":{"session":"s","turn_id":"t","id":"i","text":" "}}
+ERR invalid protocol request: invalid steering input
+{"jsonrpc":"2.0","id":"1","method":"steer","params":{"session":"s","turn_id":"t","id":"i","text":"a/b"}}
+{"id":"1","jsonrpc":"2.0","method":"steer","params":{"id":"i","session":"s","text":"a/b","turn_id":"t"}}
+{"jsonrpc":"2.0","id":"1","method":"steer","params":{"session":"s","turn_id":"t","id":"i","text":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+{"id":"1","jsonrpc":"2.0","method":"steer","params":{"id":"i","session":"s","text":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","turn_id":"t"}}
+{"jsonrpc":"2.0","id":"1","method":"steer","params":{"session":"s","turn_id":"t","id":"i","text":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+{"id":"1","jsonrpc":"2.0","method":"steer","params":{"id":"i","session":"s","text":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","turn_id":"t"}}
+{"jsonrpc":"2.0","id":"1","method":"steer","params":{"session":"s","turn_id":"t","id":"i","text":"\n"}}
+ERR invalid protocol request: invalid steering input
+{"jsonrpc":"2.0","id":"1","method":"list_models","params":{}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"list_models","params":null}
+{"id":"1","jsonrpc":"2.0","method":"list_models"}
+{"jsonrpc":"2.0","id":"1","method":"list_accounts"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"list_accounts","params":{"Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"list_accounts","params":{}}
+{"jsonrpc":"2.0","id":"1","method":"usage","params":{}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"usage","params":null}
+{"id":"1","jsonrpc":"2.0","method":"usage"}
+{"jsonrpc":"2.0","id":"1","method":"set_adhd"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"set_adhd","params":{"enabled":true,"Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"set_adhd","params":{"enabled":true}}
+{"jsonrpc":"2.0","id":"1","method":"set_adhd","params":{}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"set_adhd","params":{"ENABLED":true}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"set_adhd","params":{"enabled":null}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"set_mode"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"set_mode","params":{"mode":"plan","Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"set_mode","params":{"mode":"plan"}}
+{"jsonrpc":"2.0","id":"1","method":"set_mode","params":{}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"set_mode","params":{"MODE":"plan"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"set_mode","params":{"mode":null}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"set_mode","params":{"mode":""}}
+ERR invalid protocol request: invalid tool mode
+{"jsonrpc":"2.0","id":"1","method":"set_mode","params":{"mode":" "}}
+ERR invalid protocol request: invalid tool mode
+{"jsonrpc":"2.0","id":"1","method":"set_mode","params":{"mode":"a/b"}}
+ERR invalid protocol request: invalid tool mode
+{"jsonrpc":"2.0","id":"1","method":"set_mode","params":{"mode":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+ERR invalid protocol request: invalid tool mode
+{"jsonrpc":"2.0","id":"1","method":"set_mode","params":{"mode":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+ERR invalid protocol request: invalid tool mode
+{"jsonrpc":"2.0","id":"1","method":"set_mode","params":{"mode":"\n"}}
+ERR invalid protocol request: invalid tool mode
+{"jsonrpc":"2.0","id":"1","method":"set_yolo"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"set_yolo","params":{"Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"set_yolo","params":{}}
+{"jsonrpc":"2.0","id":"1","method":"set_approval_policy"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"set_approval_policy","params":{"mode":"lax","Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"set_approval_policy","params":{"mode":"lax"}}
+{"jsonrpc":"2.0","id":"1","method":"set_approval_policy","params":{}}
+{"id":"1","jsonrpc":"2.0","method":"set_approval_policy","params":{}}
+{"jsonrpc":"2.0","id":"1","method":"set_approval_policy","params":{"MODE":"lax"}}
+{"id":"1","jsonrpc":"2.0","method":"set_approval_policy","params":{}}
+{"jsonrpc":"2.0","id":"1","method":"set_approval_policy","params":{"mode":null}}
+{"id":"1","jsonrpc":"2.0","method":"set_approval_policy","params":{}}
+{"jsonrpc":"2.0","id":"1","method":"set_approval_policy","params":{"mode":""}}
+{"id":"1","jsonrpc":"2.0","method":"set_approval_policy","params":{"mode":""}}
+{"jsonrpc":"2.0","id":"1","method":"set_approval_policy","params":{"mode":" "}}
+{"id":"1","jsonrpc":"2.0","method":"set_approval_policy","params":{"mode":" "}}
+{"jsonrpc":"2.0","id":"1","method":"set_approval_policy","params":{"mode":"a/b"}}
+{"id":"1","jsonrpc":"2.0","method":"set_approval_policy","params":{"mode":"a/b"}}
+{"jsonrpc":"2.0","id":"1","method":"set_approval_policy","params":{"mode":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+{"id":"1","jsonrpc":"2.0","method":"set_approval_policy","params":{"mode":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+{"jsonrpc":"2.0","id":"1","method":"set_approval_policy","params":{"mode":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+{"id":"1","jsonrpc":"2.0","method":"set_approval_policy","params":{"mode":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+{"jsonrpc":"2.0","id":"1","method":"set_approval_policy","params":{"mode":"\n"}}
+{"id":"1","jsonrpc":"2.0","method":"set_approval_policy","params":{"mode":"\n"}}
+{"jsonrpc":"2.0","id":"1","method":"set_sandbox"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"set_sandbox","params":{"backend":"none","Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"set_sandbox","params":{"backend":"none","reset":false}}
+{"jsonrpc":"2.0","id":"1","method":"set_sandbox","params":{}}
+{"id":"1","jsonrpc":"2.0","method":"set_sandbox","params":{"reset":false}}
+{"jsonrpc":"2.0","id":"1","method":"set_sandbox","params":{"BACKEND":"none"}}
+{"id":"1","jsonrpc":"2.0","method":"set_sandbox","params":{"reset":false}}
+{"jsonrpc":"2.0","id":"1","method":"set_sandbox","params":{"backend":null}}
+{"id":"1","jsonrpc":"2.0","method":"set_sandbox","params":{"reset":false}}
+{"jsonrpc":"2.0","id":"1","method":"set_sandbox","params":{"backend":""}}
+ERR invalid protocol request: invalid sandbox backend
+{"jsonrpc":"2.0","id":"1","method":"set_sandbox","params":{"backend":" "}}
+ERR invalid protocol request: invalid sandbox backend
+{"jsonrpc":"2.0","id":"1","method":"set_sandbox","params":{"backend":"a/b"}}
+ERR invalid protocol request: invalid sandbox backend
+{"jsonrpc":"2.0","id":"1","method":"set_sandbox","params":{"backend":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+ERR invalid protocol request: invalid sandbox backend
+{"jsonrpc":"2.0","id":"1","method":"set_sandbox","params":{"backend":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+ERR invalid protocol request: invalid sandbox backend
+{"jsonrpc":"2.0","id":"1","method":"set_sandbox","params":{"backend":"\n"}}
+ERR invalid protocol request: invalid sandbox backend
+{"jsonrpc":"2.0","id":"1","method":"approval_profile","params":{}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"approval_profile","params":null}
+{"id":"1","jsonrpc":"2.0","method":"approval_profile"}
+{"jsonrpc":"2.0","id":"1","method":"set_delegation"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"set_delegation","params":{"enabled":false,"Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"set_delegation","params":{"enabled":false}}
+{"jsonrpc":"2.0","id":"1","method":"set_delegation","params":{}}
+{"id":"1","jsonrpc":"2.0","method":"set_delegation","params":{}}
+{"jsonrpc":"2.0","id":"1","method":"set_delegation","params":{"ENABLED":false}}
+{"id":"1","jsonrpc":"2.0","method":"set_delegation","params":{}}
+{"jsonrpc":"2.0","id":"1","method":"set_delegation","params":{"enabled":null}}
+{"id":"1","jsonrpc":"2.0","method":"set_delegation","params":{}}
+{"jsonrpc":"2.0","id":"1","method":"set_fallback"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"set_fallback","params":{"route":"a/b","Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"set_fallback","params":{"route":"a/b"}}
+{"jsonrpc":"2.0","id":"1","method":"set_fallback","params":{}}
+{"id":"1","jsonrpc":"2.0","method":"set_fallback","params":{}}
+{"jsonrpc":"2.0","id":"1","method":"set_fallback","params":{"ROUTE":"a/b"}}
+{"id":"1","jsonrpc":"2.0","method":"set_fallback","params":{}}
+{"jsonrpc":"2.0","id":"1","method":"set_fallback","params":{"route":null}}
+{"id":"1","jsonrpc":"2.0","method":"set_fallback","params":{}}
+{"jsonrpc":"2.0","id":"1","method":"set_fallback","params":{"route":""}}
+ERR invalid protocol request: invalid fallback route
+{"jsonrpc":"2.0","id":"1","method":"set_fallback","params":{"route":" "}}
+ERR invalid protocol request: invalid fallback route
+{"jsonrpc":"2.0","id":"1","method":"set_fallback","params":{"route":"a/b"}}
+{"id":"1","jsonrpc":"2.0","method":"set_fallback","params":{"route":"a/b"}}
+{"jsonrpc":"2.0","id":"1","method":"set_fallback","params":{"route":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+ERR invalid protocol request: invalid fallback route
+{"jsonrpc":"2.0","id":"1","method":"set_fallback","params":{"route":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+ERR invalid protocol request: invalid fallback route
+{"jsonrpc":"2.0","id":"1","method":"set_fallback","params":{"route":"\n"}}
+ERR invalid protocol request: invalid fallback route
+{"jsonrpc":"2.0","id":"1","method":"select_account"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"select_account","params":{"provider":"codex","account_id":"a-1","Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"select_account","params":{"account_id":"a-1","provider":"codex"}}
+{"jsonrpc":"2.0","id":"1","method":"select_account","params":{"account_id":"a-1"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"select_account","params":{"account_id":"a-1","PROVIDER":"codex"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"select_account","params":{"provider":null,"account_id":"a-1"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"select_account","params":{"provider":"","account_id":"a-1"}}
+ERR invalid protocol request: invalid account identity
+{"jsonrpc":"2.0","id":"1","method":"select_account","params":{"provider":" ","account_id":"a-1"}}
+ERR invalid protocol request: invalid account identity
+{"jsonrpc":"2.0","id":"1","method":"select_account","params":{"provider":"a/b","account_id":"a-1"}}
+ERR invalid protocol request: invalid account identity
+{"jsonrpc":"2.0","id":"1","method":"select_account","params":{"provider":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","account_id":"a-1"}}
+ERR invalid protocol request: invalid account identity
+{"jsonrpc":"2.0","id":"1","method":"select_account","params":{"provider":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","account_id":"a-1"}}
+ERR invalid protocol request: invalid account identity
+{"jsonrpc":"2.0","id":"1","method":"select_account","params":{"provider":"\n","account_id":"a-1"}}
+ERR invalid protocol request: invalid account identity
+{"jsonrpc":"2.0","id":"1","method":"select_account","params":{"provider":"codex"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"select_account","params":{"provider":"codex","ACCOUNT_ID":"a-1"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"select_account","params":{"provider":"codex","account_id":null}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"select_account","params":{"provider":"codex","account_id":""}}
+ERR invalid protocol request: invalid account identity
+{"jsonrpc":"2.0","id":"1","method":"select_account","params":{"provider":"codex","account_id":" "}}
+ERR invalid protocol request: invalid account identity
+{"jsonrpc":"2.0","id":"1","method":"select_account","params":{"provider":"codex","account_id":"a/b"}}
+ERR invalid protocol request: invalid account identity
+{"jsonrpc":"2.0","id":"1","method":"select_account","params":{"provider":"codex","account_id":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+{"id":"1","jsonrpc":"2.0","method":"select_account","params":{"account_id":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","provider":"codex"}}
+{"jsonrpc":"2.0","id":"1","method":"select_account","params":{"provider":"codex","account_id":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+ERR invalid protocol request: invalid account identity
+{"jsonrpc":"2.0","id":"1","method":"select_account","params":{"provider":"codex","account_id":"\n"}}
+ERR invalid protocol request: invalid account identity
+{"jsonrpc":"2.0","id":"1","method":"logout_account"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"logout_account","params":{"provider":"codex","account_id":"a-1","Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"logout_account","params":{"account_id":"a-1","provider":"codex"}}
+{"jsonrpc":"2.0","id":"1","method":"logout_account","params":{"account_id":"a-1"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"logout_account","params":{"account_id":"a-1","PROVIDER":"codex"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"logout_account","params":{"provider":null,"account_id":"a-1"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"logout_account","params":{"provider":"","account_id":"a-1"}}
+ERR invalid protocol request: invalid account identity
+{"jsonrpc":"2.0","id":"1","method":"logout_account","params":{"provider":" ","account_id":"a-1"}}
+ERR invalid protocol request: invalid account identity
+{"jsonrpc":"2.0","id":"1","method":"logout_account","params":{"provider":"a/b","account_id":"a-1"}}
+ERR invalid protocol request: invalid account identity
+{"jsonrpc":"2.0","id":"1","method":"logout_account","params":{"provider":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","account_id":"a-1"}}
+ERR invalid protocol request: invalid account identity
+{"jsonrpc":"2.0","id":"1","method":"logout_account","params":{"provider":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","account_id":"a-1"}}
+ERR invalid protocol request: invalid account identity
+{"jsonrpc":"2.0","id":"1","method":"logout_account","params":{"provider":"\n","account_id":"a-1"}}
+ERR invalid protocol request: invalid account identity
+{"jsonrpc":"2.0","id":"1","method":"logout_account","params":{"provider":"codex"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"logout_account","params":{"provider":"codex","ACCOUNT_ID":"a-1"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"logout_account","params":{"provider":"codex","account_id":null}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"logout_account","params":{"provider":"codex","account_id":""}}
+ERR invalid protocol request: invalid account identity
+{"jsonrpc":"2.0","id":"1","method":"logout_account","params":{"provider":"codex","account_id":" "}}
+ERR invalid protocol request: invalid account identity
+{"jsonrpc":"2.0","id":"1","method":"logout_account","params":{"provider":"codex","account_id":"a/b"}}
+ERR invalid protocol request: invalid account identity
+{"jsonrpc":"2.0","id":"1","method":"logout_account","params":{"provider":"codex","account_id":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+{"id":"1","jsonrpc":"2.0","method":"logout_account","params":{"account_id":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","provider":"codex"}}
+{"jsonrpc":"2.0","id":"1","method":"logout_account","params":{"provider":"codex","account_id":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+ERR invalid protocol request: invalid account identity
+{"jsonrpc":"2.0","id":"1","method":"logout_account","params":{"provider":"codex","account_id":"\n"}}
+ERR invalid protocol request: invalid account identity
+{"jsonrpc":"2.0","id":"1","method":"move_account"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"move_account","params":{"provider":"codex","account_id":"a-1","delta":-1,"Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"move_account","params":{"account_id":"a-1","delta":-1,"provider":"codex"}}
+{"jsonrpc":"2.0","id":"1","method":"move_account","params":{"account_id":"a-1","delta":-1}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"move_account","params":{"account_id":"a-1","delta":-1,"PROVIDER":"codex"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"move_account","params":{"provider":null,"account_id":"a-1","delta":-1}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"move_account","params":{"provider":"","account_id":"a-1","delta":-1}}
+ERR invalid protocol request: invalid account identity
+{"jsonrpc":"2.0","id":"1","method":"move_account","params":{"provider":" ","account_id":"a-1","delta":-1}}
+ERR invalid protocol request: invalid account identity
+{"jsonrpc":"2.0","id":"1","method":"move_account","params":{"provider":"a/b","account_id":"a-1","delta":-1}}
+ERR invalid protocol request: invalid account identity
+{"jsonrpc":"2.0","id":"1","method":"move_account","params":{"provider":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","account_id":"a-1","delta":-1}}
+ERR invalid protocol request: invalid account identity
+{"jsonrpc":"2.0","id":"1","method":"move_account","params":{"provider":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","account_id":"a-1","delta":-1}}
+ERR invalid protocol request: invalid account identity
+{"jsonrpc":"2.0","id":"1","method":"move_account","params":{"provider":"\n","account_id":"a-1","delta":-1}}
+ERR invalid protocol request: invalid account identity
+{"jsonrpc":"2.0","id":"1","method":"move_account","params":{"provider":"codex","delta":-1}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"move_account","params":{"provider":"codex","delta":-1,"ACCOUNT_ID":"a-1"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"move_account","params":{"provider":"codex","account_id":null,"delta":-1}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"move_account","params":{"provider":"codex","account_id":"","delta":-1}}
+ERR invalid protocol request: invalid account identity
+{"jsonrpc":"2.0","id":"1","method":"move_account","params":{"provider":"codex","account_id":" ","delta":-1}}
+ERR invalid protocol request: invalid account identity
+{"jsonrpc":"2.0","id":"1","method":"move_account","params":{"provider":"codex","account_id":"a/b","delta":-1}}
+ERR invalid protocol request: invalid account identity
+{"jsonrpc":"2.0","id":"1","method":"move_account","params":{"provider":"codex","account_id":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","delta":-1}}
+{"id":"1","jsonrpc":"2.0","method":"move_account","params":{"account_id":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","delta":-1,"provider":"codex"}}
+{"jsonrpc":"2.0","id":"1","method":"move_account","params":{"provider":"codex","account_id":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","delta":-1}}
+ERR invalid protocol request: invalid account identity
+{"jsonrpc":"2.0","id":"1","method":"move_account","params":{"provider":"codex","account_id":"\n","delta":-1}}
+ERR invalid protocol request: invalid account identity
+{"jsonrpc":"2.0","id":"1","method":"move_account","params":{"provider":"codex","account_id":"a-1"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"move_account","params":{"provider":"codex","account_id":"a-1","DELTA":-1}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"move_account","params":{"provider":"codex","account_id":"a-1","delta":null}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"move_account","params":{"provider":"codex","account_id":"a-1","delta":0}}
+ERR invalid protocol request: invalid account move
+{"jsonrpc":"2.0","id":"1","method":"move_account","params":{"provider":"codex","account_id":"a-1","delta":-1}}
+{"id":"1","jsonrpc":"2.0","method":"move_account","params":{"account_id":"a-1","delta":-1,"provider":"codex"}}
+{"jsonrpc":"2.0","id":"1","method":"move_account","params":{"provider":"codex","account_id":"a-1","delta":2}}
+ERR invalid protocol request: invalid account move
+{"jsonrpc":"2.0","id":"1","method":"move_account","params":{"provider":"codex","account_id":"a-1","delta":256}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"move_account","params":{"provider":"codex","account_id":"a-1","delta":1.5}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"move_account","params":{"provider":"codex","account_id":"a-1","delta":4294967297}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"get_settings","params":{}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"get_settings","params":null}
+{"id":"1","jsonrpc":"2.0","method":"get_settings"}
+{"jsonrpc":"2.0","id":"1","method":"install_extension"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"install_extension","params":{"name":"typst","Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"install_extension","params":{"name":"typst"}}
+{"jsonrpc":"2.0","id":"1","method":"install_extension","params":{}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"install_extension","params":{"NAME":"typst"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"install_extension","params":{"name":null}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"install_extension","params":{"name":""}}
+ERR invalid protocol request: unknown extension
+{"jsonrpc":"2.0","id":"1","method":"install_extension","params":{"name":" "}}
+ERR invalid protocol request: unknown extension
+{"jsonrpc":"2.0","id":"1","method":"install_extension","params":{"name":"a/b"}}
+ERR invalid protocol request: unknown extension
+{"jsonrpc":"2.0","id":"1","method":"install_extension","params":{"name":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+ERR invalid protocol request: unknown extension
+{"jsonrpc":"2.0","id":"1","method":"install_extension","params":{"name":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+ERR invalid protocol request: unknown extension
+{"jsonrpc":"2.0","id":"1","method":"install_extension","params":{"name":"\n"}}
+ERR invalid protocol request: unknown extension
+{"jsonrpc":"2.0","id":"1","method":"clean_storage","params":{}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"clean_storage","params":null}
+{"id":"1","jsonrpc":"2.0","method":"clean_storage"}
+{"jsonrpc":"2.0","id":"1","method":"api_proxy"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"api_proxy","params":{"action":"set","changes":{"api_proxy.port":1},"Extra":1}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"api_proxy","params":{"changes":{"api_proxy.port":1}}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"api_proxy","params":{"changes":{"api_proxy.port":1},"ACTION":"set"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"api_proxy","params":{"action":null,"changes":{"api_proxy.port":1}}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"api_proxy","params":{"action":"","changes":{"api_proxy.port":1}}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"api_proxy","params":{"action":" ","changes":{"api_proxy.port":1}}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"api_proxy","params":{"action":"a/b","changes":{"api_proxy.port":1}}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"api_proxy","params":{"action":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","changes":{"api_proxy.port":1}}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"api_proxy","params":{"action":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","changes":{"api_proxy.port":1}}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"api_proxy","params":{"action":"\n","changes":{"api_proxy.port":1}}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"api_proxy","params":{"action":"set"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"api_proxy","params":{"action":"set","CHANGES":{"api_proxy.port":1}}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"api_proxy","params":{"action":"set","changes":null}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"read_interaction"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"read_interaction","params":{"index":3,"direction":-1,"offset":0,"tail":true,"Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"read_interaction","params":{"direction":-1,"index":3,"offset":0,"tail":true}}
+{"jsonrpc":"2.0","id":"1","method":"read_interaction","params":{"direction":-1,"offset":0,"tail":true}}
+{"id":"1","jsonrpc":"2.0","method":"read_interaction","params":{"direction":-1,"index":null,"offset":0,"tail":true}}
+{"jsonrpc":"2.0","id":"1","method":"read_interaction","params":{"direction":-1,"offset":0,"tail":true,"INDEX":3}}
+{"id":"1","jsonrpc":"2.0","method":"read_interaction","params":{"direction":-1,"index":null,"offset":0,"tail":true}}
+{"jsonrpc":"2.0","id":"1","method":"read_interaction","params":{"index":null,"direction":-1,"offset":0,"tail":true}}
+{"id":"1","jsonrpc":"2.0","method":"read_interaction","params":{"direction":-1,"index":null,"offset":0,"tail":true}}
+{"jsonrpc":"2.0","id":"1","method":"read_interaction","params":{"index":0,"direction":-1,"offset":0,"tail":true}}
+{"id":"1","jsonrpc":"2.0","method":"read_interaction","params":{"direction":-1,"index":0,"offset":0,"tail":true}}
+{"jsonrpc":"2.0","id":"1","method":"read_interaction","params":{"index":-1,"direction":-1,"offset":0,"tail":true}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"read_interaction","params":{"index":2,"direction":-1,"offset":0,"tail":true}}
+{"id":"1","jsonrpc":"2.0","method":"read_interaction","params":{"direction":-1,"index":2,"offset":0,"tail":true}}
+{"jsonrpc":"2.0","id":"1","method":"read_interaction","params":{"index":256,"direction":-1,"offset":0,"tail":true}}
+{"id":"1","jsonrpc":"2.0","method":"read_interaction","params":{"direction":-1,"index":256,"offset":0,"tail":true}}
+{"jsonrpc":"2.0","id":"1","method":"read_interaction","params":{"index":1.5,"direction":-1,"offset":0,"tail":true}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"read_interaction","params":{"index":4294967297,"direction":-1,"offset":0,"tail":true}}
+{"id":"1","jsonrpc":"2.0","method":"read_interaction","params":{"direction":-1,"index":4294967297,"offset":0,"tail":true}}
+{"jsonrpc":"2.0","id":"1","method":"read_interaction","params":{"index":3,"offset":0,"tail":true}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"read_interaction","params":{"index":3,"offset":0,"tail":true,"DIRECTION":-1}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"read_interaction","params":{"index":3,"direction":null,"offset":0,"tail":true}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"read_interaction","params":{"index":3,"direction":0,"offset":0,"tail":true}}
+{"id":"1","jsonrpc":"2.0","method":"read_interaction","params":{"direction":0,"index":3,"offset":0,"tail":true}}
+{"jsonrpc":"2.0","id":"1","method":"read_interaction","params":{"index":3,"direction":-1,"offset":0,"tail":true}}
+{"id":"1","jsonrpc":"2.0","method":"read_interaction","params":{"direction":-1,"index":3,"offset":0,"tail":true}}
+{"jsonrpc":"2.0","id":"1","method":"read_interaction","params":{"index":3,"direction":2,"offset":0,"tail":true}}
+{"id":"1","jsonrpc":"2.0","method":"read_interaction","params":{"direction":2,"index":3,"offset":0,"tail":true}}
+{"jsonrpc":"2.0","id":"1","method":"read_interaction","params":{"index":3,"direction":256,"offset":0,"tail":true}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"read_interaction","params":{"index":3,"direction":1.5,"offset":0,"tail":true}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"read_interaction","params":{"index":3,"direction":4294967297,"offset":0,"tail":true}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"read_interaction","params":{"index":3,"direction":-1,"tail":true}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"read_interaction","params":{"index":3,"direction":-1,"tail":true,"OFFSET":0}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"read_interaction","params":{"index":3,"direction":-1,"offset":null,"tail":true}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"read_interaction","params":{"index":3,"direction":-1,"offset":0,"tail":true}}
+{"id":"1","jsonrpc":"2.0","method":"read_interaction","params":{"direction":-1,"index":3,"offset":0,"tail":true}}
+{"jsonrpc":"2.0","id":"1","method":"read_interaction","params":{"index":3,"direction":-1,"offset":-1,"tail":true}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"read_interaction","params":{"index":3,"direction":-1,"offset":2,"tail":true}}
+{"id":"1","jsonrpc":"2.0","method":"read_interaction","params":{"direction":-1,"index":3,"offset":2,"tail":true}}
+{"jsonrpc":"2.0","id":"1","method":"read_interaction","params":{"index":3,"direction":-1,"offset":256,"tail":true}}
+{"id":"1","jsonrpc":"2.0","method":"read_interaction","params":{"direction":-1,"index":3,"offset":256,"tail":true}}
+{"jsonrpc":"2.0","id":"1","method":"read_interaction","params":{"index":3,"direction":-1,"offset":1.5,"tail":true}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"read_interaction","params":{"index":3,"direction":-1,"offset":4294967297,"tail":true}}
+{"id":"1","jsonrpc":"2.0","method":"read_interaction","params":{"direction":-1,"index":3,"offset":4294967297,"tail":true}}
+{"jsonrpc":"2.0","id":"1","method":"read_interaction","params":{"index":3,"direction":-1,"offset":0}}
+{"id":"1","jsonrpc":"2.0","method":"read_interaction","params":{"direction":-1,"index":3,"offset":0,"tail":false}}
+{"jsonrpc":"2.0","id":"1","method":"read_interaction","params":{"index":3,"direction":-1,"offset":0,"TAIL":true}}
+{"id":"1","jsonrpc":"2.0","method":"read_interaction","params":{"direction":-1,"index":3,"offset":0,"tail":false}}
+{"jsonrpc":"2.0","id":"1","method":"read_interaction","params":{"index":3,"direction":-1,"offset":0,"tail":null}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"apply_settings"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"adhd":true,"model":null},"Extra":1}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"changes":{"adhd":true,"model":null}}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"changes":{"adhd":true,"model":null},"REVISION":1}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":null,"changes":{"adhd":true,"model":null}}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":0,"changes":{"adhd":true,"model":null}}}
+{"id":"1","jsonrpc":"2.0","method":"apply_settings","params":{"changes":{"adhd":true,"model":null},"revision":0}}
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":-1,"changes":{"adhd":true,"model":null}}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":2,"changes":{"adhd":true,"model":null}}}
+{"id":"1","jsonrpc":"2.0","method":"apply_settings","params":{"changes":{"adhd":true,"model":null},"revision":2}}
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":256,"changes":{"adhd":true,"model":null}}}
+{"id":"1","jsonrpc":"2.0","method":"apply_settings","params":{"changes":{"adhd":true,"model":null},"revision":256}}
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1.5,"changes":{"adhd":true,"model":null}}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":4294967297,"changes":{"adhd":true,"model":null}}}
+{"id":"1","jsonrpc":"2.0","method":"apply_settings","params":{"changes":{"adhd":true,"model":null},"revision":4294967297}}
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"CHANGES":{"adhd":true,"model":null}}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":null}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"set_favorite"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"set_favorite","params":{"session":"s","prompt_id":1,"favorite":true,"Extra":1}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"set_favorite","params":{"prompt_id":1,"favorite":true}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"set_favorite","params":{"prompt_id":1,"favorite":true,"SESSION":"s"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"set_favorite","params":{"session":null,"prompt_id":1,"favorite":true}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"set_favorite","params":{"session":"","prompt_id":1,"favorite":true}}
+ERR invalid protocol request: invalid favorite identity
+{"jsonrpc":"2.0","id":"1","method":"set_favorite","params":{"session":" ","prompt_id":1,"favorite":true}}
+ERR invalid protocol request: invalid favorite identity
+{"jsonrpc":"2.0","id":"1","method":"set_favorite","params":{"session":"a/b","prompt_id":1,"favorite":true}}
+ERR invalid protocol request: invalid favorite identity
+{"jsonrpc":"2.0","id":"1","method":"set_favorite","params":{"session":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","prompt_id":1,"favorite":true}}
+ERR invalid protocol request: invalid favorite identity
+{"jsonrpc":"2.0","id":"1","method":"set_favorite","params":{"session":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","prompt_id":1,"favorite":true}}
+ERR invalid protocol request: invalid favorite identity
+{"jsonrpc":"2.0","id":"1","method":"set_favorite","params":{"session":"\n","prompt_id":1,"favorite":true}}
+ERR invalid protocol request: invalid favorite identity
+{"jsonrpc":"2.0","id":"1","method":"set_favorite","params":{"session":"s","favorite":true}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"set_favorite","params":{"session":"s","favorite":true,"PROMPT_ID":1}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"set_favorite","params":{"session":"s","prompt_id":null,"favorite":true}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"set_favorite","params":{"session":"s","prompt_id":0,"favorite":true}}
+ERR invalid protocol request: invalid favorite identity
+{"jsonrpc":"2.0","id":"1","method":"set_favorite","params":{"session":"s","prompt_id":-1,"favorite":true}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"set_favorite","params":{"session":"s","prompt_id":2,"favorite":true}}
+{"id":"1","jsonrpc":"2.0","method":"set_favorite","params":{"favorite":true,"prompt_id":2,"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"set_favorite","params":{"session":"s","prompt_id":256,"favorite":true}}
+{"id":"1","jsonrpc":"2.0","method":"set_favorite","params":{"favorite":true,"prompt_id":256,"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"set_favorite","params":{"session":"s","prompt_id":1.5,"favorite":true}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"set_favorite","params":{"session":"s","prompt_id":4294967297,"favorite":true}}
+{"id":"1","jsonrpc":"2.0","method":"set_favorite","params":{"favorite":true,"prompt_id":4294967297,"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"set_favorite","params":{"session":"s","prompt_id":1}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"set_favorite","params":{"session":"s","prompt_id":1,"FAVORITE":true}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"set_favorite","params":{"session":"s","prompt_id":1,"favorite":null}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"read_favorite"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"read_favorite","params":{"session":"s","prompt_id":null,"direction":1,"Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"read_favorite","params":{"direction":1,"prompt_id":null,"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"read_favorite","params":{"prompt_id":null,"direction":1}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"read_favorite","params":{"prompt_id":null,"direction":1,"SESSION":"s"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"read_favorite","params":{"session":null,"prompt_id":null,"direction":1}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"read_favorite","params":{"session":"","prompt_id":null,"direction":1}}
+ERR invalid protocol request: invalid favorite query
+{"jsonrpc":"2.0","id":"1","method":"read_favorite","params":{"session":" ","prompt_id":null,"direction":1}}
+ERR invalid protocol request: invalid favorite query
+{"jsonrpc":"2.0","id":"1","method":"read_favorite","params":{"session":"a/b","prompt_id":null,"direction":1}}
+ERR invalid protocol request: invalid favorite query
+{"jsonrpc":"2.0","id":"1","method":"read_favorite","params":{"session":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","prompt_id":null,"direction":1}}
+ERR invalid protocol request: invalid favorite query
+{"jsonrpc":"2.0","id":"1","method":"read_favorite","params":{"session":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","prompt_id":null,"direction":1}}
+ERR invalid protocol request: invalid favorite query
+{"jsonrpc":"2.0","id":"1","method":"read_favorite","params":{"session":"\n","prompt_id":null,"direction":1}}
+ERR invalid protocol request: invalid favorite query
+{"jsonrpc":"2.0","id":"1","method":"read_favorite","params":{"session":"s","direction":1}}
+{"id":"1","jsonrpc":"2.0","method":"read_favorite","params":{"direction":1,"prompt_id":null,"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"read_favorite","params":{"session":"s","direction":1,"PROMPT_ID":null}}
+{"id":"1","jsonrpc":"2.0","method":"read_favorite","params":{"direction":1,"prompt_id":null,"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"read_favorite","params":{"session":"s","prompt_id":null,"direction":1}}
+{"id":"1","jsonrpc":"2.0","method":"read_favorite","params":{"direction":1,"prompt_id":null,"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"read_favorite","params":{"session":"s","prompt_id":null}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"read_favorite","params":{"session":"s","prompt_id":null,"DIRECTION":1}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"read_favorite","params":{"session":"s","prompt_id":null,"direction":null}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"read_favorite","params":{"session":"s","prompt_id":null,"direction":0}}
+ERR invalid protocol request: invalid favorite query
+{"jsonrpc":"2.0","id":"1","method":"read_favorite","params":{"session":"s","prompt_id":null,"direction":-1}}
+{"id":"1","jsonrpc":"2.0","method":"read_favorite","params":{"direction":-1,"prompt_id":null,"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"read_favorite","params":{"session":"s","prompt_id":null,"direction":2}}
+ERR invalid protocol request: invalid favorite query
+{"jsonrpc":"2.0","id":"1","method":"read_favorite","params":{"session":"s","prompt_id":null,"direction":256}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"read_favorite","params":{"session":"s","prompt_id":null,"direction":1.5}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"read_favorite","params":{"session":"s","prompt_id":null,"direction":4294967297}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"add_model"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"add_model","params":{"provider":"openai","model":"m<>&","Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"add_model","params":{"model":"m<>&","provider":"openai"}}
+{"jsonrpc":"2.0","id":"1","method":"add_model","params":{"model":"m<>&"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"add_model","params":{"model":"m<>&","PROVIDER":"openai"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"add_model","params":{"provider":null,"model":"m<>&"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"add_model","params":{"provider":"","model":"m<>&"}}
+{"id":"1","jsonrpc":"2.0","method":"add_model","params":{"model":"m<>&","provider":""}}
+{"jsonrpc":"2.0","id":"1","method":"add_model","params":{"provider":" ","model":"m<>&"}}
+{"id":"1","jsonrpc":"2.0","method":"add_model","params":{"model":"m<>&","provider":" "}}
+{"jsonrpc":"2.0","id":"1","method":"add_model","params":{"provider":"a/b","model":"m<>&"}}
+{"id":"1","jsonrpc":"2.0","method":"add_model","params":{"model":"m<>&","provider":"a/b"}}
+{"jsonrpc":"2.0","id":"1","method":"add_model","params":{"provider":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","model":"m<>&"}}
+{"id":"1","jsonrpc":"2.0","method":"add_model","params":{"model":"m<>&","provider":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+{"jsonrpc":"2.0","id":"1","method":"add_model","params":{"provider":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","model":"m<>&"}}
+{"id":"1","jsonrpc":"2.0","method":"add_model","params":{"model":"m<>&","provider":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+{"jsonrpc":"2.0","id":"1","method":"add_model","params":{"provider":"\n","model":"m<>&"}}
+{"id":"1","jsonrpc":"2.0","method":"add_model","params":{"model":"m<>&","provider":"\n"}}
+{"jsonrpc":"2.0","id":"1","method":"add_model","params":{"provider":"openai"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"add_model","params":{"provider":"openai","MODEL":"m<>&"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"add_model","params":{"provider":"openai","model":null}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"add_model","params":{"provider":"openai","model":""}}
+{"id":"1","jsonrpc":"2.0","method":"add_model","params":{"model":"","provider":"openai"}}
+{"jsonrpc":"2.0","id":"1","method":"add_model","params":{"provider":"openai","model":" "}}
+{"id":"1","jsonrpc":"2.0","method":"add_model","params":{"model":" ","provider":"openai"}}
+{"jsonrpc":"2.0","id":"1","method":"add_model","params":{"provider":"openai","model":"a/b"}}
+{"id":"1","jsonrpc":"2.0","method":"add_model","params":{"model":"a/b","provider":"openai"}}
+{"jsonrpc":"2.0","id":"1","method":"add_model","params":{"provider":"openai","model":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+{"id":"1","jsonrpc":"2.0","method":"add_model","params":{"model":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","provider":"openai"}}
+{"jsonrpc":"2.0","id":"1","method":"add_model","params":{"provider":"openai","model":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+{"id":"1","jsonrpc":"2.0","method":"add_model","params":{"model":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","provider":"openai"}}
+{"jsonrpc":"2.0","id":"1","method":"add_model","params":{"provider":"openai","model":"\n"}}
+{"id":"1","jsonrpc":"2.0","method":"add_model","params":{"model":"\n","provider":"openai"}}
+{"jsonrpc":"2.0","id":"1","method":"remove_model"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"remove_model","params":{"provider":"openai","model":"m<>&","Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"remove_model","params":{"model":"m<>&","provider":"openai"}}
+{"jsonrpc":"2.0","id":"1","method":"remove_model","params":{"model":"m<>&"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"remove_model","params":{"model":"m<>&","PROVIDER":"openai"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"remove_model","params":{"provider":null,"model":"m<>&"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"remove_model","params":{"provider":"","model":"m<>&"}}
+{"id":"1","jsonrpc":"2.0","method":"remove_model","params":{"model":"m<>&","provider":""}}
+{"jsonrpc":"2.0","id":"1","method":"remove_model","params":{"provider":" ","model":"m<>&"}}
+{"id":"1","jsonrpc":"2.0","method":"remove_model","params":{"model":"m<>&","provider":" "}}
+{"jsonrpc":"2.0","id":"1","method":"remove_model","params":{"provider":"a/b","model":"m<>&"}}
+{"id":"1","jsonrpc":"2.0","method":"remove_model","params":{"model":"m<>&","provider":"a/b"}}
+{"jsonrpc":"2.0","id":"1","method":"remove_model","params":{"provider":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","model":"m<>&"}}
+{"id":"1","jsonrpc":"2.0","method":"remove_model","params":{"model":"m<>&","provider":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+{"jsonrpc":"2.0","id":"1","method":"remove_model","params":{"provider":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","model":"m<>&"}}
+{"id":"1","jsonrpc":"2.0","method":"remove_model","params":{"model":"m<>&","provider":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+{"jsonrpc":"2.0","id":"1","method":"remove_model","params":{"provider":"\n","model":"m<>&"}}
+{"id":"1","jsonrpc":"2.0","method":"remove_model","params":{"model":"m<>&","provider":"\n"}}
+{"jsonrpc":"2.0","id":"1","method":"remove_model","params":{"provider":"openai"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"remove_model","params":{"provider":"openai","MODEL":"m<>&"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"remove_model","params":{"provider":"openai","model":null}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"remove_model","params":{"provider":"openai","model":""}}
+{"id":"1","jsonrpc":"2.0","method":"remove_model","params":{"model":"","provider":"openai"}}
+{"jsonrpc":"2.0","id":"1","method":"remove_model","params":{"provider":"openai","model":" "}}
+{"id":"1","jsonrpc":"2.0","method":"remove_model","params":{"model":" ","provider":"openai"}}
+{"jsonrpc":"2.0","id":"1","method":"remove_model","params":{"provider":"openai","model":"a/b"}}
+{"id":"1","jsonrpc":"2.0","method":"remove_model","params":{"model":"a/b","provider":"openai"}}
+{"jsonrpc":"2.0","id":"1","method":"remove_model","params":{"provider":"openai","model":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+{"id":"1","jsonrpc":"2.0","method":"remove_model","params":{"model":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","provider":"openai"}}
+{"jsonrpc":"2.0","id":"1","method":"remove_model","params":{"provider":"openai","model":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+{"id":"1","jsonrpc":"2.0","method":"remove_model","params":{"model":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","provider":"openai"}}
+{"jsonrpc":"2.0","id":"1","method":"remove_model","params":{"provider":"openai","model":"\n"}}
+{"id":"1","jsonrpc":"2.0","method":"remove_model","params":{"model":"\n","provider":"openai"}}
+{"jsonrpc":"2.0","id":"1","method":"select_model"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"select_model","params":{"provider":"openai","model":"m<>&","Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"select_model","params":{"model":"m<>&","provider":"openai"}}
+{"jsonrpc":"2.0","id":"1","method":"select_model","params":{"model":"m<>&"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"select_model","params":{"model":"m<>&","PROVIDER":"openai"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"select_model","params":{"provider":null,"model":"m<>&"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"select_model","params":{"provider":"","model":"m<>&"}}
+{"id":"1","jsonrpc":"2.0","method":"select_model","params":{"model":"m<>&","provider":""}}
+{"jsonrpc":"2.0","id":"1","method":"select_model","params":{"provider":" ","model":"m<>&"}}
+{"id":"1","jsonrpc":"2.0","method":"select_model","params":{"model":"m<>&","provider":" "}}
+{"jsonrpc":"2.0","id":"1","method":"select_model","params":{"provider":"a/b","model":"m<>&"}}
+{"id":"1","jsonrpc":"2.0","method":"select_model","params":{"model":"m<>&","provider":"a/b"}}
+{"jsonrpc":"2.0","id":"1","method":"select_model","params":{"provider":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","model":"m<>&"}}
+{"id":"1","jsonrpc":"2.0","method":"select_model","params":{"model":"m<>&","provider":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+{"jsonrpc":"2.0","id":"1","method":"select_model","params":{"provider":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","model":"m<>&"}}
+{"id":"1","jsonrpc":"2.0","method":"select_model","params":{"model":"m<>&","provider":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+{"jsonrpc":"2.0","id":"1","method":"select_model","params":{"provider":"\n","model":"m<>&"}}
+{"id":"1","jsonrpc":"2.0","method":"select_model","params":{"model":"m<>&","provider":"\n"}}
+{"jsonrpc":"2.0","id":"1","method":"select_model","params":{"provider":"openai"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"select_model","params":{"provider":"openai","MODEL":"m<>&"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"select_model","params":{"provider":"openai","model":null}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"select_model","params":{"provider":"openai","model":""}}
+{"id":"1","jsonrpc":"2.0","method":"select_model","params":{"model":"","provider":"openai"}}
+{"jsonrpc":"2.0","id":"1","method":"select_model","params":{"provider":"openai","model":" "}}
+{"id":"1","jsonrpc":"2.0","method":"select_model","params":{"model":" ","provider":"openai"}}
+{"jsonrpc":"2.0","id":"1","method":"select_model","params":{"provider":"openai","model":"a/b"}}
+{"id":"1","jsonrpc":"2.0","method":"select_model","params":{"model":"a/b","provider":"openai"}}
+{"jsonrpc":"2.0","id":"1","method":"select_model","params":{"provider":"openai","model":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+{"id":"1","jsonrpc":"2.0","method":"select_model","params":{"model":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","provider":"openai"}}
+{"jsonrpc":"2.0","id":"1","method":"select_model","params":{"provider":"openai","model":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+{"id":"1","jsonrpc":"2.0","method":"select_model","params":{"model":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","provider":"openai"}}
+{"jsonrpc":"2.0","id":"1","method":"select_model","params":{"provider":"openai","model":"\n"}}
+{"id":"1","jsonrpc":"2.0","method":"select_model","params":{"model":"\n","provider":"openai"}}
+{"jsonrpc":"2.0","id":"1","method":"set_thinking"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"set_thinking","params":{"Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"set_thinking","params":{"effort":null}}
+{"jsonrpc":"2.0","id":"1","method":"login"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"login","params":{"provider":"codex","Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"login","params":{"provider":"codex"}}
+{"jsonrpc":"2.0","id":"1","method":"login","params":{}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"login","params":{"PROVIDER":"codex"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"login","params":{"provider":null}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"login","params":{"provider":""}}
+{"id":"1","jsonrpc":"2.0","method":"login","params":{"provider":""}}
+{"jsonrpc":"2.0","id":"1","method":"login","params":{"provider":" "}}
+{"id":"1","jsonrpc":"2.0","method":"login","params":{"provider":" "}}
+{"jsonrpc":"2.0","id":"1","method":"login","params":{"provider":"a/b"}}
+{"id":"1","jsonrpc":"2.0","method":"login","params":{"provider":"a/b"}}
+{"jsonrpc":"2.0","id":"1","method":"login","params":{"provider":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+{"id":"1","jsonrpc":"2.0","method":"login","params":{"provider":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+{"jsonrpc":"2.0","id":"1","method":"login","params":{"provider":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+{"id":"1","jsonrpc":"2.0","method":"login","params":{"provider":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+{"jsonrpc":"2.0","id":"1","method":"login","params":{"provider":"\n"}}
+{"id":"1","jsonrpc":"2.0","method":"login","params":{"provider":"\n"}}
+{"jsonrpc":"2.0","id":"1","method":"login_complete"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"login_complete","params":{"input":"secret","Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"login_complete","params":{"input":"secret"}}
+{"jsonrpc":"2.0","id":"1","method":"login_complete","params":{}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"login_complete","params":{"INPUT":"secret"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"login_complete","params":{"input":null}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"login_complete","params":{"input":""}}
+{"id":"1","jsonrpc":"2.0","method":"login_complete","params":{"input":""}}
+{"jsonrpc":"2.0","id":"1","method":"login_complete","params":{"input":" "}}
+{"id":"1","jsonrpc":"2.0","method":"login_complete","params":{"input":" "}}
+{"jsonrpc":"2.0","id":"1","method":"login_complete","params":{"input":"a/b"}}
+{"id":"1","jsonrpc":"2.0","method":"login_complete","params":{"input":"a/b"}}
+{"jsonrpc":"2.0","id":"1","method":"login_complete","params":{"input":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+{"id":"1","jsonrpc":"2.0","method":"login_complete","params":{"input":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+{"jsonrpc":"2.0","id":"1","method":"login_complete","params":{"input":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+{"id":"1","jsonrpc":"2.0","method":"login_complete","params":{"input":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+{"jsonrpc":"2.0","id":"1","method":"login_complete","params":{"input":"\n"}}
+{"id":"1","jsonrpc":"2.0","method":"login_complete","params":{"input":"\n"}}
+{"jsonrpc":"2.0","id":"1","method":"login_endpoint"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"login_endpoint","params":{"name":"n","url":"u","key":"k","Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"login_endpoint","params":{"key":"k","name":"n","url":"u"}}
+{"jsonrpc":"2.0","id":"1","method":"login_endpoint","params":{"url":"u","key":"k"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"login_endpoint","params":{"url":"u","key":"k","NAME":"n"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"login_endpoint","params":{"name":null,"url":"u","key":"k"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"login_endpoint","params":{"name":"","url":"u","key":"k"}}
+{"id":"1","jsonrpc":"2.0","method":"login_endpoint","params":{"key":"k","name":"","url":"u"}}
+{"jsonrpc":"2.0","id":"1","method":"login_endpoint","params":{"name":" ","url":"u","key":"k"}}
+{"id":"1","jsonrpc":"2.0","method":"login_endpoint","params":{"key":"k","name":" ","url":"u"}}
+{"jsonrpc":"2.0","id":"1","method":"login_endpoint","params":{"name":"a/b","url":"u","key":"k"}}
+{"id":"1","jsonrpc":"2.0","method":"login_endpoint","params":{"key":"k","name":"a/b","url":"u"}}
+{"jsonrpc":"2.0","id":"1","method":"login_endpoint","params":{"name":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","url":"u","key":"k"}}
+{"id":"1","jsonrpc":"2.0","method":"login_endpoint","params":{"key":"k","name":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","url":"u"}}
+{"jsonrpc":"2.0","id":"1","method":"login_endpoint","params":{"name":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","url":"u","key":"k"}}
+{"id":"1","jsonrpc":"2.0","method":"login_endpoint","params":{"key":"k","name":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","url":"u"}}
+{"jsonrpc":"2.0","id":"1","method":"login_endpoint","params":{"name":"\n","url":"u","key":"k"}}
+{"id":"1","jsonrpc":"2.0","method":"login_endpoint","params":{"key":"k","name":"\n","url":"u"}}
+{"jsonrpc":"2.0","id":"1","method":"login_endpoint","params":{"name":"n","key":"k"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"login_endpoint","params":{"name":"n","key":"k","URL":"u"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"login_endpoint","params":{"name":"n","url":null,"key":"k"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"login_endpoint","params":{"name":"n","url":"","key":"k"}}
+{"id":"1","jsonrpc":"2.0","method":"login_endpoint","params":{"key":"k","name":"n","url":""}}
+{"jsonrpc":"2.0","id":"1","method":"login_endpoint","params":{"name":"n","url":" ","key":"k"}}
+{"id":"1","jsonrpc":"2.0","method":"login_endpoint","params":{"key":"k","name":"n","url":" "}}
+{"jsonrpc":"2.0","id":"1","method":"login_endpoint","params":{"name":"n","url":"a/b","key":"k"}}
+{"id":"1","jsonrpc":"2.0","method":"login_endpoint","params":{"key":"k","name":"n","url":"a/b"}}
+{"jsonrpc":"2.0","id":"1","method":"login_endpoint","params":{"name":"n","url":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","key":"k"}}
+{"id":"1","jsonrpc":"2.0","method":"login_endpoint","params":{"key":"k","name":"n","url":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+{"jsonrpc":"2.0","id":"1","method":"login_endpoint","params":{"name":"n","url":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","key":"k"}}
+{"id":"1","jsonrpc":"2.0","method":"login_endpoint","params":{"key":"k","name":"n","url":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+{"jsonrpc":"2.0","id":"1","method":"login_endpoint","params":{"name":"n","url":"\n","key":"k"}}
+{"id":"1","jsonrpc":"2.0","method":"login_endpoint","params":{"key":"k","name":"n","url":"\n"}}
+{"jsonrpc":"2.0","id":"1","method":"login_endpoint","params":{"name":"n","url":"u"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"login_endpoint","params":{"name":"n","url":"u","KEY":"k"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"login_endpoint","params":{"name":"n","url":"u","key":null}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"login_endpoint","params":{"name":"n","url":"u","key":""}}
+{"id":"1","jsonrpc":"2.0","method":"login_endpoint","params":{"key":"","name":"n","url":"u"}}
+{"jsonrpc":"2.0","id":"1","method":"login_endpoint","params":{"name":"n","url":"u","key":" "}}
+{"id":"1","jsonrpc":"2.0","method":"login_endpoint","params":{"key":" ","name":"n","url":"u"}}
+{"jsonrpc":"2.0","id":"1","method":"login_endpoint","params":{"name":"n","url":"u","key":"a/b"}}
+{"id":"1","jsonrpc":"2.0","method":"login_endpoint","params":{"key":"a/b","name":"n","url":"u"}}
+{"jsonrpc":"2.0","id":"1","method":"login_endpoint","params":{"name":"n","url":"u","key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+{"id":"1","jsonrpc":"2.0","method":"login_endpoint","params":{"key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","name":"n","url":"u"}}
+{"jsonrpc":"2.0","id":"1","method":"login_endpoint","params":{"name":"n","url":"u","key":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+{"id":"1","jsonrpc":"2.0","method":"login_endpoint","params":{"key":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","name":"n","url":"u"}}
+{"jsonrpc":"2.0","id":"1","method":"login_endpoint","params":{"name":"n","url":"u","key":"\n"}}
+{"id":"1","jsonrpc":"2.0","method":"login_endpoint","params":{"key":"\n","name":"n","url":"u"}}
+{"jsonrpc":"2.0","id":"1","method":"login_cancel","params":{}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"login_cancel","params":null}
+{"id":"1","jsonrpc":"2.0","method":"login_cancel"}
+{"jsonrpc":"2.0","id":"1","method":"approve"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"approve","params":{"approval_id":"a","allow":false,"Extra":1}}
+{"id":"1","jsonrpc":"2.0","method":"approve","params":{"allow":false,"approval_id":"a"}}
+{"jsonrpc":"2.0","id":"1","method":"approve","params":{"allow":false}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"approve","params":{"allow":false,"APPROVAL_ID":"a"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"approve","params":{"approval_id":null,"allow":false}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"approve","params":{"approval_id":"","allow":false}}
+{"id":"1","jsonrpc":"2.0","method":"approve","params":{"allow":false,"approval_id":""}}
+{"jsonrpc":"2.0","id":"1","method":"approve","params":{"approval_id":" ","allow":false}}
+{"id":"1","jsonrpc":"2.0","method":"approve","params":{"allow":false,"approval_id":" "}}
+{"jsonrpc":"2.0","id":"1","method":"approve","params":{"approval_id":"a/b","allow":false}}
+{"id":"1","jsonrpc":"2.0","method":"approve","params":{"allow":false,"approval_id":"a/b"}}
+{"jsonrpc":"2.0","id":"1","method":"approve","params":{"approval_id":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","allow":false}}
+{"id":"1","jsonrpc":"2.0","method":"approve","params":{"allow":false,"approval_id":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}
+{"jsonrpc":"2.0","id":"1","method":"approve","params":{"approval_id":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","allow":false}}
+{"id":"1","jsonrpc":"2.0","method":"approve","params":{"allow":false,"approval_id":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+{"jsonrpc":"2.0","id":"1","method":"approve","params":{"approval_id":"\n","allow":false}}
+{"id":"1","jsonrpc":"2.0","method":"approve","params":{"allow":false,"approval_id":"\n"}}
+{"jsonrpc":"2.0","id":"1","method":"approve","params":{"approval_id":"a"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"approve","params":{"approval_id":"a","ALLOW":false}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"approve","params":{"approval_id":"a","allow":null}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"shutdown","params":{}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"shutdown","params":null}
+{"id":"1","jsonrpc":"2.0","method":"shutdown"}
+{"jsonrpc": "2.0", "id": "", "method": "state"}
+ERR invalid protocol request: expected JSON-RPC 2.0 and a bounded string id
+{"jsonrpc": "2.0", "id": "i", "method": "state"}
+{"id":"i","jsonrpc":"2.0","method":"state"}
+{"jsonrpc": "2.0", "id": "iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii", "method": "state"}
+{"id":"iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii","jsonrpc":"2.0","method":"state"}
+{"jsonrpc": "2.0", "id": "iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii", "method": "state"}
+ERR invalid protocol request: expected JSON-RPC 2.0 and a bounded string id
+{"jsonrpc":"1.0","id":"1","method":"state"}
+ERR invalid protocol request: expected JSON-RPC 2.0 and a bounded string id
+{"JSONRPC":"2.0","id":"1","method":"state"}
+ERR
+{"jsonrpc":"2.0","id":1,"method":"state"}
+ERR
+{"jsonrpc":"2.0","method":"state"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"state","zz":1}
+{"id":"1","jsonrpc":"2.0","method":"state"}
+{"jsonrpc":"2.0","id":"1","method":"State"}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"state"}x
+ERR
+{"jsonrpc":"2.0","id":"1","method":"prompt","params":{"text":"a","text":"b"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"initialize","params":{"version":1.0}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"state","zz":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}
+{"id":"1","jsonrpc":"2.0","method":"state"}
+{"jsonrpc":"2.0","id":"1","method":"state","zz":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"state","zz":1e400}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"update_tasks","params":{"session":"s","revision":1,"change":{"op":"init","phases":[{"name":"p","tasks":["a"]}]}}}
+{"id":"1","jsonrpc":"2.0","method":"update_tasks","params":{"change":{"op":"init","phases":[{"name":"p","tasks":["a"]}]},"revision":1,"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"update_tasks","params":{"session":"s","revision":1,"change":{"op":"init","phases":[]}}}
+{"id":"1","jsonrpc":"2.0","method":"update_tasks","params":{"change":{"op":"init","phases":[]},"revision":1,"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"update_tasks","params":{"session":"s","revision":1,"change":{"op":"append","phase":"p","tasks":[]}}}
+{"id":"1","jsonrpc":"2.0","method":"update_tasks","params":{"change":{"op":"append","phase":"p","tasks":[]},"revision":1,"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"update_tasks","params":{"session":"s","revision":1,"change":{"op":"start","task":"t"}}}
+{"id":"1","jsonrpc":"2.0","method":"update_tasks","params":{"change":{"op":"start","task":"t"},"revision":1,"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"update_tasks","params":{"session":"s","revision":1,"change":{"op":"start","task":"t","reason":"r"}}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"update_tasks","params":{"session":"s","revision":1,"change":{"op":"drop","task":"t","reason":"r"}}}
+{"id":"1","jsonrpc":"2.0","method":"update_tasks","params":{"change":{"op":"drop","reason":"r","task":"t"},"revision":1,"session":"s"}}
+{"jsonrpc":"2.0","id":"1","method":"update_tasks","params":{"session":"s","revision":1,"change":{"op":"drop","task":"t"}}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"update_tasks","params":{"session":"s","revision":1,"change":{"op":"other"}}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"api_proxy","params":{"action":"status"}}
+{"id":"1","jsonrpc":"2.0","method":"api_proxy","params":{"action":"status"}}
+{"jsonrpc":"2.0","id":"1","method":"api_proxy","params":{"action":"log","zz":1}}
+{"id":"1","jsonrpc":"2.0","method":"api_proxy","params":{"action":"log"}}
+{"jsonrpc":"2.0","id":"1","method":"api_proxy","params":{"action":"set"}}
+ERR
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"adhd":true}}}
+{"id":"1","jsonrpc":"2.0","method":"apply_settings","params":{"changes":{"adhd":true},"revision":1}}
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"adhd":1}}}
+ERR invalid protocol request: unknown, read-only, or invalid setting
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"max_subagents":0}}}
+ERR invalid protocol request: unknown, read-only, or invalid setting
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"max_subagents":1}}}
+{"id":"1","jsonrpc":"2.0","method":"apply_settings","params":{"changes":{"max_subagents":1},"revision":1}}
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"max_subagents":8}}}
+{"id":"1","jsonrpc":"2.0","method":"apply_settings","params":{"changes":{"max_subagents":8},"revision":1}}
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"max_subagents":9}}}
+ERR invalid protocol request: unknown, read-only, or invalid setting
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"max_subagents":1.0}}}
+ERR invalid protocol request: unknown, read-only, or invalid setting
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"sandbox_memory_mb":0}}}
+{"id":"1","jsonrpc":"2.0","method":"apply_settings","params":{"changes":{"sandbox_memory_mb":0},"revision":1}}
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"sandbox_memory_mb":63}}}
+ERR invalid protocol request: unknown, read-only, or invalid setting
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"sandbox_memory_mb":64}}}
+{"id":"1","jsonrpc":"2.0","method":"apply_settings","params":{"changes":{"sandbox_memory_mb":64},"revision":1}}
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"sandbox_memory_mb":1048576}}}
+{"id":"1","jsonrpc":"2.0","method":"apply_settings","params":{"changes":{"sandbox_memory_mb":1048576},"revision":1}}
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"sandbox_memory_mb":1048577}}}
+ERR invalid protocol request: unknown, read-only, or invalid setting
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"tools":["read"]}}}
+{"id":"1","jsonrpc":"2.0","method":"apply_settings","params":{"changes":{"tools":["read"]},"revision":1}}
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"tools":["checks"]}}}
+ERR invalid protocol request: unknown, read-only, or invalid setting
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"tools":["jobs","bash"]}}}
+{"id":"1","jsonrpc":"2.0","method":"apply_settings","params":{"changes":{"tools":["jobs","bash"]},"revision":1}}
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"tools":["mcp__a__b"]}}}
+{"id":"1","jsonrpc":"2.0","method":"apply_settings","params":{"changes":{"tools":["mcp__a__b"]},"revision":1}}
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"tools":["read","read"]}}}
+ERR invalid protocol request: unknown, read-only, or invalid setting
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"modules":[]}}}
+{"id":"1","jsonrpc":"2.0","method":"apply_settings","params":{"changes":{"modules":[]},"revision":1}}
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"modules":["a-b"]}}}
+{"id":"1","jsonrpc":"2.0","method":"apply_settings","params":{"changes":{"modules":["a-b"]},"revision":1}}
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"modules":["A"]}}}
+ERR invalid protocol request: unknown, read-only, or invalid setting
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"read_only_roots":["/a"]}}}
+{"id":"1","jsonrpc":"2.0","method":"apply_settings","params":{"changes":{"read_only_roots":["/a"]},"revision":1}}
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"read_only_roots":["a"]}}}
+ERR invalid protocol request: unknown, read-only, or invalid setting
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"read_only_roots":["/a","/a"]}}}
+ERR invalid protocol request: unknown, read-only, or invalid setting
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"quota":{}}}}
+{"id":"1","jsonrpc":"2.0","method":"apply_settings","params":{"changes":{"quota":{}},"revision":1}}
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"quota":{"max_processes":1}}}}
+{"id":"1","jsonrpc":"2.0","method":"apply_settings","params":{"changes":{"quota":{"max_processes":1}},"revision":1}}
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"quota":{"max_processes":0}}}}
+ERR invalid protocol request: unknown, read-only, or invalid setting
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"quota":{"x":1}}}}
+ERR invalid protocol request: unknown, read-only, or invalid setting
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"git.email":""}}}
+{"id":"1","jsonrpc":"2.0","method":"apply_settings","params":{"changes":{"git.email":""},"revision":1}}
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"git.email":" a@b "}}}
+{"id":"1","jsonrpc":"2.0","method":"apply_settings","params":{"changes":{"git.email":" a@b "},"revision":1}}
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"git.email":"a@"}}}
+ERR invalid protocol request: unknown, read-only, or invalid setting
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"git.email":"a@@b"}}}
+ERR invalid protocol request: unknown, read-only, or invalid setting
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"default_models.primary":{"provider":"openai","model":"m"}}}}
+{"id":"1","jsonrpc":"2.0","method":"apply_settings","params":{"changes":{"default_models.primary":{"model":"m","provider":"openai"}},"revision":1}}
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"default_models.primary":{"provider":"oapi_x","model":"m","thinking":null}}}}
+{"id":"1","jsonrpc":"2.0","method":"apply_settings","params":{"changes":{"default_models.primary":{"model":"m","provider":"oapi_x","thinking":null}},"revision":1}}
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"default_models.primary":{"provider":"openai","model":"m","zz":1}}}}
+ERR invalid protocol request: unknown, read-only, or invalid setting
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"interface.status_segments":["ctx","tps"]}}}
+{"id":"1","jsonrpc":"2.0","method":"apply_settings","params":{"changes":{"interface.status_segments":["ctx","tps"]},"revision":1}}
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"interface.status_segments":["ctx","context"]}}}
+ERR invalid protocol request: unknown, read-only, or invalid setting
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"interface.status_segments":["no"]}}}
+ERR invalid protocol request: unknown, read-only, or invalid setting
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"skills.a.enabled":true}}}
+{"id":"1","jsonrpc":"2.0","method":"apply_settings","params":{"changes":{"skills.a.enabled":true},"revision":1}}
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"skills.a.enabled":"x"}}}
+ERR invalid protocol request: unknown, read-only, or invalid setting
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"skills.a.other":true}}}
+ERR invalid protocol request: unknown, read-only, or invalid setting
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"api_proxy.provider_model":"current"}}}
+{"id":"1","jsonrpc":"2.0","method":"apply_settings","params":{"changes":{"api_proxy.provider_model":"current"},"revision":1}}
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"api_proxy.provider_model":"openai/m"}}}
+{"id":"1","jsonrpc":"2.0","method":"apply_settings","params":{"changes":{"api_proxy.provider_model":"openai/m"},"revision":1}}
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"api_proxy.provider_model":"no/m"}}}
+ERR invalid protocol request: unknown, read-only, or invalid setting
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"api_proxy.provider_model":"openai/ m"}}}
+ERR invalid protocol request: unknown, read-only, or invalid setting
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"shell_home":"/x"}}}
+ERR invalid protocol request: unknown, read-only, or invalid setting
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"shell_home":null}}}
+ERR invalid protocol request: this setting has no restorable default
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"job_budget_ms":null}}}
+{"id":"1","jsonrpc":"2.0","method":"apply_settings","params":{"changes":{"job_budget_ms":null},"revision":1}}
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"job_budget_ms":0}}}
+{"id":"1","jsonrpc":"2.0","method":"apply_settings","params":{"changes":{"job_budget_ms":0},"revision":1}}
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"job_budget_ms":-1}}}
+ERR invalid protocol request: unknown, read-only, or invalid setting
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"roles.general":""}}}
+{"id":"1","jsonrpc":"2.0","method":"apply_settings","params":{"changes":{"roles.general":""},"revision":1}}
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"roles.general":null}}}
+{"id":"1","jsonrpc":"2.0","method":"apply_settings","params":{"changes":{"roles.general":null},"revision":1}}
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"container_image":"a/b:1"}}}
+{"id":"1","jsonrpc":"2.0","method":"apply_settings","params":{"changes":{"container_image":"a/b:1"},"revision":1}}
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"container_image":"-x"}}}
+ERR invalid protocol request: unknown, read-only, or invalid setting
+{"jsonrpc":"2.0","id":"1","method":"apply_settings","params":{"revision":1,"changes":{"container_image":"a b"}}}
+ERR invalid protocol request: unknown, read-only, or invalid setting

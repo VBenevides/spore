@@ -1,0 +1,219 @@
+{
+  "$defs": {
+    "ImageFormat": {
+      "enum": [
+        "png"
+      ],
+      "type": "string"
+    },
+    "ImageOptions": {
+      "additionalProperties": false,
+      "properties": {
+        "format": {
+          "$ref": "#/$defs/ImageFormat"
+        },
+        "max_width": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "max_width",
+        "format"
+      ],
+      "type": "object"
+    },
+    "Include": {
+      "additionalProperties": false,
+      "properties": {
+        "accessibility": {
+          "default": false,
+          "type": "boolean"
+        },
+        "ocr": {
+          "default": false,
+          "type": "boolean"
+        },
+        "screenshot": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "TreeDetail": {
+      "enum": [
+        "compact"
+      ],
+      "type": "string"
+    },
+    "TreeOptions": {
+      "additionalProperties": false,
+      "properties": {
+        "detail": {
+          "$ref": "#/$defs/TreeDetail"
+        },
+        "interactive_only": {
+          "type": "boolean"
+        },
+        "max_bytes": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_nodes": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "detail",
+        "interactive_only",
+        "max_nodes",
+        "max_bytes"
+      ],
+      "type": "object"
+    },
+    "WindowTarget": {
+      "additionalProperties": false,
+      "properties": {
+        "window_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "window_id"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {
+      "additionalProperties": false,
+      "properties": {
+        "operation": {
+          "const": "list_windows",
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "operation",
+        "session_id"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "image": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ImageOptions"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "include": {
+          "$ref": "#/$defs/Include"
+        },
+        "operation": {
+          "const": "state",
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "target": {
+          "$ref": "#/$defs/WindowTarget"
+        },
+        "tree": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TreeOptions"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "operation",
+        "session_id",
+        "target",
+        "include"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "operation": {
+          "const": "search_tree",
+          "type": "string"
+        },
+        "query": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "snapshot_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "operation",
+        "session_id",
+        "snapshot_id",
+        "query"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "limit": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "offset": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "operation": {
+          "const": "tree_page",
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "snapshot_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "operation",
+        "session_id",
+        "snapshot_id",
+        "offset",
+        "limit"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "ObserveRequest",
+  "x-schema-version": "1.0"
+}

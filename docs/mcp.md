@@ -23,8 +23,8 @@ The `mcp` tool is disabled by default. It supports MCP 2025-03-26 tools, resourc
    ```
 
 2. Add the exact canonical root, relative file path, and SHA-256 of each reviewed file to host `project_trust`. The server rereads and verifies the approval on every invocation. For HTTP, the hash approves the endpoint URL bytes, not a network grant.
-3. Enable `mcp` and each permitted tool call identity, for example `mcp__example__lookup`, in host `tools`. Select ACT mode. Server and tool identity components cannot contain `__`.
-4. Select an action. Stdio defaults when `transport` is omitted. Listing tools, resources, and prompts requires only `mcp`, trust, and ACT. Tool calls additionally require the exact `mcp__SERVER__TOOL` policy entry.
+3. Enable `mcp` and each permitted tool call identity, for example `mcp__example__lookup`, in host `tools`. Select EXEC mode. Server and tool identity components cannot contain `__`.
+4. Select an action. Stdio defaults when `transport` is omitted. Listing tools, resources, and prompts requires only `mcp`, trust, and EXEC. Tool calls additionally require the exact `mcp__SERVER__TOOL` policy entry.
 
    ```json
    {"configuration":"commands.json","server":"example","action":"tools"}
@@ -43,7 +43,7 @@ The `mcp` tool is disabled by default. It supports MCP 2025-03-26 tools, resourc
 
    Backward compatibility: omitting `action` with `"tool":"lookup"` behaves as `"action":"call"`; omitting both lists tool schemas. `arguments` is reused for prompt arguments.
 
-Both listing and acting require ACT and a fresh approval check. A server's read-only annotations do not grant ASK access. Model-selected names cannot create trust or policy entries.
+Both listing and acting require EXEC and a fresh approval check. A server's read-only annotations do not grant PLAN access. Model-selected names cannot create trust or policy entries.
 
 ## Actions and results
 

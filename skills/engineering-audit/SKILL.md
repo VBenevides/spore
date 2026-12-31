@@ -38,7 +38,7 @@ Deduplicate overlapping sections. `all` includes every applicable checklist sect
 
 ```text
 /skill:engineering-audit focus=architecture depth=standard
-/skill:engineering-audit focus=security,performance path=crates/spore-harness
+/skill:engineering-audit focus=security,performance path=internal/harness
 /skill:engineering-audit focus=db,cache depth=quick
 /skill:engineering-audit focus=all depth=deep
 ```

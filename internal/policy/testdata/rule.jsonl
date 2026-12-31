@@ -1,0 +1,100 @@
+{"in": {"rule": "{b", "commands": ["x !", "x ]*-\\ab", "x ,", "x ?]", "x ,ca(ab", "x ({b", "{b"]}, "out": {"error": "bash_deny[0] is invalid: error parsing glob '{b': unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)"}}
+{"in": {"rule": "/**!/**),^", "commands": ["x +{é,[", "x ^éab", "x .c!(é", "x ~", "x /", "x +/a/-a", "/aa!/aa),^"]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": ".", "commands": ["x (a.]é", "x a-", "x ^[./a/", "x", "x -/a/?\\", "x é!ab*.", "."]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "|{a,b}# ", "commands": ["x", "x aba/a/é[", "x [c", "x", "x ,!.,", "x {-~/a/,", "|{a,b}# "]}, "out": {"match": [false, false, false, false, false, false, false]}}
+{"in": {"rule": "+~/{}~/", "commands": ["x ?*a", "x", "x a?^", "x a /a/", "x a", "x /a/}{+/", "+~/{}~/"]}, "out": {"match": [false, false, false, false, false, false, false]}}
+{"in": {"rule": "{**/$", "commands": ["x", "x", "x c./?", "x", "x ~-", "x [-^?", "{aa/$"]}, "out": {"error": "bash_deny[0] is invalid: error parsing glob '{**/$': unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)"}}
+{"in": {"rule": "![a-c],|", "commands": ["x -", "x .?", "x ]", "x [}a?", "x a-ab?", "x ]ab} ,", "![a-c],|"]}, "out": {"match": [false, false, false, false, false, false, false]}}
+{"in": {"rule": "{}$", "commands": ["x -abé]", "x ,-}", "x é],{/", "x", "x  /a/!é]", "x \\", "{}$"]}, "out": {"match": [false, false, false, false, false, false, false]}}
+{"in": {"rule": "./**{é~[a-c]", "commands": ["x ]/a/", "x ,abé", "x }ab*{é", "x c}+*.", "x +ab~", "x +", "./aa{é~[a-c]"]}, "out": {"error": "bash_deny[0] is invalid: error parsing glob './**{é~[a-c]': unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)"}}
+{"in": {"rule": ",.),~/", "commands": ["x", "x", "x", "x [", "x [^a", "x ~+", ",.),~/"]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "$.&-(", "commands": ["x /a/", "x [", "x b?a", "x \\!", "x }{a", "x b!b", "$.&-("]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "~[#.", "commands": ["x", "x c +ab", "x /a/ab,\\", "x /a/.\\!", "x [", "x cb.", "~[#."]}, "out": {"error": "bash_deny[0] is invalid: error parsing glob '~[#.': unclosed character class; missing ']'"}}
+{"in": {"rule": "/b|b/**", "commands": ["x {-", "x {^ab", "x", "x /,{?", "x /é", "x ((", "/b|b/aa"]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "*-()", "commands": ["x \\]{", "x \\*", "x ({-", "x /a/{", "x", "x b](", "a-()"]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "b?~**/", "commands": ["x *\\-]]", "x a*,/", "x", "x bab", "x b.", "x ,c* b", "b?~aa/"]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "&", "commands": ["x * -/a//", "x ab", "x ~b^]", "x /a/}-/", "x", "x", "&"]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "b|[a-c]a", "commands": ["x {+-]", "x !\\?(", "x", "x ,}", "x b?~a/a/", "x +/{", "b|[a-c]a"]}, "out": {"match": [false, false, false, false, false, false, false]}}
+{"in": {"rule": "**{", "commands": ["x ,(,é[", "x }+", "x a}}[-", "x ~+/a/[", "x", "x", "aa{"]}, "out": {"error": "bash_deny[0] is invalid: error parsing glob '**{': unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)"}}
+{"in": {"rule": "//**&é", "commands": ["x ].*+]", "x", "x", "x }+", "x /a/", "x .\\/ ,", "//aa&é"]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "$", "commands": ["x !", "x [{", "x b[é+b", "x aé", "x [,", "x !/", "$"]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "/**]", "commands": ["x", "x {/a/", "x b/a/.a\\", "x \\", "x", "x ?", "/aa]"]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "$~/a .**/", "commands": ["x -(é", "x (", "x !^..(", "x (!}+", "x /!\\]b", "x", "$~/a .aa/"]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "(", "commands": ["x /a/,{", "x cabc", "x", "x \\b(é", "x a{{/a/}", "x", "("]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "[[[a-c]", "commands": ["x *!/", "x", "x }", "x b", "x ^?[-ab", "x", "[[[a-c]"]}, "out": {"match": [false, false, false, false, false, false, false]}}
+{"in": {"rule": "+**/", "commands": ["x ]", "x /ab?", "x ?/]+(", "x \\ab.,", "x  /a/+[", "x b[-", "+aa/"]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "**/b*", "commands": ["x +/", "x", "x -[~", "x", "x -bé", "x", "aa/ba"]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "a*~|b^", "commands": ["x !", "x é-", "x a/a/", "x {.a", "x /}", "x b}?+", "aa~|b^"]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "/[a-c]/", "commands": ["x /+", "x (", "x /(??}", "x -", "x !/a/ ,b", "x !é}", "/[a-c]/"]}, "out": {"match": [false, false, false, false, false, false, false]}}
+{"in": {"rule": "-&$/[", "commands": ["x [ }[", "x /]", "x  a", "x c+(", "x !(ab", "x", "-&$/["]}, "out": {"error": "bash_deny[0] is invalid: error parsing glob '-&$/[': unclosed character class; missing ']'"}}
+{"in": {"rule": "**/$.)", "commands": ["x +", "x", "x ^?", "x ~~+]", "x ?+", "x ^^/a/?é", "aa/$.)"]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "[a-c][a-c]-{^", "commands": ["x -\\{~", "x ~{~\\[", "x béab,/a/", "x", "x", "x }?-~", "[a-c][a-c]-{^"]}, "out": {"error": "bash_deny[0] is invalid: error parsing glob '[a-c][a-c]-{^': unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)"}}
+{"in": {"rule": "/+~{^", "commands": ["x cé~", "x \\ba+,", "x ab.!", "x !!", "x ab", "x ?", "/+~{^"]}, "out": {"error": "bash_deny[0] is invalid: error parsing glob '/+~{^': unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)"}}
+{"in": {"rule": "[$[", "commands": ["x a,+c*", "x \\", "x (", "x !}", "x béa/a/", "x cab", "[$["]}, "out": {"error": "bash_deny[0] is invalid: error parsing glob '[$[': unclosed character class; missing ']'"}}
+{"in": {"rule": "{$^{", "commands": ["x (", "x .", "x", "x +ab\\+", "x", "x ^\\-", "{$^{"]}, "out": {"error": "bash_deny[0] is invalid: error parsing glob '{$^{': unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)"}}
+{"in": {"rule": ",]--", "commands": ["x !", "x a{/a//", "x", "x {/,", "x +{}]", "x }b", ",]--"]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "~\\}{a,b}+", "commands": ["x -.", "x ^", "x *é+é", "x", "x ab,", "x -]", "~\\}{a,b}+"]}, "out": {"match": [false, false, false, false, false, false, false]}}
+{"in": {"rule": "[~#?[", "commands": ["x ,", "x /a/---a", "x \\?,", "x +", "x ?\\+aé", "x ,{~/a/{", "[~#?["]}, "out": {"error": "bash_deny[0] is invalid: error parsing glob '[~#?[': unclosed character class; missing ']'"}}
+{"in": {"rule": "**/[a-c]*", "commands": ["x (c/a/\\.", "x aba", "x a]\\a", "x .*]-b", "x", "x", "aa/[a-c]a"]}, "out": {"match": [true, false, false, false, false, false, true]}}
+{"in": {"rule": ")+-*", "commands": ["x -,", "x ~ab(..", "x", "x  \\", "x */", "x", ")+-a"]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "b^^([a-c]", "commands": ["x ^.!", "x {ab", "x  .", "x", "x ([", "x  ^\\é", "b^^([a-c]"]}, "out": {"match": [false, false, false, false, false, false, false]}}
+{"in": {"rule": "a", "commands": ["x !([", "x", "x", "x", "x  /?b", "x", "a"]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "**&", "commands": ["x .-", "x ab", "x", "x c {b]", "x", "x ^é", "aa&"]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "/$b", "commands": ["x +-!a", "x ~[/a/b", "x b/a/é{/", "x", "x c", "x }[", "/$b"]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "\\^é[", "commands": ["x {./a/", "x {abé", "x", "x", "x a", "x b/a/{", "\\^é["]}, "out": {"error": "bash_deny[0] is invalid: error parsing glob '\\^é[': unclosed character class; missing ']'"}}
+{"in": {"rule": "^{a", "commands": ["x ,\\ é", "x .~/c", "x (,(,é", "x +~+", "x", "x ?{}/a/é", "^{a"]}, "out": {"error": "bash_deny[0] is invalid: error parsing glob '^{a': unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)"}}
+{"in": {"rule": "b{a,b}", "commands": ["x /", "x .", "x", "x ab(", "x *[", "x a]}", "b{a,b}"]}, "out": {"match": [false, false, false, false, false, false, false]}}
+{"in": {"rule": "**\\~[.a", "commands": ["x /a/{a", "x \\a^??", "x ^b", "x c*{?,", "x a", "x ^/+", "aa\\~[.a"]}, "out": {"error": "bash_deny[0] is invalid: error parsing glob '**\\~[.a': unclosed character class; missing ']'"}}
+{"in": {"rule": "~~", "commands": ["x ,/a/", "x b ca(", "x {!!\\", "x ~*", "x .,", "x } c", "~~"]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "|(-[#}", "commands": ["x b*?/a/?", "x /a/]}+", "x (", "x a", "x", "x ,[é}]", "|(-[#}"]}, "out": {"error": "bash_deny[0] is invalid: error parsing glob '|(-[#}': unclosed character class; missing ']'"}}
+{"in": {"rule": "&(", "commands": ["x", "x {+]", "x {}^}", "x b/", "x", "x ~~b~", "&("]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "|a&^)", "commands": ["x é", "x c ?(", "x /},", "x", "x a", "x }a", "|a&^)"]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "(|é}", "commands": ["x !(]/\\", "x /\\!]", "x b", "x é~", "x \\-?+}", "x *}", "(|é}"]}, "out": {"error": "bash_deny[0] is invalid: error parsing glob '(|é}': unopened alternate group; missing '{' (maybe escape '}' with '[}]'?)"}}
+{"in": {"rule": "ba{a,b})ab", "commands": ["x ~b+a", "x", "x b{\\", "x ?a}[(", "x", "x ].-\\/a/", "ba{a,b})ab"]}, "out": {"match": [false, false, false, false, false, false, false]}}
+{"in": {"rule": " ", "commands": ["x ]*ab", "x", "x !", "x ?", "x ~(", "x /a/-ab^[", " "]}, "out": {"match": [false, false, false, false, false, false, false]}}
+{"in": {"rule": ")-**/(}", "commands": ["x }\\", "x (é", "x -a??c", "x \\{", "x", "x", ")-aa/(}"]}, "out": {"error": "bash_deny[0] is invalid: error parsing glob ')-**/(}': unopened alternate group; missing '{' (maybe escape '}' with '[}]'?)"}}
+{"in": {"rule": "~/**//", "commands": ["x ,}ab", "x }", "x .]/,", "x", "x  {é", "x \\?!ab", "~/aa//"]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "é**/", "commands": ["x a/a/", "x .a].", "x b!{/^", "x ] ^é.", "x !!!b!", "x ,-", "éaa/"]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "^", "commands": ["x {,,.", "x ,/.?", "x .", "x [", "x a", "x {-^}", "^"]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "~/$", "commands": ["x ~[", "x ?é?(", "x ~a!}a", "x .}-b", "x", "x }+", "~/$"]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "~/^]", "commands": ["x", "x (?.", "x", "x +", "x \\]/", "x", "~/^]"]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "**^\\!\\", "commands": ["x ,", "x", "x .ab,é", "x }~ab", "x ba},", "x", "aa^\\!\\"]}, "out": {"error": "bash_deny[0] is invalid: error parsing glob '**^\\!\\': dangling '\\'"}}
+{"in": {"rule": "$\\!b", "commands": ["x éé\\", "x (é{~{", "x ?/a/,", "x ~!", "x ][", "x b]", "$\\!b"]}, "out": {"match": [false, false, false, false, false, false, false]}}
+{"in": {"rule": "***[a-c]-[/", "commands": ["x +/", "x ][!", "x c[", "x /a/?!}+", "x (]", "x (]aé/a/", "aaa[a-c]-[/"]}, "out": {"error": "bash_deny[0] is invalid: error parsing glob '***[a-c]-[/': unclosed character class; missing ']'"}}
+{"in": {"rule": "é~~", "commands": ["x", "x ^!ab{", "x ~~,/a/", "x \\~+", "x *-", "x", "é~~"]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": " .#", "commands": ["x b!}", "x }^abab", "x é", "x +", "x .* ?", "x", " .#"]}, "out": {"match": [false, false, false, false, false, false, false]}}
+{"in": {"rule": "[a-c]é!é", "commands": ["x {", "x *? ,}", "x  ~/a//c", "x ~. [c", "x ?ba/a/", "x ]\\", "[a-c]é!é"]}, "out": {"match": [false, false, false, false, false, false, false]}}
+{"in": {"rule": "/**", "commands": ["x", "x !", "x ~", "x -a", "x [/a/^", "x }~", "/aa"]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "^$b**/**", "commands": ["x", "x ^cab", "x", "x {.!", "x \\~/a/", "x", "^$baa/aa"]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "\\+\\^]", "commands": ["x ^^-{/", "x /a/", "x +", "x", "x {", "x /", "\\+\\^]"]}, "out": {"match": [false, false, false, false, false, false, false]}}
+{"in": {"rule": "$$a{}a", "commands": ["x éc[", "x", "x c/~é", "x *é*-a", "x !?\\", "x }*\\a", "$$a{}a"]}, "out": {"match": [false, false, false, false, false, false, false]}}
+{"in": {"rule": "$ ", "commands": ["x *,(", "x c/a/.]?", "x", "x ^b", "x c+ab/", "x", "$ "]}, "out": {"match": [false, false, false, false, false, false, false]}}
+{"in": {"rule": "**]!,", "commands": ["x a}a{", "x", "x", "x [\\,]", "x -+", "x +,.a\\", "aa]!,"]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "b*é", "commands": ["x ab^[", "x {c\\/", "x ]{é+b", "x", "x ^ab?", "x", "baé"]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "$/****/", "commands": ["x -^/?", "x a/", "x ab(", "x /!* ab", "x +~a?", "x /a/{", "$/aaaa/"]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "&", "commands": ["x ^,", "x  {", "x éa", "x !}aa", "x", "x  -", "&"]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "{a,b}^{^!+", "commands": ["x +é,.a", "x ,]/a/", "x {~. *", "x *bb/a/,", "x ,", "x (", "{a,b}^{^!+"]}, "out": {"error": "bash_deny[0] is invalid: error parsing glob '{a,b}^{^!+': unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)"}}
+{"in": {"rule": "$+", "commands": ["x \\", "x b*a?", "x c]?,a", "x ~]c/", "x ]!(!(", "x", "$+"]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "!a[b)", "commands": ["x aé[", "x", "x cc(é(", "x ab", "x", "x a+.", "!a[b)"]}, "out": {"error": "bash_deny[0] is invalid: error parsing glob '!a[b)': unclosed character class; missing ']'"}}
+{"in": {"rule": "|[ $\\#", "commands": ["x !\\", "x [+", "x +", "x ~+[", "x ^", "x -(", "|[ $\\#"]}, "out": {"error": "bash_deny[0] is invalid: error parsing glob '|[ $\\#': unclosed character class; missing ']'"}}
+{"in": {"rule": "[#~/", "commands": ["x", "x ab-}\\/", "x é/a/", "x", "x - +", "x /a/~,,\\", "[#~/"]}, "out": {"error": "bash_deny[0] is invalid: error parsing glob '[#~/': unclosed character class; missing ']'"}}
+{"in": {"rule": "|},,+{a,b}", "commands": ["x ab }?*", "x a~", "x *?", "x .é", "x", "x /+", "|},,+{a,b}"]}, "out": {"error": "bash_deny[0] is invalid: error parsing glob '|},,+{a,b}': unopened alternate group; missing '{' (maybe escape '}' with '[}]'?)"}}
+{"in": {"rule": "~#*#{", "commands": ["x", "x , /", "x {b", "x {é\\{", "x c]\\+", "x a}.*~", "~#a#{"]}, "out": {"error": "bash_deny[0] is invalid: error parsing glob '~#*#{': unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)"}}
+{"in": {"rule": "[a-c]+??)", "commands": ["x -(+", "x ^\\/", "x b\\([", "x {", "x", "x /", "[a-c]+??)"]}, "out": {"match": [false, false, false, false, false, false, false]}}
+{"in": {"rule": "-", "commands": ["x {*..", "x", "x .", "x", "x ]/a/-", "x", "-"]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "*", "commands": ["x", "x ~*ab~a", "x ab/a/", "x", "x ca/a/~", "x", "a"]}, "out": {"match": [true, true, true, true, true, true, true]}}
+{"in": {"rule": ".é", "commands": ["x", "x é?", "x [^/~^", "x ~!^", "x", "x }*é}b", ".é"]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "**+/+/[a-c]", "commands": ["x [^ca", "x", "x }^ ~]", "x", "x /[ba/", "x é^}{", "aa+/+/[a-c]"]}, "out": {"match": [false, false, false, false, false, false, false]}}
+{"in": {"rule": "/", "commands": ["x  ~ab", "x /ab+,", "x é+", "x ab\\,c\\", "x -é-/a/", "x }b\\", "/"]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "**é\\", "commands": ["x /", "x ?!?!b", "x -", "x aba", "x b/a/~,~", "x -]b", "aaé\\"]}, "out": {"error": "bash_deny[0] is invalid: error parsing glob '**é\\': dangling '\\'"}}
+{"in": {"rule": "{a,b}.", "commands": ["x é", "x }} \\", "x ~!*^-", "x /a/-", "x ~~/", "x .?!~?", "{a,b}."]}, "out": {"match": [false, false, false, false, false, false, false]}}
+{"in": {"rule": "{a,b}{a,b}", "commands": ["x /aéa", "x \\/a/", "x ]", "x", "x {+", "x }\\", "{a,b}{a,b}"]}, "out": {"match": [false, false, false, false, false, false, false]}}
+{"in": {"rule": "]|a", "commands": ["x !]-/", "x ~-b.^", "x a", "x c", "x *-,ab", "x", "]|a"]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "//ba", "commands": ["x ,]", "x +\\", "x .", "x c!\\-é", "x", "x  ]", "//ba"]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "**/**\\", "commands": ["x !", "x ^ab", "x [", "x b]", "x {{*é", "x /[*é", "aa/aa\\"]}, "out": {"error": "bash_deny[0] is invalid: error parsing glob '**/**\\': dangling '\\'"}}
+{"in": {"rule": "*/**]#", "commands": ["x a", "x  *", "x /a/ , [", "x éa", "x ]?/a/?", "x !c~ab[", "a/aa]#"]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "~([}", "commands": ["x .?*//a/", "x", "x  c.", "x b!/?", "x /", "x -~", "~([}"]}, "out": {"error": "bash_deny[0] is invalid: error parsing glob '~([}': unclosed character class; missing ']'"}}
+{"in": {"rule": "^|*\\.é", "commands": ["x é*{c", "x ~!]]", "x ]!abc,", "x .", "x", "x", "^|a\\.é"]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": ".~", "commands": ["x ab*", "x c![/a/", "x [^", "x /a/^~-ab", "x cc[}", "x ab?", ".~"]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "&", "commands": ["x", "x }", "x é", "x \\!c", "x", "x", "&"]}, "out": {"match": [false, false, false, false, false, false, true]}}
+{"in": {"rule": "b&[a-c]!^", "commands": ["x }é(", "x", "x !~", "x b", "x", "x .", "b&[a-c]!^"]}, "out": {"match": [false, false, false, false, false, false, false]}}
