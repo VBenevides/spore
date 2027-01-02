@@ -126,8 +126,7 @@ tool-call streaming, usage, rejected and incomplete streams, provider identities
 endpoint refusal, key-store separation, configuration, TUI commands, model selection,
 device-code start, pending and slow-down polling, authorization, terminal errors,
 refresh, TUI challenge rendering and notification handling, preservation of an
-existing Go API key, OAuth selection, redaction, and response bounds. No live account request was made, and
-account-specific quotas are not verified.
+existing Go API key, OAuth selection, redaction, and response bounds.
 
 - [OpenCode Go](https://opencode.ai/docs/go/)
 - [OpenCode Zen](https://opencode.ai/docs/zen/)

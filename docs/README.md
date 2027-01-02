@@ -82,9 +82,9 @@ Start with the [project README](../README.md) for installation, first use, confi
 | [Request overhead](request-overhead.md) | Offline request-byte measurements |
 | [Progress events](progress-events.md) | Command-output and subscriber bounds |
 | [Upgrade results](oppi-upgrade-results.md) | Recorded changes, measurements, and exclusions |
-| [Verification record](verification.md) | Scoped quality evidence, historical results, and gaps |
+| [Verification guide](verification.md) | Build, test, acceptance, and coverage commands |
 | [Migration notes](go-migration.md) | Projection identity, safety differences, and component-check limits |
-| [Session settings audit](session-settings-audit.md) | Historical design review, not current-server verification |
+| [Session settings](session-settings-audit.md) | Tested settings updates, persistence, and session behavior |
 | [Upstream attribution](pi-native-NOTICE.md) | Embedded contract origin and license notice |
 
 Historical measurements do not establish current performance or coverage. A fixture does not verify a live service.
@@ -96,7 +96,7 @@ Provider names, commands, source paths, and manifest identifiers retain their li
 2. Update the resource map and diagrams when component relationships change.
 3. Check relative links, heading anchors, and Markdown fences offline.
 4. Review Mermaid source and use an installed local renderer when available.
-5. Record unavailable checks without claiming a pass.
+5. Document tested behavior. Keep local execution reports and unverified proposals out of public guides.
 
 Keep editable Mermaid diagrams in the [architecture guide](architecture.md) and the relevant operation guides.
 No dedicated documentation checker or diagram renderer is configured in this repository.

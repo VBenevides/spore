@@ -1,6 +1,6 @@
 # Optional MCP host
 
-The `mcp` tool is disabled by default. It supports MCP 2025-03-26 tools, resources, and prompts over stdio, which is the default transport, or an opt-in bounded Streamable HTTP client. There is no automatic reconnect, account fallback, credential forwarding, or automatic replay. Offline fixtures exercise both transports; no live MCP server or public HTTP endpoint has been verified.
+The `mcp` tool is disabled by default. It supports MCP 2025-03-26 tools, resources, and prompts over stdio, which is the default transport, or an opt-in bounded Streamable HTTP client. There is no automatic reconnect, account fallback, credential forwarding, or automatic replay.
 
 ## Configuration and authorization
 

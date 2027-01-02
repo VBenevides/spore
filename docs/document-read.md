@@ -77,38 +77,6 @@ The harness implements text extraction and spreadsheet decoding in [`internal/do
 DOCX, XLSX, and ODS use bounded ZIP/XML readers. XLS and XLSB use their binary format readers.
 The [worker](../internal/documents/worker.go) runs parsers in cancellable child processes.
 
-## Reference parser selection
-
-This section records library choices from the original implementation.
-Its dependency versions and commands do not apply to current builds.
-
-Select `lopdf = 0.48.0` for PDF and `calamine = 0.40.0` for spreadsheets.
-Pin exact releases in the implementation manifest and lockfile.
-Both published manifests declare MIT. Calamine declares a minimum toolchain version of 1.89.
-PDF extraction uses the public page text API and turns a page error into a whole-document failure.
-Calamine disables default features, date conversion, and picture extraction.
-Its published manifest uses quick-xml 0.42 and ZIP 9.1.
-XLS and ODS load all sheets eagerly, which requires process-level containment.
-The pinned dependency graph passed `cargo +1.89.0 check -p spore-documents --locked` on Linux x86_64.
-Inspection of resolved Linux dependency metadata found no declared toolchain requirement above 1.89.
-Licenses include MIT, Apache-2.0, BSD-3-Clause, Unicode-3.0, Zlib, and permissive alternatives.
-Preserve each dependency's license notices when distributing binaries. Other targets require separate verification.
-
-Do not adopt `docx-rs = 0.4.22` as the complete text extractor.
-Inspection of its published `src/reader/read_docx.rs` found no footnote or endnote loading.
-It also discards header and footer read errors through `filter_map`.
-The release exposes image-preview options, but those options do not resolve textual coverage gaps.
-Use a bounded ZIP and XML reader for DOCX textual parts instead.
-Reuse the ZIP and XML dependency families required by Calamine where possible.
-Synthetic DOCX packages verify textual parts, section headers, page markers, notes, comments, and revisions through the parser worker.
-
-Sources:
-
-- https://crates.io/api/v1/crates/lopdf/0.48.0/download
-- https://crates.io/api/v1/crates/calamine/0.40.0/download
-- https://crates.io/api/v1/crates/docx-rs/0.4.22/download
-- https://github.com/tafia/calamine
-
 ## Security and execution
 
 Authorize and open a regular file before parsing. Preserve path and symlink controls.
@@ -136,28 +104,29 @@ Extracted text that resembles receipt headers cannot authorize an edit.
 A previous text receipt cannot authorize editing replacement document bytes.
 Explicit whole-file `write` retains its independent authorization rules.
 
-## Acceptance map
+## Test coverage
 
-| Item and case | Required evidence |
-|---|---|
-| DOC-01 E1 | Existing text and directory behavior remains unchanged by this contract. Run those suites during integration. |
-| DOC-01 E2 | Detection rules cover signatures, conflicting extensions, ambiguous containers, and missing parts. Add detection fixtures. |
-| DOC-01 E3 | Empty extraction and out-of-range offsets have distinct, documented results. Add pagination fixtures. |
-| DOC-01 E4 | Keep existing validation and preview limits. Add limit and continuation boundary fixtures. |
-| DOC-01 E5 | Published manifests and resolved Linux license metadata inspected. The pinned reference graph passed the toolchain 1.89 check. |
-| DOC-01 E6 | Use one byte snapshot, deterministic references, and no extraction cache. Add repeated-read and mutation tests. |
-| DOC-01 E7 | Return Markdown only. Add source-hash and no-created-file assertions during integration. |
+| Area | Test source |
+| --- | --- |
+| Format parsing, external links, macros, cancellation, and oversized input | [`integration_contract_test.go`](../internal/documents/integration_contract_test.go) |
+| Pagination, Unicode continuations, and invalid worker input | [`parity_test.go`](../internal/documents/parity_test.go) |
+| Repeated reads, backend equivalence, source preservation, admission, and edit receipts | [`document_cases_test.go`](../internal/tools/document_cases_test.go) |
 
 ## Integration checks
 
 `spore-server` and `spore-worker` support the internal `--document-worker` entry point.
-Custom hosts must pass a worker-capable executable to `select_backend_with_worker`.
 A missing worker returns an error. It does not enable in-process parsing.
 
-The reference integration suite covered all nine extensions through direct execution, real Bubblewrap, and Docker with the local `python:3.14-slim` image.
-Run it with `cargo test -p spore-policy --test documents --features sandbox-tests --locked`.
-Run parser and receipt regressions with `cargo test -p spore-documents -p spore-policy -p spore-tools --locked`.
-Other operating systems and unavailable container runtimes require separate verification.
+Run parser, sandbox, and receipt regressions with:
+
+```sh
+CGO_ENABLED=0 go test -tags grammar_subset,grammar_subset_bash ./internal/documents ./internal/sandbox ./internal/tools
+```
+
+The document-read tests compare all nine formats across direct execution, Bubblewrap, and Docker.
+Bubblewrap requires `bwrap` and Linux namespace support.
+To include Docker tests, set `SPORE_TEST_IMAGE` to a compatible local image before running the command.
+See [containers](containers.md) for setup. Spore does not pull an image.
 
 ## Extraction cache
 

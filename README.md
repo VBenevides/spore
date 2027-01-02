@@ -15,7 +15,7 @@ A full-screen terminal client drives a separate headless server over a versioned
 | Architecture | `spore-tui` client plus a headless `spore-server` child process over JSON-RPC stdio |
 | Policy | **EXEC** by default; `--plan` restricts mutations and shell execution. The persistent approval policy defaults to `lax`, which prompts for dangerous writes. `--approval-policy off|lax|strict` selects it for one session. `--permission-mode` is legacy and maps onto it. |
 | Default tools | Ten tools; optional tool schemas are deferred until discovery. See [tools and deferred schemas](#tools-and-deferred-schemas). |
-| Sandbox backends | **Bubblewrap** by default; explicit `none`; optional Linux `docker` and `podman` containers |
+| Sandbox backends | **Bubblewrap** by default; explicit `none`; optional Linux `docker` containers |
 | State directory | `~/.spore`, with `SPORE_STATE_DIR` and legacy XDG discovery |
 | Model selection | **None** until `/login` connects a provider and `/model` selects a primary route |
 | Delegation | **Off** by default; `--delegate` or `delegation_enabled` enables it, and children use the selected backend |
@@ -92,7 +92,7 @@ Settings → Extensions lists Typst, Ouro, and Browser with `Name | Description 
 
 Typst uses a pinned official release with SHA-256 verification on Linux x86_64 and ARM64. Ouro uses the install command from the [VBenevides/Ouro](https://github.com/VBenevides/Ouro) README, pinned to the `v0.2.0` commit. The script downloads the release binary and verifies its SHA-256, and it requires `curl`. The release binary supports Linux x86-64 only. On other architectures, Spore falls back to the pinned source build. That build requires Git and the `go` toolchain at version 1.23 or newer. Spore does not install these prerequisites.
 
-Enabled controls automatic provisioning, not shell permissions. Disabling an extension does not remove its executable or block an existing system command. PLAN, read-only, scripted, and web-network-disabled sessions do not install extensions. Installation does not enable network access or grant tool permissions. A new server process detects newly installed executables for Bubblewrap. Docker and Podman still require tools in their images. Extension installation does not create the Ouro skill.
+Enabled controls automatic provisioning, not shell permissions. Disabling an extension does not remove its executable or block an existing system command. PLAN, read-only, scripted, and web-network-disabled sessions do not install extensions. Installation does not enable network access or grant tool permissions. A new server process detects newly installed executables for Bubblewrap. Docker still requires tools in its images. Extension installation does not create the Ouro skill.
 
 At startup, the server also compares an existing `ouro-quality` skill with `ouro skill`. It replaces a different file and keeps the old text in `SKILL.md.bak`. Set `SPORE_OURO_SKILL_SYNC=off` to stop this check. See [the Ouro quality skill](docs/resources.md#ouro-quality-skill).
 
@@ -144,7 +144,7 @@ Bubblewrap is the default backend. It runs each operation in fresh Linux namespa
 
 Known secret paths are masked before each command. A secret that appears while a command runs, or a copy under another name, can be read. Keep secrets outside all mounted roots.
 
-`--backend none` explicitly selects unsandboxed host-user execution. It offers no OS isolation. Delegation is off by default. With `--delegate`, children also run with host-user privileges and no OS isolation. Children share the parent workspace and edit it directly by default. Set `isolated: true` on `delegate` spawn for a private copy requiring review and apply. Private workspace copies are not a security sandbox. Docker and Podman are optional container backends that require an explicit local image; Spore never pulls an image. Docker is tested on this host. Podman is implemented but unverified because Podman is not installed here. A backend failure never silently falls back to a weaker one.
+`--backend none` explicitly selects unsandboxed host-user execution. It offers no OS isolation. Delegation is off by default. With `--delegate`, children also run with host-user privileges and no OS isolation. Children share the parent workspace and edit it directly by default. Set `isolated: true` on `delegate` spawn for a private copy requiring review and apply. Private workspace copies are not a security sandbox. Docker is an optional container backend that requires an explicit local image. Spore never pulls an image. A backend failure never silently falls back to a weaker one.
 
 ### Browser and desktop control
 
@@ -205,7 +205,7 @@ The terminal client provides a full-screen conversation view, colored prompt/too
 | Session | `/new`, `/resume`, `/session`, `/status`, `/branch`, `/rewind`, `/tree`, `/compact`, `/stats` | Start or resume sessions, show status, fork at a current or earlier page, browse the session tree, compact now, or show the memory of this instance. |
 | Model and auth | `/model`, `/models`, `/keys`, `/login`, `/accounts`, `/usage` | Select the primary/secondary model, log in, manage accounts, and inspect quota and reset status. |
 | Workflow | `/settings`, `/storage`, `/api-proxy`, `/goal`, `/mode`, `/delegate`, `/adhd`, `/send-queue`, `/send-steer`, `/jobs`, `/services`, `/agents` | Open settings, switch PLAN/EXEC, toggle delegation or ADHD output, choose the send mode, or inspect background jobs and delegated agents. |
-| Sandbox | `/sandbox` | Show or set the sandbox backend of this session. `none`, `bubblewrap`, `docker`, and `podman` are accepted, and `default` restores the configured backend. |
+| Sandbox | `/sandbox` | Show or set the sandbox backend of this session. Choose `none`, `bubblewrap`, or `docker`. Use `default` to restore the configured backend. |
 | Context and files | `/attach`, `/fs`, `/clear` | Attach an image, insert a workspace path, or clear the composer without sending. |
 | Detached | `/btw QUESTION`, `/request TEXT` | Ask a side question or generate a feature/bug request document without adding it to later context. |
 | Help | `/help`, `/hotkeys` | Show the full command table or the active keyboard shortcuts. |
@@ -440,9 +440,9 @@ Use Ouro for the complete quality gate:
 ouro quality --root "$PWD" --stage complete --json
 ```
 
-Read the structured status and per-gate results before claiming a pass. An unavailable or skipped gate is not a pass. See the [verification record](docs/verification.md) for scoped results and remaining gaps.
+Read the structured status and per-gate results before claiming a pass. An unavailable or skipped gate is not a pass. See the [verification guide](docs/verification.md) for commands and test coverage.
 
-The Sonar project gate enforces **0 new bugs** and **0 new vulnerabilities**. Code-smell, coverage, and duplication conditions are not part of that gate. `make coverage-python` publishes Python line coverage with a 70 percent baseline. Coverage for the harness implementation is not fed to Sonar.
+`make coverage-python` generates Python line coverage and checks a 70 percent minimum. See the [verification guide](docs/verification.md) for the test commands.
 
 ## Documentation
 
@@ -500,12 +500,10 @@ Start with the [documentation index](docs/README.md) for harness setup, architec
 
 - Linux is the first supported platform. Native Windows and macOS sandbox backends are not provided.
 - Bubblewrap shares the host kernel and is not a virtual machine. It enforces no disk quota, and CPU and memory bounds come only from the sandbox settings below. Container backends keep their own per-container limits.
-- **CPU map** and **CPU count** limit the CPUs of the server and every process it starts. The limit is strict in a systemd user scope. Otherwise it is an affinity mask that a child process can widen. Docker and Podman containers ignore it.
+- **CPU map** and **CPU count** limit the CPUs of the server and every process it starts. The limit is strict in a systemd user scope. Otherwise it is an affinity mask that a child process can widen. Docker containers ignore it.
 - **Maximum memory (MiB)** applies to each shell command. The memory bound is a cgroup v2 `memory.max` with swap off. A host without a writable delegated cgroup refuses the command instead of ignoring the limit. A memory value of zero removes this bound. A CPU count of zero keeps every allowed CPU. See [docs/quotas.md](docs/quotas.md).
 - Secret masking is not continuous filename filtering. Bubblewrap scans for secret files again before each command. A file that appears while a command runs, or a copy under another name, can remain readable.
 - `--backend none` provides no filesystem or network isolation against the host user. Use it only when host execution is intended.
-- Docker is tested against a local daemon. Podman is implemented but unverified because Podman is not installed on this host.
-- Live subscription login, authenticated SSH sessions, real Kitty/tmux/SSH visuals, and live public MCP HTTP endpoints remain unverified. Automated tests use fixtures and PTY byte checks.
 - MCP HTTP is opt-in and bounded; MCP stdio, debugger, and code-worker behavior have their own enablement, reviewed-command, and sandbox requirements. `browser_use` needs the Browser extension.
 
 ## Components

@@ -2,27 +2,27 @@
 
 The target is equal verifier correctness with lower cost and less repeated work. Tool count alone is not the acceptance criterion.
 
-## Changes and expected effects
+## Workflow contracts
 
-| Change | Mechanism | Expected effect |
-|---|---|---|
-| Control inspection and failure scope | Edit once contract and callers are clear. Check baseline evidence before expanding scope for test failures; do not treat a failure as unrelated without evidence. Reuse the existing test runner/setup and retain regression tests. | Fewer unrelated exploration turns and test-bootstrap failures; requires benchmark validation. |
-| Plan API semantics before edits | Default guidance names missing objects, missing fields, falsy values, and callers. | Fewer partial fixes and regression-driven test loops. |
-| Batch independent inspection | Group related searches and batch independent reads with relevant ranges. Existing read-only scheduling enforces mutation barriers. | Fewer model round trips and smaller results. |
-| Reuse verified read ranges | Backend edit results map unchanged inspected lines to the committed version, including line-count changes. | Fewer rereads without authorizing external changes. |
-| Batch related edits | Optional `files[]` preflights up to 16 files and 64 hunks before ordered commits. | Fewer model round trips for one change-set. |
-| Prefer native search | Search is enabled and eager in factory defaults. Exact old factory lists migrate, while custom restrictions stay intact. | Avoid missing-rg retries and discovery overhead. |
-| Bound known command output | Mocha spec/dot output retains totals. Failed commands and large stderr use bounded previews with raw recovery. | Less log output accumulates in later requests without losing failure evidence. |
-| Separate test outcomes | Reports count jobs start commands and preserve tool, process, and detected runner outcomes separately. | Avoid false zero-test counts and false success claims from pipelines. |
-| Retain compaction evidence | Sequential summaries retain decisions, rejected alternatives, inspected ranges, changed files, tests, environment limits, and the next action. | Less reconstruction after compaction. This is not a proven reduction in rework. |
-| Reuse only valid verification | Existing guidance requires relevant changes or failures before another verification pass. Summaries identify invalidated evidence. | Fewer repeated suites without treating stale results as current. |
-| Preserve search status | Only an unambiguous simple search with empty stderr treats exit 1 as no-match. | Avoid false failure recovery without hiding failures in compound commands. |
-| Remember environment limits | After a missing tool, use an available fallback until the environment changes. | Fewer repeated missing-command calls. |
-| Preserve process lifetimes | Jobs block in their turn. Services persist across turns and end with the session. Dependencies stop tests when their provider fails. | Avoid process-related stalls and lost database dependencies. |
-| Limit instruction growth | Shorter base guidance and a shorter bash description offset the concrete workflow guidance. Source-byte and prompt-size tests guard instruction growth. | Lower repeated static overhead for these changed instructions. |
-| Compare reasoning settings explicitly | Use a separate lower-reasoning experiment without changing the default. | Measure whether output savings outweigh extra errors or rework. |
+| Workflow | Behavior |
+|---|---|
+| Control inspection and failure scope | Edit once contract and callers are clear. Check baseline evidence before expanding scope for test failures. Reuse the existing test runner and retain regression tests. |
+| Plan API semantics before edits | Default guidance names missing objects, missing fields, falsy values, and callers. |
+| Batch independent inspection | Group related searches and batch independent reads with relevant ranges. Read-only scheduling enforces mutation barriers. |
+| Reuse verified read ranges | Backend edit results map unchanged inspected lines to the committed version, including line-count changes. |
+| Batch related edits | Optional `files[]` preflights up to 16 files and 64 hunks before ordered commits. |
+| Prefer native search | Search is enabled and eager in factory defaults. Exact old factory lists migrate, while custom restrictions stay intact. |
+| Bound known command output | Mocha spec/dot output retains totals. Failed commands and large stderr use bounded previews with raw recovery. |
+| Separate test outcomes | Reports count jobs start commands and preserve tool, process, and detected runner outcomes separately. |
+| Retain compaction evidence | Sequential summaries retain decisions, rejected alternatives, inspected ranges, changed files, tests, environment limits, and the next action. |
+| Reuse only valid verification | Guidance requires relevant changes or failures before another verification pass. Summaries identify invalidated evidence. |
+| Preserve search status | Only an unambiguous simple search with empty stderr treats exit 1 as no-match. |
+| Remember environment limits | After a missing tool, use an available fallback until the environment changes. |
+| Preserve process lifetimes | Jobs block in their turn. Services persist across turns and end with the session. Dependencies stop tests when their provider fails. Preserve database dependencies. |
+| Limit instruction growth | Source-byte and prompt-size tests guard instruction growth. |
+| Compare reasoning settings explicitly | Use a separate lower-reasoning experiment without changing the default. |
 
-These are expected effects, not measured improvements against Pi. Prompt tests verify the guidance contract, not model adherence.
+Prompt tests check the guidance contract, not model adherence.
 
 ## Output and safety boundaries
 
@@ -62,13 +62,14 @@ The line holds fixed names and numbers only. It holds no path, command or file c
 
 The `commandcode` API-key identity defaults to `https://api.commandcode.ai/provider/v1/chat/completions`, matching the Pi reference transport. An explicit native endpoint retains the Generate protocol. The separate `commandcode-sub` identity still defaults to `/v1/generate`; credentials and billing identities are not merged or retried across routes. Chat preserves tool calls, reasoning replay (unless disabled), model reasoning effort, usage, and bearer authentication.
 
-Earlier smoke runs used Generate for Spore and Chat Completions for Pi. Matching model and reasoning labels alone did not match transports. Do not attribute cross-transport cost differences solely to prompts or tools.
+Use the same transport for a controlled comparison. Matching model and reasoning labels alone does not match transports.
+Do not attribute cross-transport cost differences solely to prompts or tools.
 
 Malformed streamed JSON remains rejected with the same bounded recovery budget. Session failure diagnostics retain only numeric framing evidence: argument byte length, JSON error position/category, complete leading JSON value count, Chat fragment/index counts, and ID/name/argument field counts. No argument text, call IDs, tool names, credentials, or raw provider error messages are added. This instrumentation does not repair JSON or change stream assembly.
 
 ## Controlled comparison
 
-Paid trials need user authorization, credentials, and recorded experiment limits. The current cost work uses user-authorized Spore-only smoke runs with two attempts per task and a one-hour job deadline; it is not a general accuracy evaluation.
+Paid trials need explicit authorization, credentials, and recorded experiment limits.
 
 1. Freeze the baseline and candidate binaries, adapters, configuration, and output directories.
 2. Record binary hashes, revisions, dirty patches, prompt/schema identity where available, and test results.

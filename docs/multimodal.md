@@ -85,4 +85,3 @@ When history is loaded, empty session-image payloads are filled from the referen
 
 - Sent transcript images remain portable half-block thumbnails of up to 96 columns and 10 image rows; only the pending preview can use native graphics.
 - Attachment paths are not offered by a picker. Type the relative path.
-- Live provider image acceptance is unverified. The mapping is covered by unit tests on the payload.

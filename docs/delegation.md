@@ -64,7 +64,7 @@ Separate Bubblewrap smoke tests require Linux namespaces, `bwrap`, and the worke
 
 ```sh
 make build-go
-SPORE_GO_WORKER="$PWD/build/go/spore-worker" go test -tags sandbox,grammar_subset,grammar_subset_bash ./internal/harness
+SPORE_GO_WORKER="$PWD/build/go/spore-worker" go test -tags sandbox,grammar_subset,grammar_subset_bash -run '^TestBubblewrap(SubagentWritesOnlyItsCopyBeforeApply|SharedSubagentEditsTheParent)$' ./internal/harness
 ```
 
 These tests use a synthetic model and real sandbox operations. They check immediate shared writes and isolated writes before explicit apply. They fail on unavailable sandbox execution and are ignored in the default suite because host namespace support is required.

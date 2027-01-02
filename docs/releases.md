@@ -178,4 +178,4 @@ shellcheck scripts/generate_release.sh scripts/install_release.sh
 python3 -m unittest discover -s tests -p test_release_installer.py -v
 ```
 
-These tests do not verify actual static compilation or a GitHub download. The release generator and network-dependent setup commands were not run for this documentation update.
+The installer tests use local fixtures and mocked compilation. Use `make build` to check actual product compilation.

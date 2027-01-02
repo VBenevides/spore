@@ -12,7 +12,7 @@ inside the selected sandbox. Enable it with `code_worker` in `tools`.
 - The runtime starts inside the selected backend. With `bubblewrap`, the runtime process is a direct
   child of `bwrap`, inside the same namespaces, the same read-only binds, and the same workspace
   bind as a one-shot command. The runtime cannot leave those roots.
-- The `docker` and `podman` backends refuse a code worker at start. A container runs one command for
+- The `docker` backend refuses a code worker at start. A container runs one command for
   one operation, so it cannot host a live runtime. The refusal is visible. It never falls back to a
   weaker backend.
 - A worker name selects one runtime. Names are 1 to 32 characters of lowercase letters, digits,
@@ -62,9 +62,6 @@ deadline, cancellation, every bound, and the sandboxed path. The sandboxed test 
 sandboxed worker keeps a Python variable between two requests, that it writes into the workspace
 bind, and that it cannot read or write a host path. `internal/harness/workers_test.go` covers
 the tool, separate names, an invalid name, an unsupported runtime, a runtime swap, and status.
-
-Not verified: a real long-lived session under `docker`, because that backend refuses the feature by
-design, and a graphical editor session that polls a worker.
 
 ## Backend requirement
 

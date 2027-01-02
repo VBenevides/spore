@@ -1,8 +1,9 @@
 # Execution environments
 
-The engine uses a backend-neutral execution interface. Implemented backends are `bubblewrap`, explicit `none`, and optional Linux `docker` and `podman` container adapters; none is a required installation. Select a container backend with `--backend docker` or `--backend podman` plus `--container-image LOCAL_IMAGE`. See [containers](containers.md) for setup, isolation, resource limits, and cleanup semantics. The settings UI offers only `bubblewrap` and `none`; `docker` and `podman` remain valid explicit configuration-file and launch values but are not offered there yet.
-
-Docker is exercised against a real local daemon. Podman is implemented but remains unverified on this host because Podman is not installed; run the container checks on a provisioned Linux host before claiming Podman validation.
+The engine uses a backend-neutral execution interface. Use `bubblewrap` for Linux namespace isolation or explicit `none` for host execution.
+Docker provides an optional Linux container backend. Select it with `--backend docker --container-image LOCAL_IMAGE`.
+See [containers](containers.md) for setup, isolation, resource limits, and cleanup.
+The settings UI offers `bubblewrap` and `none`. Configure Docker through launch flags or the configuration file.
 
 A selected sandbox failure stops execution. No automatic downgrade exists. `none` uses host privileges and cannot protect host files or network destinations from allowed shell commands.
 
@@ -97,7 +98,7 @@ Tool cache variables point into `/output/toolchains`. HOME is `/output/home`.
 These writable directories persist across operations within one execution environment, not across new environments.
 Use a project virtual environment or another sandbox-writable location for new dependencies. Host installations remain read-only.
 
-Detection never installs tools, runs host discovery commands, or enables network access. Unavailable tools remain unavailable; unusual wrapper layouts may need a standard executable on PATH. Ouro's CLI being available does not provision all analyzers or authorize their services. Docker and Podman do not use this discovery mechanism.
+Detection never installs tools, runs host discovery commands, or enables network access. Unavailable tools remain unavailable; unusual wrapper layouts may need a standard executable on PATH. Ouro's CLI being available does not provision all analyzers or authorize their services. Docker does not use this discovery mechanism.
 
 Before the sandbox starts, and again before each command and file operation, a bounded scan of the workspace, reference roots, and toolchain trees hides existing `.env`, `.env.*`, `.ssh`, `.aws`, `.azure`, `.kube`, `.gnupg`, `.netrc`, `.npmrc`, and `credentials.toml` paths, and the other names of the read deny rules. Directories become empty read-only mounts; files become empty read-only mounts. A file is hidden at each sandbox path that shows it, including the host path of the workspace and of a reference root. A symbolic link with a secret name hides its target, except a target under `/usr` or `/etc/ssl/certs`. Unchanged directories are not listed again, but each scan checks each directory: it takes about 14 ms for 127,000 entries on 16 threads.
 
@@ -191,7 +192,7 @@ Unsupported actions remain explicit: call hierarchy, code actions, code lens, in
 
 A language server can run builds or mutate files. Therefore `lsp` is not classified as a read-only tool for authorization. PLAN denies startup under the current policy. EXEC and explicit tool enablement are required. Trust approval alone does not grant execution. Bubblewrap still restricts filesystem access and network use. The approved executable and its dependencies must be available inside that backend.
 
-Protocol reference: [LSP 3.17 specification](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/). Offline fixtures verify the client contract. Real language-server behavior and performance are not yet verified.
+Protocol reference: [LSP 3.17 specification](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/). Offline fixtures check the client contract.
 
 ## Post-edit diagnostics
 

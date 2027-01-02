@@ -4,7 +4,7 @@ Under the `none` backend, shell commands start from the environment of the shell
 
 With inheritance off, shell tools run with a cleared environment, so provider keys, session tokens, and unrelated host variables never reach a child shell by accident. Trusted host configuration can add a small allowlisted set of build and toolchain variables and can select a stable home directory for shell commands.
 
-These settings apply only to the explicit `none` backend. Bubblewrap, Docker, and Podman keep a private home and their own non-inherited environment. A sandbox failure never downgrades to `none`.
+These settings apply only to the explicit `none` backend. Bubblewrap and Docker keep a private home and their own non-inherited environment. A sandbox failure never downgrades to `none`.
 
 ## Optional sandbox SSH agent
 
@@ -27,7 +27,7 @@ For a repository with an SSH remote, an authorized `git fetch` can then use the 
 
 **Security:** sandbox commands can ask the agent to authenticate or sign with any loaded key wherever it is accepted. The access is not limited to GitHub and can be abused by untrusted code. Use a dedicated agent with only the required key, preferably with confirmation or a limited lifetime. Stop or replace the agent to revoke its credentials immediately. If its socket changes, restart Spore to capture the new path.
 
-This forwarding option supports the local Bubblewrap backend. Docker and Podman forwarding are not supported. Remote Spore servers use the remote host's agent, not automatic forwarding of the local machine's agent. The `none` backend retains its existing host environment behavior. Read-only host inspection disables forwarding.
+This forwarding option supports the local Bubblewrap backend. Docker forwarding is not supported. Remote Spore servers use the remote host's agent, not automatic forwarding of the local machine's agent. The `none` backend retains its existing host environment behavior. Read-only host inspection disables forwarding.
 
 ## Agent-visible environment file
 
@@ -133,7 +133,7 @@ The allowlist limits accidental exposure; it is not a sandbox. Under `none`, an 
 |---|---|---|
 | `none` | Filtered inherited environment plus explicit entries; `--clean-env` disables inheritance | Inherited by default; explicit `shell_home` overrides both; clean default `<state_dir>/shell` |
 | `bubblewrap` | Automatically detected read-only toolchains with private cache defaults; no inherited credentials | Private `/output/home`, TMPDIR `/output`; `shell_home` ignored |
-| `docker`, `podman` | Private container policy; host values ignored | Private container home; `shell_home` ignored |
+| `docker` | Private container policy; host values ignored | Private container home; `shell_home` ignored |
 
 Selecting `--shell-env` or `--shell-home` does not select or weaken the backend. These overrides are ignored by sandbox backends. Bubblewrap independently discovers supported tool installations from the launching process's PATH and standard rustup settings; it does not copy the host shell environment or mount the whole home. See [execution](execution.md) for supported tools, private caches, and limits.
 

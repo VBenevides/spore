@@ -81,15 +81,10 @@ provider returns a summary prevents that summary from changing carried context.
 The harness provides Linux process RSS helpers and requests runtime memory release.
 The legacy allocator-specific totals are unavailable. The current `/stats` response does not include peak RSS. Journal heap accounting
 remains an estimate, not an allocator measurement. The context and image budgets
-remain separate from process memory. Development checks run under the shared
-16 GiB limiter.
+remain separate from process memory.
 
-## Remaining context checks
+## Context regression tests
 
-GO-10 component checks include record-aware compaction against the reference, two durable
-checkpoint/reopen cycles, and rejected empty, tool-bearing, or truncated summaries.
-Application-level long-session request/restore checks belong to GO-12/13 server
-and application integration. Attachment loading and cleanup match the reference
-oracle on workspace/session inputs, expiry, byte budgets, and inventory cache
-invalidation fixtures. Passing the component tests does not establish full
-migration parity.
+[`context_restore_test.go`](../internal/harness/context_restore_test.go) checks durable checkpoints, journal reopen, and a second compaction.
+[`compaction_now_test.go`](../internal/harness/compaction_now_test.go) checks invalid summaries, concurrent history changes, and prompt-window limits.
+See the [verification guide](verification.md) for the suite commands.

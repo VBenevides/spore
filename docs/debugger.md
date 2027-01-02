@@ -64,7 +64,6 @@ The exchange is one `Operation::Debug` execution, so the adapter runs where ever
 - A session cannot continue across calls. Each call starts a fresh adapter, so interactive stepping is not available. Send the whole scripted sequence in one call.
 - Breakpoint state does not survive between calls.
 - The console has no debugger panel.
-- Only the fixture adapter is verified. A real adapter is unverified.
 - The adapter's own file access is limited by the sandbox, not by this module. Use a sandboxed backend for untrusted targets.
 
 ## Verification

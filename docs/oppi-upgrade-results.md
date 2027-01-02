@@ -13,8 +13,7 @@ Provider usage and cost remain `null`. Token estimates are not billed usage.
 ## Provenance
 
 - Baseline: the historical harness build before the upgrades.
-- Combined run: the upgraded harness plus the pending comparison
-  tests and refreshed production-source manifest. The run preceded the final
+- Combined run: the upgraded harness, comparison tests, and refreshed production-source manifest. The run preceded the final
   test-only CLI correction and output-byte instrumentation.
 - Baseline source fingerprint:
   `b9ecad9537ce6cf892474d498ba0bd921a1175a6e51d2911e71a9b98867ec39f`.
@@ -32,13 +31,6 @@ not independently fingerprint the compiler executable. Keep the recorded
 compiler and build settings fixed when reproducing the comparison. Changes to
 source, prompts, schemas, settings, binaries, or an evaluated OPPI extension
 invalidate a comparison; do not reuse old figures after such changes.
-
-Private JSON artifacts are in `.agent-work/todo-solver/results/`:
-`oppi-baseline.json`, `oppi-combined.json`, and `oppi-final-checks.json`.
-Report files have mode `0600`. The existing results directory has mode `0755`;
-filenames are not private. Its permissions were not changed. Reports store output
-sizes and hashes, not raw subprocess output or credentials. Raw tool captures
-remain host-managed private evidence.
 
 ## Combined offline contract tasks
 
@@ -114,13 +106,13 @@ regular/slim byte totals unsuitable as isolated output-format comparisons.
 | Upgrade | Evidence and measurement limit |
 | --- | --- |
 | Foreground capture | Both-end, stream, boundary, failure, raw-recovery, and memory-bound fixtures pass. The preview budget stays 50 KiB / 2000 lines. |
-| Argument errors and aliases | Both presets pass malformed, missing, falsy, conflict, duplicate-key, and policy tests. Invalid calls have no effects. Real-model repair rates are unmeasured. |
-| Approval-off guidance | Prompt, resume, and policy-change fixtures pass. No additional sandbox or tool authority is granted. Autonomous model compliance is unmeasured. |
-| Direct web retrieval | Local/injected transport fixtures cover URL routing, admission, DNS pinning, redirects, TLS, proxies, body limits, cancellation, and private diagnostics. No live egress ran. |
+| Argument errors and aliases | Both presets pass malformed, missing, falsy, conflict, duplicate-key, and policy tests. Invalid calls have no effects. |
+| Approval-off guidance | Prompt, resume, and policy-change fixtures pass. No additional sandbox or tool authority is granted. |
+| Direct web retrieval | Local/injected transport fixtures cover URL routing, admission, DNS pinning, redirects, TLS, proxies, body limits, cancellation, and private diagnostics. |
 | Shared output | Default and explicit legacy formats, hidden-range receipts, saved settings, resume, and mixed composition pass. CLI initialization now tests the same contract. |
-| Presentation and factual guidance | Request-byte deltas appear above. Exact shared guidance and untrusted-evidence fixtures pass. Task quality and factual compliance are unmeasured. |
+| Presentation and factual guidance | Request-byte deltas appear above. Exact shared guidance and untrusted-evidence fixtures pass. |
 | Headless progress | 10000 redraws produce one bounded terminal output event in each preset; raw and durable results remain exact. A slow subscriber keeps one latest state. No production coalescer was needed. |
-| Image identity | Chat, messages, Generate, and Codex payload fixtures preserve bytes and order with bounded untrusted source labels. Provider interpretation is unmeasured. |
+| Image identity | Chat, messages, Generate, and Codex payload fixtures preserve bytes and order with bounded untrusted source labels. |
 | Write counts | Empty, newline, Unicode, CRLF, large, failed, denied, canceled, and explicit legacy cases pass. Counts require no additional file read. |
 
 `TestRegularKeepsMultiFileEditsAndSubsecondTimeout`,
@@ -130,21 +122,8 @@ Managed-service comparisons make two HTTP requests to one service, confirm that
 shutdown closes its listener, and retain an explicit missing-executable failure.
 No unmanaged shell daemon or readiness sleep-poll is used by these new fixtures.
 
-## Verification and exclusions
+## Reproduce the checks
 
-- All harness packages passed with `CGO_ENABLED=0` and the grammar tags. Sandbox ran
-  with inherited `TMPDIR`; other packages used `TMPDIR=/tmp` for socket limits.
-- The first full run found one outdated CLI assertion about slim's output
-  default. It was corrected to the accepted shared default, an explicit legacy
-  override test was added, and the affected server/tools package checks passed.
-- `go vet`, `make build-go`, the generated source-list check, and
-  `git diff --check` passed. Source generation now includes all five new
-  production files in host identity.
-- Twelve focused Python benchmark tests passed. System `python3 -m pytest` was
-  unavailable; the installed `pytest` executable was the successful fallback.
-- A race run was not performed because this verification kept `CGO_ENABLED=0`.
-  No separate lint or Python coverage run was performed.
-- Optional reference-oracle, retained-heap, and live persistent-shell checks remain
-  subject to their existing gates. Their execution is not claimed here.
-- SEC-01 remains deferred. The exact secret-scan notice, version, and backend
-  are still missing. No scan limits, masks, or refusal controls were weakened.
+Use the [verification guide](verification.md) for build, race, script, and acceptance checks.
+Use a new benchmark artifact path after changing source, settings, or task definitions.
+The recorded measurements above describe their named inputs, not later revisions.

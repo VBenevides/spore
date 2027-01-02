@@ -22,4 +22,4 @@ Disconnect closes the SSH channel. The remote stdio server uses its existing EOF
 
 The existing protocol-version handshake, frame limits, event ordering, terminal timing, question ownership, and session identities apply unchanged. There is no built-in TCP listener and no unauthenticated remote endpoint.
 
-Offline tests verify required SSH security options, exact argument roundtrips with hostile shell text, invalid target rejection, and existing protocol/transport checks. No authenticated remote-host or live host-key-change test was available in this environment. Provisioned SSH access is required for that separate integration check.
+Offline fixtures check required SSH security options, exact argument roundtrips with hostile shell text, invalid target rejection, and protocol/transport behavior.

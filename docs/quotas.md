@@ -51,7 +51,7 @@ The limit is strict when the server can start itself in a systemd user scope
 with `AllowedCPUs`. Otherwise it is an affinity mask that a child process can
 widen, and the server says so at startup. Spore does not start a new scope when
 its current cgroup has a memory or CPU quota, because the new scope would leave
-that quota. Docker and Podman containers ignore the CPU limit.
+that quota. Docker containers ignore the CPU limit.
 The memory limit is a cgroup v2 `memory.max` on a per-command cgroup named
 `spore-<pid>-<n>`; swap stays off when the host exposes `memory.swap.max`. When
 the command ends, Spore asks the kernel to kill whatever stayed in the cgroup
@@ -85,9 +85,11 @@ their own memory, CPU, and temporary-storage flags.
 | `none` | yes | no | no | no |
 | `bubblewrap` | yes | no | no | no |
 | `docker` | yes | yes | yes | yes |
-| `podman` | yes | yes | yes | yes |
 
-The `none` and `bubblewrap` backends share the host kernel. This host does not delegate cgroups to the worker. A memory, CPU, or temporary-storage limit on these backends therefore fails at launch with an error that names the field. Select `docker` or `podman` with an explicit local image to enforce those limits.
+The `quota` object supports only `max_processes` on `none` and `bubblewrap`.
+A `memory_bytes`, `cpu_millis`, or `tmp_bytes` request on these backends fails at launch with an error that names the field.
+Select `docker` with an explicit local image to enforce these per-operation quota fields.
+The per-command settings described above have separate enforcement rules and prerequisites.
 
 ## Aggregate accounting
 
@@ -112,4 +114,3 @@ The session snapshot reports the enforced bounds in `resource_quota`. The report
 
 - Per-operation container limits are not a billing control and not a security boundary against a hostile kernel exploit.
 - The aggregate count covers operations that this environment started. It does not count unrelated host processes.
-- Podman behavior is not verified on this host because Podman is not installed.

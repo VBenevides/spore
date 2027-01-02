@@ -54,7 +54,7 @@ spore-server --agent-backend spore-slim --backend bubblewrap
 spore-server --agent-backend spore-regular --tool-schemas-source spore-slim
 ```
 
-`--agent-backend` accepts `spore-regular` and `spore-slim`. `--backend` accepts `bubblewrap`, `none`, `docker`, and `podman`.
+`--agent-backend` accepts `spore-regular` and `spore-slim`. Use `--backend bubblewrap`, `--backend none`, or `--backend docker` to select an execution backend.
 
 Both presets support all registered provider routes. See [backend composition](native-backends.md) for all eight component selectors and legacy aliases.
 
